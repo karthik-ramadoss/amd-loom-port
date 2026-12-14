@@ -120,19 +120,53 @@ def sample_repo_files(
 
 
 class DraftSyncTest(unittest.TestCase):
-    def test_discover_checkpoints_uses_gguf_without_text_generation_filter(self):
+    def test_discover_checkpoints_keeps_llms_and_excludes_audio_and_non_llms(self):
         api = FakeHubApi(
             models=[
-                types.SimpleNamespace(id="unsloth/ModelA-GGUF"),
-                types.SimpleNamespace(id="audio-cpp/audio.cpp-gguf"),
-                types.SimpleNamespace(id="org/VisionModel-GGUF"),
+                types.SimpleNamespace(
+                    id="unsloth/Qwen4-35B-A3B-GGUF",
+                    pipeline_tag="image-text-to-text",
+                    tags=["gguf", "conversational"],
+                ),
+                types.SimpleNamespace(
+                    id="audio-cpp/audio.cpp-gguf",
+                    pipeline_tag="text-to-speech",
+                    tags=["gguf", "audio.cpp", "text-to-speech"],
+                ),
+                types.SimpleNamespace(
+                    id="unsloth/MiniMax-H3-GGUF",
+                    pipeline_tag="image-text-to-video",
+                    tags=["gguf", "stable-diffusion.cpp"],
+                ),
+                types.SimpleNamespace(
+                    id="unsloth/Qwen3.8-27B-GGUF",
+                    pipeline_tag=None,
+                    tags=["gguf", "qwen", "conversational"],
+                ),
+                types.SimpleNamespace(
+                    id="org/Untagged-Audio-GGUF",
+                    pipeline_tag=None,
+                    tags=["gguf", "whisper", "asr"],
+                ),
+                types.SimpleNamespace(
+                    id="ornith-ai/Ornith-1.5-9B-GGUF",
+                    pipeline_tag="text-generation",
+                    tags=["gguf", "text-generation", "feature-extraction"],
+                ),
             ]
         )
-        found = draft_sync.discover_checkpoints(api, limit=2, sort="downloads")
-        self.assertEqual(found, ["unsloth/ModelA-GGUF", "audio-cpp/audio.cpp-gguf"])
+        found = draft_sync.discover_checkpoints(api, limit=3, sort="downloads")
+        self.assertEqual(
+            found,
+            [
+                "unsloth/Qwen4-35B-A3B-GGUF",
+                "unsloth/Qwen3.8-27B-GGUF",
+                "ornith-ai/Ornith-1.5-9B-GGUF",
+            ],
+        )
         self.assertEqual(
             api.list_models_calls,
-            [{"filter": "gguf", "sort": "downloads", "limit": 2}],
+            [{"filter": "gguf", "sort": "downloads", "limit": 50}],
         )
         self.assertNotIn("pipeline_tag", api.list_models_calls[0])
 

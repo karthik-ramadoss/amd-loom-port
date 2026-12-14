@@ -5,8 +5,10 @@
   draft_sync.py --loom-port BIN --work DIR [--limit 10] [--sort downloads]
                 [--quant Q4_K_M] [--card-tools DIR] [--commit SHA] [--dry-run]
 
-1. Queries Hugging Face for the top --limit GGUF repositories (with no
-   text-generation-only pipeline filter), or uses --only when provided.
+1. Queries Hugging Face for the top --limit LLM GGUF repositories (accepting
+   text-generation, image-text-to-text, and untagged LLM repos while excluding
+   audio, image/video generation, embedding, and other non-LLM models), or uses
+   --only when provided.
 2. For each checkpoint, resolves, exports with loom-port, and lays out / renders
    the card using the shared helpers in loom_draft.py (removing downloaded GGUF
    weights immediately after export to keep runner disk usage bounded).
@@ -44,12 +46,75 @@ import loom_draft  # noqa: E402
 CARD_FILES = frozenset({"README.md", "REPORT.md", "info.json"})
 DEFAULT_PUSH_STATES = frozenset({"new", "programs"})
 METADATA_JSON_FILES = frozenset({"model.json", "model.json.lock", "llm_config.json"})
+LLM_PIPELINE_TAGS = frozenset({None, "", "text-generation", "image-text-to-text"})
+NON_LLM_TAGS = frozenset(
+    {
+        "audio",
+        "audio.cpp",
+        "asr",
+        "automatic-speech-recognition",
+        "speech",
+        "speech-to-text",
+        "text-to-speech",
+        "tts",
+        "text-to-audio",
+        "audio-to-audio",
+        "audio-classification",
+        "voice-conversion",
+        "transcribe.cpp",
+        "whisper",
+        "text-to-image",
+        "image-to-image",
+        "text-to-video",
+        "image-to-video",
+        "image-text-to-video",
+        "video-generation",
+        "text-to-3d",
+        "image-to-3d",
+        "diffusers",
+        "stable-diffusion",
+        "stable-diffusion.cpp",
+        "comfyui",
+        "embedding",
+        "embeddings",
+        "sentence-similarity",
+        "reranker",
+        "rerank",
+        "text-ranking",
+        "text-classification",
+        "token-classification",
+        "zero-shot-classification",
+        "fill-mask",
+        "image-classification",
+        "decision-model",
+        "text-encoder",
+    }
+)
+
+
+def is_llm_model(model):
+    """True when MODEL is an LLM (including multimodal LLMs), excluding audio/diffusion/encoders."""
+    pipeline_tag = getattr(model, "pipeline_tag", None)
+    if pipeline_tag not in LLM_PIPELINE_TAGS:
+        return False
+    tags = {tag.lower() for tag in (getattr(model, "tags", None) or ())}
+    return not (tags & NON_LLM_TAGS)
 
 
 def discover_checkpoints(api, limit=10, sort="downloads"):
-    """Top LIMIT Hugging Face GGUF repositories (no text-generation-only filter)."""
-    models = api.list_models(filter="gguf", sort=sort, limit=limit)
-    return [model.id for model in models]
+    """Top LIMIT Hugging Face LLM GGUF repositories (no audio/diffusion/encoder repos)."""
+    if limit <= 0:
+        return []
+    fetch_limit = max(limit * 5, 50)
+    models = api.list_models(filter="gguf", sort=sort, limit=fetch_limit)
+    selected = []
+    for model in models:
+        if not is_llm_model(model):
+            continue
+        selected.append(model.id)
+        if len(selected) >= limit:
+            break
+    return selected
 
 
 def git_blob_and_sha256(path):
@@ -333,7 +398,7 @@ def render_summary(records, *, dry_run=False, sort="downloads", limit=10):
     lines = [
         title,
         "",
-        f"Top {limit} Hugging Face GGUF models (`sort={sort}`, no text-generation filter): "
+        f"Top {limit} Hugging Face LLM GGUF models (`sort={sort}`): "
         + ", ".join(f"{state}={count}" for state, count in sorted(counts.items())),
         "",
         "| # | Checkpoint | loom-draft repo | State | Time | Detail |",
