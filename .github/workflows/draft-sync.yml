@@ -33,13 +33,13 @@ on:
         description: Hugging Face sort order (downloads or trending_score)
         default: "downloads"
       quant:
-        description: Quantization in the GGUF file name
-        default: "Q4_K_M"
+        description: Preferred quantization(s) in the GGUF file name, comma-separated in preference order
+        default: "Q4_K_XL,Q4_K_M"
       prefill_capacity:
         description: Prefill tokens
         default: "512"
       max_gb:
-        description: Maximum single GGUF size in GB to download (0 for no limit)
+        description: Maximum total GGUF size in GB to download (0 for no limit)
         default: "50"
       dry_run:
         description: Build and compare without uploading to Hugging Face
@@ -82,7 +82,7 @@ jobs:
           LOOM_SKILLS: ${{ steps.setup.outputs.loom-skills }}
           LIMIT: ${{ inputs.limit || '10' }}
           SORT: ${{ inputs.sort || 'downloads' }}
-          QUANT: ${{ inputs.quant || 'Q4_K_M' }}
+          QUANT: ${{ inputs.quant || 'Q4_K_XL,Q4_K_M' }}
           PREFILL_CAPACITY: ${{ inputs.prefill_capacity || '512' }}
           MAX_GB: ${{ inputs.max_gb || '50' }}
           DRY_RUN: ${{ inputs.dry_run }}

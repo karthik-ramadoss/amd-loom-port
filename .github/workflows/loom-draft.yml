@@ -9,8 +9,8 @@ on:
         description: Hugging Face GGUF repository (OWNER/NAME)
         required: true
       quant:
-        description: Quantization in the GGUF file name
-        default: Q4_K_M
+        description: Preferred quantization(s) in the GGUF file name, comma-separated in preference order
+        default: Q4_K_XL,Q4_K_M
       file:
         description: GGUF path in the repository (overrides quant)
         default: ""

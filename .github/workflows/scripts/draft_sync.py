@@ -3,7 +3,7 @@
 """Sync the top Hugging Face GGUF models to loom-draft when their packages change.
 
   draft_sync.py --loom-port BIN --work DIR [--limit 10] [--sort downloads]
-                [--quant Q4_K_M] [--card-tools DIR] [--commit SHA] [--dry-run]
+                [--quant Q4_K_XL,Q4_K_M] [--card-tools DIR] [--commit SHA] [--dry-run]
 
 1. Queries Hugging Face for the top --limit LLM GGUF repositories (accepting
    text-generation, image-text-to-text, and untagged LLM repos while excluding
@@ -262,7 +262,7 @@ def process_checkpoint(
     api,
     work,
     loom_port,
-    quant="Q4_K_M",
+    quant=loom_draft.DEFAULT_QUANT,
     prefill_capacity=loom_draft.DEFAULT_PREFILL_CAPACITY,
     max_gb=50.0,
     card_tools=None,
@@ -440,7 +440,7 @@ def sync_checkpoints(
     api,
     work,
     loom_port,
-    quant="Q4_K_M",
+    quant=loom_draft.DEFAULT_QUANT,
     prefill_capacity=loom_draft.DEFAULT_PREFILL_CAPACITY,
     max_gb=50.0,
     card_tools=None,
@@ -525,7 +525,11 @@ def build_parser():
         choices=("downloads", "trending_score", "likes", "last_modified", "created_at"),
         help="Hugging Face sort order for discovering GGUF models",
     )
-    parser.add_argument("--quant", default="Q4_K_M", help="quantization token to pick")
+    parser.add_argument(
+        "--quant",
+        default=loom_draft.DEFAULT_QUANT,
+        help="preferred quantization token(s), comma-separated",
+    )
     parser.add_argument(
         "--prefill-capacity",
         type=int,

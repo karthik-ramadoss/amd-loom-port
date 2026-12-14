@@ -78,14 +78,42 @@ class LoomDraftTest(unittest.TestCase):
             "Model-UD-Q4_K_M.gguf",
         )
 
-    def test_quant_refuses_ambiguous_missing_and_split_files(self):
+    def test_quant_refuses_ambiguous_missing_and_incomplete_splits(self):
         with self.assertRaisesRegex(SystemExit, "expected one"):
-            loom_draft.pick_gguf(["a/M-Q8_0.gguf", "b/M-Q8_0.gguf"], "Q8_0")
+            loom_draft.pick_ggufs(["a/M-Q8_0.gguf", "b/M-Q8_0.gguf"], "Q8_0")
         with self.assertRaisesRegex(SystemExit, "expected one"):
-            loom_draft.pick_gguf(["M-Q4_K_M.gguf"], "Q4_K")
-        split = ["M-Q4_K_M-00001-of-00002.gguf", "M-Q4_K_M-00002-of-00002.gguf"]
-        with self.assertRaisesRegex(SystemExit, "split"):
-            loom_draft.pick_gguf(split, "Q4_K_M")
+            loom_draft.pick_ggufs(["M-Q4_K_M.gguf"], "Q4_K")
+        incomplete = ["M-Q4_K_M-00001-of-00002.gguf"]
+        with self.assertRaisesRegex(SystemExit, "incomplete split"):
+            loom_draft.pick_ggufs(incomplete, "Q4_K_M")
+
+    def test_quant_prefers_q4_k_xl_over_q4_k_m_and_handles_splits(self):
+        files = [
+            "UD-Q4_K_M/M-UD-Q4_K_M-00001-of-00002.gguf",
+            "UD-Q4_K_M/M-UD-Q4_K_M-00002-of-00002.gguf",
+            "UD-Q4_K_XL/M-UD-Q4_K_XL-00002-of-00002.gguf",
+            "UD-Q4_K_XL/M-UD-Q4_K_XL-00001-of-00002.gguf",
+        ]
+        self.assertEqual(
+            loom_draft.pick_ggufs(files, "Q4_K_XL,Q4_K_M"),
+            [
+                "UD-Q4_K_XL/M-UD-Q4_K_XL-00001-of-00002.gguf",
+                "UD-Q4_K_XL/M-UD-Q4_K_XL-00002-of-00002.gguf",
+            ],
+        )
+        # Falls back to Q4_K_M when Q4_K_XL is absent, preferring top-level split over nested copy
+        fallback = [
+            "M-AD-Q4_K_M-00002-of-00002.gguf",
+            "M-AD-Q4_K_M-00001-of-00002.gguf",
+            "archive/gguf/M-AD-Q4_K_M.gguf",
+        ]
+        self.assertEqual(
+            loom_draft.pick_ggufs(fallback, "Q4_K_XL,Q4_K_M"),
+            [
+                "M-AD-Q4_K_M-00001-of-00002.gguf",
+                "M-AD-Q4_K_M-00002-of-00002.gguf",
+            ],
+        )
 
     def test_native_context_reads_the_gguf_header(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -278,12 +306,73 @@ class LoomDraftTest(unittest.TestCase):
             self.assertEqual(preset["options"], {"table_placement": "resident"})
             self.assertEqual(preset["execution"]["max_tokens"], 4096)
 
-    def test_layout_refuses_split_and_drafting_packages(self):
+    def test_layout_refuses_drafting_packages(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             package = self.write_package(root, draft_depth=2)
             with self.assertRaisesRegex(SystemExit, "not supported"):
                 loom_draft.layout(self.SOURCE, package, root / "repo")
+
+    def test_layout_supports_split_packages_with_subfolder_origins(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            package = self.write_package(root)
+            (package / "source-identity.json").write_text("{}\n")
+            source = dict(
+                self.SOURCE,
+                file="UD-Q4_K_XL/M-UD-Q4_K_XL-00001-of-00002.gguf",
+                files=[
+                    {
+                        "file": "UD-Q4_K_XL/M-UD-Q4_K_XL-00001-of-00002.gguf",
+                        "sha256": "1" * 64,
+                        "size": 1000,
+                        "gguf": "/tmp/part1.gguf",
+                    },
+                    {
+                        "file": "UD-Q4_K_XL/M-UD-Q4_K_XL-00002-of-00002.gguf",
+                        "sha256": "2" * 64,
+                        "size": 500,
+                        "gguf": "/tmp/part2.gguf",
+                    },
+                ],
+            )
+            out = root / "repo"
+            loom_draft.layout(source, package, out)
+            self.assertFalse((out / "source-identity.json").exists())
+            model = json.loads((out / "model.json").read_text())
+            self.assertEqual(
+                model["variants"]["gguf"]["services"]["chat"]["parameters"]["model"][
+                    "files"
+                ],
+                [
+                    {
+                        "path": "parameter/M-UD-Q4_K_XL-00001-of-00002.gguf",
+                        "format": "gguf",
+                        "origin": "@checkpoint/UD-Q4_K_XL/M-UD-Q4_K_XL-00001-of-00002.gguf",
+                    },
+                    {
+                        "path": "parameter/M-UD-Q4_K_XL-00002-of-00002.gguf",
+                        "format": "gguf",
+                        "origin": "@checkpoint/UD-Q4_K_XL/M-UD-Q4_K_XL-00002-of-00002.gguf",
+                    },
+                ],
+            )
+            lock = json.loads((out / "model.json.lock").read_text())
+            self.assertEqual(
+                lock["files"][:2],
+                [
+                    {
+                        "origin": "@checkpoint/UD-Q4_K_XL/M-UD-Q4_K_XL-00001-of-00002.gguf",
+                        "sha256": "1" * 64,
+                        "size": 1000,
+                    },
+                    {
+                        "origin": "@checkpoint/UD-Q4_K_XL/M-UD-Q4_K_XL-00002-of-00002.gguf",
+                        "sha256": "2" * 64,
+                        "size": 500,
+                    },
+                ],
+            )
 
     def test_template_features_become_unknown(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -387,6 +476,79 @@ class LoomDraftTest(unittest.TestCase):
                     "--prefill-capacity=512",
                 ],
             )
+
+    def test_export_package_passes_gguf_part_flags_for_splits(self):
+        source = {
+            "gguf": "/tmp/part1.gguf",
+            "files": [
+                {"file": "p1.gguf", "gguf": "/tmp/part1.gguf"},
+                {"file": "p2.gguf", "gguf": "/tmp/part2.gguf"},
+                {"file": "p3.gguf", "gguf": "/tmp/part3.gguf"},
+            ],
+            "tokenizer": None,
+            "context_capacity": 8192,
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            out = Path(temporary) / "pkg"
+            with mock.patch("loom_draft.subprocess.run") as run_mock:
+                run_mock.return_value = mock.Mock(returncode=0, stdout="ok")
+                loom_draft.export_package(
+                    "/bin/loom-port",
+                    source,
+                    out,
+                    prefill_capacity=512,
+                    capture_output=True,
+                )
+            cmd = run_mock.call_args[0][0]
+            self.assertEqual(
+                cmd,
+                [
+                    "/bin/loom-port",
+                    "--gguf=/tmp/part1.gguf",
+                    "--gguf-part=/tmp/part2.gguf",
+                    "--gguf-part=/tmp/part3.gguf",
+                    f"--output-dir={out}",
+                    "--format=loom",
+                    "--context-capacity=8192",
+                    "--prefill-capacity=512",
+                ],
+            )
+
+    def test_resolve_checkpoint_checks_total_split_size_before_download(self):
+        class FakeApi:
+            def model_info(self, repo, files_metadata=False):
+                return mock.Mock(
+                    sha="a" * 40,
+                    card_data=None,
+                    siblings=[
+                        mock.Mock(
+                            rfilename="UD-Q4_K_XL/M-UD-Q4_K_XL-00001-of-00002.gguf",
+                            lfs=mock.Mock(size=30 * 10**9, sha256="1" * 64),
+                        ),
+                        mock.Mock(
+                            rfilename="UD-Q4_K_XL/M-UD-Q4_K_XL-00002-of-00002.gguf",
+                            lfs=mock.Mock(size=25 * 10**9, sha256="2" * 64),
+                        ),
+                    ],
+                )
+
+        downloads = []
+
+        def fake_download(*args, **kwargs):
+            downloads.append((args, kwargs))
+            raise AssertionError("should not download oversized split")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            with self.assertRaisesRegex(SystemExit, "55.0 GB.*--max-gb 50"):
+                loom_draft.resolve_checkpoint(
+                    "org/Big-GGUF",
+                    work=temporary,
+                    quant="Q4_K_XL,Q4_K_M",
+                    max_gb=50,
+                    api=FakeApi(),
+                    download_fn=fake_download,
+                )
+        self.assertEqual(downloads, [])
 
     def test_layout_uses_packaged_tokenizer_when_external_tokenizer_is_none(self):
         with tempfile.TemporaryDirectory() as temporary:
