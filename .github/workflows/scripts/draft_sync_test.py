@@ -64,6 +64,7 @@ def sample_repo_files(
     hrx="d" * 40,
     tokenizer=b'{"vocab": {}}',
     readme=b"# Card\n",
+    presets=None,
 ):
     model = {
         "schema_version": 1,
@@ -74,6 +75,17 @@ def sample_repo_files(
                 "revision": revision,
             }
         },
+        "presets": (
+            presets
+            if presets is not None
+            else {
+                "chat": {
+                    "service": "chat",
+                    "variant": "gguf",
+                    "programs": "source",
+                }
+            }
+        ),
     }
     lock = {
         "schema_version": 2,
@@ -181,6 +193,51 @@ class DraftSyncTest(unittest.TestCase):
             )
             self.assertEqual(state, "metadata")
             self.assertEqual(diff, ["llm_config.json", "model.json", "model.json.lock"])
+
+            # Remote model.json has DevLab-added device presets -> metadata
+            remote_devlab_presets = sample_repo_files(
+                presets={
+                    "chat": {
+                        "service": "chat",
+                        "variant": "gguf",
+                        "programs": "source",
+                    },
+                    "chat-16gb": {
+                        "service": "chat",
+                        "variant": "gguf",
+                        "programs": "source",
+                        "execution": {},
+                    },
+                }
+            )
+            api_presets = FakeHubApi(repos={repo: remote_devlab_presets})
+            state, diff = draft_sync.compare_repo(
+                api_presets,
+                repo,
+                local_dir,
+                download_fn=make_download(remote_devlab_presets),
+            )
+            self.assertEqual(state, "metadata")
+            self.assertEqual(diff, ["model.json"])
+
+            # Modified base preset in model.json -> package
+            local_changed_preset = write_tree(
+                root / "changed_preset",
+                sample_repo_files(
+                    presets={
+                        "chat": {
+                            "service": "chat",
+                            "variant": "fast",
+                            "programs": "source",
+                        }
+                    }
+                ),
+            )
+            state, diff = draft_sync.compare_repo(
+                api, repo, local_changed_preset, download_fn=make_download(base)
+            )
+            self.assertEqual(state, "package")
+            self.assertEqual(diff, ["model.json"])
 
             # Tokenizer or hrx_system changed (programs unchanged) -> package
             local_pkg = write_tree(

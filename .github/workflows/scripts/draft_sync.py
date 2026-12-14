@@ -38,6 +38,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import devlab_bench  # noqa: E402
 import loom_draft  # noqa: E402
 
 CARD_FILES = frozenset({"README.md", "REPORT.md", "info.json"})
@@ -61,8 +62,8 @@ def git_blob_and_sha256(path):
     )
 
 
-def norm_json(name, text):
-    """Normalize JSON metadata files so commit/revision-only churn is ignored."""
+def norm_json_doc(name, text):
+    """Parse and normalize JSON metadata so commit/revision-only churn is ignored."""
     doc = json.loads(text)
     if name == "model.json":
         for origin in (doc.get("origins") or {}).values():
@@ -80,7 +81,23 @@ def norm_json(name, text):
         gen = (doc.get("generator") or {}).get("loom_port")
         if isinstance(gen, dict):
             gen.pop("commit", None)
-    return json.dumps(doc, sort_keys=True)
+    return doc
+
+
+def norm_json(name, text):
+    """Normalized JSON string representation of metadata file NAME."""
+    return json.dumps(norm_json_doc(name, text), sort_keys=True)
+
+
+def is_metadata_only_json_diff(name, remote_text, local_text):
+    """True when REMOTE_TEXT and LOCAL_TEXT differ only in commit/revision or DevLab presets."""
+    theirs = norm_json_doc(name, remote_text)
+    ours = norm_json_doc(name, local_text)
+    if theirs == ours:
+        return True
+    if name == "model.json":
+        return devlab_bench.presets_only_added(ours, theirs) is None
+    return False
 
 
 def same_program_text(repo, rel_path, local_path, download_fn):
@@ -145,7 +162,7 @@ def compare_repo(api, repo, out_dir, download_fn=None):
             theirs = Path(fetch(repo, rel)).read_text("utf-8")
             ours = (out_path / rel).read_text("utf-8")
             try:
-                if norm_json(rel, theirs) == norm_json(rel, ours):
+                if is_metadata_only_json_diff(rel, theirs, ours):
                     meta_only.append(rel)
             except ValueError:
                 pass
