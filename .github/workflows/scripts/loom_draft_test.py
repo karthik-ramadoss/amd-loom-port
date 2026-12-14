@@ -7,6 +7,7 @@ from pathlib import Path
 import struct
 import tempfile
 import unittest
+from unittest import mock
 
 import loom_draft
 
@@ -62,10 +63,20 @@ class LoomDraftTest(unittest.TestCase):
             "Model-Q4_K_S.gguf",
             "Model-IQ4_K_M.gguf",
             "mmproj-Model-Q4_K_M.gguf",
+            "MTP/dflash-Model-Q4_K_M.gguf",
+            "mtp-Model-Q4_K_M.gguf",
             "README.md",
         ]
         self.assertEqual(loom_draft.pick_gguf(files, "Q4_K_M"), "Model-Q4_K_M.gguf")
         self.assertEqual(loom_draft.pick_gguf(files, "q4_k_s"), "Model-Q4_K_S.gguf")
+
+    def test_quant_prefers_plain_over_ud_when_both_exist(self):
+        files = ["Model-Q4_K_M.gguf", "Model-UD-Q4_K_M.gguf"]
+        self.assertEqual(loom_draft.pick_gguf(files, "Q4_K_M"), "Model-Q4_K_M.gguf")
+        self.assertEqual(
+            loom_draft.pick_gguf(["Model-UD-Q4_K_M.gguf"], "Q4_K_M"),
+            "Model-UD-Q4_K_M.gguf",
+        )
 
     def test_quant_refuses_ambiguous_missing_and_split_files(self):
         with self.assertRaisesRegex(SystemExit, "expected one"):
@@ -315,6 +326,37 @@ class LoomDraftTest(unittest.TestCase):
                 text,
             )
             self.assertLess(text.index("Draft runtime"), text.index("## Quick start"))
+
+    def test_export_package_invokes_loom_port_with_expected_flags(self):
+        source = {
+            "gguf": "/tmp/model.gguf",
+            "tokenizer": "/tmp/tokenizer.json",
+            "context_capacity": 8192,
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            out = Path(temporary) / "pkg"
+            with mock.patch("loom_draft.subprocess.run") as run_mock:
+                run_mock.return_value = mock.Mock(returncode=0, stdout="ok")
+                loom_draft.export_package(
+                    "/bin/loom-port",
+                    source,
+                    out,
+                    prefill_capacity=256,
+                    capture_output=True,
+                )
+            cmd = run_mock.call_args[0][0]
+            self.assertEqual(
+                cmd,
+                [
+                    "/bin/loom-port",
+                    "--gguf=/tmp/model.gguf",
+                    "--tokenizer=/tmp/tokenizer.json",
+                    f"--output-dir={out}",
+                    "--format=loom",
+                    "--context-capacity=8192",
+                    "--prefill-capacity=256",
+                ],
+            )
 
 
 if __name__ == "__main__":

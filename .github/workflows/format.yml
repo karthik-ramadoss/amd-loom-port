@@ -53,3 +53,4 @@ jobs:
           export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
           "$RUNNER_TEMP/loom-port-tests/bin/python" -m unittest discover -s build_tools -p '*_test.py'
           "$RUNNER_TEMP/loom-port-tests/bin/python" -m unittest discover -s lib/loom_port/testing -p 'run_epoch_validation_test.py'
+          "$RUNNER_TEMP/loom-port-tests/bin/python" -m unittest discover -s .github/workflows/scripts -p '*_test.py'

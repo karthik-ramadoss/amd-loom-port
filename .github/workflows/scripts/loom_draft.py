@@ -4,6 +4,8 @@
 
   loom_draft.py resolve CHECKPOINT --quant Q4_K_M [--tokenizer-repo REPO] --work DIR
       Download the GGUF and a tokenizer.json at a pinned revision; write DIR/source.json.
+  loom_draft.py export --loom-port BIN --source DIR/source.json --out PKG [--prefill-capacity 512]
+      Run loom-port --format=loom on the resolved checkpoint into PKG.
   loom_draft.py card --source DIR/source.json --package PKG --out OUT [--card-tools DIR]
       Lay out a loom-port --format=loom package as a loom-fun model repository in OUT.
   loom_draft.py upload OUT --repo loom-draft/NAME
@@ -26,11 +28,13 @@ import shutil
 import struct
 import subprocess
 import sys
+import time
 
 ORG = "loom-draft"
 SDK = {"hrx_loom": "0.3.0", "source": "pypi"}
 CARD_GPUS = "strix-halo"
 DEFAULT_MAX_TOKENS = 4096
+DEFAULT_PREFILL_CAPACITY = 512
 LOOM_PORT_URL = "https://github.com/loom-fun/loom-port"
 LOOM_PORT_SENTENCE = (
     f"generated with [loom-port]({LOOM_PORT_URL}) "
@@ -42,6 +46,7 @@ DOWNLOAD_MARKER = {
     "note": "Marker so the Hugging Face Hub counts downloads; Loom does not read it.",
 }
 SPLIT = re.compile(r"-\d{5}-of-\d{5}\.gguf$", re.I)
+SIDECAR = re.compile(r"(?:^|[/._-])(mmproj|dflash|mtp|draft)(?:[/._-]|$)", re.I)
 ROLE = re.compile(
     r"^func\.def public retain @(\w+)\(([^)]*)\)(?: -> \(([^)]*)\))? \{$", re.M
 )
@@ -66,15 +71,21 @@ def repo_name(checkpoint):
 
 
 def pick_gguf(files, quant):
-    """The single GGUF file whose name carries QUANT; split and projector files are refused."""
+    """The single GGUF file whose name carries QUANT; split and sidecar files are refused."""
     ggufs = [f for f in files if f.lower().endswith(".gguf")]
     pattern = re.compile(rf"(?<![A-Za-z0-9]){re.escape(quant)}(?![A-Za-z0-9_])", re.I)
     wanted = [
         f
         for f in ggufs
-        if pattern.search(os.path.basename(f))
-        and "mmproj" not in os.path.basename(f).lower()
+        if pattern.search(os.path.basename(f)) and not SIDECAR.search(f)
     ]
+    if len(wanted) > 1 and not quant.upper().startswith("UD-"):
+        ud_pattern = re.compile(
+            rf"(?:^|[/._-])UD-{re.escape(quant)}(?![A-Za-z0-9_])", re.I
+        )
+        plain = [f for f in wanted if not ud_pattern.search(os.path.basename(f))]
+        if plain:
+            wanted = plain
     if any(SPLIT.search(f) for f in wanted):
         raise SystemExit(f"{quant}: split GGUFs are not supported: {sorted(wanted)}")
     if len(wanted) != 1:
@@ -335,6 +346,16 @@ def hrx_pin(module_bazel):
     return match.group(1) if match else None
 
 
+def generator_info(commit=None, repo_root=None):
+    root = Path(repo_root) if repo_root else Path(__file__).resolve().parents[3]
+    version = json.loads((root / "version.json").read_text("utf-8"))
+    return {
+        "version": version["package-version"],
+        "commit": commit,
+        "hrx_system": hrx_pin((root / "MODULE.bazel").read_text("utf-8")),
+    }
+
+
 def runtime_note(generator):
     commit = generator.get("commit") or "this"
     hrx = (generator.get("hrx_system") or "")[:10]
@@ -368,7 +389,19 @@ def render_card(out, repo, card_tools, generator):
     tools = Path(card_tools) / "skills" / "loom-benchmark" / "scripts" / "card"
 
     def run(script, *args):
-        subprocess.run([sys.executable, "-c", HF_AUTH, str(script), *args], check=True)
+        for wait in (60, 180, 0):
+            result = subprocess.run(
+                [sys.executable, "-c", HF_AUTH, str(script), *args],
+                capture_output=True,
+                text=True,
+            )
+            if result.returncode == 0:
+                return
+            if not wait or "cannot read https://huggingface.co/" not in result.stderr:
+                raise RuntimeError(
+                    f"{script.name}: " + (result.stdout + result.stderr).strip()[-400:]
+                )
+            time.sleep(wait)
 
     run(
         tools / "make_info.py",
@@ -404,26 +437,47 @@ def undetermined_features(path):
         f.write("\n")
 
 
-def cmd_resolve(a):
-    from huggingface_hub import HfApi, hf_hub_download
+def resolve_checkpoint(
+    checkpoint,
+    work,
+    quant="Q4_K_M",
+    file=None,
+    tokenizer_repo=None,
+    context_capacity_override=None,
+    max_gb=None,
+    api=None,
+    download_fn=None,
+):
+    """Download the GGUF and tokenizer.json at a pinned revision; write work/source.json."""
+    if api is None or download_fn is None:
+        from huggingface_hub import HfApi, hf_hub_download
 
-    api = HfApi()
-    info = api.model_info(a.checkpoint, files_metadata=True)
+        api = api or HfApi()
+        download_fn = download_fn or hf_hub_download
+
+    info = api.model_info(checkpoint, files_metadata=True)
     files = {s.rfilename: s for s in info.siblings}
-    file = a.file or pick_gguf(files, a.quant)
-    entry = files.get(file)
+    selected = file or pick_gguf(files, quant)
+    entry = files.get(selected)
     if not entry or not entry.lfs:
-        raise SystemExit(f"{a.checkpoint}: {file} is not an LFS file of the repository")
-    work = Path(a.work)
+        raise SystemExit(
+            f"{checkpoint}: {selected} is not an LFS file of the repository"
+        )
+    if max_gb and entry.lfs.size > max_gb * 1e9:
+        raise SystemExit(
+            f"{checkpoint}: {selected} is {entry.lfs.size / 1e9:.1f} GB "
+            f"(exceeds --max-gb {max_gb:g})"
+        )
+    work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
-    gguf = hf_hub_download(
-        a.checkpoint, file, revision=info.sha, local_dir=work / "checkpoint"
+    gguf = download_fn(
+        checkpoint, selected, revision=info.sha, local_dir=work / "checkpoint"
     )
     if os.path.getsize(gguf) != entry.lfs.size:
-        raise SystemExit(f"{file}: downloaded size differs from the Hub's")
-    candidates = [a.tokenizer_repo] if a.tokenizer_repo else []
-    if not a.tokenizer_repo:
-        candidates.append(a.checkpoint)
+        raise SystemExit(f"{selected}: downloaded size differs from the Hub's")
+    candidates = [tokenizer_repo] if tokenizer_repo else []
+    if not tokenizer_repo:
+        candidates.append(checkpoint)
         for base in base_models(info.card_data and info.card_data.to_dict()):
             candidates.append(base)
             try:
@@ -431,13 +485,13 @@ def cmd_resolve(a):
             except Exception:  # noqa: BLE001
                 continue
             candidates += base_models(parent and parent.to_dict())
-    tokenizer, tokenizer_repo, errors = None, None, []
+    tokenizer, resolved_tok_repo, errors = None, None, []
     for repo in dict.fromkeys(candidates):
         try:
-            tokenizer = hf_hub_download(
+            tokenizer = download_fn(
                 repo, "tokenizer.json", local_dir=work / "tokenizer" / repo
             )
-            tokenizer_repo = repo
+            resolved_tok_repo = repo
             break
         except Exception as error:  # noqa: BLE001
             errors.append(f"{repo}: {type(error).__name__}")
@@ -448,55 +502,123 @@ def cmd_resolve(a):
         )
     bases = base_models(info.card_data and info.card_data.to_dict())
     source = {
-        "repository": a.checkpoint,
+        "repository": checkpoint,
         "revision": info.sha,
-        "file": file,
+        "file": selected,
         "sha256": entry.lfs.sha256,
         "size": entry.lfs.size,
         "gguf": str(Path(gguf).resolve()),
         "tokenizer": str(Path(tokenizer).resolve()),
-        "tokenizer_repository": tokenizer_repo,
+        "tokenizer_repository": resolved_tok_repo,
         "model_id": (
-            bases[0] if bases else re.sub(r"-GGUF$", "", a.checkpoint, flags=re.I)
+            bases[0] if bases else re.sub(r"-GGUF$", "", checkpoint, flags=re.I)
         ),
         "context_length": native_context(gguf),
-        "name": repo_name(a.checkpoint),
+        "name": repo_name(checkpoint),
     }
     source["context_capacity"] = context_capacity(
-        a.context_capacity, source["context_length"]
+        context_capacity_override, source["context_length"]
     )
     write_json(work / "source.json", source)
+    return source
+
+
+def export_package(
+    loom_port,
+    source,
+    out,
+    prefill_capacity=DEFAULT_PREFILL_CAPACITY,
+    timeout=1800,
+    capture_output=False,
+):
+    """Run loom-port --format=loom on SOURCE into a fresh OUT directory."""
+    out = Path(out)
+    shutil.rmtree(out, ignore_errors=True)
+    cmd = [
+        str(loom_port),
+        f"--gguf={source['gguf']}",
+        f"--tokenizer={source['tokenizer']}",
+        f"--output-dir={out}",
+        "--format=loom",
+        f"--context-capacity={source['context_capacity']}",
+        f"--prefill-capacity={prefill_capacity}",
+    ]
+    if capture_output:
+        return subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+        )
+    return subprocess.run(cmd, timeout=timeout, check=True)
+
+
+def build_card(source, package, out, card_tools=None, commit=None, repo_root=None):
+    """Lay out PACKAGE into OUT and optionally render README.md / info.json."""
+    generator = generator_info(commit=commit, repo_root=repo_root)
+    enriched = dict(source, generator=generator)
+    layout(enriched, package, out)
+    if card_tools:
+        render_card(out, f"{ORG}/{enriched['name']}", card_tools, generator)
+    return enriched
+
+
+def upload_repo(out, repo, message="Loom Port package", api=None):
+    """Replace REPO's files with OUT in one Hugging Face commit."""
+    from huggingface_hub import CommitOperationAdd, CommitOperationDelete, HfApi
+
+    api = api or HfApi()
+    out = Path(out)
+    local = {p.relative_to(out).as_posix() for p in out.rglob("*") if p.is_file()} - {
+        ".gitattributes"
+    }
+    api.create_repo(repo, exist_ok=True)
+    remote = set(api.list_repo_files(repo)) - {".gitattributes"}
+    operations = [CommitOperationAdd(f, str(out / f)) for f in sorted(local)]
+    operations += [CommitOperationDelete(f) for f in sorted(remote - local)]
+    return api.create_commit(repo, operations, commit_message=message)
+
+
+def cmd_resolve(a):
+    source = resolve_checkpoint(
+        a.checkpoint,
+        work=a.work,
+        quant=a.quant,
+        file=a.file,
+        tokenizer_repo=a.tokenizer_repo,
+        context_capacity_override=a.context_capacity,
+        max_gb=a.max_gb,
+    )
     print(json.dumps(source, indent=2))
+
+
+def cmd_export(a):
+    source = json.loads(Path(a.source).read_text("utf-8"))
+    export_package(
+        a.loom_port,
+        source,
+        a.out,
+        prefill_capacity=a.prefill_capacity,
+    )
 
 
 def cmd_card(a):
     source = json.loads(Path(a.source).read_text("utf-8"))
-    root = Path(__file__).resolve().parents[3]
-    version = json.loads((root / "version.json").read_text("utf-8"))
-    generator = {
-        "version": version["package-version"],
-        "commit": a.commit,
-        "hrx_system": hrx_pin((root / "MODULE.bazel").read_text("utf-8")),
-    }
-    source["generator"] = generator
-    layout(source, a.package, a.out)
-    if a.card_tools:
-        render_card(a.out, f"{ORG}/{source['name']}", a.card_tools, generator)
+    build_card(
+        source,
+        a.package,
+        a.out,
+        card_tools=a.card_tools,
+        commit=a.commit,
+    )
 
 
 def cmd_upload(a):
-    from huggingface_hub import CommitOperationAdd, CommitOperationDelete, HfApi
-
-    api = HfApi()
-    out = Path(a.out)
-    local = {p.relative_to(out).as_posix() for p in out.rglob("*") if p.is_file()} - {
-        ".gitattributes"
-    }
-    api.create_repo(a.repo, exist_ok=True)
-    remote = set(api.list_repo_files(a.repo)) - {".gitattributes"}
-    operations = [CommitOperationAdd(f, str(out / f)) for f in sorted(local)]
-    operations += [CommitOperationDelete(f) for f in sorted(remote - local)]
-    commit = api.create_commit(a.repo, operations, commit_message=a.message)
+    commit = upload_repo(a.out, a.repo, message=a.message)
     print(commit.commit_url)
 
 
@@ -511,7 +633,15 @@ def main(argv=None):
     resolve.add_argument("--file", help="the GGUF path in the repository")
     resolve.add_argument("--tokenizer-repo")
     resolve.add_argument("--context-capacity", type=int)
+    resolve.add_argument("--max-gb", type=float)
     resolve.add_argument("--work", required=True)
+    export = commands.add_parser("export")
+    export.add_argument("--loom-port", required=True)
+    export.add_argument("--source", required=True)
+    export.add_argument("--out", required=True)
+    export.add_argument(
+        "--prefill-capacity", type=int, default=DEFAULT_PREFILL_CAPACITY
+    )
     card = commands.add_parser("card")
     card.add_argument("--source", required=True)
     card.add_argument("--package", required=True)
@@ -523,7 +653,12 @@ def main(argv=None):
     upload.add_argument("--repo", required=True)
     upload.add_argument("--message", default="Loom Port package")
     a = parser.parse_args(argv)
-    {"resolve": cmd_resolve, "card": cmd_card, "upload": cmd_upload}[a.command](a)
+    {
+        "resolve": cmd_resolve,
+        "export": cmd_export,
+        "card": cmd_card,
+        "upload": cmd_upload,
+    }[a.command](a)
 
 
 if __name__ == "__main__":

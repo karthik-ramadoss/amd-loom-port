@@ -1,0 +1,85 @@
+# Copyright 2026 AMD ROCm™ Software
+# SPDX-License-Identifier: MIT
+name: Set up loom-draft publisher and build loom-port
+description: >-
+  Checks out loom-skills card tools, installs the AMDGPU toolchain, Python
+  dependencies, and pinned Bazelisk, runs the publisher unit tests, and builds
+  //tools/loom-port:loom-port.
+
+inputs:
+  work-dir:
+    description: Scratch directory for Bazel output base and downloaded checkpoints
+    required: false
+    default: /mnt/loom-draft
+  loom-skills-ref:
+    description: Pinned loom-fun/loom-skills commit providing make_info.py and render_card.py
+    required: false
+    default: 7742274043128fb58b4665585c9c1892905193a4
+  huggingface-hub-version:
+    description: Pinned huggingface_hub version for the tools venv
+    required: false
+    default: 2.3.0
+
+outputs:
+  work:
+    description: Work directory path
+    value: ${{ steps.tools.outputs.work }}
+  python:
+    description: Python executable inside the tools venv
+    value: ${{ steps.tools.outputs.python }}
+  loom-port:
+    description: Absolute path to the built loom-port binary
+    value: ${{ steps.build.outputs.loom-port }}
+  loom-skills:
+    description: Path to the checked-out loom-skills directory
+    value: ${{ github.workspace }}/loom-skills
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      with:
+        repository: loom-fun/loom-skills
+        ref: ${{ inputs.loom-skills-ref }}
+        path: loom-skills
+        persist-credentials: false
+    - name: Install tools
+      id: tools
+      shell: bash
+      env:
+        WORK_DIR: ${{ inputs.work-dir }}
+        HUGGINGFACE_HUB_VERSION: ${{ inputs.huggingface-hub-version }}
+      run: |
+        set -euo pipefail
+        # Checkpoints and the Bazel output base need the larger /mnt volume.
+        sudo mkdir -p "$WORK_DIR"
+        sudo chown "$USER" "$WORK_DIR"
+        # The AMDGPU device toolchain needs clang, lld and the LLVM binutils.
+        sudo apt-get update -q
+        sudo apt-get install -y -q clang-18 lld-18 llvm-18
+        python3 -m venv "$RUNNER_TEMP/tools"
+        "$RUNNER_TEMP/tools/bin/python" -m pip install -q "huggingface_hub==$HUGGINGFACE_HUB_VERSION"
+        curl --fail --location --silent --show-error \
+          "https://github.com/bazelbuild/bazelisk/releases/download/v1.29.0/bazelisk-linux-amd64" \
+          --output "$RUNNER_TEMP/tools/bin/bazel"
+        echo "5a408715e932c0250d28bd84555f12edbf70117de42f9181691c736eacc4a992  $RUNNER_TEMP/tools/bin/bazel" | sha256sum --check --status
+        chmod +x "$RUNNER_TEMP/tools/bin/bazel"
+        echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
+        echo "work=$WORK_DIR" >> "$GITHUB_OUTPUT"
+        echo "python=$RUNNER_TEMP/tools/bin/python" >> "$GITHUB_OUTPUT"
+    - name: Test the publisher
+      shell: bash
+      run: python3 -m unittest discover -s .github/workflows/scripts -p '*_test.py'
+    - name: Build loom-port
+      id: build
+      shell: bash
+      env:
+        WORK: ${{ steps.tools.outputs.work }}
+      run: |
+        set -euo pipefail
+        flags=(-c opt --features=-thin_lto
+          --repo_env=IREE_HAL_AMDGPU_DEVICE_TOOLCHAIN_CLANG_BINARY=/usr/lib/llvm-18/bin/clang)
+        bazel --output_base="$WORK/bazel" build "${flags[@]}" //tools/loom-port:loom-port
+        loom_port="$GITHUB_WORKSPACE/$(bazel --output_base="$WORK/bazel" cquery "${flags[@]}" \
+          --output=files //tools/loom-port:loom-port)"
+        echo "loom-port=$loom_port" >> "$GITHUB_OUTPUT"
