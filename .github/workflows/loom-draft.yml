@@ -9,8 +9,8 @@ on:
         description: Hugging Face GGUF repository (OWNER/NAME)
         required: true
       quant:
-        description: Quantization in the GGUF file name
-        default: Q4_K_M
+        description: Preferred quantization(s) in the GGUF file name, comma-separated in preference order
+        default: Q4_K_XL,Q4_K_M
       file:
         description: GGUF path in the repository (overrides quant)
         default: ""
@@ -36,9 +36,6 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # The loom-skills card tools (make_info.py, render_card.py) at a tested commit.
-  LOOM_SKILLS_REF: 7742274043128fb58b4665585c9c1892905193a4
-  HUGGINGFACE_HUB_VERSION: 2.3.0
   CHECKPOINT: ${{ inputs.checkpoint }}
   QUANT: ${{ inputs.quant }}
   GGUF_FILE: ${{ inputs.file }}
@@ -52,84 +49,68 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Set up publisher and build loom-port
+        id: setup
+        uses: ./.github/actions/setup-loom-draft
         with:
-          repository: loom-fun/loom-skills
-          ref: ${{ env.LOOM_SKILLS_REF }}
-          path: loom-skills
-          persist-credentials: false
-      - name: Install tools
-        run: |
-          set -euo pipefail
-          # Checkpoints and the Bazel output base need the larger /mnt volume.
-          sudo mkdir -p /mnt/loom-draft
-          sudo chown "$USER" /mnt/loom-draft
-          echo "WORK=/mnt/loom-draft" >> "$GITHUB_ENV"
-          # The AMDGPU device toolchain needs clang, lld and the LLVM binutils.
-          sudo apt-get update -q
-          sudo apt-get install -y -q clang-18 lld-18 llvm-18
-          python3 -m venv "$RUNNER_TEMP/tools"
-          "$RUNNER_TEMP/tools/bin/python" -m pip install -q "huggingface_hub==$HUGGINGFACE_HUB_VERSION"
-          curl --fail --location --silent --show-error \
-            "https://github.com/bazelbuild/bazelisk/releases/download/v1.29.0/bazelisk-linux-amd64" \
-            --output "$RUNNER_TEMP/tools/bin/bazel"
-          echo "5a408715e932c0250d28bd84555f12edbf70117de42f9181691c736eacc4a992  $RUNNER_TEMP/tools/bin/bazel" | sha256sum --check --status
-          chmod +x "$RUNNER_TEMP/tools/bin/bazel"
-          echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
-      - name: Test the publisher
-        run: python3 -m unittest discover -s .github/workflows/scripts -p '*_test.py'
-      - name: Build loom-port
-        run: |
-          set -euo pipefail
-          flags=(-c opt --features=-thin_lto
-            --repo_env=IREE_HAL_AMDGPU_DEVICE_TOOLCHAIN_CLANG_BINARY=/usr/lib/llvm-18/bin/clang)
-          bazel --output_base="$WORK/bazel" build "${flags[@]}" //tools/loom-port:loom-port
-          echo "LOOM_PORT=$GITHUB_WORKSPACE/$(bazel --output_base="$WORK/bazel" cquery "${flags[@]}" \
-            --output=files //tools/loom-port:loom-port)" >> "$GITHUB_ENV"
+          work-dir: /mnt/loom-draft
       - name: Resolve the checkpoint
         env:
           HF_TOKEN: ${{ secrets.HF_LOOM_DRAFT_TOKEN }}
+          WORK: ${{ steps.setup.outputs.work }}
+          PY: ${{ steps.setup.outputs.python }}
         run: |
           set -euo pipefail
           args=(resolve "$CHECKPOINT" --quant "$QUANT" --work "$WORK/source")
           [[ -n $GGUF_FILE ]] && args+=(--file "$GGUF_FILE")
           [[ -n $TOKENIZER_REPO ]] && args+=(--tokenizer-repo "$TOKENIZER_REPO")
           [[ -n $CONTEXT_CAPACITY ]] && args+=(--context-capacity "$CONTEXT_CAPACITY")
-          "$RUNNER_TEMP/tools/bin/python" .github/workflows/scripts/loom_draft.py "${args[@]}"
+          "$PY" .github/workflows/scripts/loom_draft.py "${args[@]}"
       - name: Export the package
+        env:
+          WORK: ${{ steps.setup.outputs.work }}
+          PY: ${{ steps.setup.outputs.python }}
+          LOOM_PORT: ${{ steps.setup.outputs.loom-port }}
         run: |
           set -euo pipefail
-          field() { jq -r ".$1" "$WORK/source/source.json"; }
-          "$LOOM_PORT" --gguf="$(field gguf)" --tokenizer="$(field tokenizer)" \
-            --output-dir="$WORK/package" --format=loom \
-            --context-capacity="$(field context_capacity)" --prefill-capacity="$PREFILL_CAPACITY"
+          "$PY" .github/workflows/scripts/loom_draft.py export \
+            --loom-port "$LOOM_PORT" \
+            --source "$WORK/source/source.json" \
+            --out "$WORK/package" \
+            --prefill-capacity "$PREFILL_CAPACITY"
       - name: Lay out the model repository
         env:
           HF_TOKEN: ${{ secrets.HF_LOOM_DRAFT_TOKEN }}
+          WORK: ${{ steps.setup.outputs.work }}
+          PY: ${{ steps.setup.outputs.python }}
+          LOOM_SKILLS: ${{ steps.setup.outputs.loom-skills }}
         run: |
           set -euo pipefail
-          "$RUNNER_TEMP/tools/bin/python" .github/workflows/scripts/loom_draft.py card \
+          "$PY" .github/workflows/scripts/loom_draft.py card \
             --source "$WORK/source/source.json" --package "$WORK/package" \
-            --out "$WORK/repo" --card-tools loom-skills --commit "$GITHUB_SHA"
+            --out "$WORK/repo" --card-tools "$LOOM_SKILLS" --commit "$GITHUB_SHA"
           echo "REPO=loom-draft/$(jq -r .name "$WORK/source/source.json")" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: loom-draft-repository
-          path: /mnt/loom-draft/repo
+          path: ${{ steps.setup.outputs.work }}/repo
       - name: Upload to Hugging Face
         id: upload
         if: ${{ !inputs.dry_run }}
         env:
           HF_TOKEN: ${{ secrets.HF_LOOM_DRAFT_TOKEN }}
+          WORK: ${{ steps.setup.outputs.work }}
+          PY: ${{ steps.setup.outputs.python }}
         run: |
           set -euo pipefail
-          "$RUNNER_TEMP/tools/bin/python" .github/workflows/scripts/loom_draft.py upload "$WORK/repo" \
+          "$PY" .github/workflows/scripts/loom_draft.py upload "$WORK/repo" \
             --repo "$REPO" --message "loom-port ${GITHUB_SHA::10}: $CHECKPOINT $(jq -r .file "$WORK/source/source.json")"
       - name: Summary
         if: ${{ always() }}
         env:
           DRY_RUN: ${{ inputs.dry_run }}
           UPLOAD: ${{ steps.upload.outcome }}
+          WORK: ${{ steps.setup.outputs.work }}
         run: |
           set -euo pipefail
           source="${WORK:-/mnt/loom-draft}/source/source.json"

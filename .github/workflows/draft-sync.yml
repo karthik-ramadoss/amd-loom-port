@@ -1,0 +1,123 @@
+# Copyright 2026 AMD ROCm™ Software
+# SPDX-License-Identifier: MIT
+name: Sync top GGUF models to loom-draft
+
+# After every merge to main that can change a generated package: run loom-port
+# on the top N Hugging Face LLM GGUF models (excluding audio, diffusion,
+# embedding, and other non-LLM repositories), compare each built repository
+# against the live loom-draft repo, and upload only the ones that are new or
+# whose programs changed (so unchanged models keep their DevLab measurements).
+# Shares setup, build, resolve, export, card rendering, and upload with
+# loom-draft.yml.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "BUILD.bazel"
+      - "MODULE.bazel"
+      - "MODULE.bazel.lock"
+      - "version.json"
+      - "lib/**"
+      - "tools/**"
+      - "build_tools/patches/**"
+      - ".github/actions/setup-loom-draft/**"
+      - ".github/workflows/scripts/loom_draft.py"
+      - ".github/workflows/scripts/draft_sync.py"
+      - ".github/workflows/draft-sync.yml"
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: Number of top Hugging Face GGUF models to sync
+        default: "10"
+      sort:
+        description: Hugging Face sort order (downloads or trending_score)
+        default: "downloads"
+      quant:
+        description: Preferred quantization(s) in the GGUF file name, comma-separated in preference order
+        default: "Q4_K_XL,Q4_K_M"
+      prefill_capacity:
+        description: Prefill tokens
+        default: "512"
+      max_gb:
+        description: Maximum total GGUF size in GB to download (0 for no limit)
+        default: "50"
+      dry_run:
+        description: Build and compare without uploading to Hugging Face
+        type: boolean
+        default: false
+      push:
+        description: Comma-separated loom-draft repo names (no org) also uploaded when only non-program files differ (state package)
+        default: ""
+      only:
+        description: Optional comma-separated checkpoint repos (OWNER/NAME) to process instead of querying top N
+        default: ""
+
+permissions:
+  contents: read
+
+# One at a time; merges that land during a run collapse into one more run on newest main.
+concurrency:
+  group: draft-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Set up publisher and build loom-port
+        id: setup
+        uses: ./.github/actions/setup-loom-draft
+        with:
+          work-dir: /mnt/draft-sync
+      - name: Sync top GGUF models to loom-draft
+        env:
+          HF_TOKEN: ${{ secrets.HF_LOOM_DRAFT_TOKEN }}
+          WORK: ${{ steps.setup.outputs.work }}
+          PY: ${{ steps.setup.outputs.python }}
+          LOOM_PORT: ${{ steps.setup.outputs.loom-port }}
+          LOOM_SKILLS: ${{ steps.setup.outputs.loom-skills }}
+          LIMIT: ${{ inputs.limit || '10' }}
+          SORT: ${{ inputs.sort || 'downloads' }}
+          QUANT: ${{ inputs.quant || 'Q4_K_XL,Q4_K_M' }}
+          PREFILL_CAPACITY: ${{ inputs.prefill_capacity || '512' }}
+          MAX_GB: ${{ inputs.max_gb || '50' }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          PUSH_PACKAGE: ${{ inputs.push }}
+          ONLY: ${{ inputs.only }}
+        run: |
+          set -euo pipefail
+          args=(
+            --loom-port "$LOOM_PORT"
+            --card-tools "$LOOM_SKILLS"
+            --commit "$GITHUB_SHA"
+            --work "$WORK/sync"
+            --limit "$LIMIT"
+            --sort "$SORT"
+            --quant "$QUANT"
+            --prefill-capacity "$PREFILL_CAPACITY"
+            --max-gb "$MAX_GB"
+          )
+          [[ $DRY_RUN == true ]] && args+=(--dry-run)
+          [[ -n $PUSH_PACKAGE ]] && args+=(--push-package "$PUSH_PACKAGE")
+          [[ -n $ONLY ]] && args+=(--only "$ONLY")
+          "$PY" .github/workflows/scripts/draft_sync.py "${args[@]}"
+      - name: Collect sync artifacts
+        if: ${{ always() }}
+        env:
+          WORK: ${{ steps.setup.outputs.work }}
+        run: |
+          mkdir -p draft-sync
+          cp "$WORK/sync/results.json" draft-sync/ 2>/dev/null || true
+          if [[ -d "$WORK/sync/logs" ]]; then
+            cp -r "$WORK/sync/logs" draft-sync/
+          fi
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: ${{ always() }}
+        with:
+          name: draft-sync
+          path: draft-sync
+          retention-days: 30
