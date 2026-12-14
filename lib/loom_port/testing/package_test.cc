@@ -483,6 +483,25 @@ TEST_F(GgufPackageTest,
             EXPECT_EQ(value, marker.second);
           }
         }
+        // A model card passes no primary path and owns the full shard list.
+        request.weights.clear();
+        testing::PreparationObservation unscoped;
+        EXPECT_FALSE(testing::RunPreparationFromPath(
+            (directory / "prepare.loom").string(), preparation_bc, request,
+            &unscoped, &error));
+        request.card_files = paths;
+        testing::PreparationObservation carded;
+        ASSERT_TRUE(testing::RunPreparationFromPath(
+            (directory / "prepare.loom").string(), preparation_bc, request,
+            &carded, &error))
+            << error;
+        EXPECT_EQ(carded.source_files, observed.source_files);
+        ASSERT_EQ(carded.parameters.size(), observed.parameters.size());
+        for (size_t i = 0; i < carded.parameters.size(); ++i) {
+          EXPECT_TRUE(carded.parameters[i].directory.empty());
+          EXPECT_EQ(carded.parameters[i].path, paths[0]);
+          EXPECT_EQ(carded.parameters[i].policy, observed.parameters[i].policy);
+        }
       }
       if (format != LOOMC_SOURCE_FORMAT_BYTECODE)
         continue;

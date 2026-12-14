@@ -25,7 +25,8 @@ std::string Hex(std::string_view value) {
 std::string
 EmitWeightSourceConfiguration(const std::vector<std::string> &members) {
   std::ostringstream out;
-  out << "func.decl import(\"prepare\") @source(%directory: buffer, %path: buffer) -> (i32)\n";
+  out << "func.decl import(\"prepare\") @source(%directory: buffer, %path: buffer) -> (i32)\n"
+      << "func.decl import(\"prepare\") @source_scope(%scope: buffer) -> (i32)\n";
   if (members.size() > 1) {
     out << "func.decl import(\"prepare\") @source_append(%source: i32, %directory: buffer, %path: buffer)\n";
     for (size_t i = 1; i < members.size(); ++i)
@@ -35,13 +36,22 @@ EmitWeightSourceConfiguration(const std::vector<std::string> &members) {
   out << "global.rodata.def @loom_port.empty = bytes(\"\")\n"
       << "func.def public @loom_port.config.weight_source(%primary: buffer) -> (i32) {\n"
       << "  %empty = global.load @loom_port.empty : buffer\n"
-      << "  %source = func.call @source(%empty, %primary) : (buffer, buffer) -> (i32)\n";
+      << "  %zero = index.constant 0 : offset\n"
+      << "  %length = buffer.length %primary\n"
+      << "  %card = index.cmp eq, %length, %zero : offset\n"
+      << "  %source = scf.if %card -> (i32) {\n"
+      << "    %scope = buffer.constant utf8(\"model\") : buffer\n"
+      << "    %scoped = func.call @source_scope(%scope) : (buffer) -> (i32)\n"
+      << "    scf.yield %scoped : i32\n"
+      << "  } else {\n"
+      << "    %direct = func.call @source(%empty, %primary) : (buffer, buffer) -> (i32)\n";
   for (size_t i = 1; i < members.size(); ++i)
-    out << "  %member" << i << " = global.load @loom_port.member_" << i
+    out << "    %member" << i << " = global.load @loom_port.member_" << i
         << " : buffer\n"
-        << "  func.call @source_append(%source, %empty, %member" << i
+        << "    func.call @source_append(%direct, %empty, %member" << i
         << ") : (i32, buffer, buffer)\n";
-  out << "  func.return %source : i32\n}\n";
+  out << "    scf.yield %direct : i32\n  }\n"
+      << "  func.return %source : i32\n}\n";
   return out.str();
 }
 
