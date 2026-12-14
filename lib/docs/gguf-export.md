@@ -423,10 +423,15 @@ not acquire Flint's role-marker rule merely by containing the same spelling.
 
 Every package includes `token-conventions.json` with applied rule IDs, source
 roles/classifications, effective stops, exclusions, canonical terminal and repairs.
-If native marker visibility or atomic recognition needs repair, the package also
-contains a derived ordinary `tokenizer.json`, referenced by `model.json`; otherwise
-the original external tokenizer path is retained. Source files and model weights
-remain untouched. Export failure removes only its newly created output directory.
+Serve export first uses an explicit `--tokenizer` file, then an embedded
+`tokenizer.huggingface.json` string in the primary GGUF, then reconstruction from
+qualified `tokenizer.ggml.*` metadata. Reconstruction supports the `gpt2` BPE
+model with `qwen2`, `qwen35`, `lfm2`, `laguna`, or `mellum2` pre-tokenization.
+Each selected tokenizer goes through the same native validation and compatibility repairs. Every package contains the
+resulting `tokenizer.json`, referenced by a relative path in `model.json`.
+Supply `--tokenizer` if metadata is missing, malformed, or unsupported.
+Source files and model weights remain untouched. Export failure removes only
+its newly created output directory.
 No HRX changes, pin override, custom tokenizer format or runtime rule evaluator
 is required. The converter and Serve load the same serialized tokenizer bytes.
 

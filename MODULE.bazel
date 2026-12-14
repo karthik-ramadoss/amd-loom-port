@@ -14,7 +14,7 @@ bazel_dep(name = "zstd", version = "1.5.7.bcr.1")
 # Drop these backports once the pinned HRX revision includes the fixes.
 git_override(
     module_name = "hrx",
-    commit = "5fbb30ba847ffadf872e3f2fe527ad4f36f69180",
+    commit = "4804a0259e18e7c0073be27064deeda40c380855",
     patch_strip = 1,
     patches = [
         "//build_tools:patches/hrx-unreachable-low-calls.patch",

@@ -22,6 +22,10 @@ func.decl import("runner") @feedback(%slot: i32, %source: ptr<@HalBuffer>, %offs
 
 func.decl @loom_port.speculation.encode_state(%bindings: buffer, %count: i32, %origins: buffer)
 
+func.decl @loom_port.request.require_empty_verification_stops(%stops: buffer)
+
+func.decl @loom_port.speculation.encode_epoch_stops(%control_state: buffer, %plan: buffer, %inputs: buffer, %media_plan: buffer, %first_count: i32, %next_count: i32, %input_count: i32, %first_media_count: i32, %next_media_count: i32, %first_packet_capacity: i32, %next_packet_capacity: i32, %eos: i32, %metadata: buffer, %tokens: buffer, %stops: buffer) -> (i32, buffer, i64, i64)
+
 func.decl @loom_port.speculation.encode_epoch(%control_state: buffer, %plan: buffer, %inputs: buffer, %media_plan: buffer, %first_count: i32, %next_count: i32, %input_count: i32, %first_media_count: i32, %next_media_count: i32, %first_packet_capacity: i32, %next_packet_capacity: i32, %eos: i32, %metadata: buffer, %tokens: buffer) -> (i32, buffer, i64, i64)
 
 func.decl @loom_port.speculation.publish_epoch(%control_state: buffer, %plan: buffer, %media_plan: buffer, %count: i32, %first_media_count: i32, %next_media_count: i32, %verified: i32, %continues: i32, %next_speculative: buffer, %ordinary: buffer, %first_results: buffer, %next_results: buffer, %progress: buffer, %proposal_counts: buffer)
@@ -105,6 +109,20 @@ func.def public @encode_state(%bindings: buffer, %count: i32, %origins: buffer) 
   // The speculative row record is a strict extension of the ordinary one.
   func.call @loom_port.speculation.encode_state(%bindings, %count, %origins) : (buffer, i32, buffer)
   func.return
+}
+
+func.def public @encode_epoch_stops(%control_state: buffer, %plan: buffer, %inputs: buffer, %media_plan: buffer, %first_count: i32, %next_count: i32, %input_count: i32, %first_media_count: i32, %next_media_count: i32, %first_packet_capacity: i32, %next_packet_capacity: i32, %eos: i32, %metadata: buffer, %tokens: buffer, %stops: buffer) -> (i32, buffer, i64, i64) {
+  %enabled = func.call @qwen4exp.mtp_enabled(%control_state) : (buffer) -> (i1)
+  func.call @qwen4exp.require_single_speculative_epoch(%enabled, %first_count, %next_count) : (i1, i32, i32)
+  %outputs, %transfers, %offset, %length = scf.if %enabled -> (i32, buffer, i64, i64) {
+    %o, %t, %b, %l = func.call @loom_port.speculation.encode_epoch_stops(%control_state, %plan, %inputs, %media_plan, %first_count, %next_count, %input_count, %first_media_count, %next_media_count, %first_packet_capacity, %next_packet_capacity, %eos, %metadata, %tokens, %stops) : (buffer, buffer, buffer, buffer, i32, i32, i32, i32, i32, i32, i32, i32, buffer, buffer, buffer) -> (i32, buffer, i64, i64)
+    scf.yield %o, %t, %b, %l : i32, buffer, i64, i64
+  } else {
+    func.call @loom_port.request.require_empty_verification_stops(%stops) : (buffer)
+    %o, %t, %b, %l = func.call @qwen4exp.ordinary_encode_epoch(%control_state, %plan, %inputs, %media_plan, %first_count, %next_count, %input_count, %first_media_count, %next_media_count, %first_packet_capacity, %next_packet_capacity, %eos, %metadata, %tokens) : (buffer, buffer, buffer, buffer, i32, i32, i32, i32, i32, i32, i32, i32, buffer, buffer) -> (i32, buffer, i64, i64)
+    scf.yield %o, %t, %b, %l : i32, buffer, i64, i64
+  }
+  func.return %outputs, %transfers, %offset, %length : i32, buffer, i64, i64
 }
 
 func.def public @encode_epoch(%control_state: buffer, %plan: buffer, %inputs: buffer, %media_plan: buffer, %first_count: i32, %next_count: i32, %input_count: i32, %first_media_count: i32, %next_media_count: i32, %first_packet_capacity: i32, %next_packet_capacity: i32, %eos: i32, %metadata: buffer, %tokens: buffer) -> (i32, buffer, i64, i64) {

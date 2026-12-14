@@ -31,7 +31,8 @@ bool PrepareGeneratedText(
     const std::optional<PublicationTokenFacts> &publication,
     std::string_view tokenizer_json,
     const hrx::text::serve::TemplateAnalysisOptions &analysis_options,
-    PreparedTextControl *out, std::string *error) {
+    PreparedTextControl *out, std::string *error,
+    std::string_view gguf_tokenizer_source) {
   if (!out || !gguf)
     return Fail(error, "generated text preparation needs GGUF and output");
 
@@ -45,9 +46,15 @@ bool PrepareGeneratedText(
 
   TokenConventions conventions;
   std::string derived_json;
-  if (!ResolveTokenConventions(gguf, metadata, &conventions, error) ||
-      !MaterializeTokenizer(tokenizer_json, conventions, &derived_json, error))
+  if (!ResolveTokenConventions(gguf, metadata, &conventions, error))
     return false;
+  if (!MaterializeTokenizer(tokenizer_json, conventions, &derived_json,
+                            error)) {
+    if (error && !gguf_tokenizer_source.empty())
+      *error = std::string(gguf_tokenizer_source) + ": " + *error +
+               "; supply --tokenizer to override";
+    return false;
+  }
   if (!derived_json.empty())
     tokenizer_json = derived_json;
   std::vector<TokenIdentity> visible_controls;

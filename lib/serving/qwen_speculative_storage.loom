@@ -80,7 +80,7 @@ func.def public @qwen38.control_create(%packet_capacity: i64, %context: i64, %po
   %policy_bytes = index.scale %count, %policy_stride : index, offset -> offset
   %header_bytes = index.constant 40 : offset
   %recipe_origin = index.add %header_bytes, %policy_bytes : offset
-  %trailer_bytes = index.constant 624 : offset
+  %trailer_bytes = index.constant 664 : offset
   %state_bytes = index.add %recipe_origin, %trailer_bytes : offset
   %state = buffer.alloca<private> align(8) %state_bytes : buffer
   %c0_i32 = scalar.constant 0 : i32
@@ -103,7 +103,7 @@ func.def public @qwen38.control_create(%packet_capacity: i64, %context: i64, %po
 func.def public @qwen38.control_resize(%state: buffer, %rows: i64) -> (buffer, i64, i64, i64, i64, i1, i1, i1) {
   %origin = index.constant 0 : offset
   %old_bytes = buffer.length %state
-  %trailer_bytes = index.constant 624 : offset
+  %trailer_bytes = index.constant 664 : offset
   %recipe_origin = index.sub %old_bytes, %trailer_bytes : offset
   %recipe = buffer.view %state[%recipe_origin] : buffer -> view<8xi64>
   %packet_capacity = view.load %recipe[0] : view<8xi64> -> i64
@@ -129,7 +129,7 @@ func.def public @qwen38.control_resize(%state: buffer, %rows: i64) -> (buffer, i
 // active cohort or the current number of resident sequences.
 func.def public @qwen38.tagged_feedback_bytes(%state: buffer) -> (i64) {
   %state_bytes = buffer.length %state
-  %trailer_bytes = index.constant 624 : offset
+  %trailer_bytes = index.constant 664 : offset
   %recipe_origin = index.sub %state_bytes, %trailer_bytes : offset
   %recipe = buffer.view %state[%recipe_origin] : buffer -> view<8xi64>
   %packet_capacity = view.load %recipe[0] : view<8xi64> -> i64

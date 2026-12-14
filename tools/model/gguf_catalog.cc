@@ -10,22 +10,27 @@
 #include <utility>
 
 namespace hrx::model {
+#ifdef _WIN32
+int Seek(FILE *file, int64_t offset, int origin) {
+  return _fseeki64(file, offset, origin);
+}
+#else
+int Seek(FILE *file, int64_t offset, int origin) {
+  return fseeko(file, offset, origin);
+}
+#endif
 namespace {
 constexpr uint64_t kHeaderLimit = 64 * 1024 * 1024;
 constexpr uint64_t kTensorLimit = 16384;
 constexpr uint64_t kMetadataLimit = 4096;
 
+int64_t Tell(FILE *file) {
 #ifdef _WIN32
-int Seek(FILE *file, int64_t offset, int origin) {
-  return _fseeki64(file, offset, origin);
-}
-int64_t Tell(FILE *file) { return _ftelli64(file); }
+  return _ftelli64(file);
 #else
-int Seek(FILE *file, int64_t offset, int origin) {
-  return fseeko(file, offset, origin);
-}
-int64_t Tell(FILE *file) { return ftello(file); }
+  return ftello(file);
 #endif
+}
 
 void Require(bool condition, const char *message) {
   if (!condition)
@@ -300,6 +305,11 @@ bool ReadGgufCatalog(FILE *file, GgufCatalog *info, std::string *error,
         if (field.element_type == 5)
           field.int32_array = GgufInt32ArraySpan(array_begin, reader.position,
                                                  field.element_count, 0);
+      } else if (field.key == kEmbeddedTokenizerJson &&
+                 field.source_type == 8) {
+        // A malformed optional tokenizer is diagnosed by Serve export, where
+        // an explicit tokenizer can override it.
+        field.scalar = reader.String(true, true);
       } else {
         field.scalar = Scalar(reader, field.source_type);
       }

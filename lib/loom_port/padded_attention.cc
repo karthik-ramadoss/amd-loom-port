@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MIT
 #include "lib/loom_port/padded_attention.h"
 #include <algorithm>
-#include <cstring>
 #include <limits>
 namespace hrx::loom_port {
 namespace {
@@ -78,39 +77,15 @@ bool ValidatePaddedAttentionMap(uint64_t logical_tokens,
   }
   return true;
 }
-bool ReadProportionalRotaryPairs(FILE *file, uint64_t file_size,
-                                 const model::TensorRecord &t, uint64_t H,
-                                 uint64_t *pairs, std::string *error) {
-  if (!file || !pairs || (H != 256 && H != 512) || t.rank != 1 ||
-      t.storage_type != 0 ||
+bool DeriveGemma4ProportionalRotaryPairs(const model::TensorRecord &t,
+                                         uint64_t H, uint64_t *pairs,
+                                         std::string *error) {
+  if (!pairs || H != 512 || t.rank != 1 || t.storage_type != 0 ||
       t.normalized_extents != std::array<int64_t, 4>{int64_t(H / 2), 1, 1, 1} ||
       t.byte_size != 2 * H || t.absolute_offset % 4 ||
-      t.absolute_offset > file_size ||
-      t.byte_size > file_size - t.absolute_offset ||
       t.absolute_offset > uint64_t(std::numeric_limits<int64_t>::max()))
-    return Fail("invalid proportional rotary F32 tensor extent", error);
-  std::vector<unsigned char> bytes(t.byte_size);
-  if (fseeko(file, off_t(t.absolute_offset), SEEK_SET) ||
-      std::fread(bytes.data(), 1, bytes.size(), file) != bytes.size())
-    return Fail("cannot read proportional rotary tensor", error);
-  const float tail = 1e30f;
-  uint32_t tail_bits = 0;
-  std::memcpy(&tail_bits, &tail, 4);
-  uint64_t prefix = 0;
-  bool suppressed = false;
-  for (size_t i = 0; i < bytes.size(); i += 4) {
-    uint32_t bits = uint32_t(bytes[i]) | uint32_t(bytes[i + 1]) << 8 |
-                    uint32_t(bytes[i + 2]) << 16 | uint32_t(bytes[i + 3]) << 24;
-    if (!suppressed && bits == 0x3f800000)
-      ++prefix;
-    else if (bits == tail_bits)
-      suppressed = true;
-    else
-      return Fail("unsupported proportional rotary frequency payload", error);
-  }
-  if (!prefix)
-    return Fail("empty proportional rotary active prefix", error);
-  *pairs = prefix;
+    return Fail("invalid Gemma4 proportional rotary F32 descriptor", error);
+  *pairs = 64;
   return true;
 }
 } // namespace hrx::loom_port

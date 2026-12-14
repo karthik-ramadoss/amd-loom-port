@@ -28,7 +28,10 @@ struct TextMetadata {
   std::vector<TextMetadataIssue> token_type_issues;
   std::vector<TextMetadataIssue> vocabulary_issues;
   std::optional<std::string> tokenizer_model, pre_tokenizer;
+  // A present but empty value marks a malformed embedded tokenizer field.
+  std::optional<std::string> embedded_tokenizer_json;
   std::optional<bool> add_bos, add_eos;
+  std::vector<TextMetadataIssue> reconstruction_issues;
   std::vector<DeclaredToken> tokens;
   std::map<uint64_t, std::string> token_pieces;
   std::vector<TextMetadataIssue> token_issues;

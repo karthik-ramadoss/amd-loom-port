@@ -421,6 +421,7 @@ iree_cc_library(
     cxxopts = _CXXOPTS,
     visibility = ["//visibility:public"],
     deps = [
+        "//lib/loom:file_snapshot",
         ":architecture_selection",
         ":architecture_types",
         ":configuration",
@@ -592,6 +593,7 @@ iree_cc_library(
         "@hrx_system//runtime/src/iree/tokenizer",
         "@hrx_system//runtime/src/iree/tokenizer/format/huggingface:tokenizer_json",
         "@hrx_system//runtime/src/iree/tokenizer/vocab",
+        "@hrx_system//runtime/src/iree/base/internal:unicode",
     ],
 )
 

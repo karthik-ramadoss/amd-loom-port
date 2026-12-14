@@ -88,7 +88,7 @@ bool GgufModelBuilder::OpenMembers(const std::vector<std::string> &paths,
     return Fail(error, "GGUF input and builder output are required");
   std::vector<std::unique_ptr<FILE, decltype(&std::fclose)>> files;
   std::vector<FILE *> borrowed;
-  std::vector<struct stat> before;
+  std::vector<loom::FileSnapshot> before;
   auto impl = std::make_unique<Impl>();
   for (const auto &path : paths) {
     if (path.empty())
@@ -111,9 +111,8 @@ bool GgufModelBuilder::OpenMembers(const std::vector<std::string> &paths,
                              std::string(std::strerror(errno)));
     if (std::setvbuf(files.back().get(), nullptr, _IONBF, 0))
       return Fail(error, "cannot disable GGUF input buffering");
-    struct stat snapshot {};
-    if (fstat(fileno(files.back().get()), &snapshot) ||
-        !S_ISREG(snapshot.st_mode))
+    loom::FileSnapshot snapshot;
+    if (!loom::ReadFileSnapshot(files.back().get(), &snapshot))
       return Fail(error, "GGUF input must be a regular file");
     before.push_back(snapshot);
     borrowed.push_back(files.back().get());

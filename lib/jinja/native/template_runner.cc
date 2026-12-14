@@ -5,6 +5,7 @@
 #include "lib/jinja/native/helper_library.h"
 #include "lib/loom/native_linking.h"
 #include "lib/loom/asset_bundle.h"
+#include "lib/loom/file_snapshot.h"
 #include "iree/vm/buffer.h"
 #include "iree/vm/bytecode/module.h"
 #include "iree/vm/sync.h"
@@ -17,13 +18,13 @@
 #include "loomc/target/vm.h"
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <list>
 #include <mutex>
 #include <set>
-#include <sys/stat.h>
 #include <utility>
 #include <vector>
 
@@ -66,18 +67,12 @@ namespace fs = std::filesystem;
 struct HelperFile {
   std::string path;
   std::string_view bundled_digest;
-  dev_t device;
-  ino_t inode;
-  off_t size;
-  timespec changed;
+  loom::FileSnapshot snapshot;
   std::shared_ptr<const hrx::loom::AssetBundle> assets;
 
   bool operator==(const HelperFile &other) const {
     return assets == other.assets && path == other.path &&
-           bundled_digest == other.bundled_digest && device == other.device &&
-           inode == other.inode && size == other.size &&
-           changed.tv_sec == other.changed.tv_sec &&
-           changed.tv_nsec == other.changed.tv_nsec;
+           bundled_digest == other.bundled_digest && snapshot == other.snapshot;
   }
 };
 
@@ -106,39 +101,35 @@ bool ResolveHelpers(const GeneratedTemplate &generated, const std::string &root,
         return Fail("missing bundled template helper: " + helper, error);
       }
       out->push_back(
-          {helper, internal::BundledHelperDigest(helper), 0, 0, 0, {}, assets});
+          {helper, internal::BundledHelperDigest(helper), {}, assets});
       continue;
     }
     // BUILD-owned resources can be runfile symlinks. Resolve their identities
     // before caching, so a different cwd or symlink target cannot reuse them.
     const auto path = absolute_root / relative;
     const auto canonical = fs::canonical(path, ec);
-    struct stat info {};
-    if (ec || ::stat(canonical.c_str(), &info) != 0 || !S_ISREG(info.st_mode)) {
+    if (ec || !fs::is_regular_file(canonical, ec)) {
       if (resources_unavailable)
         *resources_unavailable = true;
       return Fail("missing template helper resource: " + path.string(), error);
     }
-    // Preserve read-access checks even on cache hits. No helper bytes are
-    // reread on a hit. File identity and ctime catch same-size replacements and
-    // edits whose original mtime is restored.
-    if (!std::ifstream(canonical, std::ios::binary)) {
+    // Keep checking read access and identity even when the helper is cached.
+    std::unique_ptr<FILE, decltype(&std::fclose)> file(
+#ifdef _WIN32
+        _wfopen(canonical.c_str(), L"rb"), std::fclose);
+#else
+        std::fopen(canonical.c_str(), "rb"), std::fclose);
+#endif
+    loom::FileSnapshot snapshot;
+    if (!file || !loom::ReadFileSnapshot(file.get(), &snapshot)) {
       if (resources_unavailable)
         *resources_unavailable = true;
       return Fail("cannot read selected Loom resource: " + path.string(),
                   error);
     }
-#if defined(__APPLE__)
-    const auto changed = info.st_ctimespec;
-#else
-    const auto changed = info.st_ctim;
-#endif
     out->push_back({canonical.string(),
                     internal::BundledHelperDigest(relative.string()),
-                    info.st_dev,
-                    info.st_ino,
-                    info.st_size,
-                    changed,
+                    snapshot,
                     {}});
   }
   return true;

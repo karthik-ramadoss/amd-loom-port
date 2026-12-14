@@ -4,6 +4,7 @@
 #include "lib/loom_port/linking.h"
 #include "lib/loom/asset_bundle.h"
 #include "lib/loom_port/chat_policy.h"
+#include "lib/loom_port/tokenizer_materialization.h"
 #include "lib/loom_port/token_policy.h"
 #include "lib/loom_port/token_conventions.h"
 #include "lib/text/serve/template_analysis.h"
@@ -136,11 +137,11 @@ struct CompanionSources {
 
 // Preserve the existing publication contract: only a newly created directory
 // is owned by this call; model.json is closed and renamed into place last.
-bool Publish(const fs::path &gguf, const fs::path &tokenizer,
-             const GgufBuildOptions &build, const GgufPackageOptions &package,
-             const char *name, const CompanionSources &sources,
-             const loomc_module_t *module, const std::string &source_identity,
-             uint64_t draft_depth, bool resident_table, std::string *error) {
+bool Publish(const fs::path &gguf, const GgufBuildOptions &build,
+             const GgufPackageOptions &package, const char *name,
+             const CompanionSources &sources, const loomc_module_t *module,
+             const std::string &source_identity, uint64_t draft_depth,
+             bool resident_table, std::string *error) {
   const fs::path destination(package.output_directory);
   std::error_code ec;
   if (!fs::create_directory(destination, ec) || ec)
@@ -168,8 +169,7 @@ bool Publish(const fs::path &gguf, const fs::path &tokenizer,
         return cleanup();
     }
   }
-  if ((!sources.tokenizer_json.empty() &&
-       !Write(destination / "tokenizer.json", sources.tokenizer_json, error)) ||
+  if (!Write(destination / "tokenizer.json", sources.tokenizer_json, error) ||
       (!sources.token_conventions_json.empty() &&
        !Write(destination / "token-conventions.json",
               sources.token_conventions_json, error)))
@@ -177,11 +177,12 @@ bool Publish(const fs::path &gguf, const fs::path &tokenizer,
   const std::string model_file = package.format == LOOMC_SOURCE_FORMAT_BYTECODE
                                      ? "model.loombc"
                                      : "model.loom";
+  const auto model_path = (destination / model_file).u8string();
   loomc_module_serialize_options_t serialization{};
   serialization.format = package.format;
   if (!Status(loomc_module_serialize_to_path(
                   module, &serialization,
-                  loomc_make_cstring_view((destination / model_file).c_str()),
+                  loomc_make_cstring_view(model_path.c_str()),
                   loomc_allocator_system()),
               error))
     return cleanup();
@@ -191,10 +192,7 @@ bool Publish(const fs::path &gguf, const fs::path &tokenizer,
            << "    \"control\": \"control.loom\",\n    \"sources\": ["
            << Json(model_file) << "],\n"
            << "    \"weights\": " << Json(gguf.string()) << ",\n"
-           << "    \"tokenizer\": "
-           << Json(sources.tokenizer_json.empty() ? tokenizer.string()
-                                                  : "tokenizer.json")
-           << ",\n"
+           << "    \"tokenizer\": \"tokenizer.json\",\n"
            << "    \"rows\": 1,\n    \"max_sessions\": 1,\n"
            << "    \"context_capacity\": " << build.context_capacity << ",\n"
            << "    \"prefill_capacity\": " << build.prefill_capacity << ",\n"
@@ -225,7 +223,7 @@ bool ConfigurePackageData(
     const ArchitectureFiles &files, const GgufBuildOptions &build,
     const GgufPackageOptions &package, PackageConfiguration *out,
     std::string *error) {
-  if (!out || !ValidPath(package.tokenizer) ||
+  if (!out || (!package.tokenizer.empty() && !ValidPath(package.tokenizer)) ||
       (!build.assets && !ValidPath(build.library_root)) ||
       (package.format != LOOMC_SOURCE_FORMAT_BYTECODE &&
        package.format != LOOMC_SOURCE_FORMAT_TEXT))
@@ -234,43 +232,61 @@ bool ConfigurePackageData(
   const auto gguf = fs::canonical(source_asset, ec);
   if (ec || !fs::is_regular_file(gguf, ec) || ec)
     return Fail(error, "GGUF must be an existing regular file");
-  const auto tokenizer = fs::canonical(package.tokenizer, ec);
-  if (ec || !fs::is_regular_file(tokenizer, ec) || ec)
-    return Fail(error, "tokenizer must be an existing tokenizer.json file");
   // Actual source selection and tokenizer association are package-only.
   // Numerical BuildModule has no chat compiler or tokenizer dependency.
+  std::unique_ptr<FILE, decltype(&std::fclose)> input(
+#ifdef _WIN32
+      _wfopen(gguf.c_str(), L"rb"), std::fclose);
+#else
+      std::fopen(gguf.c_str(), "rb"), std::fclose);
+#endif
+  if (!input || std::setvbuf(input.get(), nullptr, _IONBF, 0))
+    return Fail(error, "cannot open unbuffered GGUF for package token binding");
+  std::string tokenizer_json;
+  const char *tokenizer_source = "";
+  if (!package.tokenizer.empty()) {
+    if (!ReadText(package.tokenizer, &tokenizer_json, error))
+      return false;
+  } else if (text_metadata.embedded_tokenizer_json) {
+    tokenizer_source = model::kEmbeddedTokenizerJson;
+    tokenizer_json = *text_metadata.embedded_tokenizer_json;
+    if (tokenizer_json.empty())
+      return Fail(
+          error,
+          "invalid tokenizer.huggingface.json in GGUF; supply --tokenizer");
+  } else {
+    tokenizer_source = "reconstructed GGUF tokenizer";
+    if (!ReconstructTokenizer(input.get(), text_metadata, &tokenizer_json,
+                              error))
+      return false;
+  }
   ChatTemplateSelection selected;
   if (!SelectChatTemplateSource(text_metadata, package.template_name, &selected,
                                 error, package.template_file))
     return false;
-  std::string tokenizer_json;
-  if (!ReadText(tokenizer, &tokenizer_json, error))
-    return false;
-  std::unique_ptr<FILE, decltype(&std::fclose)> input(
-      std::fopen(gguf.c_str(), "rb"), std::fclose);
-  if (!input || std::setvbuf(input.get(), nullptr, _IONBF, 0))
-    return Fail(error, "cannot open unbuffered GGUF for package token binding");
   // CPU template preparation uses in-memory resources.
   const hrx::text::serve::TemplateAnalysisOptions analysis_options{
       build.library_root, {}, false, nullptr, nullptr, build.assets};
   PreparedTextControl text;
   if (!PrepareGeneratedText(selected, input.get(), text_metadata,
                             publication_tokens, tokenizer_json,
-                            analysis_options, &text, error))
+                            analysis_options, &text, error, tokenizer_source))
     return false;
+  if (text.derived_tokenizer_json.empty())
+    text.derived_tokenizer_json = std::move(tokenizer_json);
   if (std::fclose(input.release()) != 0)
     return Fail(error, "cannot close package GGUF token input");
 
   PackageConfiguration prepared;
   prepared.options = package;
-  prepared.options.tokenizer = tokenizer.string();
   text.source +=
       "\nglobal.rodata.def public @loom_port.text.model_name = bytes(\"" +
       Hex(files.package_name) + "\")\n";
   for (const char *root :
-       {"step", "epoch", "encode_epoch", "publish_epoch", "encode_state",
-        "resize_state", "request_defaults", "request_options", "bind_request",
-        "model_name", "chat_image_limits", "loom_port.text.model_name"})
+       {"step", "epoch", "encode_epoch", "encode_epoch_stops", "publish_epoch",
+        "encode_state", "resize_state", "request_defaults", "request_options",
+        "bind_request", "model_name", "chat_image_limits",
+        "loom_port.text.model_name"})
     if (std::find(text.roots.begin(), text.roots.end(), root) ==
         text.roots.end())
       text.roots.push_back(root);
@@ -360,7 +376,7 @@ bool GgufConfiguration::WritePackage(loomc_context_t *context,
     return false;
   const auto &package = impl_->package->options;
   const auto &text = impl_->package->text;
-  const fs::path gguf(impl_->source_asset), tokenizer(package.tokenizer);
+  const fs::path gguf(impl_->source_asset);
   std::error_code ec;
   if (!fs::is_regular_file(gguf, ec) || ec)
     return Fail(error, "GGUF must be an existing regular file");
@@ -369,8 +385,6 @@ bool GgufConfiguration::WritePackage(loomc_context_t *context,
   if (ec || current_source != gguf)
     return Fail(error,
                 "GGUF input alias no longer resolves to the opened source");
-  if (!fs::is_regular_file(tokenizer, ec) || ec)
-    return Fail(error, "tokenizer must be an existing tokenizer.json file");
   if (fs::exists(package.output_directory, ec) || ec)
     return Fail(error, "package output directory must not already exist");
 
@@ -445,9 +459,9 @@ bool GgufConfiguration::WritePackage(loomc_context_t *context,
   if (!ValidateGgufMembers(impl_->members, error) ||
       !ValidateGgufMembers(impl_->draft_members, error))
     return false;
-  return Publish(source_alias, tokenizer, impl_->options, package,
-                 files.package_name, companions, numerical->module(),
-                 impl_->source_identity, impl_->draft_depth,
+  return Publish(source_alias, impl_->options, package, files.package_name,
+                 companions, numerical->module(), impl_->source_identity,
+                 impl_->draft_depth,
                  !impl_->draft_members.empty() &&
                      std::string_view(files.family) == "qwen4exp",
                  error);

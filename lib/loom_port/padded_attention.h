@@ -29,13 +29,12 @@ bool ValidatePaddedAttentionMap(uint64_t logical_tokens,
                                 uint64_t physical_tokens,
                                 const std::vector<int32_t> &pages,
                                 std::string *error);
-// Read the maintained proportional-frequency representation from its actual
-// F32[H/2] payload. Admits one nonempty prefix of1 followed by F32(1e30),
-// including the full prefix. No arbitrary-frequency approximation is implied.
-// File is borrowed; catalog size/ranges must come from the native GGUF reader.
-bool ReadProportionalRotaryPairs(FILE *file, uint64_t file_size,
-                                 const model::TensorRecord &tensor,
-                                 uint64_t head_size, uint64_t *pairs,
-                                 std::string *error);
+// Admit the qualified Gemma4 proportional-frequency profile from its tensor
+// descriptor. Current checkpoints encode 64 active pairs in an F32[256]
+// transport tensor; the cutoff is profile policy, not an exported weight.
+// Unknown head or descriptor layouts reject rather than inspecting payload.
+bool DeriveGemma4ProportionalRotaryPairs(const model::TensorRecord &tensor,
+                                         uint64_t head_size, uint64_t *pairs,
+                                         std::string *error);
 } // namespace hrx::loom_port
 #endif

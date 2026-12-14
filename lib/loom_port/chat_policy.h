@@ -45,7 +45,8 @@ bool PrepareGeneratedText(
     const std::optional<PublicationTokenFacts> &,
     std::string_view tokenizer_json,
     const hrx::text::serve::TemplateAnalysisOptions &analysis_options,
-    PreparedTextControl *out, std::string *error);
+    PreparedTextControl *out, std::string *error,
+    std::string_view gguf_tokenizer_source = {});
 
 // Source selection is independent of control compilation and numerical
 // execution. On failure, preserve the caller's output.

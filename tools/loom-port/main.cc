@@ -43,19 +43,18 @@ IREE_FLAG(string, output, nullptr,
           "New numerical .loombc or .loom output file.");
 IREE_FLAG(string, format, "bc",
           "Module serialization: bc or loom; inspection is always text.");
-IREE_FLAG_NAMED(
-    string, output_dir, "output-dir", nullptr,
-    "New directory for a complete Serve package (requires tokenizer).");
+IREE_FLAG_NAMED(string, output_dir, "output-dir", nullptr,
+                "New directory for a complete Serve package.");
 IREE_FLAG_NAMED(
     string, configuration_output, "configuration-output", nullptr,
     "New inspection directory: numeric.loom and optional serve-data.loom. "
     "Written before native export and retained if later native export fails.");
 IREE_FLAG_NAMED(string, chat_template, "chat-template", nullptr,
-                "Named GGUF chat template; requires tokenizer.");
+                "Named GGUF chat template for text control.");
 IREE_FLAG_NAMED(string, chat_template_file, "chat-template-file", nullptr,
-                "Explicit local Jinja template; requires tokenizer.");
+                "Explicit local Jinja template for text control.");
 IREE_FLAG(string, tokenizer, nullptr,
-          "Matching external tokenizer.json for package data.");
+          "Matching external tokenizer.json override for package data.");
 IREE_FLAG_NAMED(
     bool, check_control, "check-control", false,
     "Check generated text/control independently of model architecture; "
@@ -307,7 +306,7 @@ int Run(int argc, char **argv) {
       "Platform recipe: --platform=auto (default) detects a live AMD GPU.\n"
       "For offline export, specify amdgpu:gfx11-generic or amdgpu:gfx1151.\n"
       "  --gguf=MODEL --output=NEW_FILE [--format=bc|loom]\n"
-      "  --gguf=MODEL --tokenizer=JSON --output-dir=NEW_DIRECTORY\n"
+      "  --gguf=MODEL --output-dir=NEW_DIRECTORY [--tokenizer=JSON]\n"
       "  --gguf=MODEL --configuration-output=NEW_DIRECTORY [--tokenizer=JSON]\n"
       "  --gguf=MODEL --tokenizer=JSON --check-control\n"
       "Configuration inspection may accompany either export; numerical export rejects tokenizer/template flags.\n"
@@ -359,10 +358,12 @@ int Run(int argc, char **argv) {
     return Error(
         "select --output, --output-dir, or --configuration-output; module and package outputs conflict");
   const bool template_selected = FLAG_chat_template || FLAG_chat_template_file;
-  if ((package && !tokenizer) || (module && (tokenizer || template_selected)) ||
-      (template_selected && !tokenizer) || (tokenizer && !package && !inspect))
+  const bool text_configuration = package || tokenizer;
+  if ((module && (tokenizer || template_selected)) ||
+      (template_selected && !text_configuration) ||
+      (tokenizer && !package && !inspect))
     return Error(
-        "tokenizer is required for packages and accepted for inspection-only package preparation; chat-template requires tokenizer");
+        "tokenizer and chat-template options require package preparation");
   if ((std::strcmp(FLAG_format, "bc") && std::strcmp(FLAG_format, "loom")) ||
       FLAG_prefill_capacity < 1 || FLAG_prefill_capacity > 2048 ||
       FLAG_context_capacity < FLAG_prefill_capacity ||
@@ -410,9 +411,9 @@ int Run(int argc, char **argv) {
   // numerical-only inspection stays independent of all Loom resources.
   std::string resource_error;
   const bool selected_resources =
-      !(module || package || tokenizer) ||
+      !(module || text_configuration) ||
       SelectResources(argv[0], &build, &resource_error);
-  if (!selected_resources && tokenizer) {
+  if (!selected_resources && text_configuration) {
     resources_unavailable = true;
     return Error(resource_error);
   }
@@ -429,8 +430,8 @@ int Run(int argc, char **argv) {
                        ? LOOMC_SOURCE_FORMAT_BYTECODE
                        : LOOMC_SOURCE_FORMAT_TEXT;
   std::unique_ptr<GgufConfiguration> configuration;
-  if (!builder->Configure(build, tokenizer ? &options : nullptr, &configuration,
-                          &error))
+  if (!builder->Configure(build, text_configuration ? &options : nullptr,
+                          &configuration, &error))
     return Error(error);
   builder.reset();
   if (inspect && !Inspect(FLAG_configuration_output, *configuration, &error))

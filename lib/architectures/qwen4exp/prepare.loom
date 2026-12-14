@@ -154,7 +154,7 @@ func.def @allocation(%records: buffer, %slot: index, %bytes: i64, %clear: i64) {
 
 func.def @packet_bytes(%capacity: index) -> (offset) {
   %fixed = index.constant 40 : offset
-  %stride = index.constant 112 : offset
+  %stride = index.constant 136 : offset
   %payload = index.scale %capacity, %stride : index, offset -> offset
   %extent = index.add %fixed, %payload : offset
   func.return %extent : offset
@@ -169,7 +169,7 @@ func.def @control_create(%packet_capacity: i64, %context: i64, %pool: i64, %rows
   %policy_bytes = index.scale %row_count, %policy_stride : index, offset -> offset
   %header_bytes = index.constant 40 : offset
   %recipe_origin = index.add %header_bytes, %policy_bytes : offset
-  %trailer_bytes = index.constant 624 : offset
+  %trailer_bytes = index.constant 664 : offset
   %state_bytes = index.add %recipe_origin, %trailer_bytes : offset
   %state = buffer.alloca<private> align(8) %state_bytes : buffer
   %zero32 = scalar.constant 0 : i32

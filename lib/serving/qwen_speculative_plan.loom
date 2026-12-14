@@ -12,6 +12,8 @@
 // holds that storage until its upload/feedback completion edges retire.
 // Runner imports enqueue work and feedback; these functions never wait.
 
+func.decl @qwen38_packet_stops_origin(%capacity: index) -> (offset)
+
 func.decl @qwen38_packet_capacity(%bytes: offset) -> (index)
 
 func.decl @qwen38_packet_selection_origin(%capacity: index) -> (offset)
@@ -190,6 +192,18 @@ func.def @loom_port.speculation.encode_plan(%plan: buffer, %inputs: buffer, %cou
 // All backing is cold retained storage. This transform allocates nothing and
 // completes before its opaque outputs are borrowed by queued host uploads.
 func.def public @loom_port.speculation.encode_epoch(%control_state: buffer, %plan: buffer, %inputs: buffer, %media_plan: buffer, %first_count: i32, %next_count: i32, %input_count: i32, %first_media_count: i32, %next_media_count: i32, %first_packet_capacity: i32, %next_packet_capacity: i32, %eos: i32, %metadata: buffer, %tokens: buffer) -> (i32, buffer, i64, i64) {
+  %has_stops = scalar.constant false : i1
+  %outputs, %transfers, %offset, %length = func.call @qwen38.encode_epoch(%control_state, %plan, %inputs, %media_plan, %first_count, %next_count, %input_count, %first_media_count, %next_media_count, %first_packet_capacity, %next_packet_capacity, %eos, %metadata, %tokens, %plan, %has_stops) : (buffer, buffer, buffer, buffer, i32, i32, i32, i32, i32, i32, i32, i32, buffer, buffer, buffer, i1) -> (i32, buffer, i64, i64)
+  func.return %outputs, %transfers, %offset, %length : i32, buffer, i64, i64
+}
+
+func.def public @loom_port.speculation.encode_epoch_stops(%control_state: buffer, %plan: buffer, %inputs: buffer, %media_plan: buffer, %first_count: i32, %next_count: i32, %input_count: i32, %first_media_count: i32, %next_media_count: i32, %first_packet_capacity: i32, %next_packet_capacity: i32, %eos: i32, %metadata: buffer, %tokens: buffer, %stops: buffer) -> (i32, buffer, i64, i64) {
+  %has_stops = scalar.constant true : i1
+  %outputs, %transfers, %offset, %length = func.call @qwen38.encode_epoch(%control_state, %plan, %inputs, %media_plan, %first_count, %next_count, %input_count, %first_media_count, %next_media_count, %first_packet_capacity, %next_packet_capacity, %eos, %metadata, %tokens, %stops, %has_stops) : (buffer, buffer, buffer, buffer, i32, i32, i32, i32, i32, i32, i32, i32, buffer, buffer, buffer, i1) -> (i32, buffer, i64, i64)
+  func.return %outputs, %transfers, %offset, %length : i32, buffer, i64, i64
+}
+
+func.def @qwen38.encode_epoch(%control_state: buffer, %plan: buffer, %inputs: buffer, %media_plan: buffer, %first_count: i32, %next_count: i32, %input_count: i32, %first_media_count: i32, %next_media_count: i32, %first_packet_capacity: i32, %next_packet_capacity: i32, %eos: i32, %metadata: buffer, %tokens: buffer, %stops: buffer, %has_stops: i1) -> (i32, buffer, i64, i64) {
   %origin = index.constant 0 : offset
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
@@ -201,8 +215,14 @@ func.def public @loom_port.speculation.encode_epoch(%control_state: buffer, %pla
   %policy_target = func.call @qwen38_packet_policy_origin(%capacity) : (index) -> (offset)
   %policy_stride = index.constant 24 : offset
   %first_bounded = scalar.assume %first_count [range(%first_count, 1, 2147483647)] : i32
-  %first = index.cast %first_bounded : i32 to index
+  %first_value = index.cast %first_bounded : i32 to index
+  %first = index.assume %first_value [le(%first_value, %capacity)] : index
   %requests = buffer.view %plan[%origin] : buffer -> view<[%first]x9xi32>
+  %stop_origin = func.call @qwen38_packet_stops_origin(%capacity) : (index) -> (offset)
+  %stop_rows = buffer.view %metadata[%stop_origin] : buffer -> view<[%capacity]x6xi32>
+  %word_bytes = index.constant 4 : offset
+  %stop_record_bytes = index.constant 20 : offset
+  %stop_stride = index.add %word_bytes, %stop_record_bytes : offset
   // Sampling follows the compact first cohort, not the resident directory.
   // A queued continuation retains its first-plan policy index after compaction.
   scf.for %i = [%c0 to %first step %c1] {
@@ -213,6 +233,17 @@ func.def public @loom_port.speculation.encode_epoch(%control_state: buffer, %pla
     %target_relative = index.scale %i, %policy_stride : index, offset -> offset
     %target_offset = index.add %policy_target, %target_relative : offset
     buffer.copy %control_state[%source_offset], %metadata[%target_offset], %policy_stride
+    %owner = index.cast %i : index to i32
+    view.store %owner, %stop_rows[%i, 0] : i32, view<[%capacity]x6xi32>
+    %stop_relative = index.scale %i, %stop_stride : index, offset -> offset
+    %record_offset = index.add %stop_origin, %stop_relative : offset
+    %record_base = index.add %record_offset, %word_bytes : offset
+    scf.if %has_stops {
+      %source = index.scale %i, %stop_record_bytes : index, offset -> offset
+      buffer.copy %stops[%source], %metadata[%record_base], %stop_record_bytes
+    } else {
+      buffer.fill %zero32, %metadata[%record_base], %stop_record_bytes : i32
+    }
   }
   %media_count = scalar.addi %first_media_count, %next_media_count : i32
   %ordinary = scalar.cmpi eq, %media_count, %zero32 : i32
@@ -266,10 +297,10 @@ func.def public @loom_port.speculation.encode_epoch(%control_state: buffer, %pla
   }
   func.call @qwen38.epoch_transfers(%control_state, %capacity, %first_count, %next_count, %outputs, %next_output_count, %first_tokens, %next_token_count, %first_packet_capacity, %tokens, %mixed) : (buffer, index, i32, i32, i32, i32, i32, i32, i32, buffer, i1)
   %state_bytes = buffer.length %control_state
-  %transfer_bytes = index.constant 560 : offset
+  %transfer_bytes = index.constant 600 : offset
   %transfer_offset = index.sub %state_bytes, %transfer_bytes : offset
   %transfer_begin = index.cast %transfer_offset : offset to i64
-  %transfer_length = scalar.constant 560 : i64
+  %transfer_length = scalar.constant 600 : i64
   func.return %outputs, %control_state, %transfer_begin, %transfer_length : i32, buffer, i64, i64
 }
 
@@ -422,15 +453,15 @@ func.def public @loom_port.speculation.publish_epoch(%control_state: buffer, %pl
 // directory. Empty placements carry zero length; they upload no bytes.
 func.def @qwen38.epoch_transfer(%state: buffer, %slot: index, %binding: i64, %begin: i64, %length: i64) {
   %state_bytes = buffer.length %state
-  %table_bytes = index.constant 560 : offset
+  %table_bytes = index.constant 600 : offset
   %origin = index.sub %state_bytes, %table_bytes : offset
-  %entry = index.assume %slot [range(%slot, 0, 13)] : index
-  %table = buffer.view %state[%origin] : buffer -> view<14x5xi64>
-  view.store %binding, %table[%entry, 0] : i64, view<14x5xi64>
-  view.store %begin, %table[%entry, 1] : i64, view<14x5xi64>
-  view.store %binding, %table[%entry, 2] : i64, view<14x5xi64>
-  view.store %begin, %table[%entry, 3] : i64, view<14x5xi64>
-  view.store %length, %table[%entry, 4] : i64, view<14x5xi64>
+  %entry = index.assume %slot [range(%slot, 0, 14)] : index
+  %table = buffer.view %state[%origin] : buffer -> view<15x5xi64>
+  view.store %binding, %table[%entry, 0] : i64, view<15x5xi64>
+  view.store %begin, %table[%entry, 1] : i64, view<15x5xi64>
+  view.store %binding, %table[%entry, 2] : i64, view<15x5xi64>
+  view.store %begin, %table[%entry, 3] : i64, view<15x5xi64>
+  view.store %length, %table[%entry, 4] : i64, view<15x5xi64>
   func.return
 }
 
@@ -520,9 +551,15 @@ func.def @qwen38.epoch_transfers(%state: buffer, %capacity: index, %first_count:
   %begin11 = index.cast %offset11 : offset to i64
   func.call @qwen38.epoch_transfer(%state, %slot11, %metadata, %begin11, %shape) : (buffer, index, i64, i64, i64)
   %slot12 = index.constant 12 : index
-  %begin12 = scalar.constant 0 : i64
-  func.call @qwen38.epoch_transfer(%state, %slot12, %input, %begin12, %first_length) : (buffer, index, i64, i64, i64)
+  %stop_offset = func.call @qwen38_packet_stops_origin(%capacity) : (index) -> (offset)
+  %stop_begin = index.cast %stop_offset : offset to i64
+  %stop_stride = scalar.constant 24 : i64
+  %stop_bytes = scalar.muli %first, %stop_stride : i64
+  func.call @qwen38.epoch_transfer(%state, %slot12, %metadata, %stop_begin, %stop_bytes) : (buffer, index, i64, i64, i64)
   %slot13 = index.constant 13 : index
-  func.call @qwen38.epoch_transfer(%state, %slot13, %input, %input_next, %next_length) : (buffer, index, i64, i64, i64)
+  %begin13 = scalar.constant 0 : i64
+  func.call @qwen38.epoch_transfer(%state, %slot13, %input, %begin13, %first_length) : (buffer, index, i64, i64, i64)
+  %slot14 = index.constant 14 : index
+  func.call @qwen38.epoch_transfer(%state, %slot14, %input, %input_next, %next_length) : (buffer, index, i64, i64, i64)
   func.return
 }

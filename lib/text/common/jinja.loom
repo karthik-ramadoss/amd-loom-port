@@ -346,7 +346,7 @@ func.def public inline @jinja.buf_append(%buf: buffer, %used: offset, %chunk: bu
   func.return %result, %end : buffer, offset
 }
 
-func.def public @jinja.loop_queue_push(%queue: buffer, %used: offset, %ordinal: i64) -> (buffer, offset) {
+func.def public inline @jinja.loop_queue_push(%queue: buffer, %used: offset, %ordinal: i64) -> (buffer, offset) {
   %zero = index.constant 0 : offset
   %eight = index.constant 8 : offset
   %word = buffer.alloca<private> align(8) %eight : buffer
@@ -364,7 +364,7 @@ func.def public inline @jinja.loop_queue_read(%queue: buffer, %head: offset) -> 
 
 // The ordinal queue stores the byte offset of each row. Keep payload records
 // aligned so the existing fixed-width queue reader can recover the metadata.
-func.def public @jinja.stream_row_append(%rows: buffer, %used: offset, %value: buffer, %kind: i64) -> (buffer, offset) {
+func.def public inline @jinja.stream_row_append(%rows: buffer, %used: offset, %value: buffer, %kind: i64) -> (buffer, offset) {
   %length = buffer.length %value
   %length64 = index.cast %length : offset to i64
   %a, %a_end = func.call @jinja.loop_queue_push(%rows, %used, %length64) : (buffer, offset, i64) -> (buffer, offset)
@@ -1374,7 +1374,7 @@ func.def public @jinja.check_exact_float_integer(%text: buffer) {
   func.return
 }
 
-func.def public @jinja.equal_scalar(%a: buffer, %ak: i64, %b: buffer, %bk: i64) -> (i1) {
+func.def public inline @jinja.equal_scalar(%a: buffer, %ak: i64, %b: buffer, %bk: i64) -> (i1) {
   %zero = scalar.constant 0 : i64
   %one = scalar.constant 1 : i64
   %four = scalar.constant 4 : i64
@@ -3490,7 +3490,7 @@ func.def noinline @jinja.packed_contains(%source: buffer, %item: buffer, %item_k
   func.return %found : i1
 }
 
-func.def @jinja.packed_find_key(%value: buffer, %key: buffer) -> (i64) {
+func.def inline @jinja.packed_find_key(%value: buffer, %key: buffer) -> (i64) {
   %raw_count = func.call @jinja.packed_count(%value) : (buffer) -> (i64)
   %zero = scalar.constant 0 : i64
   %one = scalar.constant 1 : i64

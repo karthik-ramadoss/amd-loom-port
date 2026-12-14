@@ -29,6 +29,7 @@ struct GgufBuildOptions {
 };
 struct GgufPackageOptions {
   std::string output_directory;
+  // Empty selects tokenizer metadata from the GGUF.
   std::string tokenizer;
   loomc_source_format_t format = LOOMC_SOURCE_FORMAT_BYTECODE;
   // Optional named entry from this GGUF; never a provider/profile override.

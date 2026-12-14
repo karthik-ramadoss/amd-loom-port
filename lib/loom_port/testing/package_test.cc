@@ -144,13 +144,13 @@ protected:
     }
     if (module && path.filename() == "control.loom") {
       const char *hooks[] = {
-          "encode_state",    "encode_epoch",  "publish_epoch",
-          "epoch",           "step",          "request_defaults",
-          "request_options", "bind_request",  "chat_begin",
-          "chat_message",    "chat_end",      "prepare_input",
-          "output_next",     "complete_text", "render_tool",
-          "parse_tools",     "model_name",    "chat_image_limits",
-          "chat_reasoning",  "resize_state"};
+          "encode_state",      "encode_epoch",    "encode_epoch_stops",
+          "publish_epoch",     "epoch",           "step",
+          "request_defaults",  "request_options", "bind_request",
+          "chat_begin",        "chat_message",    "chat_end",
+          "prepare_input",     "output_next",     "complete_text",
+          "render_tool",       "parse_tools",     "model_name",
+          "chat_image_limits", "chat_reasoning",  "resize_state"};
       for (const char *name : hooks) {
         loomc_module_function_t function{};
         ASSERT_TRUE(loomc_module_try_lookup_function(
@@ -1090,10 +1090,10 @@ TEST_F(GgufPackageTest, RealModelsPublishRelocatableSourceAndBytecode) {
       ASSERT_TRUE(Publish(*builder, build, package, &error)) << error;
       EXPECT_TRUE(error.empty());
       EXPECT_TRUE(fs::is_regular_file(directory / "token-conventions.json"));
-      EXPECT_EQ(fs::is_regular_file(directory / "tokenizer.json"), qwen);
+      EXPECT_TRUE(fs::is_regular_file(directory / "tokenizer.json"));
       EXPECT_EQ(std::distance(fs::directory_iterator(directory),
                               fs::directory_iterator()),
-                qwen ? 7 : 6);
+                7);
       EXPECT_FALSE(fs::exists(directory / "model.json.tmp"));
       const auto document = Read(directory / "model.json");
       EXPECT_NE(document.find(qwen ? "loom-port-qwen35" : "loom-port-llama"),
@@ -1184,7 +1184,7 @@ TEST_F(GgufPackageTest,
           << (qwen ? "qwen" : "llama") << " " << format;
       EXPECT_EQ(std::distance(fs::directory_iterator(output),
                               fs::directory_iterator()),
-                qwen ? 7 : 6);
+                7);
       EXPECT_TRUE(fs::is_regular_file(output / "model.json"));
       Reload(output / "prepare.loom");
       Reload(output /

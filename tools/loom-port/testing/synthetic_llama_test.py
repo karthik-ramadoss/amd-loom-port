@@ -18,7 +18,7 @@ def gguf_string(value):
     return struct.pack("<Q", len(encoded)) + encoded
 
 
-def write_fixture(gguf, tokenizer):
+def write_fixture(gguf, tokenizer, *, profile="qwen2", embedded=None, merge="a b"):
     # A scaled-down TinyStories decoder: full multi-head attention, RoPE, RMS
     # normalization, SwiGLU, and tied token embeddings. Matrices use Q4_K, with Q8_0 for the output projection.
     width, heads, head_width, inner, layers = 1024, 2, 64, 256, 1
@@ -28,6 +28,7 @@ def write_fixture(gguf, tokenizer):
     tokens = specials + [
         chr(byte if byte in visible else next(extra)) for byte in range(256)
     ]
+    tokens.append("ab")
     template = (
         "{% for message in messages %}"
         "{{ message['role'] + ': ' + message['content'] + '</s>' }}"
@@ -48,10 +49,12 @@ def write_fixture(gguf, tokenizer):
     metadata = [
         ("general.architecture", 8, gguf_string("llama")),
         ("tokenizer.ggml.model", 8, gguf_string("gpt2")),
-        ("tokenizer.ggml.pre", 8, gguf_string("gpt-2")),
+        ("tokenizer.ggml.pre", 8, gguf_string(profile)),
         ("tokenizer.chat_template", 8, gguf_string(template)),
         ("tokenizer.ggml.bos_token_id", 4, struct.pack("<I", 0)),
         ("tokenizer.ggml.eos_token_id", 4, struct.pack("<I", 1)),
+        ("tokenizer.ggml.add_bos_token", 7, struct.pack("<?", True)),
+        ("tokenizer.ggml.add_eos_token", 7, struct.pack("<?", True)),
         (
             "tokenizer.ggml.tokens",
             9,
@@ -61,10 +64,17 @@ def write_fixture(gguf, tokenizer):
             "tokenizer.ggml.token_type",
             9,
             struct.pack("<IQ", 5, len(tokens))
-            + struct.pack(f"<{len(tokens)}i", 3, 3, *([1] * 256)),
+            + struct.pack(f"<{len(tokens)}i", 3, 3, *([1] * (len(tokens) - 2))),
         ),
         ("llama.attention.layer_norm_rms_epsilon", 6, struct.pack("<f", 1e-5)),
     ]
+    if merge is not None:
+        metadata.append(
+            ("tokenizer.ggml.merges", 9, struct.pack("<IQ", 8, 1) + gguf_string(merge))
+        )
+    if embedded is not None:
+        tag, value = embedded
+        metadata.append(("tokenizer.huggingface.json", tag, value))
     metadata.extend(
         ("llama." + key, 4, struct.pack("<I", value))
         for key, value in architecture.items()
@@ -180,8 +190,9 @@ def main():
         assert definition["prepare"] == "prepare.loom", definition
         assert definition["control"] == "control.loom", definition
         assert Path(definition["weights"]) == gguf, definition
-        packaged_tokenizer = package / definition["tokenizer"]
-        assert packaged_tokenizer.read_bytes() == tokenizer.read_bytes()
+        assert definition["tokenizer"] == "tokenizer.json", definition
+        original_tokenizer = tokenizer.read_bytes()
+        assert (package / "tokenizer.json").read_bytes() == original_tokenizer
         assert definition["context_capacity"] == 64, definition
         assert definition["prefill_capacity"] == 8, definition
         for name in ("model.loombc", "prepare.loom", "control.loom", "weights.loom"):
@@ -227,6 +238,92 @@ def main():
             f"--output={vmfb}",
         )
         assert vmfb.stat().st_size > 0
+
+        def export_variant(name, *, override=False, should_fail=False, **metadata):
+            source = root / f"{name}.gguf"
+            out = root / name
+            write_fixture(source, tokenizer, **metadata)
+            args = [
+                converter,
+                *options[:1],
+                *options[2:],
+                f"--gguf={source}",
+                f"--output-dir={out}",
+            ]
+            if override:
+                args.append(f"--tokenizer={tokenizer}")
+            result = subprocess.run(
+                args, cwd=root, capture_output=True, text=True, timeout=120
+            )
+            if should_fail:
+                assert result.returncode != 0, result
+                assert "--tokenizer" in result.stderr, result.stderr
+                assert not out.exists(), out
+                return result.stderr
+            assert result.returncode == 0, result.stderr
+            assert (
+                json.loads((out / "model.json").read_text())["definition"]["tokenizer"]
+                == "tokenizer.json"
+            )
+            return (out / "tokenizer.json").read_bytes()
+
+        reconstructed = json.loads(export_variant("reconstructed"))
+        assert reconstructed["model"]["merges"] == [["a", "b"]]
+        assert set(reconstructed["post_processor"]["special_tokens"]) == {"<s>", "</s>"}
+
+        embedded = (8, gguf_string(original_tokenizer.decode() + "\n"))
+        assert (
+            export_variant("embedded", embedded=embedded) == original_tokenizer + b"\n"
+        )
+        assert (
+            export_variant("explicit-first", embedded=embedded, override=True)
+            == original_tokenizer
+        )
+        repair_input = json.loads(original_tokenizer)
+        repair_input["added_tokens"][1]["special"] = False
+        repair_fixture = (8, gguf_string(json.dumps(repair_input)))
+        repaired = json.loads(
+            export_variant("embedded-repair", embedded=repair_fixture)
+        )
+        assert repaired["added_tokens"][1]["special"] is True
+        for name, field in (
+            ("bad-json", (8, gguf_string("{broken"))),
+            ("trailing-data", (8, gguf_string(original_tokenizer.decode() + " x"))),
+            ("wrong-type", (4, struct.pack("<I", 7))),
+            ("raw-nul", (8, gguf_string("\0"))),
+        ):
+            assert "tokenizer.huggingface.json" in export_variant(
+                name, should_fail=True, embedded=field
+            )
+            assert (
+                export_variant(f"{name}-override", embedded=field, override=True)
+                == original_tokenizer
+            )
+        for name, metadata in (
+            ("unknown-profile", {"profile": "gpt-2"}),
+            ("missing-merges", {"merge": None}),
+            ("bad-merge", {"merge": "ab"}),
+        ):
+            assert "cannot reconstruct" in export_variant(
+                name, should_fail=True, **metadata
+            )
+        run(
+            converter,
+            *options[:1],
+            *options[2:],
+            f"--gguf={root / 'raw-nul.gguf'}",
+            f"--output={root / 'metadata-independent.loombc'}",
+        )
+        relocation = root / "relocated"
+        package.rename(relocation)
+        tokenizer.unlink()
+        relative = Path(
+            json.loads((relocation / "model.json").read_text())["definition"][
+                "tokenizer"
+            ]
+        )
+        assert relative == Path("tokenizer.json")
+        assert (relocation / relative).read_bytes() == original_tokenizer
         print(
             f"Exported {gguf.stat().st_size}-byte synthetic GGUF and compiled VM control"
         )

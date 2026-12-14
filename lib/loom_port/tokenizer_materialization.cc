@@ -1,12 +1,17 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 #include "lib/loom_port/tokenizer_materialization.h"
+#include "tools/model/text_metadata.h"
 #include "iree/base/internal/json.h"
+#include "iree/base/internal/unicode.h"
 #include "iree/tokenizer/format/huggingface/tokenizer_json.h"
 #include "iree/tokenizer/vocab/vocab.h"
+#include <algorithm>
 #include <map>
 #include <memory>
 #include <set>
+#include <unordered_map>
+#include <unordered_set>
 namespace hrx::loom_port {
 namespace {
 using View = iree_string_view_t;
@@ -145,7 +150,236 @@ iree_status_t Row(void *opaque, iree_host_size_t, View value) {
   rows.result.push_back(std::move(result));
   return iree_ok_status();
 }
+// ByteLevel maps the remaining bytes after printable Latin-1 to successive
+// Unicode codepoints starting at 256.
+bool HasByteAlphabet(const std::unordered_map<std::string, uint64_t> &vocab,
+                     const std::vector<int32_t> &types) {
+  unsigned next = 256;
+  for (unsigned byte = 0; byte < 256; ++byte) {
+    const unsigned cp = (byte >= 33 && byte <= 126) ||
+                                (byte >= 161 && byte <= 172) || byte >= 174
+                            ? byte
+                            : next++;
+    std::string piece;
+    if (cp < 128) {
+      piece += char(cp);
+    } else {
+      piece += char(0xc0 | (cp >> 6));
+      piece += char(0x80 | (cp & 0x3f));
+    }
+    const auto entry = vocab.find(piece);
+    if (entry == vocab.end() || types[entry->second] != 1)
+      return false;
+  }
+  return true;
+}
+
+bool ReconstructionError(std::string_view reason, std::string *error) {
+  *error = "cannot reconstruct GGUF tokenizer: " + std::string(reason) +
+           "; supply --tokenizer";
+  return false;
+}
+
+bool AppendSpecialProcessor(const model::TextMetadata &metadata, bool add_bos,
+                            bool add_eos, std::string *json,
+                            std::string *error) {
+  *json += R"(,"post_processor":)";
+  if (!add_bos && !add_eos) {
+    *json += "null";
+    return true;
+  }
+  std::map<uint64_t, std::string> special;
+  std::string bos, eos;
+  for (const char *kind : {"bos", "eos"}) {
+    const bool begin = std::string_view(kind) == "bos";
+    if (!(begin ? add_bos : add_eos))
+      continue;
+    const std::string key = std::string("tokenizer.ggml.") + kind + "_token_id";
+    const auto declared = std::find_if(
+        metadata.tokens.begin(), metadata.tokens.end(),
+        [&](const auto &token) { return token.source_key == key; });
+    if (declared == metadata.tokens.end())
+      return ReconstructionError(key + " is required for automatic framing",
+                                 error);
+    const auto piece = metadata.token_pieces.find(declared->id);
+    if (piece == metadata.token_pieces.end() || piece->second.empty())
+      return ReconstructionError(key + " has no token piece", error);
+    const std::string name = Quote(piece->second);
+    special.emplace(declared->id, name);
+    (begin ? bos : eos) =
+        R"({"SpecialToken":{"id":)" + name + R"(,"type_id":0}})";
+  }
+  const std::string a = R"({"Sequence":{"id":"A","type_id":0}})";
+  const std::string b = R"({"Sequence":{"id":"B","type_id":1}})";
+  const auto wrap = [&](const std::string &sequence) {
+    return (bos.empty() ? "" : bos + ",") + sequence +
+           (eos.empty() ? "" : "," + eos);
+  };
+  *json += R"({"type":"TemplateProcessing","single":[)" + wrap(a) +
+           R"(],"pair":[)" + wrap(a + "," + b) + R"(],"special_tokens":{)";
+  bool first = true;
+  for (const auto &[id, name] : special) {
+    if (!first)
+      *json += ',';
+    first = false;
+    *json += name + R"(:{"id":)" + name + R"(,"ids":[)" + std::to_string(id) +
+             R"(],"tokens":[)" + name + "]}";
+  }
+  *json += "}}";
+  return true;
+}
 } // namespace
+
+bool ReconstructTokenizer(FILE *gguf, const model::TextMetadata &metadata,
+                          std::string *out, std::string *error) {
+  std::string ignored;
+  if (!error)
+    error = &ignored;
+  if (!gguf || !out)
+    return ReconstructionError("GGUF and output are required", error);
+  const bool qwen2 = metadata.pre_tokenizer == "qwen2";
+  const bool qwen35 = metadata.pre_tokenizer == "qwen35";
+  const bool lfm2 = metadata.pre_tokenizer == "lfm2";
+  const bool laguna = metadata.pre_tokenizer == "laguna";
+  const bool mellum2 = metadata.pre_tokenizer == "mellum2";
+  if (metadata.tokenizer_model != "gpt2" ||
+      !(qwen2 || qwen35 || lfm2 || laguna || mellum2))
+    return ReconstructionError(
+        "unsupported tokenizer.ggml.model/pre '" +
+            metadata.tokenizer_model.value_or("<missing>") + "/" +
+            metadata.pre_tokenizer.value_or("<missing>") + "'",
+        error);
+  for (const auto *issues :
+       {&metadata.vocabulary_issues, &metadata.token_type_issues,
+        &metadata.token_issues, &metadata.reconstruction_issues})
+    if (!issues->empty())
+      return ReconstructionError(
+          issues->front().source_key + ": " + issues->front().message, error);
+
+  constexpr uint64_t kMaxBpeEntries = 1 << 20;
+  if (!metadata.vocabulary || !metadata.merges || !metadata.token_types ||
+      !metadata.vocabulary->count() || !metadata.merges->count() ||
+      metadata.token_types->count() != metadata.vocabulary->count() ||
+      metadata.vocabulary->count() > kMaxBpeEntries ||
+      metadata.merges->count() > kMaxBpeEntries)
+    return ReconstructionError(
+        "expected bounded, nonempty tokenizer.ggml.tokens, merges and token_type",
+        error);
+
+  std::vector<int32_t> types;
+  types.reserve(metadata.token_types->count());
+  if (!model::VisitGgufInt32Array(
+          gguf, *metadata.token_types,
+          [&](uint64_t, int32_t type, std::string *reason) {
+            if (type != 1 && type != 3 && type != 4 && type != 5) {
+              *reason = "unsupported tokenizer.ggml.token_type";
+              return false;
+            }
+            types.push_back(type);
+            return true;
+          },
+          error))
+    return ReconstructionError(*error, error);
+
+  std::string json =
+      R"({"version":"1.0","truncation":null,"padding":null,"normalizer":null,"added_tokens":[)";
+  std::string vocabulary;
+  std::unordered_map<std::string, uint64_t> ids;
+  ids.reserve(metadata.vocabulary->count());
+  bool first_special = true;
+  if (!model::VisitGgufStringArray(
+          gguf, *metadata.vocabulary,
+          [&](uint64_t id, std::string_view piece, std::string *reason) {
+            if (piece.empty() || !iree_unicode_utf8_validate(V(piece)) ||
+                !ids.emplace(piece, id).second) {
+              *reason =
+                  "empty, invalid UTF-8 or duplicate tokenizer.ggml.tokens entry";
+              return false;
+            }
+            const auto quoted = Quote(piece);
+            if (id)
+              vocabulary += ',';
+            vocabulary += quoted + ':' + std::to_string(id);
+            const auto type = types[id];
+            if (type == 3 || type == 4) {
+              if (!first_special)
+                json += ',';
+              first_special = false;
+              json +=
+                  R"({"id":)" + std::to_string(id) + R"(,"content":)" + quoted +
+                  R"(,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":)" +
+                  (type == 3 ? "true}" : "false}");
+            }
+            return true;
+          },
+          error))
+    return ReconstructionError(*error, error);
+  if (!HasByteAlphabet(ids, types))
+    return ReconstructionError(
+        "tokenizer.ggml.tokens lacks the ByteLevel alphabet", error);
+  json += ']';
+  if (!AppendSpecialProcessor(metadata, metadata.add_bos.value_or(lfm2),
+                              metadata.add_eos.value_or(false), &json, error))
+    return false;
+
+  // These splits and LFM2's whole-piece fast path match llama-vocab.cpp at
+  // 5a09582d80600fb5b0a8966e870061bddc8a3732.
+  const std::string regex =
+      R"((?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?)" +
+      std::string(qwen35 ? R"([\p{L}\p{M}]+)" : R"(\p{L}+)") + R"(|\p{N})" +
+      (lfm2 ? "{1,3}" : "") + R"(| ?[^\s\p{L})" + (qwen35 ? R"(\p{M})" : "") +
+      R"(\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
+  json += R"(,"pre_tokenizer":{"type":"Sequence","pretokenizers":[)";
+  const auto split = [&](std::string_view pattern) {
+    json += R"({"type":"Split","pattern":{"Regex":)" + Quote(pattern) +
+            R"(},"behavior":"Isolated","invert":false},)";
+  };
+  if (laguna)
+    split(R"([^\n]+|[\n]+)");
+  if (mellum2) {
+    split(R"(\p{N})");
+    split(
+        R"('s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S))");
+  } else {
+    split(regex);
+  }
+  json +=
+      R"({"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false}]},"decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false},"model":{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false,"byte_fallback":false,"ignore_merges":)" +
+      std::string(lfm2 ? "true" : "false") + R"(,"vocab":{)" + vocabulary +
+      R"(},"merges":[)";
+  std::unordered_set<std::string> seen_merges;
+  seen_merges.reserve(metadata.merges->count());
+  if (!model::VisitGgufStringArray(
+          gguf, *metadata.merges,
+          [&](uint64_t rank, std::string_view merge, std::string *reason) {
+            const auto separator = merge.find(' ');
+            if (separator == std::string_view::npos || separator == 0 ||
+                separator + 1 == merge.size() ||
+                merge.find(' ', separator + 1) != std::string_view::npos) {
+              *reason = "invalid pair in tokenizer.ggml.merges";
+              return false;
+            }
+            const std::string left(merge.substr(0, separator));
+            const std::string right(merge.substr(separator + 1));
+            if (!ids.count(left) || !ids.count(right) ||
+                !ids.count(left + right) ||
+                !seen_merges.emplace(merge).second) {
+              *reason = "duplicate or unknown token in tokenizer.ggml.merges";
+              return false;
+            }
+            if (rank)
+              json += ',';
+            json += '[' + Quote(left) + ',' + Quote(right) + ']';
+            return true;
+          },
+          error))
+    return ReconstructionError(*error, error);
+  json += "]}}";
+  *out = std::move(json);
+  error->clear();
+  return true;
+}
+
 bool MaterializeTokenizer(std::string_view original, const TokenConventions &c,
                           std::string *derived, std::string *error) {
   if (!derived) {
@@ -153,8 +387,20 @@ bool MaterializeTokenizer(std::string_view original, const TokenConventions &c,
       *error = "tokenizer output required";
     return false;
   }
+  if (original.find('\0') != std::string_view::npos ||
+      !iree_unicode_utf8_validate(V(original)))
+    return Ok(Invalid("tokenizer JSON must be UTF-8 without raw NUL bytes"),
+              error);
+  auto rest = iree_string_view_trim(V(original));
+  View object;
+  if (!Ok(iree_json_consume_value(&rest, &object), error))
+    return false;
+  if (!Ok(iree_json_consume_insignificant(&rest), error))
+    return false;
+  if (rest.size)
+    return Ok(Invalid("trailing data after tokenizer JSON"), error);
   Fields root;
-  if (!Ok(iree_json_enumerate_object(V(original), Field, &root), error))
+  if (!Ok(iree_json_enumerate_object(object, Field, &root), error))
     return false;
   std::string compatible;
   if (const auto at = root.values.find("normalizer"); at != root.values.end()) {
@@ -171,7 +417,9 @@ bool MaterializeTokenizer(std::string_view original, const TokenConventions &c,
           R"({"type":"Sequence","normalizers":[{"type":"NFKD"},{"type":"NFC"}]})");
       original = compatible;
       root.values.clear();
-      if (!Ok(iree_json_enumerate_object(V(original), Field, &root), error))
+      if (!Ok(iree_json_enumerate_object(iree_string_view_trim(V(original)),
+                                         Field, &root),
+              error))
         return false;
     }
   }
