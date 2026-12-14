@@ -330,6 +330,8 @@ def layout(source, package, out):
     shutil.copy2(package / "weights.loom", out / "weights.loom")
     tokenizer = package / definition["tokenizer"]
     if not tokenizer.is_file():
+        if not source.get("tokenizer"):
+            raise SystemExit(f"{package}: missing {definition['tokenizer']}")
         tokenizer = Path(source["tokenizer"])
     shutil.copy2(tokenizer, out / "tokenizer.json")
     if (package / "token-conventions.json").exists():
@@ -495,7 +497,7 @@ def resolve_checkpoint(
             break
         except Exception as error:  # noqa: BLE001
             errors.append(f"{repo}: {type(error).__name__}")
-    if not tokenizer:
+    if not tokenizer and tokenizer_repo:
         raise SystemExit(
             "no tokenizer.json found; pass a tokenizer repository. Tried "
             + ", ".join(errors)
@@ -508,7 +510,7 @@ def resolve_checkpoint(
         "sha256": entry.lfs.sha256,
         "size": entry.lfs.size,
         "gguf": str(Path(gguf).resolve()),
-        "tokenizer": str(Path(tokenizer).resolve()),
+        "tokenizer": str(Path(tokenizer).resolve()) if tokenizer else None,
         "tokenizer_repository": resolved_tok_repo,
         "model_id": (
             bases[0] if bases else re.sub(r"-GGUF$", "", checkpoint, flags=re.I)
@@ -537,7 +539,10 @@ def export_package(
     cmd = [
         str(loom_port),
         f"--gguf={source['gguf']}",
-        f"--tokenizer={source['tokenizer']}",
+    ]
+    if source.get("tokenizer"):
+        cmd.append(f"--tokenizer={source['tokenizer']}")
+    cmd += [
         f"--output-dir={out}",
         "--format=loom",
         f"--context-capacity={source['context_capacity']}",

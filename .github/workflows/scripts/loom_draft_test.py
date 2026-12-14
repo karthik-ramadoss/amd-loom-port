@@ -358,6 +358,82 @@ class LoomDraftTest(unittest.TestCase):
                 ],
             )
 
+    def test_export_package_omits_tokenizer_when_relying_on_gguf_tokenizer(self):
+        source = {
+            "gguf": "/tmp/model.gguf",
+            "tokenizer": None,
+            "context_capacity": 4096,
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            out = Path(temporary) / "pkg"
+            with mock.patch("loom_draft.subprocess.run") as run_mock:
+                run_mock.return_value = mock.Mock(returncode=0, stdout="ok")
+                loom_draft.export_package(
+                    "/bin/loom-port",
+                    source,
+                    out,
+                    prefill_capacity=512,
+                    capture_output=True,
+                )
+            cmd = run_mock.call_args[0][0]
+            self.assertEqual(
+                cmd,
+                [
+                    "/bin/loom-port",
+                    "--gguf=/tmp/model.gguf",
+                    f"--output-dir={out}",
+                    "--format=loom",
+                    "--context-capacity=4096",
+                    "--prefill-capacity=512",
+                ],
+            )
+
+    def test_layout_uses_packaged_tokenizer_when_external_tokenizer_is_none(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            package = root / "pkg"
+            package.mkdir()
+            (package / "prepare.loom").write_text(
+                "func.def public retain @prepare(%x: i32) {\n  func.return\n}\n"
+            )
+            (package / "control.loom").write_text(
+                "func.def public retain @encode_epoch_stops(%x: i32) -> (i32) {\n"
+                "  func.return %x : i32\n}\n"
+            )
+            (package / "model.loom").write_text("module {}\n")
+            (package / "weights.loom").write_text("weights {}\n")
+            (package / "tokenizer.json").write_text('{"version": "1.0"}\n')
+            (package / "model.json").write_text(
+                json.dumps(
+                    {
+                        "name": "m",
+                        "definition": {
+                            "kind": "text",
+                            "prepare": "prepare.loom",
+                            "control": "control.loom",
+                            "sources": ["model.loom"],
+                            "tokenizer": "tokenizer.json",
+                            "rows": 1,
+                            "max_sessions": 1,
+                            "context_capacity": 4096,
+                            "prefill_capacity": 512,
+                            "session_cache_capacity": 0,
+                            "prefix_cache_capacity": 0,
+                        },
+                    }
+                )
+            )
+            source = dict(self.SOURCE, tokenizer=None)
+            out = root / "repo"
+            loom_draft.layout(source, package, out)
+            self.assertEqual(
+                (out / "tokenizer.json").read_text(), '{"version": "1.0"}\n'
+            )
+            self.assertIn(
+                "func.def public @text_encode_epoch_stops_v2",
+                (out / "program" / "service.loom").read_text(),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
