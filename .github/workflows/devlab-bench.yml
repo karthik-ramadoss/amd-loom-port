@@ -1,0 +1,81 @@
+# Copyright 2026 AMD ROCm™ Software
+# SPDX-License-Identifier: MIT
+name: Benchmark loom-draft cards on DevLab
+
+# Every 15 minutes: find the loom-draft cards published by Loom Port whose
+# current programs have no Strix Halo (gfx1151) performance session and start
+# devlab-bench-model.yml for them, one DevLab runner each
+# (.github/workflows/scripts/devlab_bench.py schedule).
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+    inputs:
+      max:
+        description: Cards to start (at most this many runs waiting for a runner)
+        default: "10"
+      limit:
+        description: Runs not finished (at most this many DevLab runners taken)
+        default: "20"
+      dry_run:
+        description: List what would start, start nothing
+        type: boolean
+        default: false
+      force:
+        description: Comma-separated loom-draft repositories to start even after failures (first in line)
+        default: ""
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: devlab-bench-schedule
+  cancel-in-progress: false
+
+env:
+  # The loom-skills card tools at the commit loom-draft.yml renders cards with.
+  LOOM_SKILLS_REF: 7742274043128fb58b4665585c9c1892905193a4
+  HUGGINGFACE_HUB_VERSION: 2.3.0
+
+jobs:
+  schedule:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: loom-fun/loom-skills
+          ref: ${{ env.LOOM_SKILLS_REF }}
+          path: loom-skills
+          persist-credentials: false
+      - name: Install tools
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/tools"
+          "$RUNNER_TEMP/tools/bin/python" -m pip install -q "huggingface_hub==$HUGGINGFACE_HUB_VERSION"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: bench-cache.json
+          key: devlab-bench-cache-${{ github.run_id }}
+          restore-keys: devlab-bench-cache-
+      - name: Schedule
+        env:
+          HF_TOKEN: ${{ secrets.HF_LOOM_DRAFT_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          MAX: ${{ inputs.max || '10' }}
+          LIMIT: ${{ inputs.limit || '20' }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          args=(schedule --skills loom-skills --cache bench-cache.json
+            --max "$MAX" --limit "$LIMIT" --ref "$GITHUB_REF_NAME" --force "$FORCE")
+          [[ $DRY_RUN == true ]] && args+=(--dry-run)
+          "$RUNNER_TEMP/tools/bin/python" .github/workflows/scripts/devlab_bench.py "${args[@]}"
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: ${{ always() }}
+        with:
+          path: bench-cache.json
+          key: devlab-bench-cache-${{ github.run_id }}
