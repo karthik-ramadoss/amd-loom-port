@@ -82,9 +82,39 @@ func.def public inline @qwen38_packet_shape_origin(%capacity: index) -> (offset)
   func.return %origin : offset
 }
 
+// A row holds the active span's first owner, followed by that original
+// span's immutable record {count, token[4]}. Continuation only remaps owners.
+func.def public inline @qwen38_packet_stops_origin(%capacity: index) -> (offset) {
+  %shape = func.call @qwen38_packet_shape_origin(%capacity) : (index) -> (offset)
+  %shape_bytes = index.constant 8 : offset
+  %origin = index.add %shape, %shape_bytes : offset
+  func.return %origin : offset
+}
+
+func.def public inline @qwen38_packet_matches_stop(%capacity: index, %epoch: buffer, %owner: index, %token: i32) -> (i1) {
+  %origin = func.call @qwen38_packet_stops_origin(%capacity) : (index) -> (offset)
+  %stops = buffer.view %epoch[%origin] : buffer -> view<[%capacity]x6xi32>
+  %count = view.load %stops[%owner, 1] : view<[%capacity]x6xi32> -> i32
+  %first = index.constant 2 : index
+  %end = index.constant 6 : index
+  %one = index.constant 1 : index
+  %false = scalar.constant false : i1
+  %matches = scf.for %i = [%first to %end step %one](%found = %false : i1) -> (i1) {
+    %ordinal = index.sub %i, %first : index
+    %ordinal_word = index.cast %ordinal : index to i32
+    %live = scalar.cmpi slt, %ordinal_word, %count : i32
+    %stop = view.load %stops[%owner, %i] : view<[%capacity]x6xi32> -> i32
+    %equal = scalar.cmpi eq, %token, %stop : i32
+    %match = scalar.andi %live, %equal : i1
+    %next = scalar.ori %found, %match : i1
+    scf.yield %next : i1
+  }
+  func.return %matches : i1
+}
+
 func.def public inline @qwen38_packet_bytes(%capacity: index) -> (offset) {
   %fixed = index.constant 40 : offset
-  %stride = index.constant 112 : offset
+  %stride = index.constant 136 : offset
   %bytes = index.scale %capacity, %stride : index, offset -> offset
   %extent = index.add %fixed, %bytes : offset
   func.return %extent : offset
@@ -92,7 +122,7 @@ func.def public inline @qwen38_packet_bytes(%capacity: index) -> (offset) {
 
 func.def public inline @qwen38_packet_capacity(%bytes: offset) -> (index) {
   %fixed = index.constant 40 : offset
-  %stride = index.constant 112 : index
+  %stride = index.constant 136 : index
   %payload = index.sub %bytes, %fixed : offset
   %length = index.cast %payload : offset to index
   %value = index.div %length, %stride : index

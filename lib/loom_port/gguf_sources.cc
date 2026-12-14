@@ -15,13 +15,6 @@ bool Fail(std::string *error, const std::string &message) {
     *error = message;
   return false;
 }
-bool SameStat(const struct stat &a, const struct stat &b) {
-  return a.st_dev == b.st_dev && a.st_ino == b.st_ino &&
-         a.st_size == b.st_size && a.st_mtim.tv_sec == b.st_mtim.tv_sec &&
-         a.st_mtim.tv_nsec == b.st_mtim.tv_nsec &&
-         a.st_ctim.tv_sec == b.st_ctim.tv_sec &&
-         a.st_ctim.tv_nsec == b.st_ctim.tv_nsec;
-}
 std::string Hex(std::string_view value) {
   constexpr char digits[] = "0123456789abcdef";
   std::string out;
@@ -47,10 +40,11 @@ std::string Json(std::string_view value) {
   return out.str();
 }
 } // namespace
+
 bool SnapshotGgufMember(FILE *file, uint64_t header_end,
-                        const struct stat &before, GgufSourceMember *member,
-                        std::string *error) {
-  if (header_end > 64 * 1024 * 1024 || fseeko(file, 0, SEEK_SET))
+                        const loom::FileSnapshot &before,
+                        GgufSourceMember *member, std::string *error) {
+  if (header_end > 64 * 1024 * 1024 || model::Seek(file, 0, SEEK_SET))
     return Fail(error, "cannot fingerprint bounded GGUF header");
   loom_sha256_state_t hash;
   loom_sha256_initialize(&hash);
@@ -63,8 +57,8 @@ bool SnapshotGgufMember(FILE *file, uint64_t header_end,
     loom_sha256_update(&hash, iree_make_const_byte_span(data.data(), size));
     remaining -= size;
   }
-  struct stat after {};
-  if (fstat(fileno(file), &after) || !SameStat(before, after))
+  loom::FileSnapshot after;
+  if (!loom::ReadFileSnapshot(file, &after) || !(before == after))
     return Fail(error, "GGUF member changed during metadata snapshot");
   loom_sha256_t digest;
   loom_sha256_finalize(&hash, &digest);
@@ -84,10 +78,10 @@ bool ValidateGgufMembers(const std::vector<GgufSourceMember> &members,
                   "GGUF member alias no longer resolves to opened source");
     std::unique_ptr<FILE, decltype(&std::fclose)> file(
         std::fopen(member.alias.c_str(), "rb"), std::fclose);
-    struct stat before {};
+    loom::FileSnapshot before;
     if (!file || std::setvbuf(file.get(), nullptr, _IONBF, 0) ||
-        fstat(fileno(file.get()), &before) ||
-        !SameStat(before, member.snapshot))
+        !loom::ReadFileSnapshot(file.get(), &before) ||
+        !(before == member.snapshot))
       return Fail(error, "GGUF member identity changed before publication");
     GgufSourceMember now;
     if (!SnapshotGgufMember(file.get(), member.header_end, before, &now, error))
@@ -108,7 +102,7 @@ std::string GgufSourceIdentity(const std::vector<GgufSourceMember> &members,
         << ",\"canonical\":" << Json(m.canonical)
         << ",\"header_sha256\":" << Json(m.header_sha256)
         << ",\"header_end\":" << m.header_end
-        << ",\"file_size\":" << m.snapshot.st_size << '}';
+        << ",\"file_size\":" << m.snapshot.size << '}';
   }
   out << "],\"tensors\":[";
   bool comma = false;

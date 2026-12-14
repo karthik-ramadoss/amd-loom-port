@@ -26,7 +26,8 @@ build --@hrx_system//loom/config/execute:enable=iree_hal,iree_vm
 
 common --repo_env=IREE_DEPENDENCY_MODE=pinned
 common --repo_env=IREE_ROCM_DEPENDENCY_MODE=pinned
-common --repo_env=IREE_HAL_AMDGPU_DEVICE_TOOLCHAIN=rocm
+common --repo_env=IREE_HAL_AMDGPU_DEVICE_TOOLCHAIN=auto
+common --repo_env=IREE_HAL_AMDGPU_DEVICE_TOOLCHAIN_CLANG_BINARY
 common --repo_env=IREE_ROCM_PATH
 common --repo_env=CC
 common --repo_env=CXX
@@ -37,6 +38,13 @@ build:opt --copt=-O3
 build:opt --cxxopt=-O3
 build:opt --host_copt=-O3
 build:opt --host_cxxopt=-O3
+
+# HRX's cross-build preset is local to its checkout. Select only the Windows
+# destination here so tools in Bazel's execution configuration stay on Linux.
+build:windows-x86_64 --platforms=@hrx_system//build_tools/windows:windows_x86_64
+build:windows-x86_64 --@bazel_tools//tools/test:incompatible_use_default_test_toolchain=false
+build:windows-x86_64 --nobuild_runfile_links
+build:windows-x86_64 --verbose_failures
 
 test --test_output=errors
 

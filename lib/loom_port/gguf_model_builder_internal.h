@@ -8,7 +8,7 @@
 #include "lib/loom_port/schedule_router.h"
 #include "lib/loom_port/configuration.h"
 #include "lib/loom_port/publication.h"
-#include <sys/stat.h>
+#include "lib/loom/file_snapshot.h"
 namespace hrx::loom_port {
 // Package implementation owns the complete text state; numerical callers only
 // retain its lifetime without a text compiler or tokenizer dependency.
@@ -16,12 +16,12 @@ struct PackageConfiguration;
 struct GgufSourceMember {
   std::string alias, canonical, header_sha256;
   uint64_t header_end = 0;
-  struct stat snapshot {};
+  loom::FileSnapshot snapshot;
 };
 bool ValidateGgufMembers(const std::vector<GgufSourceMember> &, std::string *);
 std::string GgufSourceIdentity(const std::vector<GgufSourceMember> &,
                                const model::ModelDescriptor &);
-bool SnapshotGgufMember(FILE *, uint64_t, const struct stat &,
+bool SnapshotGgufMember(FILE *, uint64_t, const loom::FileSnapshot &,
                         GgufSourceMember *, std::string *);
 std::string GgufIdentitySource(const std::string &);
 

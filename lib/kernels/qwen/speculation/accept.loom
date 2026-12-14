@@ -16,6 +16,10 @@
 
 func.decl @qwen38_input_token(%mixed: index, %capacity: index, %inputs: buffer, %input: index) -> (i32)
 
+func.decl @qwen38_packet_stops_origin(%capacity: index) -> (offset)
+
+func.decl @qwen38_packet_matches_stop(%capacity: index, %epoch: buffer, %owner: index, %token: i32) -> (i1)
+
 func.decl @qwen38_packet_options_origin(%capacity: index) -> (offset)
 
 func.decl @qwen38_packet_eos_origin(%capacity: index) -> (offset)
@@ -23,7 +27,7 @@ func.decl @qwen38_packet_eos_origin(%capacity: index) -> (offset)
 // Greedy acceptance is the sole owner of speculative publication. A result
 // record is {consumed_inputs, output_count, token[8]}. The final selected token
 // remains pending; consuming the anchor plus matched drafts advances by exactly
-// output_count. EOS and the caller's output credit truncate the same prefix.
+// output_count. EOS, verification stops, and the caller's output credit truncate the same prefix.
 // Committed control and replay preserve the original packed token offsets.
 // Replay contains only nonempty speculative spans. Known spans are never committed
 // twice. Descriptor compaction does not move their captured transition inputs.
@@ -44,6 +48,8 @@ kernel.def export("qwen38_accept_spans") @qwen38_accept_spans() {
   %options = buffer.view %metadata[%options_origin] : buffer -> view<[%packet_capacity]x2xi32>
   %eos_view = buffer.view %metadata[%eos_origin] : buffer -> view<1xi32>
   %eos = view.load %eos_view[0] : view<1xi32> -> i32
+  %stop_origin = func.call @qwen38_packet_stops_origin(%packet_capacity) : (index) -> (offset)
+  %stop_rows = buffer.view %metadata[%stop_origin] : buffer -> view<[%packet_capacity]x6xi32>
   %selected = buffer.view %predictions[%origin] : buffer -> view<[%token_capacity]xi32>
   %outputs = buffer.view %results[%origin] : buffer -> view<[%packet_capacity]x10xi32>
   %accepted_header = buffer.view %committed[%origin] : buffer -> view<3xi32>
@@ -83,6 +89,9 @@ kernel.def export("qwen38_accept_spans") @qwen38_accept_spans() {
       view.store %c0_2, %outputs[%span, %slot] : i32, view<[%packet_capacity]x10xi32>
     }
     %consumed_word, %emitted_word = scf.if %speculative -> (i32, i32) {
+      %owner_word = view.load %stop_rows[%span, 0] : view<[%packet_capacity]x6xi32> -> i32
+      %owner_value = index.cast %owner_word : i32 to index
+      %owner = index.assume %owner_value [ge(%owner_value, 0), lt(%owner_value, %packet_capacity)] : index
       %limit_word = view.load %options[%span, 1] : view<[%packet_capacity]x2xi32> -> i32
       %limit = index.cast %limit_word : i32 to index
       %output_count, %continuing = scf.for %token = [%c0 to %width step %c1](%count = %c0 : index, %live = %true : i1) -> (index, i1) {
@@ -106,8 +115,11 @@ kernel.def export("qwen38_accept_spans") @qwen38_accept_spans() {
           } else {
             scf.yield %false : i1
           }
-          %not_eos = scalar.cmpi ne, %prediction, %eos : i32
-          %next_live = scalar.andi %matches, %not_eos : i1
+          %eos_match = scalar.cmpi eq, %prediction, %eos : i32
+          %stop_match = func.call @qwen38_packet_matches_stop(%packet_capacity, %metadata, %owner, %prediction) : (index, buffer, index, i32) -> (i1)
+          %terminal = scalar.ori %eos_match, %stop_match : i1
+          %not_terminal = scalar.xori %terminal, %true : i1
+          %next_live = scalar.andi %matches, %not_terminal : i1
           scf.yield %next_count, %next_live : index, i1
         } else {
           scf.yield %count, %false : index, i1

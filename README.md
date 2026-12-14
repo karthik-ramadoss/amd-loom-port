@@ -21,13 +21,16 @@ loom-port --version
 loom-model-inspect --version
 loom-model-inspect --gguf=model.gguf
 loom-port --gguf=model.gguf --platform=auto --output=model.loombc
-loom-port --gguf=model.gguf --tokenizer=tokenizer.json --output-dir=package
+loom-port --gguf=model.gguf --output-dir=package
 ```
 
 `--platform=auto` selects a supported AMD GPU recipe. Use
 `--platform=amdgpu:gfx11-generic` for an explicit offline export or
 `--platform=amdgpu:gfx1151` for Strix Halo. Use `--check-control` with a local
-GGUF and tokenizer to validate its chat template. Checkpoints stay external.
+GGUF and tokenizer to validate its chat template. Serve export bundles a
+tokenizer from GGUF metadata when supported. Supply `--tokenizer=tokenizer.json`
+to override it or to export a checkpoint with unsupported tokenizer metadata.
+Checkpoints stay external.
 
 See the [GGUF export guide](lib/docs/gguf-export.md), the
 [model inspector guide](tools/loom-model-inspect/README.md), and

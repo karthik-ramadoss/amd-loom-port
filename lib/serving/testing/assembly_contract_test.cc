@@ -109,6 +109,7 @@ protected:
     roots_ = {"step",
               "epoch",
               "encode_epoch",
+              "encode_epoch_stops",
               "publish_epoch",
               "encode_state",
               "resize_state",

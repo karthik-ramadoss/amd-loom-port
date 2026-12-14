@@ -5,6 +5,8 @@ type.decl import("hal", "buffer") @SpecHalBuffer
 
 func.decl @loom_port.speculation.encode_state(%bindings: buffer, %count: i32, %origins: buffer)
 
+func.decl @loom_port.speculation.encode_epoch_stops(%control_state: buffer, %plan: buffer, %inputs: buffer, %media_plan: buffer, %first_count: i32, %next_count: i32, %input_count: i32, %first_media_count: i32, %next_media_count: i32, %first_packet_capacity: i32, %next_packet_capacity: i32, %eos: i32, %metadata: buffer, %tokens: buffer, %stops: buffer) -> (i32, buffer, i64, i64)
+
 func.decl @loom_port.speculation.encode_epoch(%control_state: buffer, %plan: buffer, %inputs: buffer, %media_plan: buffer, %first_count: i32, %next_count: i32, %input_count: i32, %first_media_count: i32, %next_media_count: i32, %first_packet_capacity: i32, %next_packet_capacity: i32, %eos: i32, %metadata: buffer, %tokens: buffer) -> (i32, buffer, i64, i64)
 
 func.decl @loom_port.speculation.publish_epoch(%control_state: buffer, %plan: buffer, %media_plan: buffer, %count: i32, %first_media_count: i32, %next_media_count: i32, %verified: i32, %continues: i32, %next_speculative: buffer, %ordinary: buffer, %first_results: buffer, %next_results: buffer, %progress: buffer, %proposal_counts: buffer)
@@ -16,6 +18,11 @@ func.decl @loom_port.speculation.epoch(%control_state: buffer, %workload: i32, %
 func.def public @encode_state(%bindings: buffer, %count: i32, %origins: buffer) {
   func.call @loom_port.speculation.encode_state(%bindings, %count, %origins) : (buffer, i32, buffer)
   func.return
+}
+
+func.def public @encode_epoch_stops(%control_state: buffer, %plan: buffer, %inputs: buffer, %media_plan: buffer, %first_count: i32, %next_count: i32, %input_count: i32, %first_media_count: i32, %next_media_count: i32, %first_packet_capacity: i32, %next_packet_capacity: i32, %eos: i32, %metadata: buffer, %tokens: buffer, %stops: buffer) -> (i32, buffer, i64, i64) {
+  %outputs, %transfers, %offset, %length = func.call @loom_port.speculation.encode_epoch_stops(%control_state, %plan, %inputs, %media_plan, %first_count, %next_count, %input_count, %first_media_count, %next_media_count, %first_packet_capacity, %next_packet_capacity, %eos, %metadata, %tokens, %stops) : (buffer, buffer, buffer, buffer, i32, i32, i32, i32, i32, i32, i32, i32, buffer, buffer, buffer) -> (i32, buffer, i64, i64)
+  func.return %outputs, %transfers, %offset, %length : i32, buffer, i64, i64
 }
 
 func.def public @encode_epoch(%control_state: buffer, %plan: buffer, %inputs: buffer, %media_plan: buffer, %first_count: i32, %next_count: i32, %input_count: i32, %first_media_count: i32, %next_media_count: i32, %first_packet_capacity: i32, %next_packet_capacity: i32, %eos: i32, %metadata: buffer, %tokens: buffer) -> (i32, buffer, i64, i64) {

@@ -16,6 +16,11 @@
 
 namespace hrx::model {
 
+inline constexpr char kEmbeddedTokenizerJson[] = "tokenizer.huggingface.json";
+
+// Preserve 64-bit GGUF offsets on hosts with 32-bit long.
+int Seek(FILE *file, int64_t offset, int origin);
+
 struct GgufCatalog;
 class GgufInt32ArraySpan {
 public:

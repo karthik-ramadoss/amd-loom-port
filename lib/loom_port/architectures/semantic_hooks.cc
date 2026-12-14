@@ -7,7 +7,22 @@
 #include <set>
 #include "tools/model/architectures/qwen35moe_capabilities.h"
 namespace hrx::loom_port::internal {
-bool ReadGemma4SourceFacts(FILE *file, uint64_t size, model::ModelDescriptor *m,
+namespace {
+bool QualifiedGemma4FrequencyProfile(const model::ModelDescriptor &m) {
+  const auto L = m.layers.size(), E = m.embedding_width,
+             Q = m.layers.empty() ? 0 : m.layers.front().query_heads,
+             P = m.layer_input_width;
+  if (m.routed_experts)
+    return L == 30 && E == 2816 && Q == 16 && P == 0;
+  return (L == 48 && E == 3840 && Q == 16 && P == 0) ||
+         (L == 60 && E == 5376 && Q == 32 && P == 0) ||
+         (L == 35 && E == 1536 && Q == 8 && P == 256 &&
+          m.shared_kv_layers == 20) ||
+         (L == 42 && E == 2560 && Q == 8 && P == 256 &&
+          m.shared_kv_layers == 18);
+}
+} // namespace
+bool ReadGemma4SourceFacts(FILE *, uint64_t, model::ModelDescriptor *m,
                            std::string *error) {
   if (!m || m->family != "gemma4")
     return Fail(error, "invalid Gemma4 source facts");
@@ -15,8 +30,10 @@ bool ReadGemma4SourceFacts(FILE *file, uint64_t size, model::ModelDescriptor *m,
   uint64_t pairs = 0;
   if (!frequency)
     return Fail(error, "missing Gemma4 frequency source role");
-  if (!ReadProportionalRotaryPairs(file, size, *frequency, m->key_head_width,
-                                   &pairs, error))
+  if (!QualifiedGemma4FrequencyProfile(*m))
+    return Fail(error, "unqualified Gemma4 proportional rotary profile");
+  if (!DeriveGemma4ProportionalRotaryPairs(*frequency, m->key_head_width,
+                                           &pairs, error))
     return false;
   m->rope.proportional_pairs = pairs;
   if (error)

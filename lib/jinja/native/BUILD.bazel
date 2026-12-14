@@ -39,6 +39,7 @@ iree_cc_library(
     hdrs = ["template_runner.h"],
     cxxopts = ["-std=c++17"],
     deps = [
+        "//lib/loom:file_snapshot",
         "//lib/loom:asset_bundle",
         "//lib/loom:native_linking",
         "//lib/jinja:compiler",

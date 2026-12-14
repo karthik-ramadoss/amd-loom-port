@@ -21,20 +21,13 @@ const model::TensorRecord *Role(const std::vector<model::TensorBinding> &b,
                         [&](const auto &t) { return t.role == name; });
   return i == b.end() ? nullptr : &i->tensor;
 }
-File FrequencyFile(const model::ModelDescriptor &m, bool bad = false) {
+File FrequencyFile(const model::ModelDescriptor &m) {
   File file(std::tmpfile(), std::fclose);
   if (!file)
     return file;
   const auto *t = Role(m.globals, "rope_frequencies");
   if (!t)
     return file;
-  std::vector<float> v(256, 1e30f);
-  std::fill(v.begin(), v.begin() + 64, 1.f);
-  if (bad)
-    v[0] = 2.f;
-  std::fseek(file.get(), long(t->absolute_offset), SEEK_SET);
-  std::fwrite(v.data(), 4, v.size(), file.get());
-  std::fflush(file.get());
   return file;
 }
 void Check(const model::ModelDescriptor &m) {
@@ -281,7 +274,7 @@ TEST(Gemma4Facts, RejectsPartialOrZeroExpertMetadata) {
     EXPECT_FALSE(error.empty());
   }
 }
-TEST(Gemma4Facts, LogicalAndPayloadFactsRemainSeparate) {
+TEST(Gemma4Facts, LogicalAndProfileFactsRemainSeparate) {
   auto c = testing::Gemma4Catalog();
   model::ModelDescriptor m;
   std::string error;
@@ -301,13 +294,17 @@ TEST(Gemma4Facts, LogicalAndPayloadFactsRemainSeparate) {
   EXPECT_EQ(std::fseek(file.get(), 0, SEEK_SET), 0);
   Check(m);
 }
-TEST(Gemma4Facts, FailedPayloadIsTransactionalAndFileBorrowed) {
+TEST(Gemma4Facts, FailedFrequencyDescriptorIsTransactionalAndFileBorrowed) {
   auto c = testing::Gemma4Catalog();
   model::ModelDescriptor m;
   std::string error;
   ASSERT_TRUE(model::LoadModelDescriptor(c, &m, &error));
   m.rope.proportional_pairs = 77;
-  auto file = FrequencyFile(m, true);
+  auto *frequency =
+      const_cast<model::TensorRecord *>(Role(m.globals, "rope_frequencies"));
+  ASSERT_NE(frequency, nullptr);
+  frequency->normalized_extents[0] = 255;
+  auto file = FrequencyFile(m);
   ASSERT_TRUE(file);
   auto *a = SelectArchitecture("gemma4");
   ASSERT_FALSE(a->source_facts_reader(file.get(), c.file_size, &m, &error));
@@ -323,6 +320,31 @@ TEST(Gemma4Facts, FailedPayloadIsTransactionalAndFileBorrowed) {
   EXPECT_FALSE(a->source_facts_reader(file.get(), c.file_size, &m, &error));
   EXPECT_FALSE(error.empty());
 }
+TEST(Gemma4Facts, FrequencyProfileRejectsUnknownHeaderGeometry) {
+  for (int change = 0; change < 5; ++change) {
+    auto c = testing::Gemma4LayerInputCatalog(true, true);
+    model::ModelDescriptor m;
+    std::string error;
+    ASSERT_TRUE(model::LoadModelDescriptor(c, &m, &error)) << error;
+    if (change == 0)
+      ++m.embedding_width;
+    if (change == 1)
+      m.layers.push_back(m.layers.back());
+    if (change == 2)
+      ++m.layers.front().query_heads;
+    if (change == 3)
+      ++m.layer_input_width;
+    if (change == 4)
+      --m.shared_kv_layers;
+    const auto before = m.rope.proportional_pairs;
+    auto file = FrequencyFile(m);
+    ASSERT_TRUE(file);
+    EXPECT_FALSE(SelectArchitecture("gemma4")->source_facts_reader(
+        file.get(), c.file_size, &m, &error));
+    EXPECT_EQ(m.rope.proportional_pairs, before);
+    EXPECT_EQ(std::fseek(file.get(), 0, SEEK_SET), 0);
+  }
+}
 TEST(Gemma4Facts, ExistingFamiliesHaveNoPayloadHook) {
   for (const char *family : {"lfm2", "lfm2moe", "llama", "qwen3", "gemma3"}) {
     auto *a = SelectArchitecture(family);
@@ -330,7 +352,7 @@ TEST(Gemma4Facts, ExistingFamiliesHaveNoPayloadHook) {
     EXPECT_EQ(a->source_facts_reader, nullptr);
   }
 }
-TEST(Gemma4Facts, ActualBuilderReadsItsOwnFrequencyPayload) {
+TEST(Gemma4Facts, ActualBuilderUsesQualifiedFrequencyProfile) {
   const char *p = std::getenv("LOOM_PORT_GEMMA4_ROUTED_GGUF");
   if (!p || !*p)
     GTEST_SKIP() << "actual Gemma4 fixture not supplied";
@@ -398,7 +420,7 @@ TEST(Gemma4Facts, DenseLayerInputsBindStoredConsumerWeights) {
   m.rope.proportional_pairs = 64;
   CheckBolt(m);
 }
-TEST(Gemma4Facts, ActualBoltReadsItsOwnFrequencyPayload) {
+TEST(Gemma4Facts, ActualBoltUsesQualifiedFrequencyProfile) {
   const char *path = std::getenv("LOOM_PORT_GEMMA4_BOLT_GGUF");
   if (!path || !*path)
     GTEST_SKIP() << "actual Bolt fixture not supplied";

@@ -98,6 +98,28 @@ bool ReadTextMetadata(FILE *file, const GgufCatalog &catalog, TextMetadata *out,
     };
     flag("tokenizer.ggml.add_bos_token", result.add_bos);
     flag("tokenizer.ggml.add_eos_token", result.add_eos);
+    if (const auto *field = FindMetadata(catalog, kEmbeddedTokenizerJson)) {
+      const auto *json = String(*field);
+      result.embedded_tokenizer_json = json ? *json : std::string{};
+    }
+    for (const char *key : {"tokenizer.ggml.add_space_prefix",
+                            "tokenizer.ggml.remove_extra_whitespaces",
+                            "tokenizer.ggml.clean_spaces"}) {
+      if (const auto *field = FindMetadata(catalog, key)) {
+        const auto *value = std::get_if<bool>(&field->scalar);
+        if (field->source_type != 7 || !value || *value)
+          Issue(result.reconstruction_issues, key,
+                "reconstruction requires this option to be absent or false");
+      }
+    }
+    if (const auto *added =
+            FindMetadata(catalog, "tokenizer.ggml.added_tokens")) {
+      if (added->source_type != 9 || added->element_type != 8 ||
+          added->element_count)
+        Issue(
+            result.reconstruction_issues, added->key,
+            "reconstruction requires added tokens in the classified vocabulary");
+    }
     for (const auto &field : catalog.metadata)
       if (RoleKey(field.key)) {
         const auto id = TokenId(field);

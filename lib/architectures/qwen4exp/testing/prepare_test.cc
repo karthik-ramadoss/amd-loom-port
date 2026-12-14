@@ -394,7 +394,7 @@ TEST(FlashPreparation, DeclaresMtpCatalogAndTransactionalStorage) {
     for (auto [bytes, clear] : std::vector<std::pair<int64_t, int64_t>>{
              {8 * 20480, 8 * 20480},
              {arena + recurrent, cache + recurrent},
-             {40 + 112 * 256, 0},
+             {40 + 136 * 256, 0},
              {768, 0},
              {4096, 0},
              {4 * 256, 0},

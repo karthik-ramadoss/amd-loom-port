@@ -8,8 +8,9 @@
 #include <cstdio>
 #include <vector>
 namespace hrx::loom_port {
-// Borrowed source FILE; commit consumed payload facts only after complete
-// validation. The builder owns and closes the file on success and failure.
+// Borrowed source FILE for the finite profiles that require payload facts.
+// Descriptor-only readers leave it untouched. Commit derived facts only after
+// complete validation. The builder owns and closes the file in every outcome.
 using SourceFactsReader = bool (*)(FILE *, uint64_t, model::ModelDescriptor *,
                                    std::string *);
 struct ShapeBucket {

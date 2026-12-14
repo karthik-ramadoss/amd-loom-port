@@ -176,3 +176,14 @@ func.def inline @loom_port.request.require_ordinary_epoch(%control_state: buffer
   func.call @loom_port.request.check(%valid) : (i1)
   func.return %prefill_stage, %decode_stage : i32, i32
 }
+
+// Ordinary epochs admit exactly one span and never verify a draft.
+func.def public @loom_port.request.require_empty_verification_stops(%stops: buffer) {
+  %origin = index.constant 0 : offset
+  %record = buffer.view %stops[%origin] : buffer -> view<5xi32>
+  %count = view.load %record[0] : view<5xi32> -> i32
+  %zero = scalar.constant 0 : i32
+  %empty = scalar.cmpi eq, %count, %zero : i32
+  func.call @loom_port.request.check(%empty) : (i1)
+  func.return
+}

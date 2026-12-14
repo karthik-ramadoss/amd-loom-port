@@ -15,12 +15,19 @@ jobs:
   cpu:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    env:
+      IREE_HAL_AMDGPU_DEVICE_TOOLCHAIN_CLANG_BINARY: /usr/bin/clang-18
+      LLVM_APT_VERSION: 1:18.1.3-1ubuntu1
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - name: Install pinned repository tools
         run: |
           set -euo pipefail
           source build_tools/format-tools.env
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            "clang-18=$LLVM_APT_VERSION" "lld-18=$LLVM_APT_VERSION" \
+            "llvm-18=$LLVM_APT_VERSION"
           python3 -m venv "$RUNNER_TEMP/tools"
           "$RUNNER_TEMP/tools/bin/python" -m pip install \
             "black==$BLACK_VERSION" "clang-format==$CLANG_FORMAT_VERSION" \
@@ -36,6 +43,8 @@ jobs:
           echo "$BUILDIFIER_LINUX_AMD64_SHA256  $RUNNER_TEMP/tools/bin/buildifier" | sha256sum --check --status
           chmod +x "$RUNNER_TEMP/tools/bin/buildifier"
           echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
+          bash build_tools/check-amdgpu-toolchain.sh \
+            "$IREE_HAL_AMDGPU_DEVICE_TOOLCHAIN_CLANG_BINARY"
       - name: Run source gates
         env:
           PYTHONNOUSERSITE: "1"
@@ -75,3 +84,48 @@ jobs:
           TEST_TMPDIR="$RUNNER_TEMP/synthetic" python3 "$GITHUB_WORKSPACE/tools/loom-port/testing/synthetic_llama_test.py" \
             "$RUNNER_TEMP/installed/bin/loom-port" \
             "$reflector" "$linker" "$compiler"
+
+  windows-wine:
+    name: Windows x64 build and Wine smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      LLVM_APT_VERSION: "1:22.1.8~++20260714014902+ca7933e47d3a-1~exp1~20260714135019.80"
+      LLVM_ROOT: /usr/lib/llvm-22
+      CC: /usr/bin/clang-22
+      CXX: /usr/bin/clang++-22
+      WINEDEBUG: "-all"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Provision the pinned HRX Windows toolchain
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/windows-bin"
+          bazel="$RUNNER_TEMP/windows-bin/bazel"
+          curl -fsSL --retry 3             https://releases.bazel.build/9.3.2/release/bazel-9.3.2-linux-x86_64             -o "$bazel"
+          echo "2e14c55c298752d71e8a0bbd762665ffce5966c9ad00ec5d1a8b82a58e7bfa06  $bazel"             | sha256sum --check
+          chmod +x "$bazel"
+          "$bazel" --version
+          "$bazel" --output_base="$RUNNER_TEMP/wb" query --lockfile_mode=error             '@hrx_system//tools:iree-dump-cpuinfo'
+          hrx="$RUNNER_TEMP/wb/external/hrx+"
+          export WINDOWS_CROSS_ROOT="$RUNNER_TEMP/windows-toolchain"
+          key="$hrx/.github/scripts/llvm_snapshot_archive_key.asc"
+          echo "8b2a587ffd672c4687e7581dad4b2f6c1bb2ad6b480cd9771ba2ff48e0b8c75d  $key"             | sha256sum --check
+          sudo install -m 644 "$key" /usr/share/keyrings/loom-port-llvm.asc
+          echo 'deb [signed-by=/usr/share/keyrings/loom-port-llvm.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main'             | sudo tee /etc/apt/sources.list.d/loom-port-llvm.list
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends             "clang-22=$LLVM_APT_VERSION" "lld-22=$LLVM_APT_VERSION"             "llvm-22=$LLVM_APT_VERSION" "libclang-rt-22-dev=$LLVM_APT_VERSION"             file p7zip-full wine wine64 xvfb xauth
+          (cd "$hrx" && bash .github/scripts/setup_windows_cross.sh)
+          "$LLVM_ROOT/bin/clang-cl" --version
+          "$LLVM_ROOT/bin/lld-link" --version
+          wine --version
+      - name: Cross-build and run the Windows smoke
+        run: |
+          set -euo pipefail
+          bazel="$RUNNER_TEMP/windows-bin/bazel"
+          sdk="$RUNNER_TEMP/windows-toolchain"
+          "$bazel" --output_base="$RUNNER_TEMP/wb" build             --config=windows-x86_64 --lockfile_mode=error -c opt --features=-thin_lto             --repo_env="LLVM_ROOT=$LLVM_ROOT" --repo_env="WINSDK_ROOT=$sdk/sdk"             --repo_env="WINDOWS_COMPILER_RT_ROOT=$sdk/compiler-rt"             --symlink_prefix="$RUNNER_TEMP/windows-bazel-" //:native
+          bin="$RUNNER_TEMP/windows-bazel-bin"
+          file "$bin/tools/loom-port/loom-port.exe"             "$bin/tools/loom-model-inspect/loom-model-inspect.exe"
+          cd "$RUNNER_TEMP"
+          xvfb-run -a python3 -B "$GITHUB_WORKSPACE/tools/loom-port/testing/windows_wine_smoke_test.py"             "$bin/tools/loom-port/loom-port.exe"             "$bin/tools/loom-model-inspect/loom-model-inspect.exe"             "$bin/tools/loom-port/loom-port.assets"

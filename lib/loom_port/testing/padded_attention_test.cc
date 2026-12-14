@@ -105,50 +105,36 @@ TEST(H512Native, OwningHostPageMapAdmission) {
   for (uint64_t C : {0, 262145})
     EXPECT_FALSE(ValidatePaddedAttentionMap(C, 4194304, full, &error));
 }
-TEST(H512Native, FrequencyAdmissionIsTransactional) {
-  std::unique_ptr<FILE, decltype(&std::fclose)> file(std::tmpfile(),
-                                                     std::fclose);
-  ASSERT_TRUE(file);
-  ASSERT_EQ(std::setvbuf(file.get(), nullptr, _IONBF, 0), 0);
+TEST(H512Native, FrequencyDescriptorAdmissionIsTransactional) {
   hrx::model::TensorRecord t;
   t.rank = 1;
   t.storage_type = 0;
   t.absolute_offset = 64;
   t.byte_size = 1024;
   t.normalized_extents = {256, 1, 1, 1};
-  for (int mode = 0; mode < 9; ++mode) {
-    std::vector<float> values(256, 1e30f);
-    std::fill(values.begin(), values.begin() + 64, 1.f);
-    if (mode == 1)
-      values[7] = 2.f;
-    if (mode == 2)
-      values[255] = 1.f;
-    if (mode == 3)
-      values[128] = std::numeric_limits<float>::infinity();
-    if (mode == 4)
-      values[128] = std::numeric_limits<float>::quiet_NaN();
-    if (mode == 5)
-      values[0] = 1e30f;
-    ASSERT_EQ(fseeko(file.get(), 64, SEEK_SET), 0);
-    ASSERT_EQ(std::fwrite(values.data(), 4, 256, file.get()), 256);
+  for (int mode = 0; mode < 7; ++mode) {
     auto bad = t;
-    if (mode == 6)
+    if (mode == 1)
       bad.storage_type = 30;
-    if (mode == 7)
+    if (mode == 2)
       bad.normalized_extents[0] = 255;
-    if (mode == 8)
+    if (mode == 3)
       bad.byte_size = 1020;
+    if (mode == 4)
+      bad.rank = 2;
+    if (mode == 5)
+      bad.absolute_offset = 65;
+    if (mode == 6)
+      bad.absolute_offset = uint64_t(std::numeric_limits<int64_t>::max()) + 1;
     uint64_t pairs = 777;
     std::string error;
-    bool ok =
-        ReadProportionalRotaryPairs(file.get(), 1088, bad, 512, &pairs, &error);
+    bool ok = DeriveGemma4ProportionalRotaryPairs(bad, 512, &pairs, &error);
     EXPECT_EQ(ok, mode == 0);
     EXPECT_EQ(pairs, mode == 0 ? 64 : 777);
   }
   uint64_t pairs = 777;
   std::string error;
-  EXPECT_FALSE(
-      ReadProportionalRotaryPairs(file.get(), 1087, t, 512, &pairs, &error));
+  EXPECT_FALSE(DeriveGemma4ProportionalRotaryPairs(t, 256, &pairs, &error));
   EXPECT_EQ(pairs, 777);
 }
 TEST(H512Native, ActualPayloadAndLayerMap) {
@@ -178,8 +164,8 @@ TEST(H512Native, ActualPayloadAndLayerMap) {
         });
     ASSERT_NE(tensor, c.tensors.end());
     uint64_t pairs = 0;
-    ASSERT_TRUE(ReadProportionalRotaryPairs(file.get(), c.file_size, *tensor,
-                                            512, &pairs, &error))
+    ASSERT_TRUE(
+        DeriveGemma4ProportionalRotaryPairs(*tensor, 512, &pairs, &error))
         << error;
     EXPECT_EQ(pairs, 64);
     auto windows =

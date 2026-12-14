@@ -215,7 +215,7 @@ protected:
         &kRunnerVtable, &runner_.descriptor, &runner_.module)));
     runner_.initialized = true;
     const std::vector<const char *> link_roots = {
-        "encode_state", "encode_epoch", "publish_epoch",
+        "encode_state", "encode_epoch", "encode_epoch_stops", "publish_epoch",
         "epoch",        "step",         "resize_state"};
     auto check_loom = [](loomc_status_t status) {
       const bool ok = loomc_status_is_ok(status);
@@ -250,10 +250,13 @@ protected:
     ASSERT_TRUE(check_loom(loomc_module_serialize_to_path(
         linked_, &serialization, loomc_make_cstring_view(linked_path.c_str()),
         loomc_allocator_system())));
-    const iree_string_view_t roots[] = {
-        IREE_SV("encode_state"),  IREE_SV("encode_epoch"),
-        IREE_SV("publish_epoch"), IREE_SV("epoch"),
-        IREE_SV("step"),          IREE_SV("resize_state")};
+    const iree_string_view_t roots[] = {IREE_SV("encode_state"),
+                                        IREE_SV("encode_epoch"),
+                                        IREE_SV("encode_epoch_stops"),
+                                        IREE_SV("publish_epoch"),
+                                        IREE_SV("epoch"),
+                                        IREE_SV("step"),
+                                        IREE_SV("resize_state")};
     iree_vm_module_t *libraries[] = {input_, &runner_.module};
     loom_runtime_sources_t sources{};
     loom_runtime_compilation_report_t report{};
@@ -327,7 +330,8 @@ protected:
     return status;
   }
   iree_status_t Encode(std::array<int32_t, 8> controls, int32_t row = 0,
-                       int32_t flags = 1, int32_t credit = 0) {
+                       int32_t flags = 1, int32_t credit = 0,
+                       std::vector<int32_t> *stops = nullptr) {
     std::vector<int32_t> state(2, 0), plan(32 * 9, 0), inputs{71, 72, 73};
     std::vector<int32_t> empty, metadata(600, -77), tokens(8, -88);
     plan[0] = 3;
@@ -348,7 +352,9 @@ protected:
     if (!args.Buffer(types_, metadata, true) ||
         !args.Buffer(types_, tokens, true))
       return iree_make_status(IREE_STATUS_INTERNAL);
-    auto status = Call("encode_epoch", args, 4);
+    if (stops && !args.Buffer(types_, *stops))
+      return iree_make_status(IREE_STATUS_INTERNAL);
+    auto status = Call(stops ? "encode_epoch_stops" : "encode_epoch", args, 4);
     EXPECT_EQ(plan, original_plan);
     EXPECT_EQ(inputs, original_inputs);
     if (iree_status_is_ok(status)) {
@@ -524,6 +530,10 @@ TEST_P(EpochControlTest, ActualRequireEnforcesOrdinaryHostContract) {
   const std::array<int32_t, 8> encode = {1, 0, 3, 0, 0, 8, 8, terminal};
   ASSERT_TRUE(Ok(Encode(encode)));
   ASSERT_TRUE(Ok(Encode(encode, 0, 0)));
+  std::vector<int32_t> stops{0, 0, 0, 0, 0};
+  ASSERT_TRUE(Ok(Encode(encode, 0, 1, 0, &stops)));
+  stops = {1, 72, 0, 0, 0};
+  Reject(Encode(encode, 0, 1, 0, &stops));
   for (const auto &change : std::vector<std::pair<size_t, int32_t>>{
            {0, 2}, {1, 1}, {3, 1}, {4, 1}}) {
     auto bad = encode;

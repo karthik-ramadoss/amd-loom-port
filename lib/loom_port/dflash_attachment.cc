@@ -70,13 +70,11 @@ bool ReadDFlashAttachment(const std::string &draft_path,
     return Fail(error, "cannot resolve DFlash sidecar: " + ec.message());
   File draft(std::fopen(result.source.alias.c_str(), "rb"), &std::fclose);
   File primary(std::fopen(target_path.c_str(), "rb"), &std::fclose);
-  struct stat before {
-  }, target_before{};
+  loom::FileSnapshot before, target_before;
   if (!draft || !primary || std::setvbuf(draft.get(), nullptr, _IONBF, 0) ||
       std::setvbuf(primary.get(), nullptr, _IONBF, 0) ||
-      fstat(fileno(draft.get()), &before) || !S_ISREG(before.st_mode) ||
-      fstat(fileno(primary.get()), &target_before) ||
-      !S_ISREG(target_before.st_mode))
+      !loom::ReadFileSnapshot(draft.get(), &before) ||
+      !loom::ReadFileSnapshot(primary.get(), &target_before))
     return Fail(error, "cannot open regular GGUF files for DFlash attachment");
   model::GgufCatalog draft_catalog, target_catalog;
   if (!model::ReadGgufCatalog(draft.get(), &draft_catalog, error) ||
