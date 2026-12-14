@@ -1,0 +1,177 @@
+# Copyright 2026 AMD ROCm™ Software
+# SPDX-License-Identifier: MIT
+name: Benchmark one loom-draft card on DevLab
+
+# One loom-draft card's Strix Halo (gfx1151) performance: loom-skills'
+# devlab_perf.sh on a DevLab Strix Halo runner (Loom with the card's programs
+# and llama.cpp ROCm on the same runner), then make_info.py perf and build,
+# render_card.py and a card-only upload to the revision measured. Started by
+# devlab-bench.yml; the run title (repository and programs) is how it finds the
+# runs queued, running or failed.
+run-name: bench ${{ inputs.repo }} ${{ inputs.programs }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: loom-draft/NAME
+        required: true
+      revision:
+        description: The card's Hub commit to measure
+        required: true
+      programs:
+        description: The first 16 characters of that commit's programs_sha256 (part of the run title)
+        required: true
+      commit:
+        description: The loom-port commit that generated the card (its loom-serve serves the programs)
+        required: true
+      memory_bytes:
+        description: loom-serve memory budget
+        default: "80000000000"
+      llamacpp:
+        description: lemonade-sdk/llamacpp-rocm build
+        default: "b1374"
+      fast:
+        description: "1: 6 sessions and --repeat-rows 3 (decode above ~100 tok/s)"
+        default: "0"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: devlab-bench-${{ inputs.repo }}
+  cancel-in-progress: false
+
+env:
+  # The loom-skills card tools at the commit loom-draft.yml renders cards with.
+  LOOM_SKILLS_REF: 7742274043128fb58b4665585c9c1892905193a4
+  HUGGINGFACE_HUB_VERSION: 2.3.0
+  REPO: ${{ inputs.repo }}
+  REVISION: ${{ inputs.revision }}
+  COMMIT: ${{ inputs.commit }}
+  MEMORY_BYTES: ${{ inputs.memory_bytes }}
+  LLAMACPP: ${{ inputs.llamacpp }}
+
+jobs:
+  bench:
+    runs-on: [strix-halo, devlab-dispatch, Linux, self-hosted]
+    timeout-minutes: 300
+    env:
+      HF_TOKEN: ${{ secrets.HF_LOOM_DRAFT_TOKEN }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: loom-fun/loom-skills
+          ref: ${{ env.LOOM_SKILLS_REF }}
+          path: loom-skills
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ inputs.commit }}
+          path: loom-port-build
+          persist-credentials: false
+      - name: Work directory
+        run: |
+          set -euo pipefail
+          # Kept across jobs on a runner: the Bazel output base, loom-skills' card
+          # and llama.cpp caches, and one Loom install per loom-port commit.
+          work="$(cd "$RUNNER_TEMP/.." && pwd)/devlab-bench"
+          mkdir -p "$work"
+          echo "WORK=$work" >> "$GITHUB_ENV"
+      - name: Experiment
+        env:
+          FAST: ${{ inputs.fast }}
+        run: |
+          set -euo pipefail
+          python3 .github/workflows/scripts/devlab_bench.py experiment --repo "$REPO" --revision "$REVISION" \
+            --memory-bytes "$MEMORY_BYTES" --llamacpp "$LLAMACPP" --fast "$FAST" \
+            --config "$WORK/llm_config.json" -o "$WORK/experiment.json"
+      - name: Build loom-serve
+        working-directory: loom-port-build
+        run: |
+          set -euo pipefail
+          mkdir -p "$WORK/bin"
+          if ! echo "5a408715e932c0250d28bd84555f12edbf70117de42f9181691c736eacc4a992  $WORK/bin/bazel" | sha256sum --check --status 2>/dev/null; then
+            curl --fail --location --silent --show-error \
+              "https://github.com/bazelbuild/bazelisk/releases/download/v1.29.0/bazelisk-linux-amd64" \
+              --output "$WORK/bin/bazel"
+            echo "5a408715e932c0250d28bd84555f12edbf70117de42f9181691c736eacc4a992  $WORK/bin/bazel" | sha256sum --check --status
+            chmod +x "$WORK/bin/bazel"
+          fi
+          flags=(-c opt --features=-thin_lto)
+          "$WORK/bin/bazel" --output_base="$WORK/bazel" build "${flags[@]}" //:loom-serve
+          built=$("$WORK/bin/bazel" --output_base="$WORK/bazel" cquery "${flags[@]}" --output=files //:loom-serve)
+          install -m 755 "$built" "$WORK/loom-serve"
+          python3 "$GITHUB_WORKSPACE/.github/workflows/scripts/devlab_bench.py" runtime --module MODULE.bazel \
+            --loom-serve "$WORK/loom-serve" --commit "$COMMIT" -o "$WORK/runtime.json"
+      - name: Install the Loom runtime
+        run: |
+          set -euo pipefail
+          # The card's pinned hrx-loom supplies loom-fetch and the tools; published
+          # hrx-loom cannot serve Loom Port programs yet, so loom-serve is the one
+          # built from the card's loom-port commit. devlab_perf.sh resolves the
+          # same root from LOOM_ROOT and the same pin.
+          base="$WORK/loom-port-${COMMIT::12}"
+          root=$(bash loom-skills/skills/loom-setup/scripts/ensure_sdk.sh "$base" "$WORK/llm_config.json")
+          rm -f "$root/.venv/bin/loom-serve"
+          install -m 755 "$WORK/loom-serve" "$root/.venv/bin/loom-serve"
+          touch "$root"
+          echo "LOOM_ROOT=$base" >> "$GITHUB_ENV"
+      - name: devlab_perf.sh
+        run: timeout 270m bash loom-skills/.github/scripts/devlab_perf.sh "$WORK/experiment.json" bench
+      # Step names read by devlab_bench.py schedule: a failed card step blocks the card, anything else is retried.
+      - name: card steps passed
+        run: python3 .github/workflows/scripts/devlab_bench.py check "$WORK/bench/out" --steps card
+      - name: llama.cpp steps passed
+        run: python3 .github/workflows/scripts/devlab_bench.py check "$WORK/bench/out" --steps llama
+      - name: Collect the runtime identity
+        if: ${{ always() }}
+        run: |
+          mkdir -p "$WORK/bench/out"
+          cp "$WORK/runtime.json" "$WORK/bench/out/runtime.json" 2>/dev/null || true
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: ${{ always() }}
+        with:
+          name: devlab-bench
+          path: ${{ env.WORK }}/bench/out
+          retention-days: 30
+      - name: Clean up
+        if: ${{ always() }}
+        run: |
+          rm -rf "$WORK/_card" "$WORK/bench" "$WORK/runtime.json" "$WORK/llm_config.json"
+          find "$WORK" -maxdepth 1 -name 'loom-port-*' -mtime +7 -exec rm -rf {} +
+
+  publish:
+    needs: bench
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: loom-fun/loom-skills
+          ref: ${{ env.LOOM_SKILLS_REF }}
+          path: loom-skills
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Install tools
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/tools"
+          # make_info.py perf counts the tokens of a long document Loom refused.
+          "$RUNNER_TEMP/tools/bin/python" -m pip install -q "huggingface_hub==$HUGGINGFACE_HUB_VERSION" \
+            requests tokenizers jinja2
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: devlab-bench
+          path: out
+      - name: Ingest and upload the card
+        env:
+          HF_TOKEN: ${{ secrets.HF_LOOM_DRAFT_TOKEN }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/tools/bin/python" .github/workflows/scripts/devlab_bench.py ingest --skills loom-skills \
+            --repo "$REPO" --revision "$REVISION" --out out --llamacpp "$LLAMACPP" \
+            --memory-bytes "$MEMORY_BYTES" --run "$GITHUB_RUN_ID" --url "$RUN_URL"
