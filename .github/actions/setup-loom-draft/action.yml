@@ -1,10 +1,10 @@
 # Copyright 2026 AMD ROCm™ Software
 # SPDX-License-Identifier: MIT
-name: Set up loom-draft publisher and build loom-port
+name: Set up loom-draft publisher and acquire loom-port
 description: >-
-  Checks out loom-skills card tools, installs the AMDGPU toolchain, Python
-  dependencies, and pinned Bazelisk, runs the publisher unit tests, and builds
-  //tools/loom-port:loom-port.
+  Checks out loom-skills card tools, sets up the Python tools venv, runs the
+  publisher unit tests, and acquires loom-port from the nightly manylinux wheel
+  artifact (falling back to building //tools/loom-port:loom-port with Bazel).
 
 inputs:
   work-dir:
@@ -19,6 +19,22 @@ inputs:
     description: Pinned huggingface_hub version for the tools venv
     required: false
     default: 2.3.0
+  use-nightly:
+    description: Download and install the prebuilt nightly wheel instead of building with Bazel
+    required: false
+    default: "true"
+  nightly-match:
+    description: Nightly matching policy (latest or exact)
+    required: false
+    default: latest
+  nightly-run-id:
+    description: Optional explicit nightly.yml workflow run ID to download from
+    required: false
+    default: ""
+  github-token:
+    description: GitHub token with actions:read for downloading nightly workflow artifacts
+    required: false
+    default: ${{ github.token }}
 
 outputs:
   work:
@@ -28,8 +44,20 @@ outputs:
     description: Python executable inside the tools venv
     value: ${{ steps.tools.outputs.python }}
   loom-port:
-    description: Absolute path to the built loom-port binary
-    value: ${{ steps.build.outputs.loom-port }}
+    description: Absolute path to the loom-port executable
+    value: ${{ steps.acquire.outputs.loom-port }}
+  loom-port-commit:
+    description: loom-port commit SHA of the executable being used
+    value: ${{ steps.acquire.outputs.loom-port-commit }}
+  loom-port-version:
+    description: Package version of the loom-port executable being used
+    value: ${{ steps.acquire.outputs.loom-port-version }}
+  loom-port-hrx-system:
+    description: ROCm/hrx-system pin SHA of the loom-port executable being used
+    value: ${{ steps.acquire.outputs.loom-port-hrx-system }}
+  loom-port-source:
+    description: Whether loom-port came from a nightly artifact (nightly) or local Bazel build (source)
+    value: ${{ steps.acquire.outputs.loom-port-source }}
   loom-skills:
     description: Path to the checked-out loom-skills directory
     value: ${{ github.workspace }}/loom-skills
@@ -43,49 +71,101 @@ runs:
         ref: ${{ inputs.loom-skills-ref }}
         path: loom-skills
         persist-credentials: false
-    - name: Install tools
+    - name: Prepare tools environment
       id: tools
       shell: bash
       env:
         WORK_DIR: ${{ inputs.work-dir }}
         HUGGINGFACE_HUB_VERSION: ${{ inputs.huggingface-hub-version }}
-        LLVM_APT_VERSION: 1:18.1.3-1ubuntu1
-        IREE_HAL_AMDGPU_DEVICE_TOOLCHAIN_CLANG_BINARY: /usr/bin/clang-18
       run: |
         set -euo pipefail
-        # Checkpoints and the Bazel output base need the larger /mnt volume.
+        # Checkpoints and any fallback Bazel output base need the larger /mnt volume.
         sudo mkdir -p "$WORK_DIR"
         sudo chown "$USER" "$WORK_DIR"
-        # The AMDGPU device toolchain needs clang, lld and the LLVM binutils.
-        sudo apt-get update -q
-        sudo apt-get install --yes --no-install-recommends -q \
-          "clang-18=$LLVM_APT_VERSION" "lld-18=$LLVM_APT_VERSION" \
-          "llvm-18=$LLVM_APT_VERSION"
-        bash build_tools/check-amdgpu-toolchain.sh \
-          "$IREE_HAL_AMDGPU_DEVICE_TOOLCHAIN_CLANG_BINARY"
         python3 -m venv "$RUNNER_TEMP/tools"
         "$RUNNER_TEMP/tools/bin/python" -m pip install -q "huggingface_hub==$HUGGINGFACE_HUB_VERSION"
-        curl --fail --location --silent --show-error \
-          "https://github.com/bazelbuild/bazelisk/releases/download/v1.29.0/bazelisk-linux-amd64" \
-          --output "$RUNNER_TEMP/tools/bin/bazel"
-        echo "5a408715e932c0250d28bd84555f12edbf70117de42f9181691c736eacc4a992  $RUNNER_TEMP/tools/bin/bazel" | sha256sum --check --status
-        chmod +x "$RUNNER_TEMP/tools/bin/bazel"
         echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
         echo "work=$WORK_DIR" >> "$GITHUB_OUTPUT"
         echo "python=$RUNNER_TEMP/tools/bin/python" >> "$GITHUB_OUTPUT"
     - name: Test the publisher
       shell: bash
       run: python3 -m unittest discover -s .github/workflows/scripts -p '*_test.py'
-    - name: Build loom-port
-      id: build
+    - name: Acquire loom-port
+      id: acquire
       shell: bash
       env:
         WORK: ${{ steps.tools.outputs.work }}
+        PY: ${{ steps.tools.outputs.python }}
+        USE_NIGHTLY: ${{ inputs.use-nightly }}
+        NIGHTLY_MATCH: ${{ inputs.nightly-match }}
+        NIGHTLY_RUN_ID: ${{ inputs.nightly-run-id }}
+        GH_TOKEN: ${{ inputs.github-token }}
+        LLVM_APT_VERSION: 1:18.1.3-1ubuntu1
         IREE_HAL_AMDGPU_DEVICE_TOOLCHAIN_CLANG_BINARY: /usr/bin/clang-18
       run: |
         set -euo pipefail
-        flags=(-c opt --features=-thin_lto)
-        bazel --output_base="$WORK/bazel" build "${flags[@]}" //tools/loom-port:loom-port
-        loom_port="$GITHUB_WORKSPACE/$(bazel --output_base="$WORK/bazel" cquery "${flags[@]}" \
-          --output=files //tools/loom-port:loom-port)"
-        echo "loom-port=$loom_port" >> "$GITHUB_OUTPUT"
+        acquired=0
+        if [[ $USE_NIGHTLY == true ]]; then
+          nightly_dir="$RUNNER_TEMP/nightly-wheel"
+          rm -rf "$nightly_dir"
+          fetch_args=(
+            fetch-wheel
+            --repo-root "$GITHUB_WORKSPACE"
+            --commit "$GITHUB_SHA"
+            --match "$NIGHTLY_MATCH"
+            --out "$nightly_dir"
+          )
+          [[ -n $NIGHTLY_RUN_ID ]] && fetch_args+=(--run-id "$NIGHTLY_RUN_ID")
+          rc=0
+          python3 .github/workflows/scripts/nightly_artifacts.py "${fetch_args[@]}" || rc=$?
+          if [[ $rc -eq 0 ]]; then
+            wheel=$(jq -r .wheel "$nightly_dir/result.json")
+            commit=$(jq -r .commit "$nightly_dir/result.json")
+            version=$(jq -r .version "$nightly_dir/result.json")
+            hrx_sha=$(jq -r .hrx_system_sha "$nightly_dir/result.json")
+            "$PY" -m pip install -q --no-deps "$wheel"
+            loom_port="$RUNNER_TEMP/tools/bin/loom-port"
+            "$loom_port" --version
+            {
+              echo "loom-port=$loom_port"
+              echo "loom-port-commit=$commit"
+              echo "loom-port-version=$version"
+              echo "loom-port-hrx-system=$hrx_sha"
+              echo "loom-port-source=nightly"
+            } >> "$GITHUB_OUTPUT"
+            acquired=1
+          elif [[ -n $NIGHTLY_RUN_ID ]]; then
+            echo "Explicit nightly run $NIGHTLY_RUN_ID could not be fetched (exit $rc)." >&2
+            exit "$rc"
+          else
+            echo "Prebuilt nightly wheel unavailable (exit $rc); falling back to building loom-port from source."
+          fi
+        fi
+
+        if [[ $acquired != 1 ]]; then
+          # The AMDGPU device toolchain needs clang, lld and the LLVM binutils.
+          sudo apt-get update -q
+          sudo apt-get install --yes --no-install-recommends -q \
+            "clang-18=$LLVM_APT_VERSION" "lld-18=$LLVM_APT_VERSION" \
+            "llvm-18=$LLVM_APT_VERSION"
+          bash build_tools/check-amdgpu-toolchain.sh \
+            "$IREE_HAL_AMDGPU_DEVICE_TOOLCHAIN_CLANG_BINARY"
+          curl --fail --location --silent --show-error \
+            "https://github.com/bazelbuild/bazelisk/releases/download/v1.29.0/bazelisk-linux-amd64" \
+            --output "$RUNNER_TEMP/tools/bin/bazel"
+          echo "5a408715e932c0250d28bd84555f12edbf70117de42f9181691c736eacc4a992  $RUNNER_TEMP/tools/bin/bazel" | sha256sum --check --status
+          chmod +x "$RUNNER_TEMP/tools/bin/bazel"
+          flags=(-c opt --features=-thin_lto)
+          "$RUNNER_TEMP/tools/bin/bazel" --output_base="$WORK/bazel" build "${flags[@]}" //tools/loom-port:loom-port
+          loom_port="$GITHUB_WORKSPACE/$("$RUNNER_TEMP/tools/bin/bazel" --output_base="$WORK/bazel" cquery "${flags[@]}" \
+            --output=files //tools/loom-port:loom-port)"
+          version=$(jq -r '."package-version"' version.json)
+          hrx_sha=$(python3 -c 'import pathlib, sys; sys.path.insert(0, ".github/workflows/scripts"); import loom_draft; print(loom_draft.hrx_pin(pathlib.Path("MODULE.bazel").read_text("utf-8")) or "")')
+          {
+            echo "loom-port=$loom_port"
+            echo "loom-port-commit=$GITHUB_SHA"
+            echo "loom-port-version=$version"
+            echo "loom-port-hrx-system=$hrx_sha"
+            echo "loom-port-source=source"
+          } >> "$GITHUB_OUTPUT"
+        fi

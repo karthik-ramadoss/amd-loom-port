@@ -427,7 +427,7 @@ def sha256(path):
     return digest.hexdigest()
 
 
-def runtime_identity(module_bazel, commit, loom_serve_sha256):
+def runtime_identity(module_bazel, commit, loom_serve_sha256, artifact_id=None):
     """The make_info.py perf --hrx-loom identity of a loom-serve built from loom-port COMMIT."""
     return {
         "hrx_loom": f"loom-serve from loom-port {commit[:10]}",
@@ -435,7 +435,7 @@ def runtime_identity(module_bazel, commit, loom_serve_sha256):
         "hrx_system_sha": loom_draft.hrx_pin(module_bazel),
         "loom_port_commit": commit,
         "loom_serve_sha256": loom_serve_sha256,
-        "artifact_id": None,
+        "artifact_id": artifact_id,
         "branch": None,
         "wheel_sha256": None,
     }
@@ -443,7 +443,9 @@ def runtime_identity(module_bazel, commit, loom_serve_sha256):
 
 def cmd_runtime(a):
     with open(a.module, encoding="utf-8") as f:
-        identity = runtime_identity(f.read(), a.commit, sha256(a.loom_serve))
+        identity = runtime_identity(
+            f.read(), a.commit, sha256(a.loom_serve), artifact_id=a.artifact_id
+        )
     write_json(a.o, identity)
     print(json.dumps(identity, indent=1))
 
@@ -695,6 +697,12 @@ def main(argv=None):
     )
     r.add_argument("--loom-serve", required=True)
     r.add_argument("--commit", required=True)
+    r.add_argument(
+        "--artifact-id",
+        type=int,
+        default=None,
+        help="GitHub Actions artifact ID when loom-serve came from a nightly build",
+    )
     r.add_argument("-o", required=True)
     c = commands.add_parser("check")
     c.add_argument("out")

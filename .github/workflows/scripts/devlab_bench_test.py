@@ -176,6 +176,12 @@ class DevlabBenchTest(unittest.TestCase):
         self.assertEqual(identity["source"], "loom-port")
         self.assertEqual(identity["loom_port_commit"], COMMIT)
         self.assertIn(COMMIT[:10], identity["hrx_loom"])
+        self.assertIsNone(identity["artifact_id"])
+
+        with_artifact = devlab_bench.runtime_identity(
+            module, COMMIT, "c" * 64, artifact_id=424242
+        )
+        self.assertEqual(with_artifact["artifact_id"], 424242)
 
     def test_failed_steps(self):
         results = {

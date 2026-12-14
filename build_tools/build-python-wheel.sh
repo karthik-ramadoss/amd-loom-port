@@ -10,6 +10,7 @@ if [[ ${1:-} != --inside-manylinux ]]; then
   exec docker run --rm \
     --env "LOOM_PORT_HOST_UID=$(id -u)" \
     --env "LOOM_PORT_HOST_GID=$(id -g)" \
+    --env "LOOM_PORT_BUILD_LOOM_SERVE=${LOOM_PORT_BUILD_LOOM_SERVE:-0}" \
     --env HOME=/tmp/loom-port-home --env USER=loom-port-builder \
     --volume "$repository:/workspace" --workdir /workspace \
     "$image" bash build_tools/build-python-wheel.sh --inside-manylinux
@@ -63,3 +64,14 @@ repaired=(build/wheel/wheelhouse/*.whl)
 test "${#repaired[@]}" -eq 1
 "$venv/bin/python" -m auditwheel show "${repaired[0]}"
 "$venv/bin/python" -m twine check --strict "${repaired[0]}"
+
+if [[ ${LOOM_PORT_BUILD_LOOM_SERVE:-0} == 1 ]]; then
+  rm -rf build/loom-serve
+  mkdir -p build/loom-serve
+  "$bazel" --output_base=/tmp/loom-port-wheel-bazel build \
+    -c opt --features=-thin_lto //:loom-serve
+  loom_serve=$("$bazel" --output_base=/tmp/loom-port-wheel-bazel cquery \
+    -c opt --features=-thin_lto --output=files //:loom-serve)
+  install -m 755 "$loom_serve" build/loom-serve/loom-serve
+  ldd build/loom-serve/loom-serve
+fi

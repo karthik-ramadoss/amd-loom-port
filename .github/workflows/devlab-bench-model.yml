@@ -34,9 +34,13 @@ on:
       fast:
         description: "1: 6 sessions and --repeat-rows 3 (decode above ~100 tok/s)"
         default: "0"
+      nightly_run_id:
+        description: "Optional nightly.yml run ID for prebuilt loom-serve (empty = auto-match, 'none' = build locally)"
+        default: ""
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: devlab-bench-${{ inputs.repo }}
@@ -58,6 +62,7 @@ jobs:
     timeout-minutes: 300
     env:
       HF_TOKEN: ${{ secrets.HF_LOOM_DRAFT_TOKEN }}
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -87,31 +92,78 @@ jobs:
           python3 .github/workflows/scripts/devlab_bench.py experiment --repo "$REPO" --revision "$REVISION" \
             --memory-bytes "$MEMORY_BYTES" --llamacpp "$LLAMACPP" --fast "$FAST" \
             --config "$WORK/llm_config.json" -o "$WORK/experiment.json"
-      - name: Build loom-serve
+      - name: Acquire loom-serve
         working-directory: loom-port-build
+        env:
+          NIGHTLY_RUN_ID: ${{ inputs.nightly_run_id }}
         run: |
           set -euo pipefail
-          mkdir -p "$WORK/bin"
-          if ! echo "5a408715e932c0250d28bd84555f12edbf70117de42f9181691c736eacc4a992  $WORK/bin/bazel" | sha256sum --check --status 2>/dev/null; then
-            curl --fail --location --silent --show-error \
-              "https://github.com/bazelbuild/bazelisk/releases/download/v1.29.0/bazelisk-linux-amd64" \
-              --output "$WORK/bin/bazel"
-            echo "5a408715e932c0250d28bd84555f12edbf70117de42f9181691c736eacc4a992  $WORK/bin/bazel" | sha256sum --check --status
-            chmod +x "$WORK/bin/bazel"
+          acquired=0
+          artifact_id=""
+          if [[ $NIGHTLY_RUN_ID != none ]]; then
+            nightly_dir="$RUNNER_TEMP/nightly-serve"
+            rm -rf "$nightly_dir"
+            fetch_args=(
+              fetch-loom-serve
+              --repo-root .
+              --commit "$COMMIT"
+              --out "$nightly_dir"
+            )
+            [[ -n $NIGHTLY_RUN_ID ]] && fetch_args+=(--run-id "$NIGHTLY_RUN_ID")
+            rc=0
+            python3 "$GITHUB_WORKSPACE/.github/workflows/scripts/nightly_artifacts.py" "${fetch_args[@]}" || rc=$?
+            if [[ $rc -eq 0 ]]; then
+              serve_bin=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["loom_serve"])' "$nightly_dir/result.json")
+              artifact_id=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["artifact_id"])' "$nightly_dir/result.json")
+              if "$serve_bin" --version && "$serve_bin" --help >/dev/null; then
+                install -m 755 "$serve_bin" "$WORK/loom-serve"
+                acquired=1
+              elif [[ -n $NIGHTLY_RUN_ID ]]; then
+                echo "Prebuilt loom-serve from nightly run $NIGHTLY_RUN_ID failed smoke check." >&2
+                exit 1
+              else
+                echo "Prebuilt nightly loom-serve failed smoke check on this runner; falling back to local Bazel build."
+                artifact_id=""
+              fi
+            elif [[ -n $NIGHTLY_RUN_ID ]]; then
+              echo "Explicit nightly run $NIGHTLY_RUN_ID could not be fetched (exit $rc)." >&2
+              exit "$rc"
+            else
+              echo "Compatible nightly loom-serve unavailable (exit $rc); building locally with Bazel."
+            fi
           fi
-          flags=(-c opt --features=-thin_lto)
-          "$WORK/bin/bazel" --output_base="$WORK/bazel" build "${flags[@]}" //:loom-serve
-          built=$("$WORK/bin/bazel" --output_base="$WORK/bazel" cquery "${flags[@]}" --output=files //:loom-serve)
-          install -m 755 "$built" "$WORK/loom-serve"
-          python3 "$GITHUB_WORKSPACE/.github/workflows/scripts/devlab_bench.py" runtime --module MODULE.bazel \
-            --loom-serve "$WORK/loom-serve" --commit "$COMMIT" -o "$WORK/runtime.json"
+
+          if [[ $acquired != 1 ]]; then
+            mkdir -p "$WORK/bin"
+            if ! echo "5a408715e932c0250d28bd84555f12edbf70117de42f9181691c736eacc4a992  $WORK/bin/bazel" | sha256sum --check --status 2>/dev/null; then
+              curl --fail --location --silent --show-error \
+                "https://github.com/bazelbuild/bazelisk/releases/download/v1.29.0/bazelisk-linux-amd64" \
+                --output "$WORK/bin/bazel"
+              echo "5a408715e932c0250d28bd84555f12edbf70117de42f9181691c736eacc4a992  $WORK/bin/bazel" | sha256sum --check --status
+              chmod +x "$WORK/bin/bazel"
+            fi
+            flags=(-c opt --features=-thin_lto)
+            "$WORK/bin/bazel" --output_base="$WORK/bazel" build "${flags[@]}" //:loom-serve
+            built=$("$WORK/bin/bazel" --output_base="$WORK/bazel" cquery "${flags[@]}" --output=files //:loom-serve)
+            install -m 755 "$built" "$WORK/loom-serve"
+          fi
+
+          runtime_args=(
+            runtime
+            --module MODULE.bazel
+            --loom-serve "$WORK/loom-serve"
+            --commit "$COMMIT"
+            -o "$WORK/runtime.json"
+          )
+          [[ -n $artifact_id ]] && runtime_args+=(--artifact-id "$artifact_id")
+          python3 "$GITHUB_WORKSPACE/.github/workflows/scripts/devlab_bench.py" "${runtime_args[@]}"
       - name: Install the Loom runtime
         run: |
           set -euo pipefail
           # The card's pinned hrx-loom supplies loom-fetch and the tools; published
           # hrx-loom cannot serve Loom Port programs yet, so loom-serve is the one
-          # built from the card's loom-port commit. devlab_perf.sh resolves the
-          # same root from LOOM_ROOT and the same pin.
+          # from the card's loom-port commit (prebuilt nightly or local Bazel build).
+          # devlab_perf.sh resolves the same root from LOOM_ROOT and the same pin.
           base="$WORK/loom-port-${COMMIT::12}"
           root=$(bash loom-skills/skills/loom-setup/scripts/ensure_sdk.sh "$base" "$WORK/llm_config.json")
           rm -f "$root/.venv/bin/loom-serve"

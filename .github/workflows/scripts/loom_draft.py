@@ -449,13 +449,18 @@ def hrx_pin(module_bazel):
     return match.group(1) if match else None
 
 
-def generator_info(commit=None, repo_root=None):
+def generator_info(commit=None, repo_root=None, version=None, hrx_system=None):
     root = Path(repo_root) if repo_root else Path(__file__).resolve().parents[3]
-    version = json.loads((root / "version.json").read_text("utf-8"))
+    if not version:
+        version = json.loads((root / "version.json").read_text("utf-8"))[
+            "package-version"
+        ]
+    if not hrx_system:
+        hrx_system = hrx_pin((root / "MODULE.bazel").read_text("utf-8"))
     return {
-        "version": version["package-version"],
+        "version": version,
         "commit": commit,
-        "hrx_system": hrx_pin((root / "MODULE.bazel").read_text("utf-8")),
+        "hrx_system": hrx_system,
     }
 
 
@@ -688,9 +693,23 @@ def export_package(
     return subprocess.run(cmd, timeout=timeout, check=True)
 
 
-def build_card(source, package, out, card_tools=None, commit=None, repo_root=None):
+def build_card(
+    source,
+    package,
+    out,
+    card_tools=None,
+    commit=None,
+    repo_root=None,
+    generator_version=None,
+    hrx_system=None,
+):
     """Lay out PACKAGE into OUT and optionally render README.md / info.json."""
-    generator = generator_info(commit=commit, repo_root=repo_root)
+    generator = generator_info(
+        commit=commit,
+        repo_root=repo_root,
+        version=generator_version,
+        hrx_system=hrx_system,
+    )
     enriched = dict(source, generator=generator)
     layout(enriched, package, out)
     if card_tools:
@@ -745,6 +764,8 @@ def cmd_card(a):
         a.out,
         card_tools=a.card_tools,
         commit=a.commit,
+        generator_version=a.generator_version,
+        hrx_system=a.hrx_system,
     )
 
 
@@ -779,6 +800,14 @@ def main(argv=None):
     card.add_argument("--out", required=True)
     card.add_argument("--card-tools", help="a loom-skills checkout")
     card.add_argument("--commit", help="the loom-port commit that built PACKAGE")
+    card.add_argument(
+        "--generator-version",
+        help="override loom-port package version (e.g. from a nightly build manifest)",
+    )
+    card.add_argument(
+        "--hrx-system",
+        help="override ROCm/hrx-system pin SHA (e.g. from a nightly build manifest)",
+    )
     upload = commands.add_parser("upload")
     upload.add_argument("out")
     upload.add_argument("--repo", required=True)
