@@ -71,6 +71,10 @@ const iree_vm_module_callable_type_declaration_t kPrepareTypes[] = {
      IREE_VM_CALLABLE_TYPE_FLAG_NONE,
      0,
      0},
+    {{{kMembersIn, 1, 0, 1, 0}, {kStageOut, 1, 1, 0, 0}},
+     IREE_VM_CALLABLE_TYPE_FLAG_NONE,
+     0,
+     0},
     {{{kStorageIn, 2, 2, 0, 0}, {kStageOut, 1, 1, 0, 0}},
      IREE_VM_CALLABLE_TYPE_FLAG_NONE,
      0,
@@ -100,10 +104,11 @@ const iree_vm_module_export_declaration_t kInputExports[] = {
 const iree_vm_module_export_declaration_t kJsonExports[] = {
     {IREE_SVL("members"), 0, 0, 0}, {IREE_SVL("unescape"), 1, 1, 0}};
 const iree_vm_module_export_declaration_t kPrepareExports[] = {
-    {IREE_SVL("config_i64"), 4, 0, 0},   {IREE_SVL("host_storage"), 1, 6, 0},
-    {IREE_SVL("memory_bytes"), 0, 5, 0}, {IREE_SVL("parameter"), 6, 1, 0},
-    {IREE_SVL("source"), 3, 2, 0},       {IREE_SVL("source_append"), 5, 4, 0},
-    {IREE_SVL("stage"), 2, 3, 0},        {IREE_SVL("storage"), 1, 7, 0}};
+    {IREE_SVL("config_i64"), 5, 0, 0},   {IREE_SVL("host_storage"), 2, 6, 0},
+    {IREE_SVL("memory_bytes"), 0, 5, 0}, {IREE_SVL("parameter"), 7, 1, 0},
+    {IREE_SVL("source"), 4, 2, 0},       {IREE_SVL("source_append"), 6, 4, 0},
+    {IREE_SVL("source_scope"), 1, 8, 0}, {IREE_SVL("stage"), 3, 3, 0},
+    {IREE_SVL("storage"), 2, 7, 0}};
 struct Native {
   iree_vm_module_t module{};
   iree_vm_module_descriptor_t descriptor{};
@@ -180,6 +185,19 @@ iree_status_t Start(iree_vm_module_t *module,
   } else if (params->function_ordinal == 6 || params->function_ordinal == 7) {
     self.observations->storage_bytes.push_back(value(0));
     iree_vm_call_value_result_store(&call, 0, self.storage_count++);
+  } else if (params->function_ordinal == 8) {
+    const auto &files = self.request->card_files;
+    if (files.empty())
+      return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
+                              "parameter scope requires a model card");
+    if (StringArg(call, 0) != "model")
+      return iree_make_status(IREE_STATUS_NOT_FOUND, "unknown parameter scope");
+    const auto id = static_cast<uint32_t>(self.sources.size());
+    self.sources.emplace_back(std::string{}, files.front());
+    self.observations->source_files.emplace_back();
+    for (const auto &file : files)
+      self.observations->source_files.back().emplace_back(std::string{}, file);
+    iree_vm_call_value_result_store(&call, 0, id);
   } else {
     const int32_t id =
         101 + self.request->stage_id_stride * self.observations->stages.size();
@@ -383,8 +401,8 @@ bool RunPreparation(loomc_target_environment_t *environment,
       kInputTypes, kJsonTypes, kPrepareTypes};
   const iree_vm_module_export_declaration_t *exports[] = {
       kInputExports, kJsonExports, kPrepareExports};
-  const unsigned functions[] = {1, 2, 8}, types_count[] = {1, 2, 7};
-  const unsigned values[] = {1, 6, 14}, refs[] = {1, 4, 7};
+  const unsigned functions[] = {1, 2, 9}, types_count[] = {1, 2, 8};
+  const unsigned values[] = {1, 6, 15}, refs[] = {1, 4, 8};
   for (int i = 0; i < 3; ++i) {
     auto &p = runtime.providers[i];
     p.kind = i;

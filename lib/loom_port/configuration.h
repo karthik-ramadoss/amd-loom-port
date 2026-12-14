@@ -55,6 +55,7 @@ struct ConfigurationFacts {
 };
 // Shared preparation source; the first member is supplied by the runtime's
 // primary weights argument. Additional members are explicit immutable aliases.
+// An empty primary argument selects the model card's "model" parameter scope.
 std::string
 EmitWeightSourceConfiguration(const std::vector<std::string> & = {});
 // Data only: no file I/O, native module or numerical invocation construction.
