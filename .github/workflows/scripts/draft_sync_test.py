@@ -460,6 +460,103 @@ class DraftSyncTest(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(uploaded, [])
 
+    def test_sync_checkpoints_target_fills_exact_non_skipped_count(self):
+        api = FakeHubApi(repos={})
+        seen = []
+
+        def fake_resolve(checkpoint, work, **kwargs):
+            seen.append(checkpoint)
+            if "Skip" in checkpoint:
+                raise SystemExit("exceeds --max-gb 50")
+            work = Path(work)
+            (work / "checkpoint").mkdir(parents=True, exist_ok=True)
+            gguf = work / "checkpoint" / "m.gguf"
+            gguf.write_bytes(b"GGUF")
+            return {
+                "repository": checkpoint,
+                "revision": "a" * 40,
+                "file": "m.gguf",
+                "gguf": str(gguf),
+                "tokenizer": str(work / "tok.json"),
+                "context_capacity": 4096,
+                "name": loom_draft.repo_name(checkpoint),
+            }
+
+        def fake_export(loom_port, source, out, **kwargs):
+            if "Unsupported" in source["repository"]:
+                return types.SimpleNamespace(
+                    returncode=1, stdout="loom-port: unsupported architecture\n"
+                )
+            Path(out).mkdir(parents=True, exist_ok=True)
+            return types.SimpleNamespace(returncode=0, stdout="ok\n")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "sync"
+            rc = draft_sync.sync_checkpoints(
+                iter(
+                    [
+                        "org/Model1-GGUF",
+                        "org/Skip1-GGUF",
+                        "org/Unsupported-GGUF",
+                        "org/Skip2-GGUF",
+                        "org/Model2-GGUF",
+                        "org/NeverReached-GGUF",
+                    ]
+                ),
+                api=api,
+                work=work,
+                loom_port="/bin/loom-port",
+                commit="c" * 40,
+                dry_run=True,
+                target=3,
+                resolve_fn=fake_resolve,
+                export_fn=fake_export,
+                card_fn=lambda source, pkg, out, **kw: write_tree(
+                    out, sample_repo_files()
+                ),
+            )
+            self.assertEqual(rc, 0)
+            # Stopped immediately after hitting 3 non-skipped models; never touched #6.
+            self.assertNotIn("org/NeverReached-GGUF", seen)
+            results = json.loads((work / "results.json").read_text())
+            self.assertEqual(results["target"], 3)
+            self.assertEqual(
+                [r["checkpoint"] for r in results["models"]],
+                ["org/Model1-GGUF", "org/Unsupported-GGUF", "org/Model2-GGUF"],
+            )
+            self.assertEqual(
+                [r["checkpoint"] for r in results["skipped"]],
+                ["org/Skip1-GGUF", "org/Skip2-GGUF"],
+            )
+            self.assertTrue(all(r["state"] != "skipped" for r in results["models"]))
+
+    def test_render_summary_includes_skipped_candidates_when_target_mode(self):
+        md = draft_sync.render_summary(
+            [
+                {
+                    "checkpoint": "org/Model1-GGUF",
+                    "repo": "loom-draft/org-Model1-loom",
+                    "state": "unsupported",
+                    "seconds": 2.0,
+                    "detail": "loom-port: unsupported",
+                }
+            ],
+            dry_run=True,
+            sort="downloads",
+            limit=1,
+            skipped=[
+                {
+                    "checkpoint": "org/Big-GGUF",
+                    "seconds": 0.1,
+                    "detail": "exceeds --max-gb 50",
+                }
+            ],
+        )
+        self.assertIn("Top 1 attempted Hugging Face LLM GGUF models", md)
+        self.assertIn("skipped 1 candidates", md)
+        self.assertIn("Skipped candidates (1)", md)
+        self.assertIn("org/Big-GGUF", md)
+
 
 if __name__ == "__main__":
     unittest.main()

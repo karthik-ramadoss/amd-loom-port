@@ -9,8 +9,8 @@ on:
         description: Hugging Face GGUF repository (OWNER/NAME)
         required: true
       quant:
-        description: Preferred quantization(s) in the GGUF file name, comma-separated in preference order
-        default: Q4_K_XL,Q4_K_M
+        description: Preferred quantization(s) in the GGUF file name, comma-separated in preference order (empty = default priority list)
+        default: ""
       file:
         description: GGUF path in the repository (overrides quant)
         default: ""
@@ -73,7 +73,8 @@ jobs:
           PY: ${{ steps.setup.outputs.python }}
         run: |
           set -euo pipefail
-          args=(resolve "$CHECKPOINT" --quant "$QUANT" --work "$WORK/source")
+          args=(resolve "$CHECKPOINT" --work "$WORK/source")
+          [[ -n $QUANT ]] && args+=(--quant "$QUANT")
           [[ -n $GGUF_FILE ]] && args+=(--file "$GGUF_FILE")
           [[ -n $TOKENIZER_REPO ]] && args+=(--tokenizer-repo "$TOKENIZER_REPO")
           [[ -n $CONTEXT_CAPACITY ]] && args+=(--context-capacity "$CONTEXT_CAPACITY")

@@ -17,14 +17,14 @@ on:
   workflow_dispatch:
     inputs:
       limit:
-        description: Number of top Hugging Face GGUF models to sync
+        description: Target number of top non-skipped Hugging Face GGUF models to attempt to convert
         default: "10"
       sort:
         description: Hugging Face sort order (downloads or trending_score)
         default: "downloads"
       quant:
-        description: Preferred quantization(s) in the GGUF file name, comma-separated in preference order
-        default: "Q4_K_XL,Q4_K_M"
+        description: Preferred quantization(s) in the GGUF file name, comma-separated in preference order (empty = default priority list)
+        default: ""
       prefill_capacity:
         description: Prefill tokens
         default: "512"
@@ -89,7 +89,7 @@ jobs:
           LOOM_SKILLS: ${{ steps.setup.outputs.loom-skills }}
           LIMIT: ${{ inputs.limit || '10' }}
           SORT: ${{ inputs.sort || 'downloads' }}
-          QUANT: ${{ inputs.quant || 'Q4_K_XL,Q4_K_M' }}
+          QUANT: ${{ inputs.quant }}
           PREFILL_CAPACITY: ${{ inputs.prefill_capacity || '512' }}
           MAX_GB: ${{ inputs.max_gb || '50' }}
           DRY_RUN: ${{ inputs.dry_run }}
@@ -104,10 +104,10 @@ jobs:
             --work "$WORK/sync"
             --limit "$LIMIT"
             --sort "$SORT"
-            --quant "$QUANT"
             --prefill-capacity "$PREFILL_CAPACITY"
             --max-gb "$MAX_GB"
           )
+          [[ -n $QUANT ]] && args+=(--quant "$QUANT")
           [[ -n $LOOM_PORT_VERSION ]] && args+=(--generator-version "$LOOM_PORT_VERSION")
           [[ -n $LOOM_PORT_HRX_SYSTEM ]] && args+=(--hrx-system "$LOOM_PORT_HRX_SYSTEM")
           [[ $DRY_RUN == true ]] && args+=(--dry-run)

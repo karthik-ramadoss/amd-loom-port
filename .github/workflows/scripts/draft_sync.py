@@ -101,20 +101,25 @@ def is_llm_model(model):
     return not (tags & NON_LLM_TAGS)
 
 
+def iter_candidate_checkpoints(api, sort="downloads", max_candidates=None):
+    """Yield Hugging Face LLM GGUF repository IDs in SORT order (excluding non-LLMs)."""
+    fetch_limit = max(max_candidates * 5, 50) if max_candidates is not None else None
+    models = api.list_models(filter="gguf", sort=sort, limit=fetch_limit)
+    yielded = 0
+    for model in models:
+        if not is_llm_model(model):
+            continue
+        yield model.id
+        yielded += 1
+        if max_candidates is not None and yielded >= max_candidates:
+            break
+
+
 def discover_checkpoints(api, limit=10, sort="downloads"):
     """Top LIMIT Hugging Face LLM GGUF repositories (no audio/diffusion/encoder repos)."""
     if limit <= 0:
         return []
-    fetch_limit = max(limit * 5, 50)
-    models = api.list_models(filter="gguf", sort=sort, limit=fetch_limit)
-    selected = []
-    for model in models:
-        if not is_llm_model(model):
-            continue
-        selected.append(model.id)
-        if len(selected) >= limit:
-            break
-    return selected
+    return list(iter_candidate_checkpoints(api, sort=sort, max_candidates=limit))
 
 
 def git_blob_and_sha256(path):
@@ -401,13 +406,21 @@ def process_checkpoint(
         shutil.rmtree(model_work, ignore_errors=True)
 
 
-def render_summary(records, *, dry_run=False, sort="downloads", limit=10):
+def render_summary(records, *, dry_run=False, sort="downloads", limit=10, skipped=None):
     counts = collections.Counter(r["state"] for r in records)
     title = "## loom-draft sync" + (" (dry run)" if dry_run else "")
+    if skipped is not None:
+        skip_note = f", skipped {len(skipped)} candidates" if skipped else ""
+        header = (
+            f"Top {len(records)} attempted Hugging Face LLM GGUF models "
+            f"(target={limit}, `sort={sort}`{skip_note}): "
+        )
+    else:
+        header = f"Top {limit} Hugging Face LLM GGUF models (`sort={sort}`): "
     lines = [
         title,
         "",
-        f"Top {limit} Hugging Face LLM GGUF models (`sort={sort}`): "
+        header
         + ", ".join(f"{state}={count}" for state, count in sorted(counts.items())),
         "",
         "| # | Checkpoint | loom-draft repo | State | Time | Detail |",
@@ -432,6 +445,22 @@ def render_summary(records, *, dry_run=False, sort="downloads", limit=10):
             f"| {rec.get('seconds', 0):.1f}s | {detail} |"
         )
     lines.append("")
+    if skipped:
+        lines.extend(
+            [
+                "<details>",
+                f"<summary>Skipped candidates ({len(skipped)})</summary>",
+                "",
+                "| # | Checkpoint | Time | Detail |",
+                "| ---: | --- | ---: | --- |",
+            ]
+        )
+        for index, rec in enumerate(skipped, 1):
+            detail = rec.get("detail") or ""
+            lines.append(
+                f"| {index} | `{rec['checkpoint']}` | {rec.get('seconds', 0):.1f}s | {detail} |"
+            )
+        lines.extend(["", "</details>", ""])
     return "\n".join(lines)
 
 
@@ -460,6 +489,7 @@ def sync_checkpoints(
     push_package_only=frozenset(),
     sort="downloads",
     export_timeout=1800,
+    target=None,
     download_fn=None,
     export_fn=None,
     card_fn=None,
@@ -469,48 +499,103 @@ def sync_checkpoints(
     work_path = Path(work)
     work_path.mkdir(parents=True, exist_ok=True)
     records = []
-    for index, checkpoint in enumerate(checkpoints, 1):
-        print(f"[{index}/{len(checkpoints)}] {checkpoint}", flush=True)
-        rec = process_checkpoint(
-            checkpoint,
-            api=api,
-            work=work_path,
-            loom_port=loom_port,
-            quant=quant,
-            prefill_capacity=prefill_capacity,
-            max_gb=max_gb,
-            card_tools=card_tools,
-            commit=commit,
-            generator_version=generator_version,
-            hrx_system=hrx_system,
-            dry_run=dry_run,
-            push_package_only=push_package_only,
-            export_timeout=export_timeout,
-            download_fn=download_fn,
-            export_fn=export_fn,
-            card_fn=card_fn,
-            upload_fn=upload_fn,
-            resolve_fn=resolve_fn,
-        )
-        records.append(rec)
-        print(
-            f"  -> {rec['repo']}: {rec['state']} ({rec['seconds']:.1f}s) "
-            f"{rec.get('push_error') or rec.get('detail') or rec.get('diff') or ''}",
-            flush=True,
-        )
+    skipped_records = []
 
-    loom_draft.write_json(
-        work_path / "results.json",
-        {
-            "commit": commit,
-            "sort": sort,
-            "quant": quant,
-            "dry_run": dry_run,
-            "models": records,
-        },
-    )
+    if target is None:
+        checkpoint_list = list(checkpoints)
+        for index, checkpoint in enumerate(checkpoint_list, 1):
+            print(f"[{index}/{len(checkpoint_list)}] {checkpoint}", flush=True)
+            rec = process_checkpoint(
+                checkpoint,
+                api=api,
+                work=work_path,
+                loom_port=loom_port,
+                quant=quant,
+                prefill_capacity=prefill_capacity,
+                max_gb=max_gb,
+                card_tools=card_tools,
+                commit=commit,
+                generator_version=generator_version,
+                hrx_system=hrx_system,
+                dry_run=dry_run,
+                push_package_only=push_package_only,
+                export_timeout=export_timeout,
+                download_fn=download_fn,
+                export_fn=export_fn,
+                card_fn=card_fn,
+                upload_fn=upload_fn,
+                resolve_fn=resolve_fn,
+            )
+            records.append(rec)
+            print(
+                f"  -> {rec['repo']}: {rec['state']} ({rec['seconds']:.1f}s) "
+                f"{rec.get('push_error') or rec.get('detail') or rec.get('diff') or ''}",
+                flush=True,
+            )
+    else:
+        for checkpoint in checkpoints:
+            if len(records) >= target:
+                break
+            print(
+                f"[{len(records) + 1}/{target} attempted, {len(skipped_records)} skipped] {checkpoint}",
+                flush=True,
+            )
+            rec = process_checkpoint(
+                checkpoint,
+                api=api,
+                work=work_path,
+                loom_port=loom_port,
+                quant=quant,
+                prefill_capacity=prefill_capacity,
+                max_gb=max_gb,
+                card_tools=card_tools,
+                commit=commit,
+                generator_version=generator_version,
+                hrx_system=hrx_system,
+                dry_run=dry_run,
+                push_package_only=push_package_only,
+                export_timeout=export_timeout,
+                download_fn=download_fn,
+                export_fn=export_fn,
+                card_fn=card_fn,
+                upload_fn=upload_fn,
+                resolve_fn=resolve_fn,
+            )
+            if rec["state"] == "skipped":
+                skipped_records.append(rec)
+                print(
+                    f"  -> skipped #{len(skipped_records)} ({rec['seconds']:.1f}s) "
+                    f"{rec.get('detail') or ''}",
+                    flush=True,
+                )
+            else:
+                records.append(rec)
+                print(
+                    f"  -> [{len(records)}/{target}] {rec['repo']}: {rec['state']} "
+                    f"({rec['seconds']:.1f}s) "
+                    f"{rec.get('push_error') or rec.get('detail') or rec.get('diff') or ''}",
+                    flush=True,
+                )
+
+    payload = {
+        "commit": commit,
+        "sort": sort,
+        "quant": quant,
+        "dry_run": dry_run,
+        "models": records,
+    }
+    if target is not None:
+        payload["target"] = target
+        payload["skipped"] = skipped_records
+    loom_draft.write_json(work_path / "results.json", payload)
     append_summary(
-        render_summary(records, dry_run=dry_run, sort=sort, limit=len(checkpoints))
+        render_summary(
+            records,
+            dry_run=dry_run,
+            sort=sort,
+            limit=target if target is not None else len(records),
+            skipped=skipped_records if target is not None else None,
+        )
     )
     failed = [r for r in records if r["state"] == "error" or r.get("push_error")]
     return 1 if failed else 0
@@ -530,7 +615,7 @@ def build_parser():
         "--limit",
         type=int,
         default=10,
-        help="number of top Hugging Face GGUF models to sync",
+        help="target number of top non-skipped Hugging Face GGUF models to attempt to convert",
     )
     parser.add_argument(
         "--sort",
@@ -590,11 +675,19 @@ def main(argv=None):
 
     api = HfApi()
     explicit = parse_csv(args.only)
-    checkpoints = (
-        explicit
-        if explicit
-        else discover_checkpoints(api, limit=args.limit, sort=args.sort)
-    )
+    if explicit:
+        checkpoints = explicit
+        target = None
+    else:
+        target = args.limit
+        max_candidates = max(target * 10, 100) if target > 0 else 0
+        checkpoints = (
+            iter_candidate_checkpoints(
+                api, sort=args.sort, max_candidates=max_candidates
+            )
+            if target > 0
+            else []
+        )
     push_package_only = frozenset(
         item.split("/")[-1] for item in parse_csv(args.push_package)
     )
@@ -614,6 +707,7 @@ def main(argv=None):
         push_package_only=push_package_only,
         sort=args.sort,
         export_timeout=args.export_timeout,
+        target=target,
     )
 
 
