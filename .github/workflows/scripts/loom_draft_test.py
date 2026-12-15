@@ -596,6 +596,21 @@ class LoomDraftTest(unittest.TestCase):
                 (out / "program" / "service.loom").read_text(),
             )
 
+    def test_generator_info_accepts_nightly_overrides(self):
+        info = loom_draft.generator_info(
+            commit="a" * 40,
+            version="0.2.0.dev0",
+            hrx_system="b" * 40,
+        )
+        self.assertEqual(
+            info,
+            {
+                "version": "0.2.0.dev0",
+                "commit": "a" * 40,
+                "hrx_system": "b" * 40,
+            },
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

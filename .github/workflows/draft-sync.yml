@@ -2,28 +2,18 @@
 # SPDX-License-Identifier: MIT
 name: Sync top GGUF models to loom-draft
 
-# After every merge to main that can change a generated package: run loom-port
-# on the top N Hugging Face LLM GGUF models (excluding audio, diffusion,
-# embedding, and other non-LLM repositories), compare each built repository
-# against the live loom-draft repo, and upload only the ones that are new or
-# whose programs changed (so unchanged models keep their DevLab measurements).
-# Shares setup, build, resolve, export, card rendering, and upload with
-# loom-draft.yml.
+# After each successful Nightly build on main (and on manual workflow_dispatch):
+# run the prebuilt loom-port on the top N Hugging Face LLM GGUF models
+# (excluding audio, diffusion, embedding, and other non-LLM repositories),
+# compare each built repository against the live loom-draft repo, and upload
+# only the ones that are new or whose programs changed (so unchanged models
+# keep their DevLab measurements). Shares setup, acquire, resolve, export,
+# card rendering, and upload with loom-draft.yml.
 on:
-  push:
+  workflow_run:
+    workflows: ["Nightly build"]
+    types: [completed]
     branches: [main]
-    paths:
-      - "BUILD.bazel"
-      - "MODULE.bazel"
-      - "MODULE.bazel.lock"
-      - "version.json"
-      - "lib/**"
-      - "tools/**"
-      - "build_tools/patches/**"
-      - ".github/actions/setup-loom-draft/**"
-      - ".github/workflows/scripts/loom_draft.py"
-      - ".github/workflows/scripts/draft_sync.py"
-      - ".github/workflows/draft-sync.yml"
   workflow_dispatch:
     inputs:
       limit:
@@ -51,34 +41,51 @@ on:
       only:
         description: Optional comma-separated checkpoint repos (OWNER/NAME) to process instead of querying top N
         default: ""
+      build_from_source:
+        description: Build loom-port from source instead of using the nightly build artifact
+        type: boolean
+        default: false
+      nightly_run_id:
+        description: Optional nightly.yml workflow run ID to download loom-port from (empty = auto)
+        default: ""
 
 permissions:
   contents: read
+  actions: read
 
-# One at a time; merges that land during a run collapse into one more run on newest main.
+# One at a time; queued nightly runs collapse cleanly without interrupting an active sync.
 concurrency:
   group: draft-sync
   cancel-in-progress: false
 
 jobs:
   sync:
+    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
           persist-credentials: false
-      - name: Set up publisher and build loom-port
+      - name: Set up publisher and acquire loom-port
         id: setup
         uses: ./.github/actions/setup-loom-draft
         with:
           work-dir: /mnt/draft-sync
+          use-nightly: ${{ github.event_name == 'workflow_run' || !inputs.build_from_source }}
+          nightly-match: ${{ (github.event_name == 'workflow_run' || inputs.nightly_run_id != '' || github.ref == 'refs/heads/main') && 'latest' || 'exact' }}
+          nightly-run-id: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.id || inputs.nightly_run_id }}
+          github-token: ${{ github.token }}
       - name: Sync top GGUF models to loom-draft
         env:
           HF_TOKEN: ${{ secrets.HF_LOOM_DRAFT_TOKEN }}
           WORK: ${{ steps.setup.outputs.work }}
           PY: ${{ steps.setup.outputs.python }}
           LOOM_PORT: ${{ steps.setup.outputs.loom-port }}
+          LOOM_PORT_COMMIT: ${{ steps.setup.outputs.loom-port-commit }}
+          LOOM_PORT_VERSION: ${{ steps.setup.outputs.loom-port-version }}
+          LOOM_PORT_HRX_SYSTEM: ${{ steps.setup.outputs.loom-port-hrx-system }}
           LOOM_SKILLS: ${{ steps.setup.outputs.loom-skills }}
           LIMIT: ${{ inputs.limit || '10' }}
           SORT: ${{ inputs.sort || 'downloads' }}
@@ -93,7 +100,7 @@ jobs:
           args=(
             --loom-port "$LOOM_PORT"
             --card-tools "$LOOM_SKILLS"
-            --commit "$GITHUB_SHA"
+            --commit "$LOOM_PORT_COMMIT"
             --work "$WORK/sync"
             --limit "$LIMIT"
             --sort "$SORT"
@@ -101,6 +108,8 @@ jobs:
             --prefill-capacity "$PREFILL_CAPACITY"
             --max-gb "$MAX_GB"
           )
+          [[ -n $LOOM_PORT_VERSION ]] && args+=(--generator-version "$LOOM_PORT_VERSION")
+          [[ -n $LOOM_PORT_HRX_SYSTEM ]] && args+=(--hrx-system "$LOOM_PORT_HRX_SYSTEM")
           [[ $DRY_RUN == true ]] && args+=(--dry-run)
           [[ -n $PUSH_PACKAGE ]] && args+=(--push-package "$PUSH_PACKAGE")
           [[ -n $ONLY ]] && args+=(--only "$ONLY")

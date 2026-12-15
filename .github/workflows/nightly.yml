@@ -1,0 +1,66 @@
+# Copyright 2026 AMD ROCm™ Software
+# SPDX-License-Identifier: MIT
+name: Nightly build
+
+# Builds the audited manylinux wheel (loom-port, loom-model-inspect,
+# loom-port.assets) and the matching manylinux loom-serve binary once a night
+# on main, storing them strictly as GitHub Actions workflow artifacts (never as
+# GitHub Releases, tags, or PyPI uploads). Downstream workflows (loom-draft.yml,
+# draft-sync.yml, devlab-bench-model.yml) download these artifacts to skip
+# rebuilding Bazel from source.
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    uses: ./.github/workflows/build_python_wheel.yml
+    with:
+      build_loom_serve: true
+      retention_days: 30
+    permissions:
+      contents: read
+
+  manifest:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Write nightly manifest
+        env:
+          WHEEL_FILENAME: ${{ needs.build.outputs.wheel_filename }}
+          WHEEL_SHA256: ${{ needs.build.outputs.wheel_sha256 }}
+          LOOM_SERVE_SHA256: ${{ needs.build.outputs.loom_serve_sha256 }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          python3 .github/workflows/scripts/nightly_artifacts.py manifest \
+            --repo-root "$GITHUB_WORKSPACE" \
+            --commit "$GITHUB_SHA" \
+            --ref "$GITHUB_REF_NAME" \
+            --wheel-filename "$WHEEL_FILENAME" \
+            --wheel-sha256 "$WHEEL_SHA256" \
+            --loom-serve-sha256 "$LOOM_SERVE_SHA256" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-url "$RUN_URL" \
+            -o "$RUNNER_TEMP/nightly-manifest/manifest.json"
+      - name: Upload nightly manifest
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: nightly-manifest
+          path: ${{ runner.temp }}/nightly-manifest/manifest.json
+          retention-days: 30
+          if-no-files-found: error

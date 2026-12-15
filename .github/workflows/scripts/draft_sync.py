@@ -267,6 +267,8 @@ def process_checkpoint(
     max_gb=50.0,
     card_tools=None,
     commit=None,
+    generator_version=None,
+    hrx_system=None,
     dry_run=False,
     push_package_only=frozenset(),
     export_timeout=1800,
@@ -350,12 +352,19 @@ def process_checkpoint(
 
         repo_dir = model_work / "repo"
         try:
+            card_kwargs = {
+                "card_tools": card_tools,
+                "commit": commit,
+            }
+            if generator_version:
+                card_kwargs["generator_version"] = generator_version
+            if hrx_system:
+                card_kwargs["hrx_system"] = hrx_system
             card_fn(
                 source,
                 pkg_dir,
                 repo_dir,
-                card_tools=card_tools,
-                commit=commit,
+                **card_kwargs,
             )
         except SystemExit as exc:
             record["state"] = "skipped"
@@ -445,6 +454,8 @@ def sync_checkpoints(
     max_gb=50.0,
     card_tools=None,
     commit=None,
+    generator_version=None,
+    hrx_system=None,
     dry_run=False,
     push_package_only=frozenset(),
     sort="downloads",
@@ -470,6 +481,8 @@ def sync_checkpoints(
             max_gb=max_gb,
             card_tools=card_tools,
             commit=commit,
+            generator_version=generator_version,
+            hrx_system=hrx_system,
             dry_run=dry_run,
             push_package_only=push_package_only,
             export_timeout=export_timeout,
@@ -545,6 +558,14 @@ def build_parser():
     parser.add_argument("--card-tools", help="path to loom-skills checkout")
     parser.add_argument("--commit", help="loom-port commit SHA")
     parser.add_argument(
+        "--generator-version",
+        help="override loom-port package version (e.g. from a nightly build manifest)",
+    )
+    parser.add_argument(
+        "--hrx-system",
+        help="override ROCm/hrx-system pin SHA (e.g. from a nightly build manifest)",
+    )
+    parser.add_argument(
         "--push-package",
         default="",
         help="comma-separated loom-draft repo names (no org) also uploaded when state is package",
@@ -587,6 +608,8 @@ def main(argv=None):
         max_gb=args.max_gb,
         card_tools=args.card_tools,
         commit=args.commit,
+        generator_version=args.generator_version,
+        hrx_system=args.hrx_system,
         dry_run=args.dry_run,
         push_package_only=push_package_only,
         sort=args.sort,

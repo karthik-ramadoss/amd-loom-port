@@ -27,9 +27,17 @@ on:
         description: Build the repository without uploading it
         type: boolean
         default: false
+      build_from_source:
+        description: Build loom-port from source instead of using the nightly build artifact
+        type: boolean
+        default: false
+      nightly_run_id:
+        description: Optional nightly.yml workflow run ID to download loom-port from (empty = latest)
+        default: ""
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: loom-draft-${{ inputs.checkpoint }}
@@ -49,11 +57,15 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-      - name: Set up publisher and build loom-port
+      - name: Set up publisher and acquire loom-port
         id: setup
         uses: ./.github/actions/setup-loom-draft
         with:
           work-dir: /mnt/loom-draft
+          use-nightly: ${{ !inputs.build_from_source }}
+          nightly-match: ${{ (inputs.nightly_run_id != '' || github.ref == 'refs/heads/main') && 'latest' || 'exact' }}
+          nightly-run-id: ${{ inputs.nightly_run_id }}
+          github-token: ${{ github.token }}
       - name: Resolve the checkpoint
         env:
           HF_TOKEN: ${{ secrets.HF_LOOM_DRAFT_TOKEN }}
@@ -84,11 +96,22 @@ jobs:
           WORK: ${{ steps.setup.outputs.work }}
           PY: ${{ steps.setup.outputs.python }}
           LOOM_SKILLS: ${{ steps.setup.outputs.loom-skills }}
+          LOOM_PORT_COMMIT: ${{ steps.setup.outputs.loom-port-commit }}
+          LOOM_PORT_VERSION: ${{ steps.setup.outputs.loom-port-version }}
+          LOOM_PORT_HRX_SYSTEM: ${{ steps.setup.outputs.loom-port-hrx-system }}
         run: |
           set -euo pipefail
-          "$PY" .github/workflows/scripts/loom_draft.py card \
-            --source "$WORK/source/source.json" --package "$WORK/package" \
-            --out "$WORK/repo" --card-tools "$LOOM_SKILLS" --commit "$GITHUB_SHA"
+          args=(
+            card
+            --source "$WORK/source/source.json"
+            --package "$WORK/package"
+            --out "$WORK/repo"
+            --card-tools "$LOOM_SKILLS"
+            --commit "$LOOM_PORT_COMMIT"
+          )
+          [[ -n $LOOM_PORT_VERSION ]] && args+=(--generator-version "$LOOM_PORT_VERSION")
+          [[ -n $LOOM_PORT_HRX_SYSTEM ]] && args+=(--hrx-system "$LOOM_PORT_HRX_SYSTEM")
+          "$PY" .github/workflows/scripts/loom_draft.py "${args[@]}"
           echo "REPO=loom-draft/$(jq -r .name "$WORK/source/source.json")" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -101,16 +124,19 @@ jobs:
           HF_TOKEN: ${{ secrets.HF_LOOM_DRAFT_TOKEN }}
           WORK: ${{ steps.setup.outputs.work }}
           PY: ${{ steps.setup.outputs.python }}
+          LOOM_PORT_COMMIT: ${{ steps.setup.outputs.loom-port-commit }}
         run: |
           set -euo pipefail
           "$PY" .github/workflows/scripts/loom_draft.py upload "$WORK/repo" \
-            --repo "$REPO" --message "loom-port ${GITHUB_SHA::10}: $CHECKPOINT $(jq -r .file "$WORK/source/source.json")"
+            --repo "$REPO" --message "loom-port ${LOOM_PORT_COMMIT::10}: $CHECKPOINT $(jq -r .file "$WORK/source/source.json")"
       - name: Summary
         if: ${{ always() }}
         env:
           DRY_RUN: ${{ inputs.dry_run }}
           UPLOAD: ${{ steps.upload.outcome }}
           WORK: ${{ steps.setup.outputs.work }}
+          LOOM_PORT_COMMIT: ${{ steps.setup.outputs.loom-port-commit }}
+          LOOM_PORT_SOURCE: ${{ steps.setup.outputs.loom-port-source }}
         run: |
           set -euo pipefail
           source="${WORK:-/mnt/loom-draft}/source/source.json"
@@ -121,6 +147,7 @@ jobs:
             echo "- Checkpoint: \`$CHECKPOINT\` at \`$(jq -r .revision "$source")\`, file \`$(jq -r .file "$source")\`"
             echo "- Tokenizer: \`$(jq -r .tokenizer_repository "$source")\`"
             echo "- Context $(jq -r .context_capacity "$source") tokens (native $(jq -r .context_length "$source")), prefill $PREFILL_CAPACITY"
+            echo "- loom-port: \`${LOOM_PORT_COMMIT::10}\` (source: \`${LOOM_PORT_SOURCE:-unknown}\`)"
             if [[ $DRY_RUN == true ]]; then
               echo "- Dry run: not uploaded (see the loom-draft-repository artifact)"
             elif [[ $UPLOAD == success ]]; then
