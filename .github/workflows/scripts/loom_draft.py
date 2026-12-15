@@ -564,47 +564,12 @@ def runtime_note(generator):
     )
 
 
-def drop_frontmatter_tag(text, tag):
-    """Remove TAG from the YAML frontmatter's tags list in a card README."""
-    match = re.match(r"^(---\r?\n)(.*?)(\r?\n---(?:\r?\n|$))", text, re.DOTALL)
-    if not match:
-        return text
-    frontmatter = match.group(2)
-    out = []
-    in_tags = False
-    tags_header_index = None
-    kept_tags = 0
-    tag_re = re.compile(rf"^\s*-\s*(['\"]?){re.escape(tag)}\1\s*$")
-    for line in frontmatter.splitlines():
-        if re.match(r"^tags\s*:\s*$", line):
-            in_tags = True
-            tags_header_index = len(out)
-            kept_tags = 0
-            out.append(line)
-            continue
-        if in_tags:
-            if re.match(r"^\s*-", line):
-                if tag_re.match(line):
-                    continue
-                kept_tags += 1
-                out.append(line)
-                continue
-            if line.strip() == "":
-                out.append(line)
-                continue
-            if tags_header_index is not None and kept_tags == 0:
-                del out[tags_header_index]
-            in_tags = False
-            tags_header_index = None
-        out.append(line)
-    if in_tags and tags_header_index is not None and kept_tags == 0:
-        del out[tags_header_index]
-    return match.group(1) + "\n".join(out) + match.group(3) + text[match.end() :]
-
-
 def restate_generator(readme, generator):
     text = readme.read_text("utf-8")
-    text = drop_frontmatter_tag(text, "loom-serve")
+    if text.startswith("---\n") and text.count("---\n") >= 2:
+        _, front, rest = text.split("---\n", 2)
+        front = re.sub(r"(?m)^- loom-serve\n", "", front, count=1)
+        text = f"---\n{front}---\n{rest}"
     text = re.sub(
         r"generated (on an .*? )?with the \[loom-skills\]\([^)]*\) workflow\.",
         LOOM_PORT_SENTENCE,

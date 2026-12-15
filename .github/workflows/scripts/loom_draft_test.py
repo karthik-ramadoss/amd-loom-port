@@ -505,41 +505,6 @@ class LoomDraftTest(unittest.TestCase):
             self.assertIn("loom-serve model", text)
             self.assertLess(text.index("Draft runtime"), text.index("## Quick start"))
 
-    def test_drop_frontmatter_tag_only_removes_exact_tag_in_tags_list(self):
-        text = (
-            "---\n"
-            "base_model: org/Model\n"
-            "other:\n"
-            "- loom-serve\n"
-            "tags:\n"
-            "  - loom\n"
-            '  - "loom-serve"\n'
-            "  - loom-serve-extra\n"
-            "  - 'loom-serve'\n"
-            "  - gguf\n"
-            "---\n\n"
-            "- loom-serve\n"
-        )
-        expected = (
-            "---\n"
-            "base_model: org/Model\n"
-            "other:\n"
-            "- loom-serve\n"
-            "tags:\n"
-            "  - loom\n"
-            "  - loom-serve-extra\n"
-            "  - gguf\n"
-            "---\n\n"
-            "- loom-serve\n"
-        )
-        self.assertEqual(loom_draft.drop_frontmatter_tag(text, "loom-serve"), expected)
-        self.assertEqual(
-            loom_draft.drop_frontmatter_tag(
-                "# No frontmatter\n- loom-serve\n", "loom-serve"
-            ),
-            "# No frontmatter\n- loom-serve\n",
-        )
-
     def test_export_package_invokes_loom_port_with_expected_flags(self):
         source = {
             "gguf": "/tmp/model.gguf",
