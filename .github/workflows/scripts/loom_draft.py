@@ -566,6 +566,10 @@ def runtime_note(generator):
 
 def restate_generator(readme, generator):
     text = readme.read_text("utf-8")
+    if text.startswith("---\n") and text.count("---\n") >= 2:
+        _, front, rest = text.split("---\n", 2)
+        front = re.sub(r"(?m)^- loom-serve\n", "", front, count=1)
+        text = f"---\n{front}---\n{rest}"
     text = re.sub(
         r"generated (on an .*? )?with the \[loom-skills\]\([^)]*\) workflow\.",
         LOOM_PORT_SENTENCE,
