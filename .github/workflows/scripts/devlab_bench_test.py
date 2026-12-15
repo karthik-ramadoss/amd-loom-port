@@ -2,7 +2,15 @@
 # SPDX-License-Identifier: MIT
 
 import datetime
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+import types
 import unittest
+from unittest import mock
 
 import devlab_bench
 
@@ -214,6 +222,138 @@ class DevlabBenchTest(unittest.TestCase):
             devlab_bench.presets_only_added(before, {**before, "model": {"id": "n"}}),
             "outside presets",
         )
+
+    def test_perf_package_dir_stages_programs_when_chat_is_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp) / "pkg"
+            (pkg / "program").mkdir(parents=True)
+            (pkg / "program" / "model.loom").write_text("// model\n", encoding="utf-8")
+            (pkg / "tokenizer.json").write_text("{}", encoding="utf-8")
+            (pkg / "llm_config.json").write_text(
+                json.dumps({"model_id": "m", "context_length": 32768}), encoding="utf-8"
+            )
+
+            staged, cleanup = devlab_bench.perf_package_dir(str(pkg))
+            try:
+                self.assertEqual(staged, cleanup)
+                self.assertNotEqual(staged, str(pkg))
+                self.assertTrue(
+                    os.path.isfile(os.path.join(staged, "program", "model.loom"))
+                )
+                self.assertFalse(os.path.exists(os.path.join(staged, "tokenizer.json")))
+                self.assertFalse(
+                    os.path.exists(os.path.join(staged, "llm_config.json"))
+                )
+            finally:
+                if cleanup:
+                    shutil.rmtree(cleanup, ignore_errors=True)
+
+            (pkg / "llm_config.json").write_text(
+                json.dumps({"model_id": "m", "chat": {"bos": ""}}), encoding="utf-8"
+            )
+            direct, cleanup = devlab_bench.perf_package_dir(str(pkg))
+            self.assertEqual(direct, str(pkg))
+            self.assertIsNone(cleanup)
+
+    def test_fill_over_context_tokens_populates_null_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg = root / "pkg"
+            pkg.mkdir()
+            (pkg / "tokenizer.json").write_text("{}", encoding="utf-8")
+
+            loom_jsonl = root / "perf_card.jsonl"
+            loom_jsonl.write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "nonce": "n1",
+                                "prefill_nonce": "p1",
+                                "over_context": ["prefill_32000", "decode_tps_32k"],
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "nonce": "n2long",
+                                "prefill_nonce": "p2long",
+                                "over_context": ["prefill_32000", "decode_tps_32k"],
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            evidence = root / "ev_perf.json"
+            evidence.write_text(
+                json.dumps(
+                    {
+                        "performance": {
+                            "session": {
+                                "over_context": {
+                                    "prefill_32k": None,
+                                    "decode_32k": None,
+                                    "prefill_16k": 16500,
+                                }
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            class FakeEncoding:
+                def __init__(self, text):
+                    self.ids = list(range(len(text)))
+
+            class FakeTokenizer:
+                @classmethod
+                def from_file(cls, _path):
+                    return cls()
+
+                def encode(self, text, add_special_tokens=False):
+                    assert add_special_tokens is False
+                    return FakeEncoding(text)
+
+            fake_bench_common = types.ModuleType("bench_common")
+            fake_bench_common.long_prompt = lambda metric, nonce: f"{metric}:{nonce}"
+            fake_bench_common.no_dummy_prefix = lambda tok: tok
+            fake_card_lib = types.ModuleType("card_lib")
+            fake_card_lib.ROOFLINE_METRIC = {
+                "prefill_32k": "prefill_32000",
+                "decode_32k": "decode_tps_32k",
+                "prefill_16k": "prefill_16000",
+            }
+            fake_tokenizers = types.ModuleType("tokenizers")
+            fake_tokenizers.Tokenizer = FakeTokenizer
+
+            with mock.patch.dict(
+                sys.modules,
+                {
+                    "bench_common": fake_bench_common,
+                    "card_lib": fake_card_lib,
+                    "tokenizers": fake_tokenizers,
+                },
+            ):
+                changed = devlab_bench.fill_over_context_tokens(
+                    str(evidence), str(loom_jsonl), str(pkg), str(root / "skills")
+                )
+                self.assertTrue(changed)
+                updated = json.loads(evidence.read_text(encoding="utf-8"))
+                self.assertEqual(
+                    updated["performance"]["session"]["over_context"],
+                    {
+                        "prefill_32k": len("prefill_32000:p1"),
+                        "decode_32k": len("decode_tps_32k:n1"),
+                        "prefill_16k": 16500,
+                    },
+                )
+                self.assertFalse(
+                    devlab_bench.fill_over_context_tokens(
+                        str(evidence), str(loom_jsonl), str(pkg), str(root / "skills")
+                    )
+                )
 
 
 if __name__ == "__main__":

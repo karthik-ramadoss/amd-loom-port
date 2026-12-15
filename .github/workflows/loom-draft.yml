@@ -18,7 +18,7 @@ on:
         description: Repository with tokenizer.json (default the checkpoint, then its base models)
         default: ""
       context_capacity:
-        description: Context tokens, a multiple of 64 (default the native context, at most 32768)
+        description: Context tokens, a multiple of 64 (default the native context, at most 40960)
         default: ""
       prefill_capacity:
         description: Prefill tokens
