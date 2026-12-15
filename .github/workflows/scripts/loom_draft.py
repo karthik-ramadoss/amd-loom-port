@@ -37,6 +37,8 @@ import urllib.request
 ORG = "loom-draft"
 SDK = {"hrx_loom": "0.3.0", "source": "pypi"}
 CARD_GPUS = "strix-halo"
+# The publisher runs without a GPU, where loom-port's auto platform is gfx11-generic.
+PLATFORM = "amdgpu:gfx1151"
 DEFAULT_MAX_TOKENS = 4096
 DEFAULT_PREFILL_CAPACITY = 512
 DEFAULT_CONTEXT_CAP = 40960
@@ -992,6 +994,7 @@ def export_package(
     cmd += [
         f"--output-dir={out}",
         "--format=loom",
+        f"--platform={PLATFORM}",
         f"--context-capacity={source['context_capacity']}",
         f"--prefill-capacity={prefill_capacity}",
     ]
