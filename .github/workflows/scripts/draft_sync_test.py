@@ -557,6 +557,13 @@ class DraftSyncTest(unittest.TestCase):
         self.assertIn("Skipped candidates (1)", md)
         self.assertIn("org/Big-GGUF", md)
 
+    def test_default_limit_is_500(self):
+        args = draft_sync.build_parser().parse_args(
+            ["--loom-port", "/bin/loom-port", "--work", "/tmp/work"]
+        )
+        self.assertEqual(draft_sync.DEFAULT_LIMIT, 500)
+        self.assertEqual(args.limit, 500)
+
 
 if __name__ == "__main__":
     unittest.main()

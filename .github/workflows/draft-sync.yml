@@ -18,7 +18,7 @@ on:
     inputs:
       limit:
         description: Target number of top non-skipped Hugging Face GGUF models to attempt to convert
-        default: "10"
+        default: "500"
       sort:
         description: Hugging Face sort order (downloads or trending_score)
         default: "downloads"
@@ -87,7 +87,7 @@ jobs:
           LOOM_PORT_VERSION: ${{ steps.setup.outputs.loom-port-version }}
           LOOM_PORT_HRX_SYSTEM: ${{ steps.setup.outputs.loom-port-hrx-system }}
           LOOM_SKILLS: ${{ steps.setup.outputs.loom-skills }}
-          LIMIT: ${{ inputs.limit || '10' }}
+          LIMIT: ${{ inputs.limit || '500' }}
           SORT: ${{ inputs.sort || 'downloads' }}
           QUANT: ${{ inputs.quant }}
           PREFILL_CAPACITY: ${{ inputs.prefill_capacity || '512' }}

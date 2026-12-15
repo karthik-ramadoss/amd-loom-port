@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Sync the top Hugging Face GGUF models to loom-draft when their packages change.
 
-  draft_sync.py --loom-port BIN --work DIR [--limit 10] [--sort downloads]
+  draft_sync.py --loom-port BIN --work DIR [--limit 500] [--sort downloads]
                 [--quant Q4_K_XL,Q4_K_M] [--card-tools DIR] [--commit SHA] [--dry-run]
 
 1. Queries Hugging Face for the top --limit LLM GGUF repositories (accepting
@@ -44,6 +44,7 @@ import devlab_bench  # noqa: E402
 import loom_draft  # noqa: E402
 
 CARD_FILES = frozenset({"README.md", "REPORT.md", "info.json"})
+DEFAULT_LIMIT = 500
 DEFAULT_PUSH_STATES = frozenset({"new", "programs"})
 METADATA_JSON_FILES = frozenset({"model.json", "model.json.lock", "llm_config.json"})
 LLM_PIPELINE_TAGS = frozenset({None, "", "text-generation", "image-text-to-text"})
@@ -115,7 +116,7 @@ def iter_candidate_checkpoints(api, sort="downloads", max_candidates=None):
             break
 
 
-def discover_checkpoints(api, limit=10, sort="downloads"):
+def discover_checkpoints(api, limit=DEFAULT_LIMIT, sort="downloads"):
     """Top LIMIT Hugging Face LLM GGUF repositories (no audio/diffusion/encoder repos)."""
     if limit <= 0:
         return []
@@ -406,7 +407,9 @@ def process_checkpoint(
         shutil.rmtree(model_work, ignore_errors=True)
 
 
-def render_summary(records, *, dry_run=False, sort="downloads", limit=10, skipped=None):
+def render_summary(
+    records, *, dry_run=False, sort="downloads", limit=DEFAULT_LIMIT, skipped=None
+):
     counts = collections.Counter(r["state"] for r in records)
     title = "## loom-draft sync" + (" (dry run)" if dry_run else "")
     if skipped is not None:
@@ -614,7 +617,7 @@ def build_parser():
     parser.add_argument(
         "--limit",
         type=int,
-        default=10,
+        default=DEFAULT_LIMIT,
         help="target number of top non-skipped Hugging Face GGUF models to attempt to convert",
     )
     parser.add_argument(
