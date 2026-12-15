@@ -24,6 +24,9 @@ on:
       force:
         description: Comma-separated loom-draft repositories to start even after failures (first in line)
         default: ""
+      llamacpp:
+        description: "lemonade-sdk/llamacpp-rocm build (bNNNN) for the cards started, or latest: the newest when each run starts"
+        default: latest
 
 permissions:
   contents: read
@@ -68,10 +71,11 @@ jobs:
           LIMIT: ${{ inputs.limit || '20' }}
           DRY_RUN: ${{ inputs.dry_run }}
           FORCE: ${{ inputs.force }}
+          LLAMACPP: ${{ inputs.llamacpp || 'latest' }}
         run: |
           set -euo pipefail
           args=(schedule --skills loom-skills --cache bench-cache.json
-            --max "$MAX" --limit "$LIMIT" --ref "$GITHUB_REF_NAME" --force "$FORCE")
+            --max "$MAX" --limit "$LIMIT" --ref "$GITHUB_REF_NAME" --force "$FORCE" --llamacpp "$LLAMACPP")
           [[ $DRY_RUN == true ]] && args+=(--dry-run)
           "$RUNNER_TEMP/tools/bin/python" .github/workflows/scripts/devlab_bench.py "${args[@]}"
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

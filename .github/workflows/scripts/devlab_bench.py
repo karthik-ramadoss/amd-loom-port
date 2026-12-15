@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Strix Halo (gfx1151) performance of the Loom Port cards on loom-draft, measured on DevLab.
 
-devlab_bench.py schedule --skills DIR [--max 10] [--limit 20] [--cache F] [--dry-run] [--force A,B]
+devlab_bench.py schedule --skills DIR [--max 10] [--limit 20] [--cache F] [--dry-run] [--force A,B] [--llamacpp latest]
     Every loom-draft card whose llm_config.json names the loom-port commit that
     generated it (loom-draft.yml) and whose current programs have no Strix Halo
     performance session (info.json devices.strix-halo.performance.sessions[]
@@ -17,6 +17,10 @@ devlab_bench.py schedule --skills DIR [--max 10] [--limit 20] [--cache F] [--dry
     earlier runs still wait for a runner (one runner per card: at most --max
     runs waiting and --limit runs not finished). --force A,B starts those
     cards even when their failures would block them, ahead of the others.
+    Every run benchmarks against --llamacpp (default latest).
+devlab_bench.py llamacpp [BUILD=latest]
+    The lemonade-sdk/llamacpp-rocm build to benchmark against: BUILD, or for
+    latest the newest release with a Linux gfx1151 archive.
 devlab_bench.py experiment --repo ORG/NAME --revision SHA --memory-bytes N --llamacpp BUILD --fast 0|1 -o EXP.json
     The loom-skills devlab_perf.sh experiment of one card: Loom's card preset
     and llama.cpp ROCm without drafting (Loom Port cards do not draft).
@@ -58,6 +62,10 @@ DEFAULT_MEMORY = 80_000_000_000
 FAST_WEIGHTS = 2_500_000_000
 WAITING = ("queued", "waiting", "pending", "requested")
 FAILED = ("failure", "timed_out", "startup_failure")
+# The llama.cpp ROCm baseline: "latest" is resolved to a build when a run starts.
+LLAMACPP_REPO = "lemonade-sdk/llamacpp-rocm"
+LLAMACPP_ASSET = "-ubuntu-rocm-gfx1151-x64.zip"
+LATEST = "latest"
 PUBLISH_RETRIES = 1
 INFRA_RETRIES = 2
 INFRA_WAIT = datetime.timedelta(hours=2)
@@ -97,19 +105,45 @@ def run_title(repo, programs):
     return f"bench {repo} {programs[:16]}"
 
 
-def gh(path, method="GET", body=None):
+def github(path, method="GET", body=None):
+    headers = {"Accept": "application/vnd.github+json"}
+    if os.environ.get("GH_TOKEN"):
+        headers["Authorization"] = f"Bearer {os.environ['GH_TOKEN']}"
     request = urllib.request.Request(
-        f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/{path}",
+        f"https://api.github.com/{path}",
         method=method,
         data=json.dumps(body).encode() if body is not None else None,
-        headers={
-            "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
-            "Accept": "application/vnd.github+json",
-        },
+        headers=headers,
     )
     with urllib.request.urlopen(request, timeout=60) as response:
         data = response.read()
     return json.loads(data) if data else None
+
+
+def gh(path, method="GET", body=None):
+    return github(f"repos/{os.environ['GITHUB_REPOSITORY']}/{path}", method, body)
+
+
+def newest_llamacpp(releases):
+    """The tag of the newest published release in RELEASES (GitHub's newest
+    first) with the Linux gfx1151 archive fetch_llamacpp.sh downloads."""
+    for release in releases:
+        if release.get("draft") or release.get("prerelease"):
+            continue
+        if any(
+            a["name"].endswith(LLAMACPP_ASSET)
+            and not a["name"].startswith("qualification")
+            for a in release.get("assets") or []
+        ):
+            return release["tag_name"]
+    raise SystemExit(f"no {LLAMACPP_REPO} release has a {LLAMACPP_ASSET} archive")
+
+
+def resolve_llamacpp(build):
+    """BUILD, or the newest lemonade-sdk/llamacpp-rocm build for "latest"."""
+    if build != LATEST:
+        return build
+    return newest_llamacpp(github(f"repos/{LLAMACPP_REPO}/releases?per_page=30"))
 
 
 def hub_json(repo, revision, path):
@@ -255,26 +289,20 @@ def card_facts(cl, repo, sha):
 
 
 def nightly(skills):
-    """{repo name, lowercase: entry} of loom-skills' .github/nightly-models.json (memory_bytes, llamacpp)."""
+    """{repo name, lowercase: entry} of loom-skills' .github/nightly-models.json (memory_bytes).
+    Its llamacpp pins are the nightly gates' and do not apply here."""
     d = load_json(os.path.join(skills, ".github", "nightly-models.json"))
     return {m["repo"].split("/")[1].lower(): m for m in d["models"]}
 
 
-def llamacpp_fallback(skills):
-    d = load_json(
-        os.path.join(skills, "skills", "loom-kb", "method", "methodology.json")
-    )
-    return d["baselines"][GPU]["rocm"]["fallback"]
-
-
-def dispatch_inputs(repo, card, entry, fallback):
+def dispatch_inputs(repo, card, entry, llamacpp):
     return {
         "repo": repo,
         "revision": card["sha"],
         "programs": card["programs"][:16],
         "commit": card["commit"],
         "memory_bytes": str(entry.get("memory_bytes") or DEFAULT_MEMORY),
-        "llamacpp": entry.get("llamacpp") or fallback,
+        "llamacpp": llamacpp,
         "fast": str(int(card["weights"] < FAST_WEIGHTS)),
     }
 
@@ -343,7 +371,7 @@ def cmd_schedule(a):
     slots = max(0, min(a.max - waiting, a.limit - active))
     start, later, skipped, retried = plan(cards, cache, runs, states, force, slots)
     ported = sum(bool((cache.get(r) or {}).get("commit")) for r in cards)
-    entries, fallback = nightly(a.skills), llamacpp_fallback(a.skills)
+    entries = nightly(a.skills)
     lines = [
         f"loom-draft cards: {len(cards)}, from Loom Port: {ported}; need a Strix Halo session: "
         f"{len(start) + len(later) + len(skipped)}; runs waiting for a runner: {waiting}; runs not "
@@ -353,7 +381,7 @@ def cmd_schedule(a):
     for repo in start:
         card = cache[repo]
         inputs = dispatch_inputs(
-            repo, card, entries.get(repo.split("/")[1].lower()) or {}, fallback
+            repo, card, entries.get(repo.split("/")[1].lower()) or {}, a.llamacpp
         )
         lines.append(
             f"- {repo} (programs {card['programs'][:12]}, loom-port {card['commit'][:10]}, "
@@ -766,6 +794,13 @@ def main(argv=None):
         "--force",
         help="comma-separated loom-draft repositories started first, even after failures",
     )
+    s.add_argument(
+        "--llamacpp",
+        default=LATEST,
+        help=f"{LLAMACPP_REPO} build for every card (default: {LATEST}, resolved when each run starts)",
+    )
+    b = commands.add_parser("llamacpp")
+    b.add_argument("build", nargs="?", default=LATEST)
     e = commands.add_parser("experiment")
     e.add_argument("--repo", required=True)
     e.add_argument("--revision", required=True)
@@ -810,6 +845,7 @@ def main(argv=None):
     a = parser.parse_args(argv)
     handlers = {
         "schedule": cmd_schedule,
+        "llamacpp": lambda a: print(resolve_llamacpp(a.build)),
         "experiment": cmd_experiment,
         "runtime": cmd_runtime,
         "check": cmd_check,
