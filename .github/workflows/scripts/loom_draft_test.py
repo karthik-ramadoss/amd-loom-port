@@ -78,6 +78,8 @@ class LoomDraftTest(unittest.TestCase):
             "Model-IQ4_K_M.gguf",
             "mmproj-Model-Q4_K_M.gguf",
             "MTP/dflash-Model-Q4_K_M.gguf",
+            "dspark-Model-Q4_K_M.gguf",
+            "Model-LoRA-Q4_K_M.gguf",
             "mtp-Model-Q4_K_M.gguf",
             "README.md",
         ]
@@ -92,14 +94,71 @@ class LoomDraftTest(unittest.TestCase):
             "Model-UD-Q4_K_M.gguf",
         )
 
-    def test_quant_refuses_ambiguous_missing_and_incomplete_splits(self):
-        with self.assertRaisesRegex(SystemExit, "expected one"):
-            loom_draft.pick_ggufs(["a/M-Q8_0.gguf", "b/M-Q8_0.gguf"], "Q8_0")
+    def test_quant_disambiguates_deterministically_and_rejects_missing_or_incomplete(
+        self,
+    ):
+        self.assertEqual(
+            loom_draft.pick_ggufs(["b/M-Q8_0.gguf", "a/M-Q8_0.gguf"], "Q8_0"),
+            ["a/M-Q8_0.gguf"],
+        )
+        self.assertEqual(
+            loom_draft.pick_ggufs(
+                [
+                    "LFM2-700M-Q4_K_M-hip-optimized.gguf",
+                    "LFM2-700M-Q4_K_M.gguf",
+                ],
+                "Q4_K_M",
+            ),
+            ["LFM2-700M-Q4_K_M.gguf"],
+        )
         with self.assertRaisesRegex(SystemExit, "expected one"):
             loom_draft.pick_ggufs(["M-Q4_K_M.gguf"], "Q4_K")
         incomplete = ["M-Q4_K_M-00001-of-00002.gguf"]
         with self.assertRaisesRegex(SystemExit, "incomplete split"):
             loom_draft.pick_ggufs(incomplete, "Q4_K_M")
+
+    def test_default_quant_priority_order(self):
+        quants = loom_draft.DEFAULT_QUANT.split(",")
+        self.assertEqual(quants[:3], ["Q4_K_XL", "Q4_K_M", "Q8_0"])
+        # Picks Q8_0 over IQ4_XS and BF16 when Q4_K_XL/Q4_K_M are absent.
+        self.assertEqual(
+            loom_draft.pick_ggufs(["M-BF16.gguf", "M-IQ4_XS.gguf", "M-Q8_0.gguf"]),
+            ["M-Q8_0.gguf"],
+        )
+        # Picks IQ4_XS over BF16 and F16 when higher-priority quants are absent.
+        self.assertEqual(
+            loom_draft.pick_ggufs(["M-F16.gguf", "M-BF16.gguf", "M-IQ4_XS.gguf"]),
+            ["M-IQ4_XS.gguf"],
+        )
+        # Falls back to BF16 over F16 when only raw weights exist.
+        self.assertEqual(
+            loom_draft.pick_ggufs(["M-F16.gguf", "M-BF16.gguf"]),
+            ["M-BF16.gguf"],
+        )
+
+    def test_pick_ggufs_falls_back_when_higher_priority_quant_exceeds_max_gb(self):
+        files = ["M-Q4_K_XL.gguf", "M-Q4_K_M.gguf", "M-Q8_0.gguf"]
+        sizes = {
+            "M-Q4_K_XL.gguf": 55 * 10**9,
+            "M-Q4_K_M.gguf": 44 * 10**9,
+            "M-Q8_0.gguf": 80 * 10**9,
+        }
+        self.assertEqual(
+            loom_draft.pick_ggufs(files, file_sizes=sizes, max_gb=50),
+            ["M-Q4_K_M.gguf"],
+        )
+        # Also falls through Q8_0 (>50 GB) to IQ4_XS (<=50 GB).
+        self.assertEqual(
+            loom_draft.pick_ggufs(
+                ["M-Q8_0.gguf", "M-IQ4_XS.gguf"],
+                file_sizes={
+                    "M-Q8_0.gguf": 62 * 10**9,
+                    "M-IQ4_XS.gguf": 32 * 10**9,
+                },
+                max_gb=50,
+            ),
+            ["M-IQ4_XS.gguf"],
+        )
 
     def test_quant_prefers_q4_k_xl_over_q4_k_m_and_handles_splits(self):
         files = [

@@ -39,7 +39,42 @@ SDK = {"hrx_loom": "0.3.0", "source": "pypi"}
 CARD_GPUS = "strix-halo"
 DEFAULT_MAX_TOKENS = 4096
 DEFAULT_PREFILL_CAPACITY = 512
-DEFAULT_QUANT = "Q4_K_XL,Q4_K_M"
+DEFAULT_QUANT = ",".join(
+    (
+        "Q4_K_XL",
+        "Q4_K_M",
+        "Q8_0",
+        "Q6_K_XL",
+        "Q6_K_L",
+        "Q6_K",
+        "Q5_K_XL",
+        "Q5_K_L",
+        "Q5_K_M",
+        "Q5_K_S",
+        "Q5_K",
+        "Q4_K_L",
+        "Q4_K_S",
+        "Q4_K",
+        "IQ4_XS",
+        "IQ4_NL",
+        "MXFP4_MOE",
+        "MXFP4",
+        "Q4_0",
+        "Q4_1",
+        "Q5_0",
+        "Q5_1",
+        "Q3_K_XL",
+        "Q3_K_L",
+        "Q3_K_M",
+        "Q3_K_S",
+        "IQ3_S",
+        "IQ2_S",
+        "Q1_0",
+        "BF16",
+        "F16",
+        "F32",
+    )
+)
 # Must stay aligned with kHeaderLimit in tools/model/gguf_catalog.cc.
 GGUF_HEADER_LIMIT = 64 * 1024 * 1024
 GGUF_INITIAL_RANGE = 2 * 1024 * 1024
@@ -68,7 +103,9 @@ DOWNLOAD_MARKER = {
     "note": "Marker so the Hugging Face Hub counts downloads; Loom does not read it.",
 }
 SPLIT = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", re.I)
-SIDECAR = re.compile(r"(?:^|[/._-])(mmproj|dflash|mtp|draft)(?:[/._-]|$)", re.I)
+SIDECAR = re.compile(
+    r"(?:^|[/._-])(mmproj|dflash|dspark|mtp|draft|lora)(?:[/._-]|$)", re.I
+)
 ROLE = re.compile(
     r"^func\.def public retain @(\w+)\(([^)]*)\)(?: -> \(([^)]*)\))? \{$", re.M
 )
@@ -92,8 +129,14 @@ def repo_name(checkpoint):
     return re.sub(r"-GGUF$", "", checkpoint, flags=re.I).replace("/", "-") + "-loom"
 
 
-def _pick_gguf_set_for_quant(ggufs, quant):
-    """Return the selected ordered GGUF file list for one QUANT, or (None, reason)."""
+def _pick_gguf_set_for_quant(ggufs, quant, *, file_sizes=None, max_gb=None):
+    """Return the selected ordered GGUF file list for one QUANT, or (None, reason).
+
+    When multiple complete sets match QUANT, tie-break deterministically so
+    ambiguous quants never fail selection: prefer plain over UD- (when QUANT is
+    not UD-*), shallower paths over nested folders, single files over splits,
+    shorter basenames over suffixed variants, then lexicographic path order.
+    If FILE_SIZES and MAX_GB are provided, skip candidates exceeding MAX_GB."""
     pattern = re.compile(rf"(?<![A-Za-z0-9]){re.escape(quant)}(?![A-Za-z0-9_])", re.I)
     matched = [
         f
@@ -140,38 +183,53 @@ def _pick_gguf_set_for_quant(ggufs, quant):
         detail = "; ".join(incomplete_reasons) or f"found {sorted(matched)}"
         return None, f"{quant}: {detail}"
 
-    if len(candidates) > 1 and not quant.upper().startswith("UD-"):
-        ud_pattern = re.compile(
-            rf"(?:^|[/._-])UD-{re.escape(quant)}(?![A-Za-z0-9_])", re.I
-        )
-        plain = [c for c in candidates if not ud_pattern.search(os.path.basename(c[0]))]
-        if plain:
-            candidates = plain
+    ud_pattern = (
+        None
+        if quant.upper().startswith("UD-")
+        else re.compile(rf"(?:^|[/._-])UD-{re.escape(quant)}(?![A-Za-z0-9_])", re.I)
+    )
 
-    if len(candidates) > 1:
-        min_depth = min(c[0].count("/") for c in candidates)
-        candidates = [c for c in candidates if c[0].count("/") == min_depth]
-
-    if len(candidates) > 1:
-        unsplit = [c for c in candidates if len(c) == 1]
-        if unsplit:
-            candidates = unsplit
-
-    if len(candidates) != 1:
+    def candidate_rank(cand):
+        primary = cand[0]
+        base = os.path.basename(primary)
+        is_ud = 1 if (ud_pattern and ud_pattern.search(base)) else 0
         return (
-            None,
-            f"{quant}: expected one matching GGUF set, found "
-            f"{sorted(c[0] for c in candidates)}",
+            is_ud,
+            primary.count("/"),
+            len(cand),
+            len(base),
+            primary.lower(),
+            primary,
         )
+
+    candidates.sort(key=candidate_rank)
+
+    if file_sizes is not None and max_gb:
+        limit_bytes = max_gb * 1e9
+        fitting = [
+            c for c in candidates if sum(file_sizes.get(p, 0) for p in c) <= limit_bytes
+        ]
+        if not fitting:
+            best = candidates[0]
+            total_gb = sum(file_sizes.get(p, 0) for p in best) / 1e9
+            label = best[0] if len(best) == 1 else f"{best[0]} ({len(best)} parts)"
+            return (
+                None,
+                f"{quant}: {label} is {total_gb:.1f} GB (exceeds --max-gb {max_gb:g})",
+            )
+        return fitting[0], None
+
     return candidates[0], None
 
 
-def pick_ggufs(files, quant=DEFAULT_QUANT):
+def pick_ggufs(files, quant=DEFAULT_QUANT, *, file_sizes=None, max_gb=None):
     """Select an ordered list of GGUF paths (single file or complete split set).
 
     QUANT may be a single token (e.g. 'Q4_K_XL') or a comma-separated preference
-    list (e.g. 'Q4_K_XL,Q4_K_M'). Sidecar GGUFs (mmproj, dflash, mtp, draft) are
-    excluded."""
+    list tried in order (default DEFAULT_QUANT). Sidecar GGUFs (mmproj, dflash,
+    mtp, draft) are excluded. Ambiguous matches within a quant are resolved
+    deterministically; when FILE_SIZES and MAX_GB are given, oversized matches
+    fall through to the next quant in preference order."""
     ggufs = [f for f in files if f.lower().endswith(".gguf")]
     if isinstance(quant, str):
         quants = [q.strip() for q in quant.split(",") if q.strip()]
@@ -181,11 +239,18 @@ def pick_ggufs(files, quant=DEFAULT_QUANT):
         raise SystemExit("quant must not be empty")
 
     errors = []
+    oversized = []
     for q in quants:
-        selected, reason = _pick_gguf_set_for_quant(ggufs, q)
+        selected, reason = _pick_gguf_set_for_quant(
+            ggufs, q, file_sizes=file_sizes, max_gb=max_gb
+        )
         if selected is not None:
             return selected
+        if reason and "exceeds --max-gb" in reason:
+            oversized.append(reason)
         errors.append(reason)
+    if oversized:
+        raise SystemExit(f"{'; '.join(oversized)} among {sorted(ggufs)}")
     raise SystemExit(f"{'; '.join(errors)} among {sorted(ggufs)}")
 
 
@@ -801,7 +866,12 @@ def resolve_checkpoint(
 
     info = api.model_info(checkpoint, files_metadata=True)
     files = {s.rfilename: s for s in info.siblings}
-    selected = [file] if file else pick_ggufs(files, quant)
+    file_sizes = {rel: s.lfs.size for rel, s in files.items() if s.lfs}
+    selected = (
+        [file]
+        if file
+        else pick_ggufs(files, quant, file_sizes=file_sizes, max_gb=max_gb)
+    )
     entries = []
     for rel in selected:
         entry = files.get(rel)
