@@ -476,11 +476,24 @@ class LoomDraftTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             readme = Path(temporary) / "README.md"
             readme.write_text(
+                "---\n"
+                "base_model: org/Model-GGUF\n"
+                "license: mit\n"
+                "tags:\n"
+                "- loom\n"
+                "- loom-serve\n"
+                "- gguf\n"
+                "- strix-halo\n"
+                "---\n\n"
                 "# M\n\nA package, generated with the [loom-skills](https://x/skills) "
-                "workflow. Learn more.\n\n## Quick start\n\nrun\n"
+                "workflow. Learn more.\n\n## Quick start\n\n"
+                "```sh\nloom-serve model\n```\n"
             )
             loom_draft.restate_generator(readme, self.SOURCE["generator"])
             text = readme.read_text()
+            frontmatter = text.split("---\n", 2)[1]
+            self.assertNotIn("loom-serve", frontmatter)
+            self.assertIn("- loom\n- gguf\n- strix-halo\n", frontmatter)
             self.assertIn(
                 f"A package, {loom_draft.LOOM_PORT_SENTENCE} Learn more.", text
             )
@@ -489,7 +502,43 @@ class LoomDraftTest(unittest.TestCase):
                 f"loom-port `{'c' * 10}`, built against ROCm/hrx-system `{'d' * 10}`",
                 text,
             )
+            self.assertIn("loom-serve model", text)
             self.assertLess(text.index("Draft runtime"), text.index("## Quick start"))
+
+    def test_drop_frontmatter_tag_only_removes_exact_tag_in_tags_list(self):
+        text = (
+            "---\n"
+            "base_model: org/Model\n"
+            "other:\n"
+            "- loom-serve\n"
+            "tags:\n"
+            "  - loom\n"
+            '  - "loom-serve"\n'
+            "  - loom-serve-extra\n"
+            "  - 'loom-serve'\n"
+            "  - gguf\n"
+            "---\n\n"
+            "- loom-serve\n"
+        )
+        expected = (
+            "---\n"
+            "base_model: org/Model\n"
+            "other:\n"
+            "- loom-serve\n"
+            "tags:\n"
+            "  - loom\n"
+            "  - loom-serve-extra\n"
+            "  - gguf\n"
+            "---\n\n"
+            "- loom-serve\n"
+        )
+        self.assertEqual(loom_draft.drop_frontmatter_tag(text, "loom-serve"), expected)
+        self.assertEqual(
+            loom_draft.drop_frontmatter_tag(
+                "# No frontmatter\n- loom-serve\n", "loom-serve"
+            ),
+            "# No frontmatter\n- loom-serve\n",
+        )
 
     def test_export_package_invokes_loom_port_with_expected_flags(self):
         source = {
