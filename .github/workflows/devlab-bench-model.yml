@@ -4,7 +4,8 @@ name: Benchmark one loom-draft card on DevLab
 
 # One loom-draft card's Strix Halo (gfx1151) performance: loom-skills'
 # devlab_perf.sh on a DevLab Strix Halo runner (Loom with the card's programs
-# and llama.cpp ROCm on the same runner), then make_info.py perf and build,
+# and llama.cpp ROCm on the same runner: the newest lemonade-sdk/llamacpp-rocm
+# build unless the llamacpp input names one), then make_info.py perf and build,
 # render_card.py and a card-only upload to the revision measured. Started by
 # devlab-bench.yml; the run title (repository and programs) is how it finds the
 # runs queued, running or failed.
@@ -29,8 +30,8 @@ on:
         description: loom-serve memory budget
         default: "80000000000"
       llamacpp:
-        description: lemonade-sdk/llamacpp-rocm build
-        default: "b1374"
+        description: "lemonade-sdk/llamacpp-rocm build (bNNNN), or latest: the newest when the run starts"
+        default: latest
       fast:
         description: "1: 6 sessions and --repeat-rows 3 (decode above ~100 tok/s)"
         default: "0"
@@ -54,7 +55,6 @@ env:
   REVISION: ${{ inputs.revision }}
   COMMIT: ${{ inputs.commit }}
   MEMORY_BYTES: ${{ inputs.memory_bytes }}
-  LLAMACPP: ${{ inputs.llamacpp }}
 
 jobs:
   bench:
@@ -63,8 +63,21 @@ jobs:
     env:
       HF_TOKEN: ${{ secrets.HF_LOOM_DRAFT_TOKEN }}
       GH_TOKEN: ${{ github.token }}
+    outputs:
+      llamacpp: ${{ steps.llamacpp.outputs.build }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Resolve the llama.cpp build
+        id: llamacpp
+        env:
+          BUILD: ${{ inputs.llamacpp || 'latest' }}
+        run: |
+          set -euo pipefail
+          # One concrete build for the whole run: the card records it and llama.cpp's baseline cache is keyed by it.
+          build=$(python3 .github/workflows/scripts/devlab_bench.py llamacpp "$BUILD")
+          echo "llama.cpp ROCm baseline: lemonade-sdk/llamacpp-rocm $build (requested $BUILD)" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "LLAMACPP=$build" >> "$GITHUB_ENV"
+          echo "build=$build" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           repository: loom-fun/loom-skills
@@ -198,6 +211,8 @@ jobs:
     needs: bench
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      LLAMACPP: ${{ needs.bench.outputs.llamacpp }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2

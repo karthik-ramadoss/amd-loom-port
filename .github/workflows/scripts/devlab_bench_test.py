@@ -136,7 +136,7 @@ class DevlabBenchTest(unittest.TestCase):
         inputs = devlab_bench.dispatch_inputs(
             "loom-draft/a",
             card(weights=1_000),
-            {"memory_bytes": 34_000_000_000},
+            {"memory_bytes": 34_000_000_000, "llamacpp": "b1371"},
             "b1374",
         )
         self.assertEqual(
@@ -160,6 +160,46 @@ class DevlabBenchTest(unittest.TestCase):
                 devlab_bench.run_title("loom-draft/a", "1" * 64)
             )
         )
+
+    def test_scheduled_cards_default_to_the_latest_llama_cpp(self):
+        parsed = {}
+        with mock.patch.object(
+            devlab_bench, "cmd_schedule", side_effect=lambda a: parsed.update(vars(a))
+        ):
+            devlab_bench.main(["schedule", "--skills", "s"])
+        self.assertEqual(parsed["llamacpp"], "latest")
+
+    def test_newest_llama_cpp_has_the_strix_halo_archive(self):
+        def release(tag, *assets, **flags):
+            return {"tag_name": tag, "assets": [{"name": a} for a in assets], **flags}
+
+        asset = "llama-{}-ubuntu-rocm-gfx1151-x64.zip"
+        releases = [
+            release("b1410", asset.format("b1410"), draft=True),
+            release("b1409", asset.format("b1409"), prerelease=True),
+            release("b1408", "qualification-" + asset.format("b1408")),
+            release("b1407", "llama-b1407-windows-rocm-gfx1151-x64.zip"),
+            release("b1406", asset.format("b1406")),
+            release("b1405", asset.format("b1405")),
+        ]
+        self.assertEqual(devlab_bench.newest_llamacpp(releases), "b1406")
+        with self.assertRaises(SystemExit):
+            devlab_bench.newest_llamacpp(releases[:4])
+
+    def test_resolve_llama_cpp_keeps_a_named_build(self):
+        with mock.patch.object(devlab_bench, "github") as github:
+            self.assertEqual(devlab_bench.resolve_llamacpp("b1374"), "b1374")
+            github.assert_not_called()
+            github.return_value = [
+                {
+                    "tag_name": "b1408",
+                    "assets": [{"name": "llama-b1408-ubuntu-rocm-gfx1151-x64.zip"}],
+                }
+            ]
+            self.assertEqual(devlab_bench.resolve_llamacpp("latest"), "b1408")
+            github.assert_called_once_with(
+                "repos/lemonade-sdk/llamacpp-rocm/releases?per_page=30"
+            )
 
     def test_experiment_measures_the_card_against_undrafted_llama_cpp(self):
         exp = devlab_bench.experiment("loom-draft/a", "f" * 40, 80, "b1374", 0)
