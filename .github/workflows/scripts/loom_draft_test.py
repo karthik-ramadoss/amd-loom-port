@@ -195,7 +195,9 @@ class LoomDraftTest(unittest.TestCase):
             self.assertEqual(loom_draft.native_context(path), 40960)
 
     def test_context_capacity_defaults_to_a_capped_multiple_of_64(self):
-        self.assertEqual(loom_draft.context_capacity(None, 40960), 32768)
+        self.assertEqual(loom_draft.context_capacity(None, 262144), 40960)
+        self.assertEqual(loom_draft.context_capacity(None, 40960), 40960)
+        self.assertEqual(loom_draft.context_capacity(None, 32768), 32768)
         self.assertEqual(loom_draft.context_capacity(None, 2050), 2048)
         self.assertEqual(loom_draft.context_capacity(None, None), 4096)
         self.assertEqual(loom_draft.context_capacity(8192, 40960), 8192)

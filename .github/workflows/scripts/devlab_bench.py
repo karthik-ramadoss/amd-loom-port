@@ -525,6 +525,84 @@ def stale_memory_bytes(cl, pkg, memory_bytes):
     return ["--memory-bytes", str(memory_bytes)]
 
 
+def perf_package_dir(pkg):
+    """(dir, cleanup_dir) passed to make_info.py perf --package.
+
+    Loom Port v0.2.0 cards omit llm_config.json["chat"], which causes
+    loom-skills' bench_common.Package to raise KeyError("chat") when
+    make_info.py perf tries to count refused over_context prompts. Staging a
+    directory with only program/ keeps programs_sha256 verification intact and
+    lets fill_over_context_tokens count refused prompts directly from
+    tokenizer.json."""
+    cfg_path = os.path.join(pkg, "llm_config.json")
+    if os.path.exists(cfg_path) and load_json(cfg_path).get("chat"):
+        return pkg, None
+    staged = tempfile.mkdtemp(prefix="perf-pkg-")
+    program_src = os.path.join(pkg, "program")
+    if os.path.isdir(program_src):
+        shutil.copytree(program_src, os.path.join(staged, "program"))
+    return staged, staged
+
+
+def fill_over_context_tokens(evidence_path, loom_jsonl_path, pkg, skills):
+    """Populate null over_context token counts in EVIDENCE_PATH using pkg/tokenizer.json."""
+    ev = load_json(evidence_path)
+    session = ((ev.get("performance") or {}).get("session")) or {}
+    over = session.get("over_context")
+    if not over:
+        return False
+    missing = {k for k, v in over.items() if v is None}
+    if not missing:
+        return False
+    tok_path = os.path.join(pkg, "tokenizer.json")
+    if not os.path.exists(tok_path):
+        return False
+
+    scripts_dir = os.path.join(skills, "skills", "loom-benchmark", "scripts")
+    card_dir = os.path.join(scripts_dir, "card")
+    for path in (card_dir, scripts_dir):
+        if path not in sys.path:
+            sys.path.insert(0, path)
+    from bench_common import long_prompt, no_dummy_prefix
+    from card_lib import ROOFLINE_METRIC
+    from tokenizers import Tokenizer
+
+    tok = no_dummy_prefix(Tokenizer.from_file(tok_path))
+    card_key = {v: k for k, v in ROOFLINE_METRIC.items()}
+    rows = []
+    with open(loom_jsonl_path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                rows.append(json.loads(line))
+    updated = False
+    for row in rows:
+        nonce = row.get("nonce")
+        if not nonce:
+            continue
+        for metric in row.get("over_context") or []:
+            key = card_key.get(metric)
+            if not key or key not in missing:
+                continue
+            prompt_nonce = (
+                nonce
+                if metric.startswith("decode")
+                else row.get("prefill_nonce", nonce)
+            )
+            count = len(
+                tok.encode(
+                    long_prompt(metric, prompt_nonce), add_special_tokens=False
+                ).ids
+            )
+            prev = over[key]
+            if prev is None or count < prev:
+                over[key] = count
+                updated = True
+    if updated:
+        write_json(evidence_path, ev)
+    return updated
+
+
 def cmd_ingest(a):
     from huggingface_hub import CommitOperationAdd, HfApi, snapshot_download
 
@@ -585,41 +663,48 @@ def cmd_ingest(a):
         fetched = f.read().strip()
     hits = os.path.join(out, "baseline_cache_hits.json")
     evidence = os.path.join(out, "ev_perf.json")
-    run(
-        os.path.join(card, "make_info.py"),
-        "perf",
-        "--loom-jsonl",
-        os.path.join(out, "perf_card.jsonl"),
-        "--llama-jsonl",
-        llama,
-        "--c4-loom",
-        os.path.join(out, "c4_card.txt"),
-        "--c4-llama",
-        one(os.path.join(out, "c4_llamacpp-rocm*_n*.txt")),
-        "--package",
-        pkg,
-        "--source-kind",
-        "devlab",
-        "--run",
-        a.run,
-        "--url",
-        a.url,
-        "--device",
-        os.path.join(out, "device.json"),
-        "--hrx-loom",
-        os.path.join(out, "runtime.json"),
-        "--baseline-version",
-        f"llamacpp-rocm/{a.llamacpp}",
-        "--baseline-args",
-        baseline_args,
-        *(["--baseline-cache-hits", hits] if os.path.exists(hits) else []),
-        "--fetched-programs",
-        fetched,
-        "--gpu",
-        GPU,
-        "-o",
-        evidence,
-    )
+    loom_jsonl = os.path.join(out, "perf_card.jsonl")
+    perf_pkg, perf_pkg_cleanup = perf_package_dir(pkg)
+    try:
+        run(
+            os.path.join(card, "make_info.py"),
+            "perf",
+            "--loom-jsonl",
+            loom_jsonl,
+            "--llama-jsonl",
+            llama,
+            "--c4-loom",
+            os.path.join(out, "c4_card.txt"),
+            "--c4-llama",
+            one(os.path.join(out, "c4_llamacpp-rocm*_n*.txt")),
+            "--package",
+            perf_pkg,
+            "--source-kind",
+            "devlab",
+            "--run",
+            a.run,
+            "--url",
+            a.url,
+            "--device",
+            os.path.join(out, "device.json"),
+            "--hrx-loom",
+            os.path.join(out, "runtime.json"),
+            "--baseline-version",
+            f"llamacpp-rocm/{a.llamacpp}",
+            "--baseline-args",
+            baseline_args,
+            *(["--baseline-cache-hits", hits] if os.path.exists(hits) else []),
+            "--fetched-programs",
+            fetched,
+            "--gpu",
+            GPU,
+            "-o",
+            evidence,
+        )
+    finally:
+        if perf_pkg_cleanup:
+            shutil.rmtree(perf_pkg_cleanup, ignore_errors=True)
+    fill_over_context_tokens(evidence, loom_jsonl, pkg, a.skills)
     run(
         os.path.join(card, "make_info.py"),
         "build",

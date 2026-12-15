@@ -39,6 +39,7 @@ SDK = {"hrx_loom": "0.3.0", "source": "pypi"}
 CARD_GPUS = "strix-halo"
 DEFAULT_MAX_TOKENS = 4096
 DEFAULT_PREFILL_CAPACITY = 512
+DEFAULT_CONTEXT_CAP = 40960
 DEFAULT_QUANT = ",".join(
     (
         "Q4_K_XL",
@@ -331,10 +332,10 @@ def native_context(gguf):
 
 
 def context_capacity(requested, native):
-    """REQUESTED tokens, or the native context capped at 32768, as a multiple of 64."""
+    """REQUESTED tokens, or the native context capped at DEFAULT_CONTEXT_CAP, as a multiple of 64."""
     if requested:
         return int(requested)
-    tokens = min(native or 4096, 32768)
+    tokens = min(native or 4096, DEFAULT_CONTEXT_CAP)
     return max(64, tokens // 64 * 64)
 
 
