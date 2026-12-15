@@ -3,8 +3,8 @@
 """Publish a Loom Port package to the loom-draft Hugging Face organization.
 
   loom_draft.py resolve CHECKPOINT --quant Q4_K_XL,Q4_K_M [--tokenizer-repo REPO] --work DIR
-      Download the GGUF (or ordered split GGUF parts) and optional tokenizer.json at a
-      pinned revision; write DIR/source.json.
+      Download only the bounded GGUF header(s) into sparse files sized to the Hub's LFS
+      entries (plus optional tokenizer.json) at a pinned revision; write DIR/source.json.
   loom_draft.py export --loom-port BIN --source DIR/source.json --out PKG [--prefill-capacity 512]
       Run loom-port --format=loom on the resolved checkpoint into PKG.
   loom_draft.py card --source DIR/source.json --package PKG --out OUT [--card-tools DIR]
@@ -30,6 +30,9 @@ import struct
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 
 ORG = "loom-draft"
 SDK = {"hrx_loom": "0.3.0", "source": "pypi"}
@@ -37,6 +40,23 @@ CARD_GPUS = "strix-halo"
 DEFAULT_MAX_TOKENS = 4096
 DEFAULT_PREFILL_CAPACITY = 512
 DEFAULT_QUANT = "Q4_K_XL,Q4_K_M"
+# Must stay aligned with kHeaderLimit in tools/model/gguf_catalog.cc.
+GGUF_HEADER_LIMIT = 64 * 1024 * 1024
+GGUF_INITIAL_RANGE = 2 * 1024 * 1024
+GGUF_SCALAR_WIDTHS = {
+    0: 1,  # uint8
+    1: 1,  # int8
+    2: 2,  # uint16
+    3: 2,  # int16
+    4: 4,  # uint32
+    5: 4,  # int32
+    6: 4,  # float32
+    7: 1,  # bool
+    10: 8,  # uint64
+    11: 8,  # int64
+    12: 8,  # float64
+}
+CONTENT_RANGE_RE = re.compile(r"^bytes (\d+)-(\d+)/(\d+|\*)$")
 LOOM_PORT_URL = "https://github.com/loom-fun/loom-port"
 LOOM_PORT_SENTENCE = (
     f"generated with [loom-port]({LOOM_PORT_URL}) "
@@ -545,6 +565,221 @@ def undetermined_features(path):
         f.write("\n")
 
 
+def fetch_hf_range(repo, filename, revision, start, end, *, file_size, token=None):
+    """Fetch inclusive byte range [START, END] of a Hugging Face Hub file."""
+    if start < 0 or end < start or end >= file_size:
+        raise ValueError(f"invalid byte range {start}-{end} for file size {file_size}")
+    expected_len = end - start + 1
+    quoted = urllib.parse.quote(filename, safe="/")
+    url = f"https://huggingface.co/{repo}/resolve/{revision}/{quoted}"
+    token = token if token is not None else os.environ.get("HF_TOKEN")
+    last_error = None
+    for wait in (2, 5, 0):
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Range": f"bytes={start}-{end}",
+                "User-Agent": "loom-port-draft-publisher",
+            },
+        )
+        if token:
+            # Unredirected so Hugging Face CDN/Xet signed URLs never receive our Bearer token.
+            req.add_unredirected_header("Authorization", f"Bearer {token}")
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                status = (
+                    resp.status
+                    if getattr(resp, "status", None) is not None
+                    else resp.getcode()
+                )
+                if status == 206:
+                    content_range = resp.headers.get("Content-Range", "")
+                    match = CONTENT_RANGE_RE.match(content_range.strip())
+                    if not match:
+                        raise RuntimeError(
+                            f"{filename}: invalid Content-Range header {content_range!r}"
+                        )
+                    r_start, r_end, r_total = (
+                        int(match.group(1)),
+                        int(match.group(2)),
+                        match.group(3),
+                    )
+                    if (
+                        r_start != start
+                        or r_end < r_start
+                        or (r_total != "*" and int(r_total) != file_size)
+                    ):
+                        raise RuntimeError(
+                            f"{filename}: unexpected Content-Range {content_range!r} "
+                            f"(expected start={start}, total={file_size})"
+                        )
+                    want = min(expected_len, r_end - r_start + 1)
+                    data = resp.read(want)
+                elif status == 200 and start == 0:
+                    # Server ignored Range; read only the requested prefix and close immediately.
+                    want = expected_len
+                    data = resp.read(want)
+                else:
+                    raise RuntimeError(
+                        f"{filename}: unexpected HTTP {status} for Range bytes={start}-{end}"
+                    )
+                if len(data) != want:
+                    raise RuntimeError(
+                        f"{filename}: short range read ({len(data)} of {want} bytes)"
+                    )
+                return data
+        except urllib.error.HTTPError as exc:
+            last_error = exc
+            if exc.code not in (429, 500, 502, 503, 504) or not wait:
+                raise
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            last_error = exc
+            if not wait:
+                raise
+        time.sleep(wait)
+    raise last_error
+
+
+def scan_gguf_header_end(buf, *, file_size, ensure_bytes):
+    """Return the byte offset immediately after the GGUF header and tensor catalog.
+
+    Calls ENSURE_BYTES(need) whenever parsing requires more bytes in BUF."""
+    limit = min(int(file_size), GGUF_HEADER_LIMIT)
+    pos = 0
+
+    def need(count):
+        if count < 0 or count > limit - pos:
+            raise ValueError(
+                f"GGUF header truncated or exceeds {GGUF_HEADER_LIMIT // (1024 * 1024)} MiB limit"
+            )
+        target = pos + count
+        if target > len(buf):
+            ensure_bytes(target)
+            if target > len(buf):
+                raise ValueError("unexpected EOF while reading GGUF header")
+
+    def read_u32():
+        nonlocal pos
+        need(4)
+        val = struct.unpack_from("<I", buf, pos)[0]
+        pos += 4
+        return val
+
+    def read_u64():
+        nonlocal pos
+        need(8)
+        val = struct.unpack_from("<Q", buf, pos)[0]
+        pos += 8
+        return val
+
+    def skip(count):
+        nonlocal pos
+        need(count)
+        pos += count
+
+    def skip_string():
+        length = read_u64()
+        skip(length)
+
+    def skip_value(kind):
+        width = GGUF_SCALAR_WIDTHS.get(kind)
+        if width is not None:
+            skip(width)
+            return
+        if kind == 8:
+            skip_string()
+            return
+        if kind == 9:
+            elem_type = read_u32()
+            count = read_u64()
+            elem_width = GGUF_SCALAR_WIDTHS.get(elem_type)
+            if elem_width is not None:
+                skip(count * elem_width)
+            else:
+                if count > limit - pos:
+                    raise ValueError(
+                        f"GGUF header truncated or exceeds {GGUF_HEADER_LIMIT // (1024 * 1024)} MiB limit"
+                    )
+                for _ in range(count):
+                    skip_value(elem_type)
+            return
+        raise ValueError(f"unknown GGUF value type {kind}")
+
+    need(24)
+    if bytes(buf[0:4]) != b"GGUF":
+        raise ValueError("not a GGUF file")
+    pos = 4
+    version = read_u32()
+    if version not in (2, 3):
+        raise ValueError(f"unsupported GGUF version {version}")
+    tensor_count = read_u64()
+    metadata_count = read_u64()
+
+    for _ in range(metadata_count):
+        skip_string()
+        skip_value(read_u32())
+
+    for _ in range(tensor_count):
+        skip_string()
+        n_dims = read_u32()
+        skip(n_dims * 8 + 4 + 8)
+
+    return pos
+
+
+def download_gguf_header(
+    checkpoint,
+    filename,
+    *,
+    revision,
+    file_size,
+    dest,
+    range_fetch_fn=None,
+    initial_chunk=GGUF_INITIAL_RANGE,
+):
+    """Download only the GGUF header via HTTP Range requests into a sparse file of FILE_SIZE."""
+    fetch = range_fetch_fn or fetch_hf_range
+    file_size = int(file_size)
+    limit = min(file_size, GGUF_HEADER_LIMIT)
+    buf = bytearray()
+    chunk_size = max(1, int(initial_chunk))
+
+    def ensure_bytes(target):
+        nonlocal chunk_size
+        while len(buf) < target:
+            start = len(buf)
+            want_end = min(limit, max(target, start + chunk_size))
+            if want_end <= start:
+                break
+            chunk = fetch(
+                checkpoint,
+                filename,
+                revision,
+                start,
+                want_end - 1,
+                file_size=file_size,
+            )
+            if not chunk:
+                break
+            buf.extend(chunk)
+            chunk_size = min(chunk_size * 2, 16 * 1024 * 1024)
+
+    header_end = scan_gguf_header_end(
+        buf, file_size=file_size, ensure_bytes=ensure_bytes
+    )
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with open(dest, "wb") as handle:
+        handle.write(memoryview(buf)[:header_end])
+        handle.truncate(file_size)
+    print(
+        f"fetched {len(buf) / (1024 * 1024):.2f} MiB (header {header_end / (1024 * 1024):.2f} MiB) "
+        f"for {filename} ({file_size / 1e9:.2f} GB sparse)",
+        flush=True,
+    )
+    return str(dest.resolve())
+
+
 def resolve_checkpoint(
     checkpoint,
     work,
@@ -555,8 +790,9 @@ def resolve_checkpoint(
     max_gb=None,
     api=None,
     download_fn=None,
+    range_fetch_fn=None,
 ):
-    """Download the GGUF (or split GGUF parts) and optional tokenizer.json; write work/source.json."""
+    """Download bounded GGUF header(s) into sparse files and optional tokenizer.json; write work/source.json."""
     if api is None or download_fn is None:
         from huggingface_hub import HfApi, hf_hub_download
 
@@ -589,11 +825,16 @@ def resolve_checkpoint(
     work.mkdir(parents=True, exist_ok=True)
     resolved_files = []
     for rel, entry in entries:
-        gguf = download_fn(
-            checkpoint, rel, revision=info.sha, local_dir=work / "checkpoint"
+        gguf = download_gguf_header(
+            checkpoint,
+            rel,
+            revision=info.sha,
+            file_size=entry.lfs.size,
+            dest=work / "checkpoint" / rel,
+            range_fetch_fn=range_fetch_fn,
         )
         if os.path.getsize(gguf) != entry.lfs.size:
-            raise SystemExit(f"{rel}: downloaded size differs from the Hub's")
+            raise SystemExit(f"{rel}: sparse file size differs from the Hub's")
         resolved_files.append(
             {
                 "file": rel,

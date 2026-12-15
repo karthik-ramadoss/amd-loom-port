@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: MIT
 
 import hashlib
+import io
 import json
+import os
 from pathlib import Path
 import struct
 import tempfile
@@ -35,6 +37,10 @@ def gguf_string(text):
 
 
 def write_gguf(path, context):
+    path.write_bytes(build_gguf_header(context))
+
+
+def build_gguf_header(context, tensors=()):
     entries = [
         gguf_string("general.architecture")
         + struct.pack("<I", 8)
@@ -46,8 +52,16 @@ def write_gguf(path, context):
         gguf_string("tokenizer.ggml.scores") + struct.pack("<IIQ", 9, 6, 2) + bytes(8),
         gguf_string("qwen3.context_length") + struct.pack("<II", 4, context),
     ]
-    header = b"GGUF" + struct.pack("<IQQ", 3, 0, len(entries))
-    path.write_bytes(header + b"".join(entries))
+    tensor_bytes = []
+    for name, dims, storage_type, offset in tensors:
+        tensor_bytes.append(
+            gguf_string(name)
+            + struct.pack("<I", len(dims))
+            + b"".join(struct.pack("<Q", d) for d in dims)
+            + struct.pack("<IQ", storage_type, offset)
+        )
+    header = b"GGUF" + struct.pack("<IQQ", 3, len(tensors), len(entries))
+    return header + b"".join(entries) + b"".join(tensor_bytes)
 
 
 class LoomDraftTest(unittest.TestCase):
@@ -610,6 +624,219 @@ class LoomDraftTest(unittest.TestCase):
                 "hrx_system": "b" * 40,
             },
         )
+
+    def test_download_gguf_header_writes_sparse_file_without_fetching_weights(self):
+        header = build_gguf_header(
+            32768,
+            tensors=[
+                ("token_embd.weight", (4096, 151936), 12, 0),
+                ("output.weight", (4096, 151936), 12, 65536),
+            ],
+        )
+        logical_size = 10 * 10**9
+        ranges = []
+
+        def fake_range(repo, filename, revision, start, end, *, file_size):
+            self.assertEqual(file_size, logical_size)
+            ranges.append((start, end))
+            # Serve header bytes + synthetic trailing padding (weight bytes would fail if requested far past header).
+            self.assertLess(end, len(header) + 1024)
+            padded = header + b"\xab" * (end + 1 - len(header))
+            return padded[start : end + 1]
+
+        with tempfile.TemporaryDirectory() as temporary:
+            dest = Path(temporary) / "model-Q4_K_M.gguf"
+            result = loom_draft.download_gguf_header(
+                "org/Model-GGUF",
+                "model-Q4_K_M.gguf",
+                revision="a" * 40,
+                file_size=logical_size,
+                dest=dest,
+                range_fetch_fn=fake_range,
+                initial_chunk=64,
+            )
+            self.assertEqual(Path(result), dest.resolve())
+            self.assertGreater(len(ranges), 1)
+            self.assertEqual(os.path.getsize(dest), logical_size)
+            # Sparse file must allocate far fewer disk blocks than logical_size.
+            self.assertLess(os.stat(dest).st_blocks * 512, 1024 * 1024)
+            with open(dest, "rb") as f:
+                self.assertEqual(f.read(len(header)), header)
+            self.assertEqual(loom_draft.native_context(dest), 32768)
+
+    def test_resolve_checkpoint_fetches_split_gguf_headers_only(self):
+        part1 = build_gguf_header(
+            16384, tensors=[("blk.0.weight", (1024, 1024), 12, 0)]
+        )
+        part2 = build_gguf_header(
+            16384, tensors=[("blk.1.weight", (1024, 1024), 12, 0)]
+        )
+        parts = {
+            "M-Q4_K_M-00001-of-00002.gguf": (part1, 12 * 10**9, "1" * 64),
+            "M-Q4_K_M-00002-of-00002.gguf": (part2, 8 * 10**9, "2" * 64),
+        }
+
+        class FakeApi:
+            def model_info(self, repo, files_metadata=False):
+                return mock.Mock(
+                    sha="a" * 40,
+                    card_data=None,
+                    siblings=[
+                        mock.Mock(
+                            rfilename=name,
+                            lfs=mock.Mock(size=size, sha256=sha),
+                        )
+                        for name, (_, size, sha) in parts.items()
+                    ],
+                )
+
+        hub_downloads = []
+
+        def fake_download(repo, filename, **kwargs):
+            hub_downloads.append((repo, filename))
+            if filename == "tokenizer.json":
+                dst = Path(kwargs["local_dir"]) / "tokenizer.json"
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_text('{"vocab": {}}', encoding="utf-8")
+                return str(dst)
+            raise AssertionError(f"unexpected full download of {filename}")
+
+        def fake_range(repo, filename, revision, start, end, *, file_size):
+            header = parts[filename][0]
+            data = header + b"\x00" * max(0, end + 1 - len(header))
+            return data[start : end + 1]
+
+        with tempfile.TemporaryDirectory() as temporary:
+            source = loom_draft.resolve_checkpoint(
+                "org/Split-GGUF",
+                work=temporary,
+                quant="Q4_K_M",
+                max_gb=50,
+                api=FakeApi(),
+                download_fn=fake_download,
+                range_fetch_fn=fake_range,
+            )
+            self.assertEqual(hub_downloads, [("org/Split-GGUF", "tokenizer.json")])
+            self.assertEqual(source["context_length"], 16384)
+            self.assertEqual(source["total_size"], 20 * 10**9)
+            self.assertEqual(len(source["files"]), 2)
+            for entry in source["files"]:
+                self.assertEqual(os.path.getsize(entry["gguf"]), entry["size"])
+
+    def test_scan_gguf_header_end_rejects_invalid_and_oversized_headers(self):
+        with self.assertRaisesRegex(ValueError, "not a GGUF"):
+            loom_draft.scan_gguf_header_end(
+                bytearray(b"NOPE" + bytes(20)),
+                file_size=1024,
+                ensure_bytes=lambda _: None,
+            )
+        with self.assertRaisesRegex(ValueError, "unsupported GGUF version"):
+            loom_draft.scan_gguf_header_end(
+                bytearray(b"GGUF" + struct.pack("<IQQ", 1, 0, 0)),
+                file_size=1024,
+                ensure_bytes=lambda _: None,
+            )
+        # Claims a 100 MiB metadata string -> rejected before downloading > 64 MiB.
+        huge = (
+            b"GGUF"
+            + struct.pack("<IQQ", 3, 0, 1)
+            + struct.pack("<Q", 100 * 1024 * 1024)
+        )
+        with self.assertRaisesRegex(ValueError, "64 MiB limit"):
+            loom_draft.scan_gguf_header_end(
+                bytearray(huge),
+                file_size=200 * 1024 * 1024,
+                ensure_bytes=lambda _: None,
+            )
+
+    def test_fetch_hf_range_sends_range_and_unredirected_auth(self):
+        captured = []
+
+        class FakeResponse:
+            def __init__(self, status, headers, payload):
+                self.status = status
+                self.headers = headers
+                self._buf = io.BytesIO(payload)
+
+            def read(self, n=-1):
+                return self._buf.read(n)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(req, timeout=60):
+            captured.append(req)
+            return FakeResponse(
+                206,
+                {"Content-Range": "bytes 0-3/1000"},
+                b"GGUF",
+            )
+
+        with mock.patch("loom_draft.urllib.request.urlopen", side_effect=fake_urlopen):
+            got = loom_draft.fetch_hf_range(
+                "org/Model-GGUF",
+                "sub dir/m.gguf",
+                "a" * 40,
+                0,
+                3,
+                file_size=1000,
+                token="hf_secret",
+            )
+        self.assertEqual(got, b"GGUF")
+        req = captured[0]
+        self.assertIn("sub%20dir/m.gguf", req.full_url)
+        self.assertEqual(req.headers.get("Range"), "bytes=0-3")
+        self.assertNotIn("Authorization", req.headers)
+        self.assertEqual(req.unredirected_hdrs.get("Authorization"), "Bearer hf_secret")
+
+    def test_fetch_hf_range_handles_200_prefix_only_at_zero(self):
+        class FakeResponse:
+            def __init__(self, status, headers, payload):
+                self.status = status
+                self.headers = headers
+                self._buf = io.BytesIO(payload)
+
+            def read(self, n=-1):
+                return self._buf.read(n)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        with mock.patch(
+            "loom_draft.urllib.request.urlopen",
+            return_value=FakeResponse(200, {}, b"GGUF_extra_ignored"),
+        ):
+            self.assertEqual(
+                loom_draft.fetch_hf_range(
+                    "org/Model-GGUF",
+                    "m.gguf",
+                    "a" * 40,
+                    0,
+                    3,
+                    file_size=1000,
+                ),
+                b"GGUF",
+            )
+
+        with mock.patch(
+            "loom_draft.urllib.request.urlopen",
+            return_value=FakeResponse(200, {}, b"ignored"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "unexpected HTTP 200"):
+                loom_draft.fetch_hf_range(
+                    "org/Model-GGUF",
+                    "m.gguf",
+                    "a" * 40,
+                    4,
+                    7,
+                    file_size=1000,
+                )
 
 
 if __name__ == "__main__":
