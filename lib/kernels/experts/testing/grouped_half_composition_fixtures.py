@@ -222,6 +222,7 @@ def generate(
     raw_control=False,
     families=None,
     minimum=64,
+    mxfp4_minimum=None,
     balanced_ids=False,
     device_setup=True,
 ):
@@ -314,9 +315,15 @@ def generate(
             emission = h.Emit()
             emission.lines = []
             setups = []
+            threshold = mxfp4_minimum if mx and mxfp4_minimum is not None else minimum
             use_half = not raw_control and (
-                not selected or (tokens >= minimum and minimum <= active <= tokens)
+                not selected or threshold <= active <= tokens
             )
+            if use_half and mx and mxfp4_minimum is not None:
+                live_experts = {
+                    max(0, min(experts - 1, e)) for e in ids[: active * fanout]
+                }
+                use_half = len(live_experts) <= 8
             convert = H if use_half else F
             logical = []
             for op, (k, n) in enumerate(

@@ -68,6 +68,483 @@ std::string OriginalSpark() {
   return std::string(std::istreambuf_iterator<char>(stream), {});
 }
 
+template <size_t N>
+void ExpectReferencePrompts(
+    std::string_view source,
+    const std::pair<std::string_view, std::string_view> (&cases)[N],
+    bool analyze, bool check_turns = false) {
+  for (bool bytecode : {false, true}) {
+    SCOPED_TRACE(bytecode ? "bytecode" : "source");
+    const auto options = Options(bytecode);
+    GeneratedTemplate product;
+    Diagnostic diagnostic;
+    if (analyze) {
+      AnalyzedTemplate result;
+      ASSERT_TRUE(CompileAndAnalyze(source, "reference.jinja", {}, options,
+                                    &result, &diagnostic))
+          << diagnostic.line << ':' << diagnostic.column << ' '
+          << diagnostic.message;
+      product = std::move(result.renderer);
+      if (check_turns) {
+        TextTurnControls controls;
+        ASSERT_TRUE(EmitTextTurnControls(source, "reference.jinja",
+                                         result.format, {}, &controls,
+                                         &diagnostic))
+            << diagnostic.message;
+      }
+    } else {
+      ASSERT_TRUE(
+          CompileTemplate(source, "reference.jinja", &product, &diagnostic))
+          << diagnostic.message;
+    }
+    std::unique_ptr<PreparedTemplate> renderer;
+    std::string error;
+    ASSERT_TRUE(PreparedTemplate::Prepare(product, options.helper_root, {},
+                                          bytecode, &renderer, &error))
+        << error;
+    for (const auto &[environment, expected] : cases) {
+      std::string output;
+      ASSERT_TRUE(renderer->Render(environment, &output, &error)) << error;
+      EXPECT_EQ(output, expected);
+    }
+  }
+}
+
+// Golden prompts use Jinja2 3.1.6 with trim_blocks, lstrip_blocks, and the
+// Transformers tojson override for chat templates.
+// A namespace write on the first row remains conditional on the retained
+// history length when describing the appended assistant.
+TEST(TemplateAnalysisTest, FirstMessageNamespaceGuardUsesRetainedCount) {
+  constexpr std::string_view source = R"jinja(
+{%- set state = namespace(has_header=true) -%}
+{%- set rows = messages -%}
+{%- for row in rows -%}
+  {%- set body = row.content -%}
+  {%- if loop.index0 == 0 -%}
+    {%- if body == '' -%}
+      {%- set state.has_header = false -%}
+    {%- elif row.role == 'system' -%}
+      {%- set body = '[start]' + body + '[system]' -%}
+    {%- endif -%}
+  {%- endif -%}
+  {%- if row.role == 'user' -%}
+    {%- if loop.index0 == 1 and state.has_header -%}
+      {%- set body = body + '[user]' -%}
+    {%- else -%}
+      {%- set body = '[start]' + body + '[user]' -%}
+    {%- endif -%}
+  {%- elif row.role == 'assistant' -%}
+    {%- set body = body + '[end]' -%}
+  {%- endif -%}
+  {{- body -}}
+{%- endfor -%}
+)jinja";
+  const std::pair<std::string_view, std::string_view> cases[]{
+      {R"({"messages":[{"role":"assistant","content":""}]})", "[end]"},
+      {R"({"messages":[{"role":"system","content":""},{"role":"user","content":"hi"},{"role":"assistant","content":"yes"}]})",
+       "[start]hi[user]yes[end]"},
+      {R"({"messages":[{"role":"system","content":"rules"},{"role":"user","content":"hi"},{"role":"assistant","content":"yes"}]})",
+       "[start]rules[system]hi[user]yes[end]"},
+  };
+  ExpectReferencePrompts(source, cases, true);
+}
+
+TEST(TemplateAnalysisTest, TaggedAssistantMacroPreservesReasoningAndTools) {
+  constexpr std::string_view source = R"jinja(
+{%- macro assistant(message) -%}
+  {%- generation -%}
+  {%- set reasoning = message.reasoning_content if message.reasoning_content is string else '' -%}
+  {{- '<reply><think>' ~ reasoning ~ '</think>' ~ (message.content or '') -}}
+  {%- if message.tool_calls -%}
+    {%- for entry in message.tool_calls -%}
+      {{- '<tool_call><function=' ~ entry.function.name ~ '>' -}}
+      {%- for name, value in entry.function.arguments | items -%}
+        {{- '<parameter=' ~ name ~ '>' ~ value | tojson ~ '</parameter>' -}}
+      {%- endfor -%}
+      {{- '</function></tool_call>' -}}
+    {%- endfor -%}
+  {%- endif -%}
+  {{- '</reply>' -}}
+  {%- endgeneration -%}
+{%- endmacro -%}
+{%- for message in messages -%}
+  {%- if message.role == 'assistant' -%}
+    {{- assistant(message) -}}
+  {%- else -%}
+    {{- '<' ~ message.role ~ '>' ~ message.content -}}
+  {%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<reply><think>' -}}{%- endif -%}
+)jinja";
+  const std::pair<std::string_view, std::string_view> cases[]{
+      {R"({"messages":[{"role":"system","content":"rules"},{"role":"user","content":"hi"},{"role":"assistant","content":"yes","reasoning_content":"R"}]})",
+       "<system>rules<user>hi<reply><think>R</think>yes</reply>"},
+      {R"({"messages":[{"role":"assistant","content":null,"tool_calls":[{"function":{"name":"lookup","arguments":{"key":7}}}]}],"add_generation_prompt":true})",
+       "<reply><think></think><tool_call><function=lookup><parameter=key>7</parameter></function></tool_call></reply><reply><think>"},
+  };
+  ExpectReferencePrompts(source, cases, true);
+}
+
+TEST(TemplateAnalysisTest, IndependentFramingFlagsHaveARouteBudget) {
+  std::string source = "{% for m in messages %}{% if m.role == 'assistant' %}";
+  for (int i = 0; i < 10; ++i)
+    source += "{% if flag" + std::to_string(i) + " %}A{% else %}B{% endif %}";
+  source += "{{ m.content }}</turn>{% endif %}{% endfor %}";
+  AnalyzedTemplate result;
+  Diagnostic diagnostic;
+  EXPECT_FALSE(CompileAndAnalyze(source, "framing.jinja", {}, Options(false),
+                                 &result, &diagnostic));
+  EXPECT_NE(FormatDiagnostic(diagnostic).find("[analysis.route-budget]"),
+            std::string::npos)
+      << diagnostic.message;
+}
+
+TEST(TemplateAnalysisTest, ReboundNamespacesMatchJinja2) {
+  constexpr std::string_view source = R"fixture(
+{%- macro banner(text) -%}{{- text -}}{%- endmacro -%}
+{%- if thinking -%}
+  {%- set mode = 'reason' -%}
+  {%- set ns = namespace(value='') -%}
+  {%- for word in [mode] -%}{%- set ns.value = word -%}{%- endfor -%}
+  {{- banner(ns.value) -}}
+{%- else -%}
+  {%- set mode = 'answer' -%}
+  {%- set ns = namespace(value='') -%}
+  {%- for word in [mode] -%}{%- set ns.value = word -%}{%- endfor -%}
+  {{- banner(ns.value) -}}
+{%- endif -%}
+{%- set ns = namespace(ending='!') -%}
+{{- ns.ending -}}
+
+{%- for m in messages -%}
+  {{- '<|im_start|>' + m.role + '\n' -}}
+  {%- if m.role == 'assistant' and m.reasoning_content -%}
+    {{- '<think>' + m.reasoning_content + '</think>' -}}
+  {%- endif -%}
+  {{- m.content -}}
+  {{- '<|im_end|>\n' -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{%- endif -%}
+)fixture";
+  const std::pair<std::string_view, std::string_view> cases[] = {
+      {R"fixture({"messages":[{"role":"system","content":"S"},{"role":"user","content":"U"},{"role":"assistant","content":"A","reasoning_content":"R","tool_calls":[{"function":{"name":"find","arguments":{"p":"X"}}},{"function":{"name":"open","arguments":{"q":"Y"}}}]},{"role":"tool","content":"T"},{"role":"assistant","content":"DONE"},{"role":"user","content":"NEXT"}],"add_generation_prompt":true,"thinking":true})fixture",
+       R"fixture(reason!<|im_start|>system
+S<|im_end|>
+<|im_start|>user
+U<|im_end|>
+<|im_start|>assistant
+<think>R</think>A<|im_end|>
+<|im_start|>tool
+T<|im_end|>
+<|im_start|>assistant
+DONE<|im_end|>
+<|im_start|>user
+NEXT<|im_end|>
+<|im_start|>assistant
+)fixture"},
+      {R"fixture({"messages":[{"role":"system","content":"S"},{"role":"user","content":"U"},{"role":"assistant","content":"A","reasoning_content":"R","tool_calls":[{"function":{"name":"find","arguments":{"p":"X"}}},{"function":{"name":"open","arguments":{"q":"Y"}}}]},{"role":"tool","content":"T"},{"role":"assistant","content":"DONE"},{"role":"user","content":"NEXT"}],"add_generation_prompt":true,"thinking":false})fixture",
+       R"fixture(answer!<|im_start|>system
+S<|im_end|>
+<|im_start|>user
+U<|im_end|>
+<|im_start|>assistant
+<think>R</think>A<|im_end|>
+<|im_start|>tool
+T<|im_end|>
+<|im_start|>assistant
+DONE<|im_end|>
+<|im_start|>user
+NEXT<|im_end|>
+<|im_start|>assistant
+)fixture"},
+  };
+  ExpectReferencePrompts(source, cases, false);
+}
+
+TEST(TemplateAnalysisTest, CountDerivedNamespaceJoinMatchesJinja2) {
+  constexpr std::string_view source = R"fixture(
+{%- set last_index = messages | length - 1 -%}
+{%- set ns = namespace(bound=-1) -%}
+{%- if limit_thinking -%}
+  {%- if last_index > 3 -%}
+    {%- set ns.bound = last_index -%}
+  {%- else -%}
+    {%- set ns.bound = 0 -%}
+  {%- endif -%}
+{%- endif -%}
+
+{%- for m in messages -%}
+  {{- '<|im_start|>' + m.role + '\n' -}}
+  {%- if m.role == 'assistant' and loop.index0 > ns.bound and m.reasoning_content -%}
+    {{- '<think>' + m.reasoning_content + '</think>' -}}
+  {%- endif -%}
+  {{- m.content -}}
+  {{- '<|im_end|>\n' -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{%- endif -%}
+)fixture";
+  const std::pair<std::string_view, std::string_view> cases[] = {
+      {R"fixture({"messages":[{"role":"system","content":"S"},{"role":"user","content":"U"},{"role":"assistant","content":"A","reasoning_content":"R","tool_calls":[{"function":{"name":"find","arguments":{"p":"X"}}},{"function":{"name":"open","arguments":{"q":"Y"}}}]}],"add_generation_prompt":true,"limit_thinking":true})fixture",
+       R"fixture(<|im_start|>system
+S<|im_end|>
+<|im_start|>user
+U<|im_end|>
+<|im_start|>assistant
+<think>R</think>A<|im_end|>
+<|im_start|>assistant
+)fixture"},
+      {R"fixture({"messages":[{"role":"system","content":"S"},{"role":"user","content":"U"},{"role":"assistant","content":"A","reasoning_content":"R","tool_calls":[{"function":{"name":"find","arguments":{"p":"X"}}},{"function":{"name":"open","arguments":{"q":"Y"}}}]},{"role":"tool","content":"T"},{"role":"assistant","content":"DONE"},{"role":"user","content":"NEXT"}],"add_generation_prompt":true,"limit_thinking":true})fixture",
+       R"fixture(<|im_start|>system
+S<|im_end|>
+<|im_start|>user
+U<|im_end|>
+<|im_start|>assistant
+A<|im_end|>
+<|im_start|>tool
+T<|im_end|>
+<|im_start|>assistant
+DONE<|im_end|>
+<|im_start|>user
+NEXT<|im_end|>
+<|im_start|>assistant
+)fixture"},
+      {R"fixture({"messages":[{"role":"system","content":"S"},{"role":"user","content":"U"},{"role":"assistant","content":"A","reasoning_content":"R","tool_calls":[{"function":{"name":"find","arguments":{"p":"X"}}},{"function":{"name":"open","arguments":{"q":"Y"}}}]},{"role":"tool","content":"T"},{"role":"assistant","content":"DONE"},{"role":"user","content":"NEXT"}],"add_generation_prompt":true,"limit_thinking":false})fixture",
+       R"fixture(<|im_start|>system
+S<|im_end|>
+<|im_start|>user
+U<|im_end|>
+<|im_start|>assistant
+<think>R</think>A<|im_end|>
+<|im_start|>tool
+T<|im_end|>
+<|im_start|>assistant
+DONE<|im_end|>
+<|im_start|>user
+NEXT<|im_end|>
+<|im_start|>assistant
+)fixture"},
+  };
+  ExpectReferencePrompts(source, cases, true);
+}
+
+TEST(TemplateAnalysisTest, MixedToolBoundariesMatchJinja2) {
+  constexpr std::string_view source = R"fixture(
+{%- for m in messages -%}
+  {{- '<|im_start|>' + m.role + '\n' -}}
+  {%- if m.role == 'assistant' and m.reasoning_content -%}
+    {{- '<think>' + m.reasoning_content + '</think>' -}}
+  {%- endif -%}
+  {{- m.content -}}
+  {%- if m.role == 'assistant' and m.tool_calls -%}
+    {%- for call in m.tool_calls -%}
+      {%- set fn = call.function -%}
+      {%- if fn.arguments is mapping -%}
+        {%- if loop.first -%}
+          {%- if m.content | trim -%}{{- '\n\n<tool_call>\n<function=' -}}
+          {%- else -%}{{- '<tool_call>\n<function=' -}}{%- endif -%}
+        {%- else -%}{{- '\n<tool_call>\n<function=' -}}{%- endif -%}
+        {{- fn.name + '>\n' -}}
+        {%- for key in fn.arguments -%}
+          {{- '<parameter=' + key + '>\n' + fn.arguments[key] + '\n</parameter>\n' -}}
+        {%- endfor -%}
+        {{- '</function>\n</tool_call>' -}}
+      {%- else -%}
+        {%- if loop.first -%}
+          {%- if m.content | trim -%}{{- '\n\n<tool_call>\n' -}}
+          {%- else -%}{{- '<tool_call>\n' -}}{%- endif -%}
+        {%- else -%}{{- '\n<tool_call>\n' -}}{%- endif -%}
+        {{- '{"name": ' + (fn.name | tojson) + ', "arguments": ' + fn.arguments + '}\n</tool_call>' -}}
+      {%- endif -%}
+    {%- endfor -%}
+  {%- endif -%}
+  {{- '<|im_end|>\n' -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{%- endif -%}
+)fixture";
+  const std::pair<std::string_view, std::string_view> cases[] = {
+      {R"fixture({"messages":[{"role":"system","content":"S"},{"role":"user","content":"U"},{"role":"assistant","content":"A","reasoning_content":"R","tool_calls":[{"function":{"name":"find","arguments":{"p":"X"}}},{"function":{"name":"open","arguments":{"q":"Y"}}}]},{"role":"tool","content":"T"},{"role":"assistant","content":"DONE"},{"role":"user","content":"NEXT"}],"add_generation_prompt":true})fixture",
+       R"fixture(<|im_start|>system
+S<|im_end|>
+<|im_start|>user
+U<|im_end|>
+<|im_start|>assistant
+<think>R</think>A
+
+<tool_call>
+<function=find>
+<parameter=p>
+X
+</parameter>
+</function>
+</tool_call>
+<tool_call>
+<function=open>
+<parameter=q>
+Y
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+T<|im_end|>
+<|im_start|>assistant
+DONE<|im_end|>
+<|im_start|>user
+NEXT<|im_end|>
+<|im_start|>assistant
+)fixture"},
+      {R"fixture({"messages":[{"role":"system","content":"S"},{"role":"user","content":"U"},{"role":"assistant","content":"","reasoning_content":"R","tool_calls":[{"function":{"name":"find","arguments":"{\"p\": \"X\"}"}},{"function":{"name":"open","arguments":{"q":"Y"}}}]},{"role":"tool","content":"T"},{"role":"assistant","content":"DONE"},{"role":"user","content":"NEXT"}],"add_generation_prompt":true})fixture",
+       R"fixture(<|im_start|>system
+S<|im_end|>
+<|im_start|>user
+U<|im_end|>
+<|im_start|>assistant
+<think>R</think><tool_call>
+{"name": "find", "arguments": {"p": "X"}}
+</tool_call>
+<tool_call>
+<function=open>
+<parameter=q>
+Y
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+T<|im_end|>
+<|im_start|>assistant
+DONE<|im_end|>
+<|im_start|>user
+NEXT<|im_end|>
+<|im_start|>assistant
+)fixture"},
+  };
+  ExpectReferencePrompts(source, cases, true, true);
+}
+
+// Golden prompts rendered with Jinja2 3.1.6 and trim_blocks/lstrip_blocks.
+TEST(TemplateAnalysisTest, ReasoningClosePrefilledByComplementaryGuard) {
+  constexpr std::string_view source =
+      R"JINJA({%- set enable_thinking = enable_thinking | default(true) -%}
+{%- if enable_thinking -%}
+  {%- set frame_style = 'active' -%}
+{%- else -%}
+  {%- set frame_style = 'closed' -%}
+{%- endif -%}
+{%- for m in messages -%}
+{%- if m.role == 'assistant' -%}
+  {%- set thought = m.reasoning_content | default('') | trim -%}
+  {{- '<assistant><reflect>' -}}
+  {%- if frame_style == 'closed' and not thought -%}
+    {{- '</reflect>' -}}
+    {%- set frame = '' -%}
+  {%- else -%}
+    {%- set frame = thought + '</reflect>' -%}
+  {%- endif -%}
+  {{- frame + m.content -}}
+  {{- '</turn>' -}}
+{%- else -%}
+  {{- '<' + m.role + '>' + m.content + '</turn>' -}}
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+  {{- '<assistant><reflect>' -}}
+  {%- if frame_style == 'closed' -%}{{- '</reflect>' -}}{%- endif -%}
+{%- endif -%})JINJA";
+  const std::pair<std::string_view, std::string_view> cases[] = {
+      {R"JSON({"messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"First?"},{"role":"assistant","content":"One."},{"role":"user","content":"Then?"},{"role":"assistant","content":"Two.","reasoning_content":"  Count.  "},{"role":"user","content":"Next?"}],"enable_thinking":false,"add_generation_prompt":true})JSON",
+       R"TEXT(<system>Be brief.</turn><user>First?</turn><assistant><reflect></reflect>One.</turn><user>Then?</turn><assistant><reflect>Count.</reflect>Two.</turn><user>Next?</turn><assistant><reflect></reflect>)TEXT"},
+      {R"JSON({"messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"First?"},{"role":"assistant","content":"One."},{"role":"user","content":"Then?"},{"role":"assistant","content":"Two.","reasoning_content":"  Count.  "},{"role":"user","content":"Next?"}],"enable_thinking":true,"add_generation_prompt":true})JSON",
+       R"TEXT(<system>Be brief.</turn><user>First?</turn><assistant><reflect></reflect>One.</turn><user>Then?</turn><assistant><reflect>Count.</reflect>Two.</turn><user>Next?</turn><assistant><reflect>)TEXT"},
+      {R"JSON({"messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"First?"},{"role":"assistant","content":"One."},{"role":"user","content":"Then?"},{"role":"assistant","content":"Two.","reasoning_content":"  Count.  "},{"role":"user","content":"Next?"}],"enable_thinking":false,"add_generation_prompt":false})JSON",
+       R"TEXT(<system>Be brief.</turn><user>First?</turn><assistant><reflect></reflect>One.</turn><user>Then?</turn><assistant><reflect>Count.</reflect>Two.</turn><user>Next?</turn>)TEXT"},
+  };
+  ExpectReferencePrompts(source, cases, true, true);
+}
+
+TEST(TemplateAnalysisTest, PrivateHistoryValidationMatchesJinja2) {
+  constexpr std::string_view source = R"fixture(
+{%- set ns = namespace(index=0) -%}
+{%- for m in messages -%}
+  {%- if m.role != 'system' and not (m.role == 'tool' or m.get('tool_calls')) -%}
+    {%- if (m.role == 'user') != (ns.index % 2 == 0) -%}
+      {{- raise_exception('roles must alternate') -}}
+    {%- endif -%}
+    {%- set ns.index = ns.index + 1 -%}
+  {%- endif -%}
+{%- endfor -%}
+
+{%- for m in messages -%}
+  {{- '<|im_start|>' + m.role + '\n' -}}
+  {%- if m.role == 'assistant' and m.reasoning_content -%}
+    {{- '<think>' + m.reasoning_content + '</think>' -}}
+  {%- endif -%}
+  {{- m.content -}}
+  {{- '<|im_end|>\n' -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{%- endif -%}
+)fixture";
+  const std::pair<std::string_view, std::string_view> cases[] = {
+      {R"fixture({"messages":[{"role":"system","content":"S"},{"role":"user","content":"U"},{"role":"assistant","content":"A","reasoning_content":"R","tool_calls":[{"function":{"name":"find","arguments":{"p":"X"}}},{"function":{"name":"open","arguments":{"q":"Y"}}}]},{"role":"tool","content":"T"},{"role":"assistant","content":"DONE"},{"role":"user","content":"NEXT"}],"add_generation_prompt":true})fixture",
+       R"fixture(<|im_start|>system
+S<|im_end|>
+<|im_start|>user
+U<|im_end|>
+<|im_start|>assistant
+<think>R</think>A<|im_end|>
+<|im_start|>tool
+T<|im_end|>
+<|im_start|>assistant
+DONE<|im_end|>
+<|im_start|>user
+NEXT<|im_end|>
+<|im_start|>assistant
+)fixture"},
+  };
+  ExpectReferencePrompts(source, cases, true);
+}
+
+TEST(TemplateAnalysisTest, PreviousRoleScanMatchesJinja2) {
+  constexpr std::string_view source = R"fixture(
+{%- for m in messages -%}
+    {%- if m.role != 'tool' -%}
+        {%- set previous = namespace(role=none, found=false) -%}
+        {%- if loop.index0 > 0 -%}
+            {%- for j in range(loop.index0 - 1, -1, -1) -%}
+                {%- if not previous.found -%}
+                    {%- if messages[j].role != 'tool' -%}
+                        {%- set previous.role = messages[j].role -%}
+                        {%- set previous.found = true -%}
+                    {%- endif -%}
+                {%- endif -%}
+            {%- endfor -%}
+        {%- endif -%}
+        {{- '<|im_start|>' + m.role + '\n' -}}
+        {%- if m.role == 'assistant' and previous.role == 'assistant' -%}
+            {{- 'follow-up:' -}}
+        {%- endif -%}
+        {%- if m.role == 'assistant' and m.reasoning_content -%}
+            {{- '<think>' + m.reasoning_content + '</think>' -}}
+        {%- endif -%}
+        {{- m.content + '<|im_end|>\n' -}}
+    {%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{%- endif -%}
+)fixture";
+  const std::pair<std::string_view, std::string_view> cases[] = {
+      {R"fixture({"messages":[{"role":"system","content":"S"},{"role":"user","content":"U"},{"role":"assistant","content":"A","reasoning_content":"R"},{"role":"tool","content":"T"},{"role":"assistant","content":"NEXT"}],"add_generation_prompt":true})fixture",
+       R"fixture(<|im_start|>system
+S<|im_end|>
+<|im_start|>user
+U<|im_end|>
+<|im_start|>assistant
+<think>R</think>A<|im_end|>
+<|im_start|>assistant
+follow-up:NEXT<|im_end|>
+<|im_start|>assistant
+)fixture"},
+  };
+  ExpectReferencePrompts(source, cases, true);
+}
+
 TEST(TemplateAnalysisTest, RetainedSplitSegmentsMatchJinja2) {
   constexpr std::string_view source = R"jinja(
 {%- set split = namespace(reasoning='', content='') -%}
@@ -715,6 +1192,30 @@ TEST(TemplateAnalysisTest, FirstActiveEffortContextControlsSuccessOrFailure) {
         EXPECT_EQ(result.reasoning.default_effort, 4);
       }
     }
+  }
+}
+
+TEST(TemplateAnalysisTest, DeadEffortRewritePreservesEffortGuard) {
+  auto source = OriginalSpark();
+  const auto guard =
+      source.find("{%- if resolved_reasoning_effort not in ('high', 'low') %}");
+  ASSERT_NE(guard, std::string::npos);
+  source.insert(guard, "{%- if false %}"
+                       "{%- set resolved_reasoning_effort = 'rewritten' %}"
+                       "{%- endif %}");
+  GeneratedTemplate input;
+  Diagnostic diagnostic;
+  ASSERT_TRUE(CompileTemplate(source, "dead-effort.jinja", &input, &diagnostic))
+      << FormatDiagnostic(diagnostic);
+  for (bool bytecode : {false, true}) {
+    SCOPED_TRACE(bytecode);
+    AnalyzedTemplate result;
+    ASSERT_TRUE(AnalyzeTemplate(source, "dead-effort.jinja", input, {},
+                                Options(bytecode), &result, &diagnostic))
+        << FormatDiagnostic(diagnostic);
+    EXPECT_TRUE(result.reasoning.enabled);
+    EXPECT_EQ(result.reasoning.effort_mask, 20);
+    EXPECT_EQ(result.reasoning.default_effort, 4);
   }
 }
 

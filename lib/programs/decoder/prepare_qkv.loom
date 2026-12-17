@@ -19,6 +19,8 @@ kernel.decl @llm.attention.qk_rope_store_h128(%C: index, %QH: index, %KH: index,
 
 func.decl @llm.decoder.qk_store_cache_layout(%layer: index, %pool: index, %capacity: index, %kv: index, %cache_base: offset) -> (offset, offset, offset)
 
+kernel.decl @llm.decoder.prepare_qk_h64(%rows: index, %heads: index) launch(%capacity: index, %epsilon: f32, %rope_log_step: f32, %control_origin: offset, %epoch: buffer, %projection: buffer, %gamma: buffer, %output: buffer)
+
 kernel.decl @llm.decoder.prepare_qk_h128(%rows: index, %heads: index) launch(%capacity: index, %epsilon: f32, %rope_log_step: f32, %control_origin: offset, %epoch: buffer, %projection: buffer, %gamma: buffer, %output: buffer)
 
 kernel.decl @llm.decoder.prepare_qk_yarn_h128(%rows: index, %heads: index) launch(%capacity: index, %epsilon: f32, %rope_log_step: f32, %factor: f32, %low: f32, %high: f32, %amplitude: f32, %control_origin: offset, %epoch: buffer, %projection: buffer, %gamma: buffer, %output: buffer)
@@ -71,20 +73,30 @@ template.def<@llm.decoder.prepare_attention> @llm_decoder_prepare_attention_bias
 }
 
 template.def<@llm.decoder.prepare_qkv_for_mode> @llm_decoder_prepare_qkv_norm(%mode: index, %layer: index, %rows: index, %control_origin: offset, %capacity: index, %qwidth: index, %kv: index, %qh: index, %kh: index, %rope_step: f32, %epsilon: f32, %parameters: buffer, %q: buffer, %k: buffer, %v: buffer, %query: buffer, %key: buffer, %count: buffer, %epoch: buffer) where [eq(%mode, 2), range(%rows, 1, 512)] {
-  %qnorm = command.parameter %parameters, "blk.{}.attn_q_norm.weight"[%layer] : view<128xf32>
-  %knorm = command.parameter %parameters, "blk.{}.attn_k_norm.weight"[%layer] : view<128xf32>
-  %kind = config.get @loom_port.model.rope_yarn : index
-  %zero = index.constant 0 : index
-  %yarn = index.cmp ne, %kind, %zero : index
-  scf.if %yarn {
-    %factor = config.get @loom_port.model.rope_factor : f32
-    %low = config.get @loom_port.model.rope_correction_low : f32
-    %high = config.get @loom_port.model.rope_correction_high : f32
-    %amplitude = config.get @loom_port.model.rope_amplitude : f32
-    kernel.launch @llm.decoder.prepare_qk_yarn_h128[%rows, %qh](%capacity, %epsilon, %rope_step, %factor, %low, %high, %amplitude, %control_origin, %epoch, %q, %qnorm, %query) : [index, index](index, f32, f32, f32, f32, f32, f32, offset, buffer, buffer, view<128xf32>, buffer)
-    kernel.launch @llm.decoder.prepare_qk_yarn_h128[%rows, %kh](%capacity, %epsilon, %rope_step, %factor, %low, %high, %amplitude, %control_origin, %epoch, %k, %knorm, %key) : [index, index](index, f32, f32, f32, f32, f32, f32, offset, buffer, buffer, view<128xf32>, buffer)
+  %h = index.div %qwidth, %qh : index
+  %h64 = index.constant 64 : index
+  %compact = index.cmp eq, %h, %h64 : index
+  scf.if %compact {
+    %qnorm = command.parameter %parameters, "blk.{}.attn_q_norm.weight"[%layer] : view<64xf32>
+    %knorm = command.parameter %parameters, "blk.{}.attn_k_norm.weight"[%layer] : view<64xf32>
+    kernel.launch @llm.decoder.prepare_qk_h64[%rows, %qh](%capacity, %epsilon, %rope_step, %control_origin, %epoch, %q, %qnorm, %query) : [index, index](index, f32, f32, offset, buffer, buffer, view<64xf32>, buffer)
+    kernel.launch @llm.decoder.prepare_qk_h64[%rows, %kh](%capacity, %epsilon, %rope_step, %control_origin, %epoch, %k, %knorm, %key) : [index, index](index, f32, f32, offset, buffer, buffer, view<64xf32>, buffer)
   } else {
-    template.apply<@llm.decoder.prepare_qk_pair>(%rows, %qh, %kh, %capacity, %epsilon, %rope_step, %control_origin, %epoch, %q, %k, %qnorm, %knorm, %query, %key) : (index, index, index, index, f32, f32, offset, buffer, buffer, buffer, view<128xf32>, view<128xf32>, buffer, buffer)
+    %qnorm = command.parameter %parameters, "blk.{}.attn_q_norm.weight"[%layer] : view<128xf32>
+    %knorm = command.parameter %parameters, "blk.{}.attn_k_norm.weight"[%layer] : view<128xf32>
+    %kind = config.get @loom_port.model.rope_yarn : index
+    %zero = index.constant 0 : index
+    %yarn = index.cmp ne, %kind, %zero : index
+    scf.if %yarn {
+      %factor = config.get @loom_port.model.rope_factor : f32
+      %low = config.get @loom_port.model.rope_correction_low : f32
+      %high = config.get @loom_port.model.rope_correction_high : f32
+      %amplitude = config.get @loom_port.model.rope_amplitude : f32
+      kernel.launch @llm.decoder.prepare_qk_yarn_h128[%rows, %qh](%capacity, %epsilon, %rope_step, %factor, %low, %high, %amplitude, %control_origin, %epoch, %q, %qnorm, %query) : [index, index](index, f32, f32, f32, f32, f32, f32, offset, buffer, buffer, view<128xf32>, buffer)
+      kernel.launch @llm.decoder.prepare_qk_yarn_h128[%rows, %kh](%capacity, %epsilon, %rope_step, %factor, %low, %high, %amplitude, %control_origin, %epoch, %k, %knorm, %key) : [index, index](index, f32, f32, f32, f32, f32, f32, offset, buffer, buffer, view<128xf32>, buffer)
+    } else {
+      template.apply<@llm.decoder.prepare_qk_pair>(%rows, %qh, %kh, %capacity, %epsilon, %rope_step, %control_origin, %epoch, %q, %k, %qnorm, %knorm, %query, %key) : (index, index, index, index, f32, f32, offset, buffer, buffer, buffer, view<128xf32>, view<128xf32>, buffer, buffer)
+    }
   }
   template.return
 }
@@ -93,24 +105,34 @@ template.def<@llm.decoder.prepare_attention> @llm_decoder_prepare_attention_norm
   %stride, %key_origin, %value_origin = func.call @llm.decoder.qk_store_cache_layout(%layer, %pool, %capacity, %kv, %cache_base) : (index, index, index, index, offset) -> (offset, offset, offset)
   %unused_index = index.constant 0 : index
   %unused = scalar.constant 0.0 : f32
-  %qn = command.parameter %parameters, "blk.{}.attn_q_norm.weight"[%layer] : view<128xf32>
-  %kn = command.parameter %parameters, "blk.{}.attn_k_norm.weight"[%layer] : view<128xf32>
-  %kind = config.get @loom_port.model.rope_yarn : index
-  %is_yarn = index.cmp ne, %kind, %unused_index : index
-  scf.if %is_yarn {
-    %mode = index.constant 2 : index
-    %factor = config.get @loom_port.model.rope_factor : f32
-    %low = config.get @loom_port.model.rope_correction_low : f32
-    %high = config.get @loom_port.model.rope_correction_high : f32
-    %amplitude = config.get @loom_port.model.rope_amplitude : f32
-    kernel.launch @llm.attention.qk_rope_store_h128[%rows, %qh, %kh, %mode](%mode, %qh, %kh, %capacity, %pool, %unused_index, %rope_step, %epsilon, %factor, %low, %high, %amplitude, %unused_index, %unused, %stride, %key_origin, %value_origin, %control_origin, %map_origin, %count, %epoch, %map, %q, %k, %v, %qn, %kn, %v, %query, %cache) : [index, index, index, index](index, index, index, index, index, index, f32, f32, f32, f32, f32, f32, index, f32, offset, offset, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, view<128xf32>, view<128xf32>, buffer, buffer, buffer)
+  %h = index.div %qwidth, %qh : index
+  %h64 = index.constant 64 : index
+  %compact = index.cmp eq, %h, %h64 : index
+  scf.if %compact {
+    %qn = command.parameter %parameters, "blk.{}.attn_q_norm.weight"[%layer] : view<64xf32>
+    %kn = command.parameter %parameters, "blk.{}.attn_k_norm.weight"[%layer] : view<64xf32>
+    %mode = index.constant 1 : index
+    kernel.launch @llm.attention.qk_rope_store_h64[%rows, %qh, %kh, %mode](%mode, %qh, %kh, %capacity, %pool, %unused_index, %rope_step, %epsilon, %unused, %unused, %unused, %unused, %unused_index, %unused, %stride, %key_origin, %value_origin, %control_origin, %map_origin, %count, %epoch, %map, %q, %k, %v, %qn, %kn, %v, %query, %cache) : [index, index, index, index](index, index, index, index, index, index, f32, f32, f32, f32, f32, f32, index, f32, offset, offset, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, view<64xf32>, view<64xf32>, buffer, buffer, buffer)
   } else {
-    %paired = index.cmp uge, %qh, %kh : index
-    scf.if %paired {
-      kernel.launch @llm.attention.qk_rope_store_plain_pair_h128[%rows, %qh, %kh](%qh, %kh, %capacity, %pool, %rope_step, %epsilon, %stride, %key_origin, %value_origin, %control_origin, %map_origin, %epoch, %map, %q, %k, %v, %qn, %kn, %query, %cache) : [index, index, index](index, index, index, index, f32, f32, offset, offset, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, view<128xf32>, view<128xf32>, buffer, buffer)
+    %qn = command.parameter %parameters, "blk.{}.attn_q_norm.weight"[%layer] : view<128xf32>
+    %kn = command.parameter %parameters, "blk.{}.attn_k_norm.weight"[%layer] : view<128xf32>
+    %kind = config.get @loom_port.model.rope_yarn : index
+    %is_yarn = index.cmp ne, %kind, %unused_index : index
+    scf.if %is_yarn {
+      %mode = index.constant 2 : index
+      %factor = config.get @loom_port.model.rope_factor : f32
+      %low = config.get @loom_port.model.rope_correction_low : f32
+      %high = config.get @loom_port.model.rope_correction_high : f32
+      %amplitude = config.get @loom_port.model.rope_amplitude : f32
+      kernel.launch @llm.attention.qk_rope_store_h128[%rows, %qh, %kh, %mode](%mode, %qh, %kh, %capacity, %pool, %unused_index, %rope_step, %epsilon, %factor, %low, %high, %amplitude, %unused_index, %unused, %stride, %key_origin, %value_origin, %control_origin, %map_origin, %count, %epoch, %map, %q, %k, %v, %qn, %kn, %v, %query, %cache) : [index, index, index, index](index, index, index, index, index, index, f32, f32, f32, f32, f32, f32, index, f32, offset, offset, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, view<128xf32>, view<128xf32>, buffer, buffer, buffer)
     } else {
-      %mode = index.constant 1 : index
-      kernel.launch @llm.attention.qk_rope_store_h128[%rows, %qh, %kh, %mode](%mode, %qh, %kh, %capacity, %pool, %unused_index, %rope_step, %epsilon, %unused, %unused, %unused, %unused, %unused_index, %unused, %stride, %key_origin, %value_origin, %control_origin, %map_origin, %count, %epoch, %map, %q, %k, %v, %qn, %kn, %v, %query, %cache) : [index, index, index, index](index, index, index, index, index, index, f32, f32, f32, f32, f32, f32, index, f32, offset, offset, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, view<128xf32>, view<128xf32>, buffer, buffer, buffer)
+      %paired = index.cmp uge, %qh, %kh : index
+      scf.if %paired {
+        kernel.launch @llm.attention.qk_rope_store_plain_pair_h128[%rows, %qh, %kh](%qh, %kh, %capacity, %pool, %rope_step, %epsilon, %stride, %key_origin, %value_origin, %control_origin, %map_origin, %epoch, %map, %q, %k, %v, %qn, %kn, %query, %cache) : [index, index, index](index, index, index, index, f32, f32, offset, offset, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, view<128xf32>, view<128xf32>, buffer, buffer)
+      } else {
+        %mode = index.constant 1 : index
+        kernel.launch @llm.attention.qk_rope_store_h128[%rows, %qh, %kh, %mode](%mode, %qh, %kh, %capacity, %pool, %unused_index, %rope_step, %epsilon, %unused, %unused, %unused, %unused, %unused_index, %unused, %stride, %key_origin, %value_origin, %control_origin, %map_origin, %count, %epoch, %map, %q, %k, %v, %qn, %kn, %v, %query, %cache) : [index, index, index, index](index, index, index, index, index, index, f32, f32, f32, f32, f32, f32, index, f32, offset, offset, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, view<128xf32>, view<128xf32>, buffer, buffer, buffer)
+      }
     }
   }
   template.return

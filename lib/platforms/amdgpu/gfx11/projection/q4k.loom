@@ -132,6 +132,60 @@ func.def inline @llm.platform.projection.q4_m256_decode(%column: index, %header:
   func.return %values : vector<16xf16>
 }
 
+// Paired projection stages both halves of one GGML scale/minimum group.
+func.def readonly inline @llm.platform.projection.q4_m256_prefetch_k32(%w: buffer, %row_origin: offset, %column: index) -> (vector<4xi32>, vector<4xi32>, vector<4xi32>) {
+  %c2 = index.constant 2 : index
+  %c8 = index.constant 8 : index
+  %c32 = index.constant 32 : index
+  %c256 = index.constant 256 : index
+  %block_bytes = index.constant 144 : offset
+  %sixteen = index.constant 16 : offset
+  %super = index.div %column, %c256 : index
+  %within = index.rem %column, %c256 : index
+  %group_value = index.div %within, %c32 : index
+  %group = index.assume %group_value [range(%group_value, 0, 7)] : index
+  %block_add = index.scale %super, %block_bytes : index, offset -> offset
+  %block_origin = index.add %row_origin, %block_add : offset
+  %header_view = buffer.view %w[%block_origin] : buffer -> view<4xi32>
+  %header = vector.load %header_view[0] : view<4xi32> -> vector<4xi32>
+  %page = index.div %group, %c2 : index
+  %word_page = index.mul %page, %c8 : index
+  %payload = index.add %block_origin, %sixteen : offset
+  %words = buffer.view %w[%payload] : buffer -> view<32xi32>
+  %packed = vector.load %words[%word_page] : view<32xi32> -> vector<8xi32>
+  %low = vector.slice %packed[0] : vector<8xi32> -> vector<4xi32>
+  %high = vector.slice %packed[4] : vector<8xi32> -> vector<4xi32>
+  func.return %header, %low, %high : vector<4xi32>, vector<4xi32>, vector<4xi32>
+}
+
+func.def inline @llm.platform.projection.q4_m256_decode_k32(%column: index, %header: vector<4xi32>, %low: vector<4xi32>, %high: vector<4xi32>) -> (vector<32xf16>) {
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c32 = index.constant 32 : index
+  %c256 = index.constant 256 : index
+  %nibble_mask = vector.splati 252645135 : vector<8xi32>
+  %within = index.rem %column, %c256 : index
+  %group_value = index.div %within, %c32 : index
+  %group = index.assume %group_value [range(%group_value, 0, 7)] : index
+  %nibble = index.rem %group, %c2 : index
+  %shift_bits = index.mul %nibble, %c4 : index
+  %shift_i32 = index.cast %shift_bits : index to i32
+  %shift = vector.splat %shift_i32 : vector<8xi32>
+  %packed = vector.concat<0> %low, %high : vector<4xi32>, vector<4xi32> -> vector<8xi32>
+  %shifted = vector.shrui %packed, %shift : vector<8xi32>
+  %masked = vector.andi %shifted, %nibble_mask : vector<8xi32>
+  %bytes = vector.bitcast %masked : vector<8xi32> to vector<32xi8>
+  %codes = vector.uitofp %bytes : vector<32xi8> to vector<32xf16>
+  %scale, %minimum = func.call @llm.experts.metadata(%header, %group) : (vector<4xi32>, index) -> (f32, f32)
+  %scale_h = scalar.fptrunc %scale : f32 to f16
+  %neg_min = scalar.negf %minimum : f32
+  %neg_min_h = scalar.fptrunc %neg_min : f32 to f16
+  %scales = vector.splat %scale_h : vector<32xf16>
+  %minima = vector.splat %neg_min_h : vector<32xf16>
+  %values = vector.fmaf %codes, %scales, %minima : vector<32xf16>
+  func.return %values : vector<32xf16>
+}
+
 template.decl @llm.platform.projection.m256_prefetch(%tag: index, %weight: buffer, %row: offset, %column: index) -> (vector<4xi32>, vector<4xi32>, i8, f16)
 
 template.decl @llm.platform.projection.m256_decode(%tag: index, %column: index, %words0: vector<4xi32>, %words1: vector<4xi32>, %scale_code: i8, %block_scale: f16) -> (vector<16xf16>)
@@ -148,7 +202,7 @@ template.def<@llm.platform.projection.m256_decode> device @llm_platform_projecti
   template.return %values : vector<16xf16>
 }
 
-template.decl @llm.platform.projection.m256_single_tile(%tag: index, %block_bytes: offset, %compute_zero: i1, %rows_arg: index, %k_arg: index, %n_arg: index, %x: buffer, %scales: buffer, %w: buffer, %y: buffer, %accumulate: i1, %map: buffer, %map_origin: offset, %plane: offset, %cache: buffer, %fresh: i1)
+template.decl @llm.platform.projection.m256_single_tile(%tag: index, %block_bytes: offset, %compute_zero: i1, %column_tail: i1, %rows_arg: index, %k_arg: index, %n_arg: index, %x: buffer, %scales: buffer, %w: buffer, %y: buffer, %accumulate: i1, %map: buffer, %map_origin: offset, %plane: offset, %cache: buffer, %fresh: i1)
 
 kernel.def target(@llm.platform.target.tuned_wave32) @llm.platform.q4k_donor_m256_value_cache(%rows: index, %n: index) {
   %c1 = index.constant 1 : index
@@ -167,7 +221,8 @@ kernel.def target(@llm.platform.target.tuned_wave32) @llm.platform.q4k_donor_m25
   %tag = index.constant 12 : index
   %block_bytes = index.constant 144 : offset
   %compute_zero = scalar.constant true : i1
-  template.apply<@llm.platform.projection.m256_single_tile>(%tag, %block_bytes, %compute_zero, %rows_arg, %k_arg, %n_arg, %x, %scales, %w, %y, %accumulate, %map, %map_origin, %plane, %cache, %fresh) : (index, offset, i1, index, index, index, buffer, buffer, buffer, buffer, i1, buffer, offset, offset, buffer, i1)
+  %column_tail = scalar.constant false : i1
+  template.apply<@llm.platform.projection.m256_single_tile>(%tag, %block_bytes, %compute_zero, %column_tail, %rows_arg, %k_arg, %n_arg, %x, %scales, %w, %y, %accumulate, %map, %map_origin, %plane, %cache, %fresh) : (index, offset, i1, i1, index, index, index, buffer, buffer, buffer, buffer, i1, buffer, offset, offset, buffer, i1)
   kernel.return
 }
 
@@ -186,7 +241,8 @@ kernel.def target(@llm.platform.target.tuned_wave32) @llm.platform.q4k_donor_m25
   %tag = index.constant 12 : index
   %block_bytes = index.constant 144 : offset
   %compute_zero = scalar.constant true : i1
-  template.apply<@llm.platform.projection.m256_single_tile>(%tag, %block_bytes, %compute_zero, %rows_arg, %k_arg, %n_arg, %x, %scales, %w, %y, %accumulate, %y, %zero_offset, %zero_offset, %y, %fresh) : (index, offset, i1, index, index, index, buffer, buffer, buffer, buffer, i1, buffer, offset, offset, buffer, i1)
+  %column_tail = scalar.constant false : i1
+  template.apply<@llm.platform.projection.m256_single_tile>(%tag, %block_bytes, %compute_zero, %column_tail, %rows_arg, %k_arg, %n_arg, %x, %scales, %w, %y, %accumulate, %y, %zero_offset, %zero_offset, %y, %fresh) : (index, offset, i1, i1, index, index, index, buffer, buffer, buffer, buffer, i1, buffer, offset, offset, buffer, i1)
   kernel.return
 }
 
@@ -205,6 +261,27 @@ kernel.def target(@llm.platform.target.tuned_wave32) @llm.platform.q4k_donor_m25
   %tag = index.constant 12 : index
   %block_bytes = index.constant 144 : offset
   %compute_zero = scalar.constant false : i1
-  template.apply<@llm.platform.projection.m256_single_tile>(%tag, %block_bytes, %compute_zero, %rows_arg, %k_arg, %n_arg, %x, %scales, %w, %y, %accumulate, %y, %zero_offset, %zero_offset, %y, %fresh) : (index, offset, i1, index, index, index, buffer, buffer, buffer, buffer, i1, buffer, offset, offset, buffer, i1)
+  %column_tail = scalar.constant false : i1
+  template.apply<@llm.platform.projection.m256_single_tile>(%tag, %block_bytes, %compute_zero, %column_tail, %rows_arg, %k_arg, %n_arg, %x, %scales, %w, %y, %accumulate, %y, %zero_offset, %zero_offset, %y, %fresh) : (index, offset, i1, i1, index, index, index, buffer, buffer, buffer, buffer, i1, buffer, offset, offset, buffer, i1)
+  kernel.return
+}
+
+kernel.def target(@llm.platform.target.tuned_wave32) @llm.platform.q4k_donor_m256_tail(%rows: index, %n: index) {
+  %one = index.constant 1 : index
+  %tile = index.constant 256 : index
+  %cols = index.constant 128 : index
+  %half = index.constant 64 : index
+  %width = index.add %n, %half : index
+  %col_tiles = index.div %width, %cols : index
+  %row_tiles = index.div %rows, %tile : index
+  kernel.launch.config workgroups(%col_tiles, %row_tiles, %one) workgroup_size(%tile, %one, %one) : index
+} launch(%rows: index, %k: index, %n: index, %input: buffer, %scales: buffer, %weight: buffer, %output: buffer, %accumulate: i1) {
+  %origin = index.constant 0 : offset
+  %tag = index.constant 12 : index
+  %bytes = index.constant 144 : offset
+  %tail = scalar.constant true : i1
+  %no = scalar.constant false : i1
+  %compute_zero = scalar.cmpi eq, %accumulate, %no : i1
+  template.apply<@llm.platform.projection.m256_single_tile>(%tag, %bytes, %compute_zero, %tail, %rows, %k, %n, %input, %scales, %weight, %output, %accumulate, %output, %origin, %origin, %output, %no) : (index, offset, i1, i1, index, index, index, buffer, buffer, buffer, buffer, i1, buffer, offset, offset, buffer, i1)
   kernel.return
 }

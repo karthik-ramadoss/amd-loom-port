@@ -266,19 +266,27 @@ void LoomBlock::Write(std::string &out, size_t depth,
       const auto &region = *std::get<std::shared_ptr<const WhileRegion>>(entry);
       WriteResultValues(region.results, out, value_names, values, symbols);
       out += "scf.while(";
-      Join(region.arguments, out, [&](const LoopArgument &arg) {
+      auto local_values = values;
+      std::vector<LoopArgument> carried;
+      for (const auto &arg : region.arguments) {
+        if (arg.carried)
+          carried.push_back(arg);
+        else
+          local_values.emplace(arg.value, arg.initial);
+      }
+      Join(carried, out, [&](const LoopArgument &arg) {
         write(arg.value + " = " + arg.initial + " : " + arg.type);
       });
       out += ") -> (";
       WriteResultTypes(region.results, out, value_names, values, symbols);
       out += ") {\n";
-      region.before.Write(out, depth + 1, value_names, values, symbols);
+      region.before.Write(out, depth + 1, value_names, local_values, symbols);
       out += indent + "} do(";
-      Join(region.arguments, out, [&](const LoopArgument &arg) {
+      Join(carried, out, [&](const LoopArgument &arg) {
         write(arg.value + ": " + arg.type);
       });
       out += ") {\n";
-      region.after.Write(out, depth + 1, value_names, values, symbols);
+      region.after.Write(out, depth + 1, value_names, local_values, symbols);
       out += indent + "}\n";
     }
   }

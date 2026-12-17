@@ -18,9 +18,9 @@ template.def<@llm.decoder.last_greedy> @llm_decoder_last_greedy(%capacity: index
   template.return
 }
 
-template.decl @llm.decoder.post_embedding(%rows: index, %width: index, %count: buffer, %residual: buffer)
+template.decl @llm.decoder.post_embedding(%rows: index, %width: index, %origin: offset, %epoch: buffer, %parameters: buffer, %count: buffer, %residual: buffer)
 
-template.def<@llm.decoder.post_embedding> @llm_decoder_post_embedding_identity(%rows: index, %width: index, %count: buffer, %residual: buffer) {
+template.def<@llm.decoder.post_embedding> @llm_decoder_post_embedding_identity(%rows: index, %width: index, %origin: offset, %epoch: buffer, %parameters: buffer, %count: buffer, %residual: buffer) {
   template.return
 }
 
@@ -51,7 +51,7 @@ command.def @loom_port.model.execute(%rows: index) launch(%parameters: buffer, %
   %embedding_tag = config.get @loom_port.model.embedding_tag : index
   %embedding_output = buffer.view %residual[%zero_offset] : buffer -> view<[%rows]x[%embedding_width]xf32>
   template.apply<@llm.embedding.ordinary_f32>(%rows, %embedding_width, %embedding_vocab, %embedding_tag, %embedding_bytes, %descriptor_origin, %epoch, %count, %input_ids, %embedding, %embedding_output) : (index, index, index, index, index, offset, buffer, buffer, buffer, view<[%embedding_bytes]xi8>, view<[%rows]x[%embedding_width]xf32>)
-  template.apply<@llm.decoder.post_embedding>(%rows, %embedding_width, %count, %residual) : (index, index, buffer, buffer)
+  template.apply<@llm.decoder.post_embedding>(%rows, %embedding_width, %descriptor_origin, %epoch, %parameters, %count, %residual) : (index, index, offset, buffer, buffer, buffer, buffer)
   %hidden = config.get @loom_port.model.hidden_size : index
   template.apply<@loom_port.decoder.run_layers>(%rows, %hidden, %phase, %descriptor_origin, %parameters, %residual, %epoch, %map, %cache, %count) : (index, index, index, offset, buffer, buffer, buffer, buffer, buffer, buffer)
   %vocab = config.get @loom_port.model.vocabulary_size : index

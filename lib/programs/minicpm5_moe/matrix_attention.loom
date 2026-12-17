@@ -1,0 +1,56 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+func.decl @llm.decoder.active_row(%row: index, %rows: index, %count: buffer) -> (i1)
+
+func.decl pure @loom_port.config.layer_gate(%layer: index) -> (index, index)
+
+func.decl pure @loom_port.config.layer_attention(%layer: index) -> (index, index, index, index, index, index, index, index)
+
+template.decl @minicpm5_moe.matrix_attention(%layer: index, %rows: index, %control_origin: offset, %hidden: index, %qwidth: index, %kv: index, %qh: index, %kh: index, %layers: index, %capacity: index, %pool: index, %cache_base: offset, %map_origin: offset, %rope_step: f32, %epsilon: f32, %scale: f32, %parameters: buffer, %normalized: buffer, %residual: buffer, %count: buffer, %epoch: buffer, %map: buffer, %cache: buffer)
+
+template.decl @llm.projection.matrix_attention_inputs(%parameters: buffer, %layer: index, %rows: index, %qwidth: index, %kv: index, %word: offset, %qb: index, %kb: index, %vb: index, %ob: index) -> (index, offset, view<[%qb]xi8>, view<[%kb]xi8>, view<[%vb]xi8>, view<[%ob]xi8>, buffer, buffer, buffer)
+
+template.decl @llm.projection.matrix(%rows: index, %input_width: index, %output_width: index, %tag: index, %weight_bytes: index, %count: buffer, %input: buffer, %weight: view<[%weight_bytes]xi8>, %output: buffer)
+
+template.decl @llm.projection.matrix_qkv(%capacity: index, %input_width: index, %query_width: index, %kv_width: index, %query_tag: index, %key_tag: index, %value_tag: index, %query_bytes: index, %key_bytes: index, %value_bytes: index, %count: buffer, %input: buffer, %query_weight: view<[%query_bytes]xi8>, %key_weight: view<[%key_bytes]xi8>, %value_weight: view<[%value_bytes]xi8>, %query: buffer, %key: buffer, %value: buffer)
+
+template.decl @llm.decoder.prepare_qkv(%layer: index, %rows: index, %control_origin: offset, %capacity: index, %qwidth: index, %kv: index, %qh: index, %kh: index, %rope_step: f32, %epsilon: f32, %parameters: buffer, %q: buffer, %k: buffer, %v: buffer, %query: buffer, %key: buffer, %count: buffer, %epoch: buffer)
+
+template.decl @llm.attention.decode_gated_rows(%kind: index, %H: index, %rows: index, %qh: index, %kh: index, %layer: index, %layers: index, %capacity: index, %window: index, %pool: index, %scale: f32, %cache_base: offset, %co: offset, %mo: offset, %control: buffer, %map: buffer, %query: buffer, %gate: buffer, %cache: buffer, %out: buffer)
+
+kernel.decl @llm.decoder.publish_kv_h128(%rows: index, %heads: index) launch(%layer: index, %layers: index, %capacity: index, %pool: index, %cache_base: offset, %control_origin: offset, %map_origin: offset, %epoch: buffer, %map: buffer, %key: buffer, %value: buffer, %cache: buffer)
+
+kernel.decl @llm.decoder.residual(%rows: index, %width: index) launch(%width_arg: index, %count: buffer, %source: buffer, %residual: buffer)
+
+kernel.decl @minicpm5_moe.sigmoid(%rows: index, %width: index) launch(%rows_arg: index, %width_arg: index, %count: buffer, %input: buffer, %output: buffer)
+
+template.def<@minicpm5_moe.matrix_attention> @minicpm5_moe_matrix_attention(%layer: index, %rows: index, %control_origin: offset, %hidden: index, %qwidth: index, %kv: index, %qh: index, %kh: index, %layers: index, %capacity: index, %pool: index, %cache_base: offset, %map_origin: offset, %rope_step: f32, %epsilon: f32, %scale: f32, %parameters: buffer, %normalized: buffer, %residual: buffer, %count: buffer, %epoch: buffer, %map: buffer, %cache: buffer) where [range(%rows, 1, 512)] {
+  %word = index.constant 4 : offset
+  %qt, %kt, %vt, %ot, %qb, %kb, %vb, %ob = func.call pure @loom_port.config.layer_attention(%layer) : (index) -> (index, index, index, index, index, index, index, index)
+  %physical, %q_bytes, %qw, %kw, %vw, %ow, %q, %k, %v = template.apply<@llm.projection.matrix_attention_inputs>(%parameters, %layer, %rows, %qwidth, %kv, %word, %qb, %kb, %vb, %ob) : (buffer, index, index, index, index, offset, index, index, index, index) -> (index, offset, view<[%qb]xi8>, view<[%kb]xi8>, view<[%vb]xi8>, view<[%ob]xi8>, buffer, buffer, buffer)
+  %projected_elements = index.mul %physical, %hidden : index
+  %projected_bytes = index.scale %projected_elements, %word : index, offset -> offset
+  %projected = buffer.alloca<global> align(256) %projected_bytes : buffer
+  %query_elements = index.mul %rows, %qwidth : index
+  %query_bytes = index.scale %query_elements, %word : index, offset -> offset
+  %query = buffer.alloca<global> align(256) %query_bytes : buffer
+  %key_elements = index.mul %rows, %kv : index
+  %key_bytes = index.scale %key_elements, %word : index, offset -> offset
+  %key = buffer.alloca<global> align(256) %key_bytes : buffer
+  %attended = buffer.alloca<global> align(256) %query_bytes : buffer
+  %gt, %gb = func.call pure @loom_port.config.layer_gate(%layer) : (index) -> (index, index)
+  %gw = command.parameter %parameters, "blk.{}.attn_gate.weight"[%layer] : view<[%gb]xi8>
+  %gate = buffer.alloca<global> align(256) %query_bytes : buffer
+  %sigmoid = buffer.alloca<global> align(256) %query_bytes : buffer
+  template.apply<@llm.projection.matrix>(%rows, %hidden, %qwidth, %gt, %gb, %count, %normalized, %gw, %gate) : (index, index, index, index, index, buffer, buffer, view<[%gb]xi8>, buffer)
+  kernel.launch @minicpm5_moe.sigmoid[%rows, %qwidth](%rows, %qwidth, %count, %gate, %sigmoid) : [index, index](index, index, buffer, buffer, buffer)
+  template.apply<@llm.projection.matrix_qkv>(%rows, %hidden, %qwidth, %kv, %qt, %kt, %vt, %qb, %kb, %vb, %count, %normalized, %qw, %kw, %vw, %q, %k, %v) : (index, index, index, index, index, index, index, index, index, index, buffer, buffer, view<[%qb]xi8>, view<[%kb]xi8>, view<[%vb]xi8>, buffer, buffer, buffer)
+  template.apply<@llm.decoder.prepare_qkv>(%layer, %rows, %control_origin, %capacity, %qwidth, %kv, %qh, %kh, %rope_step, %epsilon, %parameters, %q, %k, %v, %query, %key, %count, %epoch) : (index, index, offset, index, index, index, index, index, f32, f32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.launch @llm.decoder.publish_kv_h128[%rows, %kh](%layer, %layers, %capacity, %pool, %cache_base, %control_origin, %map_origin, %epoch, %map, %key, %v, %cache) : [index, index](index, index, index, index, offset, offset, offset, buffer, buffer, buffer, buffer, buffer)
+  %kind = index.constant 2 : index
+  %head = index.constant 128 : index
+  template.apply<@llm.attention.decode_gated_rows>(%kind, %head, %rows, %qh, %kh, %layer, %layers, %capacity, %capacity, %pool, %scale, %cache_base, %control_origin, %map_origin, %epoch, %map, %query, %sigmoid, %cache, %attended) : (index, index, index, index, index, index, index, index, index, index, f32, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer)
+  template.apply<@llm.projection.matrix>(%rows, %qwidth, %hidden, %ot, %ob, %count, %attended, %ow, %projected) : (index, index, index, index, index, buffer, buffer, view<[%ob]xi8>, buffer)
+  kernel.launch @llm.decoder.residual[%rows, %hidden](%hidden, %count, %projected, %residual) : [index, index](index, buffer, buffer, buffer)
+  template.return
+}

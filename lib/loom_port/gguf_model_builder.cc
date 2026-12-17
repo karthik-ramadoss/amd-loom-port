@@ -243,8 +243,7 @@ bool GgufModelBuilder::ConfigureNumericalImpl(
         return Fail(error,
                     "unsupported DFlash2 rank-256/top-16 selector codec");
     }
-    if (qwen4_dflash)
-      settings.dflash = &draft;
+    settings.dflash = &draft;
   }
   const auto &configuration_asset = m.qwen4exp && !impl_->members.empty()
                                         ? impl_->source_alias

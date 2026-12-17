@@ -19,6 +19,14 @@ kernel.decl @qwen38_greedy_argmax_partial_rows_f32(%T$40: index, %N$41: index) l
 kernel.decl @qwen38_greedy_argmax_reduce_rows_f32(%T$47: index, %N$48: index) launch(%T$49: index, %N$50: index, %values: buffer, %ids: buffer, %output: buffer)
 
 command.def @loom_port.inkling2.head(%T: index) launch(%parameters: buffer, %count: buffer, %input: buffer, %selected: buffer) {
+  %B = config.get @loom_port.model.output_weight_bytes : index
+  %gamma = command.parameter %parameters, "output_norm.weight" : view<2304xf32>
+  %weight = command.parameter %parameters, "output.weight" : view<[%B]xi8>
+  command.launch @loom_port.inkling2.head_bound[%T, %B](%count, %input, %gamma, %weight, %selected) : [index, index](buffer, buffer, view<2304xf32>, view<[%B]xi8>, buffer)
+  command.return
+}
+
+command.def @loom_port.inkling2.head_bound(%T: index, %B: index) launch(%count: buffer, %input: buffer, %gamma: view<2304xf32>, %weight: view<[%B]xi8>, %selected: buffer) {
   %one = index.constant 1 : index
   %zero = index.constant 0 : index
   %origin = index.constant 0 : offset
@@ -28,9 +36,6 @@ command.def @loom_port.inkling2.head(%T: index) launch(%parameters: buffer, %cou
   %tag = config.get @loom_port.model.output_tag : index
   %policy = config.get @loom_port.model.output_arithmetic : index
   %epsilon = config.get @loom_port.model.rms_epsilon : f32
-  %B = config.get @loom_port.model.output_weight_bytes : index
-  %gamma = command.parameter %parameters, "output_norm.weight" : view<2304xf32>
-  %weight = command.parameter %parameters, "output.weight" : view<[%B]xi8>
   %normal_bytes = index.constant 9216 : offset
   %word = index.constant 4 : offset
   %logit_bytes = index.scale %V, %word : index, offset -> offset

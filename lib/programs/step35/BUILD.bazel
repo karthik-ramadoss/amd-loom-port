@@ -6,7 +6,7 @@ filegroup(
     name = "implementation_sources",
     srcs = [
         "attention.loom",
-        "ffn.loom",
+        "//lib/programs/decoder:limited_routed_ffn.loom",
         "//lib/kernels/attention:factored_rows_sources",
         "//lib/kernels/embedding:ordinary_f32_sources",
         "//lib/kernels/publication:epoch_two_stops.loom",

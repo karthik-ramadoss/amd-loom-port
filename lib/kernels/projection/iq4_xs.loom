@@ -103,6 +103,8 @@ func.def inline @ggml_iq4_xs_values(%weight: buffer, %origin: offset, %group: in
   func.return %values : vector<32xf32>
 }
 
+func.decl @ggml.q8_1_x4.scaled_dot32(%weight: vector<32xi8>, %weight_scale: f32, %input: buffer, %row: offset, %block: index) -> (f32)
+
 // Use the owned Q8 packet accessor instead of duplicating its physical layout.
 func.def inline @ggml_iq4_q8_word(%input: buffer, %row: offset, %block: index, %word: index) -> (vector<4xf32>) {
   %codes, %scale = template.apply<@ggml.q8_1_x4.word>(%input, %row, %block, %word) : (buffer, offset, index, index) -> (vector<4xi8>, f32)
@@ -201,9 +203,8 @@ kernel.def target(@llm.platform.target.wave32) export("ggml_linear_iq4_xs_q8_1_x
         %within = index.rem %group, %eight : index
         %block_add = index.scale %block, %block_bytes : index, offset -> offset
         %origin = index.add %weight_row, %block_add : offset
-        %w = func.call @ggml_iq4_xs_values(%weight_noalias, %origin, %within) : (buffer, offset, index) -> (vector<32xf32>)
-        %x = func.call @ggml_iq4_q8_values32(%input_noalias, %input_row, %group) : (buffer, offset, index) -> (vector<32xf32>)
-        %dot = vector.dotf<reassoc|contract> %w, %x, %zero_f32 : vector<32xf32>, vector<32xf32>, f32
+        %codes, %scale = func.call @ggml.iq4_xs.codes32(%weight_noalias, %origin, %within) : (buffer, offset, index) -> (vector<32xi8>, f32)
+        %dot = func.call @ggml.q8_1_x4.scaled_dot32(%codes, %scale, %input_noalias, %input_row, %group) : (vector<32xi8>, f32, buffer, offset, index) -> (f32)
         scf.yield %dot : f32
       } else {
         scf.yield %zero_f32 : f32

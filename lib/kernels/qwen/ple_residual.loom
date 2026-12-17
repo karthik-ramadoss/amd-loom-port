@@ -179,8 +179,18 @@ template.def<@qwen4exp.ple_convolve.body> device @qwen4exp_ple_convolve_body(%ca
       %values = vector.extf %packed : vector<4x4xf16> to vector<4x4xf32>
       scf.yield %values : vector<4x4xf32>
     } else {
-      %view = buffer.view %weight[%origin] : buffer -> view<[%wide]x4xf32>
-      %values = vector.load %view[%channel, %c0] : view<[%wide]x4xf32> -> vector<4x4xf32>
+      %bf16_tag = index.constant 30 : index
+      %bf16 = index.cmp eq, %conv_tag, %bf16_tag : index
+      %values = scf.if %bf16 -> (vector<4x4xf32>) {
+        %view = buffer.view %weight[%origin] : buffer -> view<[%wide]x4xbf16>
+        %packed = vector.load %view[%channel, %c0] : view<[%wide]x4xbf16> -> vector<4x4xbf16>
+        %widened = vector.extf %packed : vector<4x4xbf16> to vector<4x4xf32>
+        scf.yield %widened : vector<4x4xf32>
+      } else {
+        %view = buffer.view %weight[%origin] : buffer -> view<[%wide]x4xf32>
+        %values = vector.load %view[%channel, %c0] : view<[%wide]x4xf32> -> vector<4x4xf32>
+        scf.yield %values : vector<4x4xf32>
+      }
       scf.yield %values : vector<4x4xf32>
     }
     %taps = vector.transpose<[1, 0]> %weights : vector<4x4xf32> -> vector<4x4xf32>

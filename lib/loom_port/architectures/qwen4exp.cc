@@ -48,7 +48,6 @@ bool EmitQwen4ExpConfiguration(const model::ModelDescriptor &m,
       settings.context_capacity > m.training_context ||
       m.layers.size() > m.stored_layer_count ||
       m.stored_layer_count - m.layers.size() > 1 ||
-      (m.stored_layer_count != m.layers.size() && !f.next_token_predictor) ||
       f.compression_ratios.size() != m.layers.size() || !f.residual_streams ||
       !f.hyperconnection_rank || !PositiveF32(m.rms_epsilon))
     return Fail(error, "invalid Qwen4Exp vocabulary/geometry/capacities");
@@ -65,11 +64,24 @@ bool EmitQwen4ExpConfiguration(const model::ModelDescriptor &m,
   p.error = error;
   std::set<std::string> names;
   // A storage spelling absent from every layer still has a zero-size table.
-  std::set<std::string> roles{
-      "hc_attn_down",  "hc_attn_inject", "hc_attn_down_inject",
-      "hc_ffn_down",   "hc_ffn_inject",  "hc_ffn_down_inject",
-      "recurrent_qkv", "recurrent_gate", "recurrent_qkv_gate",
-      "alpha",         "beta",           "beta_alpha"};
+  std::set<std::string> roles{"hc_attn_down",
+                              "hc_attn_inject",
+                              "hc_attn_down_inject",
+                              "hc_ffn_down",
+                              "hc_ffn_inject",
+                              "hc_ffn_down_inject",
+                              "recurrent_qkv",
+                              "recurrent_gate",
+                              "recurrent_qkv_gate",
+                              "alpha",
+                              "beta",
+                              "beta_alpha",
+                              "nextn_projection",
+                              "nextn_embedding_norm",
+                              "nextn_head_down",
+                              "nextn_head_norm",
+                              "nextn_head_up",
+                              "nextn_hidden_norm"};
   uint64_t members = 1;
   uint64_t backbone_bytes = 0;
   auto bind = [&](const std::vector<model::TensorBinding> &bindings,
@@ -112,11 +124,15 @@ bool EmitQwen4ExpConfiguration(const model::ModelDescriptor &m,
     return false;
   const auto *ple_embedding = Role(m.globals, "ple_embedding");
   if (!ple_embedding ||
-      (ple_embedding->storage_type != 8 && ple_embedding->storage_type != 20))
+      (ple_embedding->storage_type != 2 && ple_embedding->storage_type != 6 &&
+       ple_embedding->storage_type != 7 && ple_embedding->storage_type != 8 &&
+       ple_embedding->storage_type != 20 && ple_embedding->storage_type != 42))
     return Fail(error, "invalid Qwen4Exp PLE embedding storage");
   const auto *ple_conv =
       Role(m.layers[f.ple_layers.front()].tensors, "ple_convolution");
-  if (!ple_conv || (ple_conv->storage_type != 0 && ple_conv->storage_type != 1))
+  if (!ple_conv ||
+      (ple_conv->storage_type != 0 && ple_conv->storage_type != 1 &&
+       ple_conv->storage_type != 30))
     return Fail(error, "invalid Qwen4Exp PLE convolution storage");
   uint64_t expected = 6, attention_layers = 0, recurrent_layers = 0;
   for (size_t i = 0; i < m.layers.size(); ++i) {
@@ -212,7 +228,8 @@ bool EmitQwen4ExpConfiguration(const model::ModelDescriptor &m,
   // selects whether the speculative stages are registered and dispatched.
   const auto *draft = settings.dflash;
   const auto verification_width =
-      draft ? std::min<uint64_t>(draft->proposal_rows, 4) : 2;
+      draft ? std::min<uint64_t>(draft->proposal_rows, 4)
+            : (f.next_token_predictor ? 2u : 1u);
   p.Index(prefix + "verification_width", verification_width);
   p.Index(prefix + "shadow_origin", 0, "i64");
   p.Index(prefix + "draft_depth", verification_width - 1);
@@ -232,18 +249,7 @@ bool EmitQwen4ExpConfiguration(const model::ModelDescriptor &m,
     if (!embedding || !output)
       return Fail(error,
                   "Qwen4Exp DFlash requires checkpoint input/output weights");
-    const auto size_projections = [&](const auto &bindings) {
-      for (const auto &binding : bindings) {
-        const auto &tensor = binding.tensor;
-        if (tensor.rank == 2)
-          p.Projection(tensor, tensor.normalized_extents[0],
-                       tensor.normalized_extents[1]);
-      }
-    };
     p.Projection(*output, draft->embedding_width, draft->vocabulary_size);
-    size_projections(draft->globals);
-    for (const auto &layer : draft->layers)
-      size_projections(layer.tensors);
     p.ProjectionCapacities();
     p.Index("loom_port.model.embedding_tag", embedding->storage_type);
     p.Index("loom_port.model.embedding_weight_bytes", embedding->byte_size);
@@ -271,7 +277,7 @@ bool EmitQwen4ExpConfiguration(const model::ModelDescriptor &m,
   p.Index(prefix + "predictor_enabled", f.next_token_predictor ? 1 : 0);
   p.Index(prefix + "ple_row_blocks", f.ple_width / 32);
   p.Index(prefix + "ple_block_bytes",
-          ple_embedding->storage_type == 8 ? 34 : 18);
+          ple_embedding->byte_size / f.ple_table_rows / (f.ple_width / 32));
   for (const auto &[role, key] :
        std::vector<std::pair<const char *, const char *>>{
            {"token_embedding", "embedding_weight_bytes"},
@@ -283,6 +289,16 @@ bool EmitQwen4ExpConfiguration(const model::ModelDescriptor &m,
     if (!tensor)
       return Fail(error, std::string("missing Qwen4Exp tensor: ") + role);
     p.Index(prefix + key, tensor->byte_size);
+    if (std::string_view(role) == "token_embedding")
+      p.Index(prefix + "embedding_tag", tensor->storage_type);
+    if (std::string_view(role) == "output")
+      p.Index(prefix + "output_tag", tensor->storage_type);
+    if (std::string_view(role) == "output_hc_norm")
+      p.Index(prefix + "output_norm_tag", tensor->storage_type);
+    if (std::string_view(role) == "output_hc_down")
+      p.Index(prefix + "output_down_tag", tensor->storage_type);
+    if (std::string_view(role) == "output_hc_up")
+      p.Index(prefix + "output_up_tag", tensor->storage_type);
   }
   p.Index("llm.experts.bf16.hidden_size", width);
   p.Index("llm.experts.bf16.expert_width", e.feed_forward_width);

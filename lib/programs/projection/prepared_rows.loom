@@ -79,9 +79,18 @@ template.def<@llm.projection.prepare_canonical_prefix> @llm_projection_prepare_c
   template.return
 }
 
+config.def @llm.platform.projection.full_count_f16_qkv = 0 : %enabled: index where [range(%enabled, 0, 1)]
+
 template.decl @llm.projection.policy_qkv(%profile: index, %rows: index, %hidden: index, %q_size: index, %kv: index, %q_tag: index, %k_tag: index, %v_tag: index, %q_bytes: index, %k_bytes: index, %v_bytes: index, %count: buffer, %normalized: buffer, %q_weight: view<[%q_bytes]xi8>, %k_weight: view<[%k_bytes]xi8>, %v_weight: view<[%v_bytes]xi8>, %q: buffer, %k: buffer, %v: buffer)
 
+template.decl @llm.projection.policy_qkv_packed(%profile: index, %rows: index, %hidden: index, %q_size: index, %kv: index, %q_tag: index, %k_tag: index, %v_tag: index, %q_bytes: index, %k_bytes: index, %v_bytes: index, %count: buffer, %normalized: buffer, %q_weight: view<[%q_bytes]xi8>, %k_weight: view<[%k_bytes]xi8>, %v_weight: view<[%v_bytes]xi8>, %q: buffer, %k: buffer, %v: buffer)
+
 template.def<@llm.projection.policy_qkv> @llm_projection_policy_qkv(%profile: index, %rows: index, %hidden: index, %q_size: index, %kv: index, %q_tag: index, %k_tag: index, %v_tag: index, %q_bytes: index, %k_bytes: index, %v_bytes: index, %count: buffer, %normalized: buffer, %q_weight: view<[%q_bytes]xi8>, %k_weight: view<[%k_bytes]xi8>, %v_weight: view<[%v_bytes]xi8>, %q: buffer, %k: buffer, %v: buffer) where [range(%profile, 0, 1), range(%rows, 1, 512), range(%hidden, 128, 32768), multiple_of(%hidden, 32)] {
+  template.apply<@llm.projection.policy_qkv_packed>(%profile, %rows, %hidden, %q_size, %kv, %q_tag, %k_tag, %v_tag, %q_bytes, %k_bytes, %v_bytes, %count, %normalized, %q_weight, %k_weight, %v_weight, %q, %k, %v) : (index, index, index, index, index, index, index, index, index, index, index, buffer, buffer, view<[%q_bytes]xi8>, view<[%k_bytes]xi8>, view<[%v_bytes]xi8>, buffer, buffer, buffer)
+  template.return
+}
+
+template.def<@llm.projection.policy_qkv_packed> @llm_projection_policy_qkv_packed(%profile: index, %rows: index, %hidden: index, %q_size: index, %kv: index, %q_tag: index, %k_tag: index, %v_tag: index, %q_bytes: index, %k_bytes: index, %v_bytes: index, %count: buffer, %normalized: buffer, %q_weight: view<[%q_bytes]xi8>, %k_weight: view<[%k_bytes]xi8>, %v_weight: view<[%v_bytes]xi8>, %q: buffer, %k: buffer, %v: buffer) where [range(%profile, 0, 1), range(%rows, 1, 512), range(%hidden, 128, 32768), multiple_of(%hidden, 32)] {
   %zero = index.constant 0 : index
   %one = index.constant 1 : index
   %origin = index.constant 0 : offset

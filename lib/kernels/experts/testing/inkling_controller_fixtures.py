@@ -21,6 +21,35 @@ def packed(values, fmt="f"):
     return struct.pack("<" + fmt * len(values), *values)
 
 
+def encoded_matrix(values, tag, width):
+    if tag == 0:
+        return packed(values), values
+    wire = bytearray()
+    decoded = []
+    step = 1 / 256
+    for pos in range(0, len(values), 32):
+        # Use both nibbles of Q5_0 and independently vary scale by block.
+        row = pos // width
+        block = pos % width // 32
+        scale = step * (1 + (row + block) % 3)
+        limit = 15 if tag == 6 else 127
+        q = [max(-limit, min(limit, round(v / scale))) for v in values[pos : pos + 32]]
+        wire += struct.pack("<e", scale)
+        if tag == 6:
+            q_unsigned = [v + 16 for v in q]
+            wire += struct.pack(
+                "<I", sum((v >> 4) << i for i, v in enumerate(q_unsigned))
+            )
+            wire += bytes(
+                (a & 15) | (b & 15) << 4
+                for a, b in zip(q_unsigned[:16], q_unsigned[16:])
+            )
+        else:
+            wire += packed(q, "b")
+        decoded.extend(v * scale for v in q)
+    return bytes(wire), decoded
+
+
 def main():
     paths = {Path(p).name: p for p in sys.argv[1:-1]}
     h = load(paths["fixtures.py"], "controller_helpers")
@@ -28,15 +57,28 @@ def main():
     out = h.Emit()
     out.add(
         """kernel.decl @llm.inkling2.controller_prepare(%T:index) launch(%T:index,%count:buffer,%input:buffer,%message:buffer,%output:buffer)
-kernel.decl @llm.inkling2.controller_project(%T:index,%K:index,%N:index) launch(%T:index,%K:index,%N:index,%count:buffer,%input:buffer,%weight:buffer,%output:buffer)
+kernel.decl @llm.inkling2.controller_project(%T:index,%K:index,%N:index) launch(%T:index,%K:index,%N:index,%tag:index,%count:buffer,%input:buffer,%weight:buffer,%output:buffer)
 kernel.decl @llm.inkling2.controller_finish(%T:index) launch(%T:index,%count:buffer,%input:buffer,%message:buffer,%gain:buffer,%forget:buffer,%output:buffer)"""
     )
     T, E, R = 4, 2304, 64
-    down = [h.F(((k + 3 * r) % 17 - 8) / 1024) for r in range(R) for k in range(2 * E)]
-    gain = [h.F(((k * 3 + r) % 11 - 5) / 64) for r in range(E) for k in range(R)]
-    forget = [h.F(((k * 7 + r * 2) % 13 - 6) / 128) for r in range(E) for k in range(R)]
-    for active in (3, 0):
-        name = f"controller_c{T}_a{active}"
+    source_down = [
+        h.F(((k + 3 * r) % 17 - 8) / 1024) for r in range(R) for k in range(2 * E)
+    ]
+    source_gain = [h.F(((k * 3 + r) % 11 - 5) / 64) for r in range(E) for k in range(R)]
+    source_forget = [
+        h.F(((k * 7 + r * 2) % 13 - 6) / 128) for r in range(E) for k in range(R)
+    ]
+    for active, down_tag, short_tag in (
+        (3, 0, 0),
+        (0, 0, 0),
+        (3, 8, 8),
+        (3, 8, 6),
+        (0, 8, 6),
+    ):
+        name = f"controller_c{T}_a{active}_d{down_tag}_s{short_tag}"
+        down_wire, down = encoded_matrix(source_down, down_tag, 2 * E)
+        gain_wire, gain = encoded_matrix(source_gain, short_tag, R)
+        forget_wire, forget = encoded_matrix(source_forget, short_tag, R)
         factors = [0.125, 2**-20, 65536.0, 1]
         x = [
             h.F((c % 11 - 5) * factors[r]) if r < active else math.nan
@@ -76,9 +118,9 @@ kernel.decl @llm.inkling2.controller_finish(%T:index) launch(%T:index,%count:buf
             "count": packed([active, 0, 0], "i"),
             "input": packed(x),
             "message": packed(m),
-            "down": packed(down),
-            "gain": packed(gain),
-            "forget": packed(forget),
+            "down": down_wire,
+            "gain": gain_wire,
+            "forget": forget_wire,
             "reference": packed(expected),
         }
         for key, blob in data.items():
@@ -105,10 +147,12 @@ kernel.decl @llm.inkling2.controller_finish(%T:index) launch(%T:index,%count:buf
   %z=buffer.alloca<global> align(256) %rank_bytes:buffer
   %g=buffer.alloca<global> align(256) %hidden_bytes:buffer
   %f=buffer.alloca<global> align(256) %hidden_bytes:buffer
+  %down_tag = index.constant {down_tag} : index
+  %short_tag = index.constant {short_tag} : index
   kernel.launch @llm.inkling2.controller_prepare[%T](%T,%count,%input,%message,%prepared):[index](index,buffer,buffer,buffer,buffer)
-  kernel.launch @llm.inkling2.controller_project[%T,%K,%R](%T,%K,%R,%count,%prepared,%down,%z):[index,index,index](index,index,index,buffer,buffer,buffer,buffer)
-  kernel.launch @llm.inkling2.controller_project[%T,%R,%E](%T,%R,%E,%count,%z,%gain,%g):[index,index,index](index,index,index,buffer,buffer,buffer,buffer)
-  kernel.launch @llm.inkling2.controller_project[%T,%R,%E](%T,%R,%E,%count,%z,%forget,%f):[index,index,index](index,index,index,buffer,buffer,buffer,buffer)
+  kernel.launch @llm.inkling2.controller_project[%T,%K,%R](%T,%K,%R,%down_tag,%count,%prepared,%down,%z):[index,index,index](index,index,index,index,buffer,buffer,buffer,buffer)
+  kernel.launch @llm.inkling2.controller_project[%T,%R,%E](%T,%R,%E,%short_tag,%count,%z,%gain,%g):[index,index,index](index,index,index,index,buffer,buffer,buffer,buffer)
+  kernel.launch @llm.inkling2.controller_project[%T,%R,%E](%T,%R,%E,%short_tag,%count,%z,%forget,%f):[index,index,index](index,index,index,index,buffer,buffer,buffer,buffer)
   kernel.launch @llm.inkling2.controller_finish[%T](%T,%count,%input,%message,%g,%f,%output):[index](index,buffer,buffer,buffer,buffer,buffer,buffer)""",
         )
         out.scenario(

@@ -685,9 +685,17 @@ TEST(H512Native, TypedProductionAdmission) {
                 std::string::npos,
             split)
             << k;
+        const bool grouped_h256 =
+            H == 256 && C > 16 && window != 0 && (QH / KH) % 4 == 0;
+        EXPECT_EQ(
+            body.find(
+                "kernel.launch @llm.attention.attend_padded_h256_scaled_grouped[") !=
+                std::string::npos,
+            grouped_h256)
+            << k;
         EXPECT_EQ(body.find("kernel.launch @llm.attention.attend_padded_h" +
                             std::to_string(H) + "_bulk[") != std::string::npos,
-                  C > 16)
+                  C > 16 && !grouped_h256)
             << k;
         EXPECT_EQ(body.find("kernel.launch @llm.attention.attend_padded_h" +
                             std::to_string(H) + "_small[") != std::string::npos,

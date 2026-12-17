@@ -1,5 +1,15 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
+config.def @qwen4exp.model.embedding_tag = 8 : index
+
+config.def @qwen4exp.model.output_tag = 8 : index
+
+config.def @qwen4exp.model.output_norm_tag = 0 : index
+
+config.def @qwen4exp.model.output_down_tag = 8 : index
+
+config.def @qwen4exp.model.output_up_tag = 8 : index
+
 config.def @qwen4exp.model.ssm_value_heads = 48 : index
 
 config.def @loom_port.model.hidden_size = 2560 : index

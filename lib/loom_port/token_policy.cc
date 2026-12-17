@@ -143,8 +143,7 @@ bool ReadOrdinaryAddedTokens(std::string_view json,
 }
 } // namespace
 struct PreparedTokenBindings::Impl {
-  std::unique_ptr<iree_tokenizer_t, decltype(&iree_tokenizer_free)> tokenizer{
-      nullptr, iree_tokenizer_free};
+  NativeTokenizer tokenizer;
   NativeTokenFacts facts;
   std::map<std::string, int32_t> ordinary_added_tokens;
   std::set<int32_t> visible_controls;
@@ -224,24 +223,28 @@ bool PrepareTokenBindings(const std::vector<std::string> &external_names,
                           const model::TextMetadata &text,
                           std::string_view tokenizer_json,
                           PreparedTokenBindings *out, std::string *error,
-                          const std::vector<TokenIdentity> &visible_controls) {
+                          const std::vector<TokenIdentity> &visible_controls,
+                          NativeTokenizer tokenizer) {
   if (!out)
     return Fail(error, "prepared token bindings output is required");
   PreparedTokenBindings prepared;
   auto &result = *prepared.impl_;
-  iree_tokenizer_t *raw = nullptr;
-  auto status = iree_tokenizer_from_huggingface_json(
-      iree_make_string_view(tokenizer_json.data(), tokenizer_json.size()),
-      iree_allocator_system(), &raw);
-  if (!iree_status_is_ok(status)) {
-    char message[2048] = {};
-    iree_host_size_t length = 0;
-    if (!iree_status_format(status, sizeof(message), message, &length))
-      message[sizeof(message) - 1] = 0;
-    iree_status_ignore(status);
-    return Fail(error, "native tokenizer JSON: " + std::string(message));
+  if (!tokenizer) {
+    iree_tokenizer_t *raw = nullptr;
+    auto status = iree_tokenizer_from_huggingface_json(
+        iree_make_string_view(tokenizer_json.data(), tokenizer_json.size()),
+        iree_allocator_system(), &raw);
+    if (!iree_status_is_ok(status)) {
+      char message[2048] = {};
+      iree_host_size_t length = 0;
+      if (!iree_status_format(status, sizeof(message), message, &length))
+        message[sizeof(message) - 1] = 0;
+      iree_status_ignore(status);
+      return Fail(error, "native tokenizer JSON: " + std::string(message));
+    }
+    tokenizer.reset(raw);
   }
-  result.tokenizer.reset(raw);
+  result.tokenizer = std::move(tokenizer);
   if (!ReadOrdinaryAddedTokens(tokenizer_json, &result.ordinary_added_tokens))
     return Fail(error, "invalid tokenizer added-token provenance");
   for (const auto &t : visible_controls)
@@ -288,7 +291,8 @@ bool FinalizeTokenPolicy(
     const std::optional<PublicationTokenFacts> &publication,
     const std::vector<std::string> &frame_suffixes,
     const std::vector<std::string> &required_atomic_markers,
-    BoundTokenPolicy *out, std::string *error) {
+    BoundTokenPolicy *out, std::string *error,
+    bool allow_literal_frame_suffix) {
   if (!out)
     return Fail(error, "bound token policy output is required");
   if (!prepared.impl_ || !prepared.impl_->tokenizer)
@@ -431,8 +435,9 @@ bool FinalizeTokenPolicy(
     // contains no special token, keep its bytes and use the runtime stop.
     if (framing_only[i] ||
         (!terminal &&
-         frame_suffixes[i].find_first_of("\r\n") != std::string::npos &&
-         OnlyFrameWhitespace(frame_suffixes[i]))) {
+         (allow_literal_frame_suffix ||
+          (frame_suffixes[i].find_first_of("\r\n") != std::string::npos &&
+           OnlyFrameWhitespace(frame_suffixes[i]))))) {
       policy.common_frame_terminal = false;
       continue;
     }

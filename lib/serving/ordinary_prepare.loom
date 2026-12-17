@@ -85,6 +85,13 @@ func.def @ordinary_allocation(%records: buffer, %slot_value: index, %bytes: i64,
   func.return
 }
 
+template.decl @ordinary.kv_planes_per_layer() -> (i64)
+
+template.def<@ordinary.kv_planes_per_layer> @ordinary_separate_kv_planes() -> (i64) {
+  %two = scalar.constant 2 : i64
+  template.return %two : i64
+}
+
 // All geometry below is the admitted one-row pooled profile. Configuration owns
 // capacities and shared offsets; preparation owns the native record layout.
 func.def @ordinary_storage(%pool: i64) -> (buffer, buffer, buffer, buffer, buffer) {
@@ -115,7 +122,8 @@ func.def @ordinary_storage(%pool: i64) -> (buffer, buffer, buffer, buffer, buffe
   %elements = scalar.muli %tokens, %hidden : i64
   %residual = scalar.muli %elements, %four64 : i64
   %history_bytes = scalar.muli %history, %four64 : i64
-  %planes = scalar.muli %layers, %two64 : i64
+  %planes_per_layer = template.apply<@ordinary.kv_planes_per_layer>() : () -> (i64)
+  %planes = scalar.muli %layers, %planes_per_layer : i64
   %pooled_kv = scalar.muli %pool, %kv : i64
   %plane_stride = scalar.muli %pooled_kv, %two64 : i64
   %arena_kv = scalar.muli %planes, %plane_stride : i64

@@ -1,0 +1,10 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+// The full package supplies this lookup from linked model configuration. The
+// primitive fixture never calls the owning command, so fixed legal values are
+// sufficient to satisfy that command's external contract.
+func.def public pure @nemotron.config.mamba_projections(%ordinal: index) -> (index, index, index, index) {
+  %tag = index.constant 8 : index
+  %bytes = index.constant 1 : index
+  func.return %tag, %tag, %bytes, %bytes : index, index, index, index
+}

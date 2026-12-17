@@ -11,7 +11,7 @@ config.decl @loom_port.model.query_heads : index
 
 func.decl pure @qwen4exp_qsa_score_layout(%tokens: index, %capacity: index) -> (index, offset, offset)
 
-command.decl @llm.projection.counted_bf16_q8(%rows: index, %K: index, %N: index, %weight_base: offset) launch(%count: buffer, %input: buffer, %weight: buffer, %output: buffer)
+command.decl @qwen4exp_project(%rows: index, %K: index, %N: index, %weight_base: offset, %tag: index) launch(%count: buffer, %input: buffer, %weight: buffer, %output: buffer)
 
 kernel.decl @qwen4exp_qsa_index_dot(%count: index, %width$15: index) launch(%width$16: index, %epoch: buffer, %input: buffer, %weight: buffer, %output: buffer)
 
@@ -33,7 +33,7 @@ kernel.decl @qwen4exp_qsa_attention_partial(%query_count: index) launch(%key_ori
 
 kernel.decl @qwen4exp_qsa_attention_merge(%query_count: index) launch(%span: buffer, %query_gate: buffer, %partial_buffer: buffer, %output: buffer)
 
-command.def @qwen4exp_sparse_attention_mapped_rows(%layer_origin: offset, %launch_rows: index, %cache_tail: i1) launch(%epoch: buffer, %mapping: buffer, %rows: buffer, %input: buffer, %ik: buffer, %ikn: buffer, %iq: buffer, %iqn: buffer, %kw: buffer, %kn: buffer, %vw: buffer, %qw: buffer, %qn: buffer, %ow: buffer, %state: buffer, %output: buffer) {
+command.def @qwen4exp_sparse_attention_mapped_rows(%layer_origin: offset, %launch_rows: index, %cache_tail: i1, %key_tag: index, %value_tag: index, %query_tag: index, %output_tag: index) launch(%epoch: buffer, %mapping: buffer, %rows: buffer, %input: buffer, %ik: buffer, %ikn: buffer, %iq: buffer, %iqn: buffer, %kw: buffer, %kn: buffer, %vw: buffer, %qw: buffer, %qn: buffer, %ow: buffer, %state: buffer, %output: buffer) {
   %T = config.get @loom_port.model.token_capacity : index
   %C = config.get @loom_port.model.context_capacity : index
   %yes = scalar.constant true : i1
@@ -94,12 +94,12 @@ command.def @qwen4exp_sparse_attention_mapped_rows(%layer_origin: offset, %launc
   kernel.launch @qwen4exp_qsa_pool_blocks[%yes](%cache_tail, %tail_origin, %epoch, %mapping, %rows, %rawindex, %state, %pooled) : [i1](i1, offset, buffer, buffer, buffer, buffer, buffer, buffer)
   kernel.launch @qwen4exp_qsa_prepare_blocks[%yes](%tail_origin, %index_origin, %epoch, %mapping, %rows, %pooled, %ikn, %state, %state) : [i1](offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   kernel.launch @qwen4exp_qsa_publish_tail[%yes](%cache_tail, %tail_origin, %epoch, %rows, %rawindex, %state) : [i1](i1, offset, buffer, buffer, buffer, buffer)
-  command.launch @llm.projection.counted_bf16_q8[%T, %h, %small, %weight_origin](%epoch, %input, %kw, %key) : [index, index, index, offset](buffer, buffer, buffer, buffer)
-  command.launch @llm.projection.counted_bf16_q8[%T, %h, %small, %weight_origin](%epoch, %input, %vw, %value) : [index, index, index, offset](buffer, buffer, buffer, buffer)
+  command.launch @qwen4exp_project[%T, %h, %small, %weight_origin, %key_tag](%epoch, %input, %kw, %key) : [index, index, index, offset, index](buffer, buffer, buffer, buffer)
+  command.launch @qwen4exp_project[%T, %h, %small, %weight_origin, %value_tag](%epoch, %input, %vw, %value) : [index, index, index, offset, index](buffer, buffer, buffer, buffer)
   kernel.launch @qwen4exp_qsa_append_kv[%yes](%layer_origin, %value_origin, %epoch, %mapping, %rows, %key, %value, %kn, %state) : [i1](offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   kernel.launch @qwen4exp_qsa_index_dot[%launch_rows, %small](%small, %epoch, %input, %iq, %indexqueryraw) : [index, index](index, buffer, buffer, buffer, buffer)
   kernel.launch @qwen4exp_qsa_prepare_queries[%yes, %four](%i, %four, %i, %epoch, %mapping, %indexqueryraw, %iqn, %indexquery) : [i1, index](index, index, index, buffer, buffer, buffer, buffer, buffer)
-  command.launch @llm.projection.counted_bf16_q8[%T, %h, %wide, %weight_origin](%epoch, %input, %qw, %querygate) : [index, index, index, offset](buffer, buffer, buffer, buffer)
+  command.launch @qwen4exp_project[%T, %h, %wide, %weight_origin, %query_tag](%epoch, %input, %qw, %querygate) : [index, index, index, offset, index](buffer, buffer, buffer, buffer)
   kernel.launch @qwen4exp_qsa_prepare_queries[%yes, %heads](%d, %heads, %small, %epoch, %mapping, %querygate, %qn, %query) : [i1, index](index, index, index, buffer, buffer, buffer, buffer, buffer)
   %rows_fit = index.cmp ule, %launch_rows, %tile : index
   %launch_tile = scf.select %rows_fit, %launch_rows, %tile : index
@@ -117,13 +117,14 @@ command.def @qwen4exp_sparse_attention_mapped_rows(%layer_origin: offset, %launc
   }
   kernel.launch @qwen4exp_qsa_attention_partial[%launch_rows](%layer_origin, %value_origin, %epoch, %mapping, %rows, %query, %querygate, %state, %selected, %partials) : [index](offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   kernel.launch @qwen4exp_qsa_attention_merge[%launch_rows](%epoch, %querygate, %partials, %attended) : [index](buffer, buffer, buffer, buffer)
-  command.launch @llm.projection.counted_bf16_q8[%T, %outwidth, %h, %weight_origin](%epoch, %attended, %ow, %output) : [index, index, index, offset](buffer, buffer, buffer, buffer)
+  command.launch @qwen4exp_project[%T, %outwidth, %h, %weight_origin, %output_tag](%epoch, %attended, %ow, %output) : [index, index, index, offset, index](buffer, buffer, buffer, buffer)
   command.return
 }
 
 command.def public @qwen4exp_sparse_attention(%layer_origin: offset) launch(%epoch: buffer, %rows: buffer, %input: buffer, %ik: buffer, %ikn: buffer, %iq: buffer, %iqn: buffer, %kw: buffer, %kn: buffer, %vw: buffer, %qw: buffer, %qn: buffer, %ow: buffer, %state: buffer, %output: buffer) {
   %T = config.get @loom_port.model.token_capacity : index
   %cache_tail = scalar.constant false : i1
-  command.launch @qwen4exp_sparse_attention_mapped_rows[%layer_origin, %T, %cache_tail](%epoch, %epoch, %rows, %input, %ik, %ikn, %iq, %iqn, %kw, %kn, %vw, %qw, %qn, %ow, %state, %output) : [offset, index, i1](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  %q8 = index.constant 8 : index
+  command.launch @qwen4exp_sparse_attention_mapped_rows[%layer_origin, %T, %cache_tail, %q8, %q8, %q8, %q8](%epoch, %epoch, %rows, %input, %ik, %ikn, %iq, %iqn, %kw, %kn, %vw, %qw, %qn, %ow, %state, %output) : [offset, index, i1, index, index, index, index](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   command.return
 }

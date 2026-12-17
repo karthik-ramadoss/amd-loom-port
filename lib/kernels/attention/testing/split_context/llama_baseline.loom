@@ -13,7 +13,7 @@ kernel.decl @llm.attention.combine_context_h128(%rows: index, %heads: index) lau
 
 template.decl @check.llama.baseline_rows(%layer: index, %phase: index, %rows: index, %control_origin: offset, %cache_base: offset, %map_origin: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %attended: buffer)
 
-template.def<@check.llama.baseline_rows> @check_llama_baseline_rows(%layer: index, %phase: index, %rows: index, %control_origin: offset, %cache_base: offset, %map_origin: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %attended: buffer) where [range(%layer, 0, 63), range(%phase, 0, 1), range(%rows, 1, 512)] {
+template.def<@check.llama.baseline_rows> @check_llama_baseline_rows(%layer: index, %phase: index, %rows: index, %control_origin: offset, %cache_base: offset, %map_origin: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %attended: buffer) where [range(%layer, 0, 127), range(%phase, 0, 1), range(%rows, 1, 512)] {
   %q_heads = config.get @loom_port.model.query_heads : index
   %head_size = config.get @loom_port.model.head_size : index
   %zero = index.constant 0 : index

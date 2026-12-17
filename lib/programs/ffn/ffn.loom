@@ -190,8 +190,13 @@ template.def<@loom_port.ffn.decode_rows> @loom_port_ffn_decode_rows(%rows: index
   template.return
 }
 
-// Each operand keeps the preparation policy selected for its actual encoding.
+// Canonical and ineligible operands keep the preparation policy selected for
+// their actual encoding; compatible regular pairs share one scaled-F16 packet.
 template.decl @llm.projection.policy_rows(%profile: index, %rows: index, %input_width: index, %output_width: index, %tag: index, %weight_bytes: index, %count: buffer, %input: buffer, %weight: view<[%weight_bytes]xi8>, %output: buffer)
+
+func.decl pure @llm.projection.regular_pair_eligible(%rows: index, %input_width: index, %output_width: index, %gate_tag: index, %up_tag: index) -> (i1)
+
+template.decl @llm.projection.gated_dense(%arithmetic: index, %rows: index, %input_width: index, %output_width: index, %gate_tag: index, %up_tag: index, %gate_bytes: index, %up_bytes: index, %count: buffer, %input: buffer, %gate_weight: view<[%gate_bytes]xi8>, %up_weight: view<[%up_bytes]xi8>, %output: buffer)
 
 kernel.decl @llm.projection.active_swiglu(%rows$162: index, %width$163: index) launch(%rows$164: index, %width$165: index, %count: buffer, %gate: buffer, %up: buffer, %output: buffer)
 
@@ -199,7 +204,7 @@ kernel.decl @llm.decoder.residual(%rows: index, %width$171: index) launch(%width
 
 template.decl @loom_port.ffn.admit(%hidden: index, %ffn: index, %profile: index)
 
-template.def<@loom_port.ffn.admit> @loom_port_ffn_independent_admit(%hidden: index, %ffn: index, %profile: index) where [range(%hidden, 128, 32768), multiple_of(%hidden, 128), range(%ffn, 256, 32768), multiple_of(%ffn, 256), range(%profile, 0, 1)] {
+template.def<@loom_port.ffn.admit> @loom_port_ffn_independent_admit(%hidden: index, %ffn: index, %profile: index) where [range(%hidden, 128, 32768), multiple_of(%hidden, 64), range(%ffn, 256, 32768), multiple_of(%ffn, 128), range(%profile, 0, 1)] {
   template.return
 }
 
@@ -267,9 +272,20 @@ template.def<@loom_port.ffn.with_input> @loom_port_ffn_independent_with_input(%i
     template.apply<@loom_port.ffn.matched_input>(%input_kind, %input, %hidden, %ffn, %rows, %phase, %profile, %epsilon, %gate_tag, %down_tag, %gate_bytes, %up_bytes, %down_bytes, %residual, %count, %gamma, %gate, %up, %down) : (index, buffer, index, index, index, index, index, f32, index, index, index, index, index, buffer, buffer, view<[%hidden]xf32>, view<[%gate_bytes]xi8>, view<[%up_bytes]xi8>, view<[%down_bytes]xi8>)
   } else {
     %word = index.constant 4 : offset
-    %hidden_elements = index.mul %rows, %hidden : index
+    %zero = index.constant 0 : index
+    %one = index.constant 1 : index
+    %tile = index.constant 64 : index
+    %compatible = index.cmp eq, %profile, %zero : index
+    %regular_formats = func.call pure @llm.projection.regular_pair_eligible(%rows, %hidden, %ffn, %gate_tag, %up_tag) : (index, index, index, index, index) -> (i1)
+    %regular_pair = scalar.andi %compatible, %regular_formats : i1
+    %bias = index.sub %tile, %one : index
+    %rounded = index.add %rows, %bias : index
+    %tiles = index.div %rounded, %tile : index
+    %padded_rows = index.mul %tiles, %tile : index
+    %physical_rows = scf.select %regular_pair, %padded_rows, %rows : index
+    %hidden_elements = index.mul %physical_rows, %hidden : index
     %hidden_bytes = index.scale %hidden_elements, %word : index, offset -> offset
-    %ffn_elements = index.mul %rows, %ffn : index
+    %ffn_elements = index.mul %physical_rows, %ffn : index
     %ffn_bytes = index.scale %ffn_elements, %word : index, offset -> offset
     %gate_values = buffer.alloca<global> align(256) %ffn_bytes : buffer
     %up_values = buffer.alloca<global> align(256) %ffn_bytes : buffer
@@ -284,9 +300,14 @@ template.def<@loom_port.ffn.with_input> @loom_port_ffn_independent_with_input(%i
       template.apply<@loom_port.ffn.normalize>(%hidden, %rows, %phase, %epsilon, %residual, %count, %gamma, %norm_storage) : (index, index, index, f32, buffer, buffer, view<[%hidden]xf32>, buffer)
       scf.yield %norm_storage : buffer
     }
-    template.apply<@llm.projection.policy_rows>(%profile, %rows, %hidden, %ffn, %gate_tag, %gate_bytes, %count, %normalized, %gate, %gate_values) : (index, index, index, index, index, index, buffer, buffer, view<[%gate_bytes]xi8>, buffer)
-    template.apply<@llm.projection.policy_rows>(%profile, %rows, %hidden, %ffn, %up_tag, %up_bytes, %count, %normalized, %up, %up_values) : (index, index, index, index, index, index, buffer, buffer, view<[%up_bytes]xi8>, buffer)
-    kernel.launch @llm.projection.active_swiglu[%rows, %ffn](%rows, %ffn, %count, %gate_values, %up_values, %activated) : [index, index](index, index, buffer, buffer, buffer, buffer)
+    scf.if %regular_pair {
+      %arithmetic = index.constant 1 : index
+      template.apply<@llm.projection.gated_dense>(%arithmetic, %rows, %hidden, %ffn, %gate_tag, %up_tag, %gate_bytes, %up_bytes, %count, %normalized, %gate, %up, %activated) : (index, index, index, index, index, index, index, index, buffer, buffer, view<[%gate_bytes]xi8>, view<[%up_bytes]xi8>, buffer)
+    } else {
+      template.apply<@llm.projection.policy_rows>(%profile, %rows, %hidden, %ffn, %gate_tag, %gate_bytes, %count, %normalized, %gate, %gate_values) : (index, index, index, index, index, index, buffer, buffer, view<[%gate_bytes]xi8>, buffer)
+      template.apply<@llm.projection.policy_rows>(%profile, %rows, %hidden, %ffn, %up_tag, %up_bytes, %count, %normalized, %up, %up_values) : (index, index, index, index, index, index, buffer, buffer, view<[%up_bytes]xi8>, buffer)
+      kernel.launch @llm.projection.active_swiglu[%rows, %ffn](%rows, %ffn, %count, %gate_values, %up_values, %activated) : [index, index](index, index, buffer, buffer, buffer, buffer)
+    }
     template.apply<@llm.ffn.down_rows>(%profile, %phase, %rows, %ffn, %hidden, %down_tag, %down_bytes, %count, %activated, %down, %projected) : (index, index, index, index, index, index, index, buffer, buffer, view<[%down_bytes]xi8>, buffer)
     kernel.launch @llm.decoder.residual[%rows, %hidden](%hidden, %count, %projected, %residual) : [index, index](index, buffer, buffer, buffer)
   }

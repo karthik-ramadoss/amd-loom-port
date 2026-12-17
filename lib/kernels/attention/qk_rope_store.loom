@@ -36,7 +36,7 @@ template.decl @llm.decoder.prepare_qk_head(%rows: index, %heads: index, %h: inde
 // 3 adjacent YaRN with query temperature, 4 RMS/proportional,
 // 5 bias/adjacent on the first half, 6 bias/NeoX on the first half,
 // 7 adjacent rotation then unweighted RMS, 8 NoPE with Q-only temperature,
-// and 10 RMS then partial NeoX.
+// 10 RMS then partial NeoX, and 11 bias-free full NeoX.
 func.def inline @llm_attention_qk_store_regular_value(%mode: index, %h: index, %lane: index, %position: index, %pairs: index, %step: f32, %epsilon: f32, %factor: f32, %low: f32, %high: f32, %amplitude: f32, %original: index, %scale: f32, %is_query: i1, %raw: f32, %element: index, %width: index, %parameter: buffer) -> (f32) {
   %zero = index.constant 0 : index
   %one = index.constant 1 : index
@@ -47,11 +47,15 @@ func.def inline @llm_attention_qk_store_regular_value(%mode: index, %h: index, %
   %origin = index.constant 0 : offset
   %partial_norm_mode = index.constant 10 : index
   %partial_norm = index.cmp eq, %mode, %partial_norm_mode : index
-  %partial = index.cmp uge, %mode, %five : index
+  %raw_mode = index.constant 11 : index
+  %raw_neox = index.cmp eq, %mode, %raw_mode : index
+  %past_full = index.cmp uge, %mode, %five : index
+  %partial = scalar.xori %past_full, %raw_neox : i1
   %full_bias = index.cmp eq, %mode, %zero : index
   %partial_bias = scalar.xori %partial, %partial_norm : i1
   %biased = scalar.ori %full_bias, %partial_bias : i1
-  %plain_rotation = scalar.ori %biased, %partial_norm : i1
+  %partial_or_biased = scalar.ori %biased, %partial_norm : i1
+  %plain_rotation = scalar.ori %partial_or_biased, %raw_neox : i1
   %plain_rms = index.cmp eq, %mode, %one : index
   %adjacent = index.cmp eq, %mode, %three : index
   %proportional = index.cmp eq, %mode, %four : index
@@ -65,7 +69,8 @@ func.def inline @llm_attention_qk_store_regular_value(%mode: index, %h: index, %
     %v = scalar.addf %raw, %bias_value : f32
     scf.yield %v : f32
   } else {
-    %v = scf.if %adjacent -> (f32) {
+    %no_norm = scalar.ori %adjacent, %raw_neox : i1
+    %v = scf.if %no_norm -> (f32) {
       scf.yield %raw : f32
     } else {
       %h32 = index.cast %h : index to i32

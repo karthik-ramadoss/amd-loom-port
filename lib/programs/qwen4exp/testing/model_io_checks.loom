@@ -3,7 +3,7 @@
 // Bounded endpoint profile; original source rows are qualified separately.
 kernel.decl @qwen4exp_embedding() launch(%epoch: buffer, %ids: buffer, %weight: buffer, %output: buffer)
 
-kernel.decl @qwen4exp_gdn_coefficients(%rows: index) launch(%packed: i1, %epoch: buffer, %input: buffer, %aw: buffer, %bw: buffer, %a: buffer, %b: buffer)
+kernel.decl @qwen4exp_gdn_coefficients(%rows: index, %tag$5: index) launch(%tag$6: index, %packed: i1, %epoch: buffer, %input: buffer, %aw: buffer, %bw: buffer, %a: buffer, %b: buffer)
 
 command.decl @qwen4exp_head() launch(%epoch: buffer, %residual: buffer, %gamma: buffer, %down: buffer, %up: buffer, %weight: buffer, %ids: buffer)
 
@@ -123,7 +123,7 @@ func.def @io.embedding_reference(%epoch: buffer, %ids: buffer, %weight: buffer, 
   func.return
 }
 
-func.def @io.coefficient_seed(%input: buffer, %aw: buffer, %bw: buffer) {
+func.def @io.coefficient_seed(%input: buffer, %aw: buffer, %bw: buffer, %alpha_start: offset) {
   %o = index.constant 0 : offset
   %z = index.constant 0 : index
   %one = index.constant 1 : index
@@ -132,7 +132,7 @@ func.def @io.coefficient_seed(%input: buffer, %aw: buffer, %bw: buffer) {
   %H = index.constant 48 : index
   %step = index.constant 32 : index
   %x = buffer.view %input[%o] : buffer -> view<17x2560xbf16>
-  %av = buffer.view %aw[%o] : buffer -> view<48x2560xf32>
+  %av = buffer.view %aw[%alpha_start] : buffer -> view<48x2560xf32>
   %bv = buffer.view %bw[%o] : buffer -> view<48x2560xf32>
   %a_scale = scalar.constant 0.25 : f32
   %b_scale = scalar.constant -0.125 : f32
@@ -164,7 +164,8 @@ kernel.def @io.coefficient_seed_kernel() {
   %one = index.constant 1 : index
   kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%one, %one, %one) : index
 } launch(%input: buffer, %aw: buffer, %bw: buffer) {
-  func.call @io.coefficient_seed(%input, %aw, %bw) : (buffer, buffer, buffer)
+  %origin = index.constant 0 : offset
+  func.call @io.coefficient_seed(%input, %aw, %bw, %origin) : (buffer, buffer, buffer, offset)
   kernel.return
 }
 
@@ -172,12 +173,19 @@ command.def public @io.coefficient_actual() launch(%epoch: buffer, %input: buffe
   %T = index.constant 17 : index
   kernel.launch @io.coefficient_seed_kernel(%input, %aw, %bw) : (buffer, buffer, buffer)
   %packed = scalar.constant false : i1
-  kernel.launch @qwen4exp_gdn_coefficients[%T](%packed, %epoch, %input, %aw, %bw, %alpha, %beta) : [index](i1, buffer, buffer, buffer, buffer, buffer, buffer)
+  %q8 = index.constant 8 : index
+  kernel.launch @qwen4exp_gdn_coefficients[%T, %q8](%q8, %packed, %epoch, %input, %aw, %bw, %alpha, %beta) : [index, index](index, i1, buffer, buffer, buffer, buffer, buffer, buffer)
   command.return
 }
 
 func.def @io.coefficient_reference(%epoch: buffer, %input: buffer, %aw: buffer, %bw: buffer, %alpha: buffer, %beta: buffer) {
-  func.call @io.coefficient_seed(%input, %aw, %bw) : (buffer, buffer, buffer)
+  %origin = index.constant 0 : offset
+  func.call @io.coefficient_seed(%input, %aw, %bw, %origin) : (buffer, buffer, buffer, offset)
+  func.call @io.coefficient_golden(%epoch, %alpha, %beta) : (buffer, buffer, buffer)
+  func.return
+}
+
+func.def @io.coefficient_golden(%epoch: buffer, %alpha: buffer, %beta: buffer) {
   %n = func.call @io.count(%epoch) : (buffer) -> (index)
   %o = index.constant 0 : offset
   %z = index.constant 0 : index
@@ -202,6 +210,35 @@ func.def @io.coefficient_reference(%epoch: buffer, %input: buffer, %aw: buffer, 
       view.store %b, %bv[%t, %h] : f32, view<17x48xf32>
     }
   }
+  func.return
+}
+
+func.def @io.packed_coefficient_seed(%input: buffer, %coeff: buffer) {
+  %alpha_start = index.constant 491520 : offset
+  func.call @io.coefficient_seed(%input, %coeff, %coeff, %alpha_start) : (buffer, buffer, buffer, offset)
+  func.return
+}
+
+kernel.def @io.packed_coefficient_seed_kernel() {
+  %one = index.constant 1 : index
+  kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%one, %one, %one) : index
+} launch(%input: buffer, %coeff: buffer) {
+  func.call @io.packed_coefficient_seed(%input, %coeff) : (buffer, buffer)
+  kernel.return
+}
+
+command.def public @io.packed_coefficient_actual() launch(%epoch: buffer, %input: buffer, %coeff: buffer, %alpha: buffer, %beta: buffer) {
+  %T = index.constant 17 : index
+  %f32_tag = index.constant 0 : index
+  %packed = scalar.constant true : i1
+  kernel.launch @io.packed_coefficient_seed_kernel(%input, %coeff) : (buffer, buffer)
+  kernel.launch @qwen4exp_gdn_coefficients[%T, %f32_tag](%f32_tag, %packed, %epoch, %input, %coeff, %coeff, %alpha, %beta) : [index, index](index, i1, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+func.def @io.packed_coefficient_reference(%epoch: buffer, %input: buffer, %coeff: buffer, %alpha: buffer, %beta: buffer) {
+  func.call @io.packed_coefficient_seed(%input, %coeff) : (buffer, buffer)
+  func.call @io.coefficient_golden(%epoch, %alpha, %beta) : (buffer, buffer, buffer)
   func.return
 }
 
@@ -396,6 +433,34 @@ check.scenario @io.coefficient1 {
   check.return
 }
 
+check.scenario @io.packed_coefficient1 {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %epoch = check.generate.fill value(1) : tensor<3xi32>
+    %input = check.generate.fill value(0) : tensor<43520xi16>
+    %coeff = check.generate.fill value(0.0) : tensor<245760xf32>
+    %alpha_owner = check.generate.fill value(-99.0) : tensor<832xf32>
+    %alpha = check.tensor.view %alpha_owner offset(32) : tensor<832xf32> -> tensor<816xf32>
+    %alpha_prefix = check.tensor.view %alpha_owner offset(0) : tensor<832xf32> -> tensor<8xf32>
+    %alpha_suffix = check.tensor.view %alpha_owner offset(3296) : tensor<832xf32> -> tensor<8xf32>
+    %beta_owner = check.generate.fill value(-99.0) : tensor<832xf32>
+    %beta = check.tensor.view %beta_owner offset(32) : tensor<832xf32> -> tensor<816xf32>
+    %beta_prefix = check.tensor.view %beta_owner offset(0) : tensor<832xf32> -> tensor<8xf32>
+    %beta_suffix = check.tensor.view %beta_owner offset(3296) : tensor<832xf32> -> tensor<8xf32>
+    check.compare<@io.packed_coefficient_actual, @io.packed_coefficient_reference>(%epoch, %input, %coeff, %alpha, %beta) : (tensor<3xi32>, tensor<43520xi16>, tensor<245760xf32>, tensor<816xf32>, tensor<816xf32>) -> () {
+      check.expect.bitwise actual(%epoch) expected(%epoch) : tensor<3xi32>
+      check.expect.bitwise actual(%input) expected(%input) : tensor<43520xi16>
+      check.expect.bitwise actual(%coeff) expected(%coeff) : tensor<245760xf32>
+      check.expect.bitwise actual(%alpha) expected(%alpha) : tensor<816xf32>
+      check.expect.bitwise actual(%alpha_prefix) expected(%alpha_prefix) : tensor<8xf32>
+      check.expect.bitwise actual(%alpha_suffix) expected(%alpha_suffix) : tensor<8xf32>
+      check.expect.bitwise actual(%beta) expected(%beta) : tensor<816xf32>
+      check.expect.bitwise actual(%beta_prefix) expected(%beta_prefix) : tensor<8xf32>
+      check.expect.bitwise actual(%beta_suffix) expected(%beta_suffix) : tensor<8xf32>
+    }
+  }
+  check.return
+}
+
 check.scenario @io.embedding17 {
   check.trial[1](%trial: index, %entropy: check.entropy) {
     %epoch = check.generate.fill value(17) : tensor<3xi32>
@@ -550,6 +615,142 @@ check.scenario @io.head_not_requested {
       check.expect.bitwise actual(%ids) expected(%ids) : tensor<1xi32>
       check.expect.bitwise actual(%prefix) expected(%prefix) : tensor<8xi32>
       check.expect.bitwise actual(%suffix) expected(%suffix) : tensor<8xi32>
+    }
+  }
+  check.return
+}
+
+kernel.decl @qwen4exp_hc_up_mix(%enabled: i1, %rows: index, %tag: index) launch(%capacity: index, %weight_tag: index, %count: buffer, %normalized: buffer, %lowrank: buffer, %weight: buffer, %mixed: buffer)
+
+func.def @io.hc_up_bf16_reference(%count: buffer, %normalized: buffer, %lowrank: buffer, %weight: buffer, %mixed: buffer) {
+  %zero = index.constant 0 : offset
+  %view = buffer.view %count[%zero] : buffer -> view<3xi32>
+  %active = view.load %view[0] : view<3xi32> -> i32
+  %rows = index.cast %active : i32 to index
+  %width = index.constant 2560 : index
+  %length = index.mul %rows, %width : index
+  %out = buffer.view %mixed[%zero] : buffer -> view<[%length]xi16>
+  %first = index.constant 0 : index
+  %one = index.constant 1 : index
+  // Four identical normalized streams. All 320 BF16 weights are 1/256
+  // and each low-rank activation is one, so the exact dot is 1.25.
+  %expected = scalar.constant 16199 : i16
+  scf.for %i = [%first to %length step %one] {
+    view.store %expected, %out[%i] : i16, view<[%length]xi16>
+  }
+  func.return
+}
+
+command.def public @io.hc_up_bf16_decode_actual() launch(%count: buffer, %normalized: buffer, %lowrank: buffer, %weight: buffer, %mixed: buffer) {
+  %yes = scalar.constant true : i1
+  %cap = index.constant 1 : index
+  %tag = index.constant 30 : index
+  kernel.launch @qwen4exp_hc_up_mix[%yes, %cap, %tag](%cap, %tag, %count, %normalized, %lowrank, %weight, %mixed) : [i1, index, index](index, index, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+check.scenario @io.hc_up_bf16_decode {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %count = check.generate.fill value(1) : tensor<3xi32>
+    %normalized = check.generate.fill value(16256) : tensor<10240xi16>
+    %lowrank = check.generate.fill value(16256) : tensor<320xi16>
+    %weight = check.generate.fill value(15232) : tensor<3276800xi16>
+    %mixed_owner = check.generate.fill value(32704) : tensor<2576xi16>
+    %mixed = check.tensor.view %mixed_owner offset(16) : tensor<2576xi16> -> tensor<2560xi16>
+    %prefix = check.tensor.view %mixed_owner offset(0) : tensor<2576xi16> -> tensor<8xi16>
+    %suffix = check.tensor.view %mixed_owner offset(5136) : tensor<2576xi16> -> tensor<8xi16>
+    check.compare<@io.hc_up_bf16_decode_actual, @io.hc_up_bf16_reference>(%count, %normalized, %lowrank, %weight, %mixed) : (tensor<3xi32>, tensor<10240xi16>, tensor<320xi16>, tensor<3276800xi16>, tensor<2560xi16>) -> () {
+      check.expect.bitwise actual(%mixed) expected(%mixed) : tensor<2560xi16>
+      check.expect.bitwise actual(%prefix) expected(%prefix) : tensor<8xi16>
+      check.expect.bitwise actual(%suffix) expected(%suffix) : tensor<8xi16>
+    }
+  }
+  check.return
+}
+
+command.def public @io.hc_up_bf16_prefill_actual() launch(%count: buffer, %normalized: buffer, %lowrank: buffer, %weight: buffer, %mixed: buffer) {
+  %yes = scalar.constant true : i1
+  %cap = index.constant 17 : index
+  %tag = index.constant 30 : index
+  kernel.launch @qwen4exp_hc_up_mix[%yes, %cap, %tag](%cap, %tag, %count, %normalized, %lowrank, %weight, %mixed) : [i1, index, index](index, index, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+check.scenario @io.hc_up_bf16_prefill {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %count = check.generate.fill value(2) : tensor<3xi32>
+    %normalized = check.generate.fill value(16256) : tensor<174080xi16>
+    %lowrank = check.generate.fill value(16256) : tensor<5440xi16>
+    %weight = check.generate.fill value(15232) : tensor<3276800xi16>
+    %mixed_owner = check.generate.fill value(32704) : tensor<43536xi16>
+    %mixed = check.tensor.view %mixed_owner offset(16) : tensor<43536xi16> -> tensor<43520xi16>
+    %prefix = check.tensor.view %mixed_owner offset(0) : tensor<43536xi16> -> tensor<8xi16>
+    %suffix = check.tensor.view %mixed_owner offset(87056) : tensor<43536xi16> -> tensor<8xi16>
+    check.compare<@io.hc_up_bf16_prefill_actual, @io.hc_up_bf16_reference>(%count, %normalized, %lowrank, %weight, %mixed) : (tensor<3xi32>, tensor<174080xi16>, tensor<5440xi16>, tensor<3276800xi16>, tensor<43520xi16>) -> () {
+      check.expect.bitwise actual(%mixed) expected(%mixed) : tensor<43520xi16>
+      check.expect.bitwise actual(%prefix) expected(%prefix) : tensor<8xi16>
+      check.expect.bitwise actual(%suffix) expected(%suffix) : tensor<8xi16>
+    }
+  }
+  check.return
+}
+
+kernel.decl @qwen4exp_counted_bf16_mixed(%rows: index, %columns: index, %tag$1: index) launch(%tag$2: index, %width: index, %column_count: index, %capacity: index, %weight_base: offset, %count: buffer, %input: buffer, %weight: buffer, %output: buffer)
+
+command.def @io.q4_0_project() launch(%count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %tag = index.constant 2 : index
+  %rows = index.constant 2 : index
+  %columns = index.constant 3 : index
+  %width = index.constant 32 : index
+  %o = index.constant 0 : offset
+  kernel.launch @qwen4exp_counted_bf16_mixed[%rows, %columns, %tag](%tag, %width, %columns, %rows, %o, %count, %input, %weight, %output) : [index, index, index](index, index, index, index, offset, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+func.def @io.q4_0_weights(%weight: buffer) {
+  %o = index.constant 0 : offset
+  %first = index.constant 2 : index
+  %end = index.constant 18 : index
+  %one = index.constant 1 : index
+  %view = buffer.view %weight[%o] : buffer -> view<3x18xi8>
+  %scale_hi = scalar.constant 60 : i8
+  %positive = scalar.constant -103 : i8
+  %negative = scalar.constant 119 : i8
+  %mixed = scalar.constant -54 : i8
+  view.store %scale_hi, %view[0, 1] : i8, view<3x18xi8>
+  view.store %scale_hi, %view[1, 1] : i8, view<3x18xi8>
+  view.store %scale_hi, %view[2, 1] : i8, view<3x18xi8>
+  scf.for %i = [%first to %end step %one] {
+    view.store %positive, %view[0, %i] : i8, view<3x18xi8>
+    view.store %negative, %view[1, %i] : i8, view<3x18xi8>
+    view.store %mixed, %view[2, %i] : i8, view<3x18xi8>
+  }
+  func.return
+}
+
+func.def @io.q4_0_expected(%count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %o = index.constant 0 : offset
+  %view = buffer.view %output[%o] : buffer -> view<6xi16>
+  %positive = scalar.constant 16896 : i16
+  %negative = scalar.constant -15872 : i16
+  %mixed = scalar.constant 17088 : i16
+  view.store %positive, %view[0] : i16, view<6xi16>
+  view.store %negative, %view[1] : i16, view<6xi16>
+  view.store %mixed, %view[2] : i16, view<6xi16>
+  func.return
+}
+
+check.scenario @io.q4_0_projection {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %count = check.generate.fill value(1) : tensor<3xi32>
+    %input = check.generate.fill value(16256) : tensor<64xi16>
+    %weight = check.generate.fill value(0) : tensor<54xi8>
+    check.generate<@io.q4_0_weights>(%weight) : (tensor<54xi8>) -> ()
+    %owner = check.generate.fill value(-777) : tensor<38xi16>
+    %output = check.tensor.view %owner offset(32) : tensor<38xi16> -> tensor<6xi16>
+    check.compare<@io.q4_0_project, @io.q4_0_expected>(%count, %input, %weight, %output) : (tensor<3xi32>, tensor<64xi16>, tensor<54xi8>, tensor<6xi16>) -> () {
+      check.expect.bitwise actual(%owner) expected(%owner) : tensor<38xi16>
+      check.expect.bitwise actual(%weight) expected(%weight) : tensor<54xi8>
     }
   }
   check.return

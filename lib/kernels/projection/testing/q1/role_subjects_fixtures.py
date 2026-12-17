@@ -22,12 +22,12 @@ template.decl @llm.projection.prepare_canonical_prefix(%rows:index,%K:index,%cou
 """
 
 
-def constants(capacity, width, size, fixed=-1):
+def constants(capacity, width, size, fixed=-1, columns=1024):
     return f"""  %policy = index.constant 1 : index
   %tag = index.constant 41 : index
   %C = index.constant {capacity} : index
   %K = index.constant {width} : index
-  %N = index.constant 1024 : index
+  %N = index.constant {columns} : index
   %B = index.constant {size} : index
   %zero = index.constant 0 : index
   %origin = index.constant 0 : offset
@@ -35,24 +35,26 @@ def constants(capacity, width, size, fixed=-1):
 """
 
 
-def prepared_command(capacity, width, size):
+def prepared_command(capacity, width, size, columns):
     # Canonical packed projection does not read the count argument. Bind a
     # statically fixed count and an existing read-only packet buffer explicitly.
     return (
-        constants(capacity, width, size, fixed=capacity)
+        constants(capacity, width, size, fixed=capacity, columns=columns)
         + """  %w = buffer.view %weight[%origin] : buffer -> view<[%B]xi8>
   template.apply<@llm.projection.project_packed>(%policy,%tag,%C,%C,%K,%N,%B,%zero,%fixed,%origin,%packed,%packed,%w,%product) : (index,index,index,index,index,index,index,index,i32,offset,buffer,buffer,view<[%B]xi8>,buffer)
 """
     )
 
 
-def role_cases(scenario, capacity, width):
-    weight, packet, inputs, gold, budget = data(capacity, width, 1024, "general")
-    assert len(weight) == width // 128 * 18 * 1024
+def role_cases(scenario, capacity, width, columns=1024):
+    weight, packet, inputs, gold, budget = data(capacity, width, columns, "general")
+    assert len(weight) == width // 128 * 18 * columns
     packet_stride = width // 128 * 144
     text = []
     for active in ((0, 1) if capacity == 1 else (0, 1, 7, 8)):
-        expected = gold[: active * 1024 * 4] + bytes((capacity - active) * 1024 * 4)
+        expected = gold[: active * columns * 4] + bytes(
+            (capacity - active) * columns * 4
+        )
         packets = packet[: active * packet_stride] + bytes(
             (capacity - active) * packet_stride
         )
@@ -60,26 +62,26 @@ def role_cases(scenario, capacity, width):
             (capacity - active) * width
         )
         count = struct.pack("<iii", active, -777, 888)
-        name = f"q1_role_c{capacity}_a{active}_k{width}_n1024"
+        name = f"q1_role_c{capacity}_a{active}_k{width}_n{columns}"
         text.append(
             scenario(
                 name + "_prepared",
                 [
                     ("weight", "i8", len(weight), 83),
                     ("packed", "i8", len(packets), 71),
-                    ("product", "f32", capacity * 1024, -999.0),
+                    ("product", "f32", capacity * columns, -999.0),
                 ],
                 {"weight": weight, "packed": packets},
                 {"product": expected},
-                prepared_command(capacity, width, len(weight)),
+                prepared_command(capacity, width, len(weight), columns),
                 benchmark=capacity == active == 1,
                 approximate=("product",),
-                inactive=(capacity - active) * 1024,
+                inactive=(capacity - active) * columns,
                 tolerances={"product": (budget, 0.0)},
             )
         )
         body = (
-            constants(capacity, width, len(weight))
+            constants(capacity, width, len(weight), columns=columns)
             + """  %w = buffer.view %weight[%origin] : buffer -> view<[%B]xi8>
   template.apply<@llm.projection.policy_rows>(%policy,%C,%K,%N,%tag,%B,%count,%input,%w,%product) : (index,index,index,index,index,index,buffer,buffer,view<[%B]xi8>,buffer)
 """
@@ -91,14 +93,14 @@ def role_cases(scenario, capacity, width):
                     ("weight", "i8", len(weight), 83),
                     ("input", "i8", len(raw_input), 71),
                     ("count", "i32", 3, -222),
-                    ("product", "f32", capacity * 1024, -999.0),
+                    ("product", "f32", capacity * columns, -999.0),
                 ],
                 {"weight": weight, "input": raw_input, "count": count},
                 {"product": expected},
                 body,
                 benchmark=capacity == active == 1,
                 approximate=("product",),
-                inactive=(capacity - active) * 1024,
+                inactive=(capacity - active) * columns,
                 tolerances={"product": (budget, 0.0)},
             )
         )
@@ -114,7 +116,7 @@ def role_cases(scenario, capacity, width):
                 ],
                 {"input": raw_input, "count": count},
                 {"packed": packets},
-                constants(capacity, width, len(weight))
+                constants(capacity, width, len(weight), columns=columns)
                 + "  template.apply<@llm.projection.prepare_canonical_prefix>(%C,%K,%count,%input,%packed) : (index,index,buffer,buffer,buffer)\n",
             )
         )
@@ -168,7 +170,7 @@ def policy_case(scenario, width):
         ],
         {"weight": weight, "packed": bytes(packed)},
         {"product": struct.pack("<1024f", *expected)},
-        prepared_command(1, width, len(weight)),
+        prepared_command(1, width, len(weight), 1024),
     )
 
 
@@ -182,6 +184,8 @@ def main():
         for capacity in (1, 8):
             text.append(role_cases(scenario, capacity, width))
         text.append(policy_case(scenario, width))
+    text.append(role_cases(scenario, 1, 2048, 6144))
+    text.append(role_cases(scenario, 1, 2560, 1536))
     Path(destination).write_text("".join(text))
 
 

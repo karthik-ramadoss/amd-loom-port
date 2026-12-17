@@ -6,8 +6,6 @@ kernel.decl @llm.routing.softmax_top10(%capacity: index) launch(%capacity_arg: i
 
 template.decl @llm.projection.f32_rows(%rows: index, %input_width: index, %output_width: index, %count: buffer, %input: buffer, %weight: view<[%output_width]x[%input_width]xf32>, %output: buffer)
 
-template.decl @llm.projection.project_prepared(%policy: index, %rows: index, %capacity: index, %input_width: index, %output_width: index, %tag: index, %weight_bytes: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %input: buffer, %packed: buffer, %weight: view<[%weight_bytes]xi8>, %output: buffer)
-
 template.decl @llm.ffn.route_selected(%C: index, %D: index, %F: index, %X: index, %T: index, %count: buffer, %input: buffer, %router: view<[%X]x[%D]xf32>) -> (buffer, buffer)
 
 template.def<@llm.ffn.route_selected> priority(10) @llm_ffn_route_wide_softmax(%C: index, %D: index, %F: index, %X: index, %T: index, %count: buffer, %input: buffer, %router: view<[%X]x[%D]xf32>) -> (buffer, buffer) where [range(%C, 1, 512), eq(%X, 512), eq(%T, 10)] {
@@ -22,17 +20,4 @@ template.def<@llm.ffn.route_selected> priority(10) @llm_ffn_route_wide_softmax(%
   template.apply<@llm.projection.f32_rows>(%C, %D, %X, %count, %input, %router, %logits) : (index, index, index, buffer, buffer, view<[%X]x[%D]xf32>, buffer)
   kernel.launch @llm.routing.softmax_top10[%C](%C, %count, %logits, %ids, %weights) : [index](index, buffer, buffer, buffer, buffer)
   template.return %ids, %weights : buffer, buffer
-}
-
-template.decl @llm.ffn.project_shared_router(%rows: index, %hidden: index, %layer: index, %parameters: buffer, %count: buffer, %input: buffer, %output: buffer)
-
-template.def<@llm.ffn.project_shared_router> priority(10) @llm_ffn_project_shared_router_f16(%rows: index, %hidden: index, %layer: index, %parameters: buffer, %count: buffer, %input: buffer, %output: buffer) {
-  %one = index.constant 1 : index
-  %element = index.constant 2 : index
-  %bytes = index.mul %hidden, %element : index
-  %router = command.parameter %parameters, "blk.{}.ffn_gate_inp_shexp.weight"[%layer] : view<[%bytes]xi8>
-  %dynamic = scalar.constant -1 : i32
-  %origin = index.constant 0 : offset
-  template.apply<@llm.projection.project_prepared>(%one, %rows, %rows, %hidden, %one, %one, %bytes, %dynamic, %origin, %count, %input, %input, %router, %output) : (index, index, index, index, index, index, index, i32, offset, buffer, buffer, buffer, view<[%bytes]xi8>, buffer)
-  template.return
 }

@@ -184,7 +184,9 @@ command.def @decoder.h64.actual.qk1023() launch(%epoch: buffer, %map: buffer, %i
   command.return
 }
 
-command.def @decoder.h64.actual.attention() launch(%epoch: buffer, %map: buffer, %query_input: buffer, %key_input: buffer, %value: buffer, %gamma: buffer, %cache: buffer, %output: buffer) {
+kernel.decl @llm.attention.qk_rope_store_h64(%rows: index, %qh$1: index, %kh$1: index, %mode$1: index) launch(%mode$2: index, %qh$2: index, %kh$2: index, %capacity: index, %pool: index, %pairs: index, %step: f32, %epsilon: f32, %factor: f32, %low: f32, %high: f32, %amplitude: f32, %original: index, %scale: f32, %stride: offset, %key_origin: offset, %value_origin: offset, %control_origin: offset, %map_origin: offset, %count: buffer, %epoch: buffer, %map: buffer, %q: buffer, %k: buffer, %v: buffer, %q_parameter: buffer, %k_parameter: buffer, %v_bias: buffer, %query: buffer, %cache: buffer)
+
+command.def @decoder.h64.actual.attention_impl(%fused: i1) launch(%epoch: buffer, %map: buffer, %query_input: buffer, %key_input: buffer, %value: buffer, %gamma: buffer, %cache: buffer, %output: buffer) {
   %base = index.constant 63 : index
   %rows = index.constant 3 : index
   %qheads = index.constant 32 : index
@@ -211,10 +213,32 @@ command.def @decoder.h64.actual.attention() launch(%epoch: buffer, %map: buffer,
   kernel.launch @decoder.h64.fixture.poison_attention_input[%kw](%kw, %value) : [index](index, buffer)
   kernel.launch @decoder.h64.fixture.descriptor(%base, %epoch, %map) : (index, buffer, buffer)
   kernel.launch @decoder.h64.fixture.history(%cache) : (buffer)
-  kernel.launch @llm.decoder.prepare_qk_h64[%rows, %qheads](%capacity, %epsilon, %step, %origin, %epoch, %query_input, %gamma, %query) : [index, index](index, f32, f32, offset, buffer, buffer, buffer, buffer)
-  kernel.launch @llm.decoder.prepare_qk_h64[%rows, %kheads](%capacity, %epsilon, %step, %origin, %epoch, %key_input, %gamma, %key) : [index, index](index, f32, f32, offset, buffer, buffer, buffer, buffer)
-  kernel.launch @llm.decoder.publish_kv_h64[%rows, %kheads](%layer, %layers, %capacity, %pool, %cache_base, %origin, %map_origin, %epoch, %map, %key, %value, %cache) : [index, index](index, index, index, index, offset, offset, offset, buffer, buffer, buffer, buffer, buffer)
+  scf.if %fused {
+    %mode = index.constant 1 : index
+    %zero = index.constant 0 : index
+    %unused = scalar.constant 0.0 : f32
+    %stride = index.constant 1024 : offset
+    %key_origin = index.constant 262160 : offset
+    %value_origin = index.constant 393232 : offset
+    kernel.launch @llm.attention.qk_rope_store_h64[%rows, %qheads, %kheads, %mode](%mode, %qheads, %kheads, %capacity, %pool, %zero, %step, %epsilon, %unused, %unused, %unused, %unused, %zero, %unused, %stride, %key_origin, %value_origin, %origin, %map_origin, %epoch, %epoch, %map, %query_input, %key_input, %value, %gamma, %gamma, %value, %query, %cache) : [index, index, index, index](index, index, index, index, index, index, f32, f32, f32, f32, f32, f32, index, f32, offset, offset, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  } else {
+    kernel.launch @llm.decoder.prepare_qk_h64[%rows, %qheads](%capacity, %epsilon, %step, %origin, %epoch, %query_input, %gamma, %query) : [index, index](index, f32, f32, offset, buffer, buffer, buffer, buffer)
+    kernel.launch @llm.decoder.prepare_qk_h64[%rows, %kheads](%capacity, %epsilon, %step, %origin, %epoch, %key_input, %gamma, %key) : [index, index](index, f32, f32, offset, buffer, buffer, buffer, buffer)
+    kernel.launch @llm.decoder.publish_kv_h64[%rows, %kheads](%layer, %layers, %capacity, %pool, %cache_base, %origin, %map_origin, %epoch, %map, %key, %value, %cache) : [index, index](index, index, index, index, offset, offset, offset, buffer, buffer, buffer, buffer, buffer)
+  }
   kernel.launch @llm.decoder.attention_rows_h64[%rows, %qheads, %kheads](%kheads, %layer, %layers, %capacity, %pool, %scale, %cache_base, %origin, %map_origin, %epoch, %map, %query, %cache, %output) : [index, index, index](index, index, index, index, index, f32, offset, offset, offset, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+command.def @decoder.h64.actual.attention() launch(%epoch: buffer, %map: buffer, %query_input: buffer, %key_input: buffer, %value: buffer, %gamma: buffer, %cache: buffer, %output: buffer) {
+  %fused = scalar.constant false : i1
+  command.launch @decoder.h64.actual.attention_impl[%fused](%epoch, %map, %query_input, %key_input, %value, %gamma, %cache, %output) : [i1](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+command.def @decoder.h64.actual.attention_fused() launch(%epoch: buffer, %map: buffer, %query_input: buffer, %key_input: buffer, %value: buffer, %gamma: buffer, %cache: buffer, %output: buffer) {
+  %fused = scalar.constant true : i1
+  command.launch @decoder.h64.actual.attention_impl[%fused](%epoch, %map, %query_input, %key_input, %value, %gamma, %cache, %output) : [i1](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   command.return
 }
 

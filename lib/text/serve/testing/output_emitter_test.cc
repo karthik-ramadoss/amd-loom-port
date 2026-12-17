@@ -132,7 +132,7 @@ GeneratedTemplate JsonLikeDecoder(int64_t begin = 0, int64_t suffix = 0,
       "lib/text/output/stream.loom", "lib/text/output/json_calls.loom",
       "lib/text/output/schema.loom"};
   product.source = R"(
-func.decl @output_json.transcode_like(%response: buffer, %begin: offset, %open: buffer, %close: buffer) -> (buffer, offset)
+func.decl @output_json.transcode_like(%response: buffer, %begin: offset, %open: buffer, %close: buffer, %python_none: i1) -> (buffer, offset)
 func.decl @text.output_check(%condition: i1)
 )";
   product.source +=
@@ -148,7 +148,8 @@ func.def public @test.decode(%response: buffer) -> (buffer) {
                     " : offset\n  %suffix = index.constant " +
                     std::to_string(suffix) + " : offset\n";
   product.source += R"(
-  %json, %end = func.call @output_json.transcode_like(%response, %begin, %open, %close) : (buffer, offset, buffer, buffer) -> (buffer, offset)
+  %python_none = scalar.constant false : i1
+  %json, %end = func.call @output_json.transcode_like(%response, %begin, %open, %close, %python_none) : (buffer, offset, buffer, buffer, i1) -> (buffer, offset)
   %length = buffer.length %response
   %expected = index.sub %length, %suffix : offset
   %exact = index.cmp eq, %end, %expected : offset
@@ -1291,26 +1292,37 @@ TEST_P(OutputEmitterTest, JsonLikeOriginalSourceCallback) {
           "{{ '}<call/>' }}{% endfor %}{% endif %}{{ '</turn>' }}"
           "{% endif %}{% endfor %}"
           "{% if add_generation_prompt %}{{ '<reply>' }}{% endif %}");
-  OutputFixture fixture;
-  std::string error;
-  ASSERT_TRUE(OutputProgram(
-      source, "<call>run:lookup{b:[true,~s~42~s~,null],extra:{x:1}}<call/>",
-      &fixture, &error))
-      << error;
-  const auto result = RunNativeOutput(
-      fixture,
-      R"({"messages":[{"role":"user","content":"a"}],"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{}}}}]})",
-      GetParam(), 1);
-  ASSERT_TRUE(result.has_value());
-  ASSERT_EQ(result->exit, 0) << result->error;
-  const auto report =
-      iree_make_string_view(result->output.data(), result->output.size());
-  EXPECT_EQ(JsonString(report, "prompt"), "<reply>");
-  EXPECT_EQ(JsonString(report, "content"), "");
-  EXPECT_EQ(
-      JsonString(report, "checkpoint"),
-      R"(<reply><call>run:lookup{"b":[true,"42",null],"extra":{"x":1}}<call/></turn>)");
-  EXPECT_NE(result->output.find("lookup"), std::string::npos);
+  for (bool python_none : {false, true}) {
+    SCOPED_TRACE(python_none);
+    std::string candidate = source;
+    if (python_none) {
+      const std::string null_case =
+          "{%- if argument is none -%}\n        {{- 'null' -}}\n    {%- elif";
+      const auto at = candidate.find(null_case);
+      ASSERT_NE(at, std::string::npos);
+      candidate.replace(at, null_case.size(), "{%- if");
+    }
+    OutputFixture fixture;
+    std::string error;
+    const std::string response =
+        std::string("<call>run:lookup{b:[true,~s~42~s~,") +
+        (python_none ? "None" : "null") + "],extra:{x:1}}<call/>";
+    ASSERT_TRUE(OutputProgram(candidate, response, &fixture, &error)) << error;
+    const auto result = RunNativeOutput(
+        fixture,
+        R"({"messages":[{"role":"user","content":"a"}],"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{}}}}]})",
+        GetParam(), 1);
+    ASSERT_TRUE(result.has_value());
+    ASSERT_EQ(result->exit, 0) << result->error;
+    const auto report =
+        iree_make_string_view(result->output.data(), result->output.size());
+    EXPECT_EQ(JsonString(report, "prompt"), "<reply>");
+    EXPECT_EQ(JsonString(report, "content"), "");
+    EXPECT_EQ(
+        JsonString(report, "checkpoint"),
+        R"(<reply><call>run:lookup{"b":[true,"42",null],"extra":{"x":1}}<call/></turn>)");
+    EXPECT_NE(result->output.find("lookup"), std::string::npos);
+  }
 }
 
 TEST_P(OutputEmitterTest,
@@ -1343,6 +1355,53 @@ TEST_P(OutputEmitterTest,
       EXPECT_EQ(result, "unchanged");
       EXPECT_FALSE(error.empty());
     }
+  }
+}
+
+TEST_P(OutputEmitterTest, FencedJsonParserQualifiesNamesAndObjects) {
+  TextFormatAnalysis analysis;
+  auto &tools = analysis.alternatives.emplace_back().tools;
+  tools.kind = TextToolKind::FencedJson;
+  tools.open = "<calls><call>function:";
+  tools.record_open = "<call>function:";
+  tools.name_boundary = "\n```json\n";
+  tools.close = "\n```</call>";
+  tools.record_trailer = "</calls>";
+  GeneratedTemplate product;
+  Diagnostic diagnostic;
+  ASSERT_TRUE(EmitOutputParser("fenced.jinja", analysis, &product, &diagnostic))
+      << diagnostic.message;
+  product.entrypoint = "test.parse_fenced";
+  product.source += R"(
+func.def public @test.parse_fenced(%response: buffer) -> (buffer) {
+  %schemas = buffer.constant utf8("[{\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"parameters\":{\"type\":\"object\"}}}]") : buffer
+  %truncated = scalar.constant 0 : i64
+  %calls = func.call @parse_tools(%schemas, %response, %truncated) : (buffer, buffer, i64) -> (buffer)
+  func.return %calls : buffer
+}
+)";
+  const auto root = (std::filesystem::path(Required("TEST_SRCDIR")) /
+                     Required("TEST_WORKSPACE"))
+                        .string();
+  std::unique_ptr<PreparedTemplate> prepared;
+  std::string error;
+  ASSERT_TRUE(PreparedTemplate::Prepare(product, root, Required("TEST_TMPDIR"),
+                                        GetParam(), &prepared, &error))
+      << error;
+  Expect(
+      *prepared,
+      "<calls><call>function:lookup\n```json\n{\"x\":1}\n```</call>\n"
+      "<call>function:lookup\n```json\n{}\n```</call></calls>",
+      R"([{"type":"function","function":{"name":"lookup","arguments":"{\"x\":1}"}},{"type":"function","function":{"name":"lookup","arguments":"{}"}}])");
+  Expect(*prepared, "<call>function:lookup\n```json\n{", "[]");
+  for (const auto *wire :
+       {"<call>function:unknown\n```json\n{}\n```</call>",
+        "<call>function:lookup\n```json\n[]\n```</call>",
+        "<call>function:lookup\n```json\n{\"x\":1,}\n```</call>"}) {
+    SCOPED_TRACE(wire);
+    std::string result = "unchanged";
+    EXPECT_FALSE(prepared->Render(wire, &result, &error));
+    EXPECT_EQ(result, "unchanged");
   }
 }
 

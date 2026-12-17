@@ -1,0 +1,54 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+kernel.decl @llm.inkling2.copy_rows(%T$12: index) launch(%T$13: index, %source: offset, %target: offset, %add: i1, %count: buffer, %input: buffer, %output: buffer)
+
+command.decl @loom_port.inkling2.layer(%p: index, %slot: index, %pass: index, %T: index) launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %map: buffer, %cache: buffer, %count: buffer, %bank: buffer, %previous: buffer)
+
+// Each pass reuses the core weights and gets independent chronological state.
+command.def @loom_port.inkling2.stack(%passes: index, %T: index, %row_bytes: offset) launch(%parameters: buffer, %residual: buffer, %checked: buffer, %map: buffer, %cache: buffer, %count: buffer, %bank: buffer) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %six = index.constant 6 : index
+  %twelve = index.constant 12 : index
+  %eighteen = index.constant 18 : index
+  %twentyfour = index.constant 24 : index
+  %origin = index.constant 0 : offset
+  %no = scalar.constant false : i1
+  %previous_bytes = index.scale %two, %row_bytes : index, offset -> offset
+  %prelude = buffer.alloca<global> align(256) %row_bytes : buffer
+  %middle = buffer.alloca<global> align(256) %row_bytes : buffer
+  %previous = buffer.alloca<global> align(256) %previous_bytes : buffer
+  scf.for %p = [%zero to %six step %one] unroll {
+    command.launch @loom_port.inkling2.layer[%p, %p, %zero, %T](%parameters, %residual, %checked, %map, %cache, %count, %bank, %previous) : [index, index, index, index](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  }
+  kernel.launch @llm.inkling2.copy_rows[%T](%T, %origin, %origin, %no, %count, %residual, %prelude) : [index](index, offset, offset, i1, buffer, buffer, buffer)
+  // The unroller requires a static trip count. Specialization folds this
+  // guard using the pass count baked into the exported model.
+  scf.for %pass = [%zero to %six step %one] unroll {
+    %enabled = index.cmp ult, %pass, %passes : index
+    scf.if %enabled {
+      // Restore only the stream. Block0 remains immutable; later snapshots are
+      // overwritten at physical6/12, and the prior-pass bank is frozen until end.
+      kernel.launch @llm.inkling2.copy_rows[%T](%T, %origin, %origin, %no, %count, %prelude, %residual) : [index](index, offset, offset, i1, buffer, buffer, buffer)
+      scf.for %p = [%six to %eighteen step %one] unroll {
+        %at_middle = index.cmp eq, %p, %twelve : index
+        scf.if %at_middle {
+          kernel.launch @llm.inkling2.copy_rows[%T](%T, %origin, %origin, %no, %count, %residual, %middle) : [index](index, offset, offset, i1, buffer, buffer, buffer)
+        }
+        %pass_slots = index.mul %pass, %twelve : index
+        %slot = index.add %p, %pass_slots : index
+        command.launch @loom_port.inkling2.layer[%p, %slot, %pass, %T](%parameters, %residual, %checked, %map, %cache, %count, %bank, %previous) : [index, index, index, index](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+      }
+      kernel.launch @llm.inkling2.copy_rows[%T](%T, %origin, %origin, %no, %count, %middle, %previous) : [index](index, offset, offset, i1, buffer, buffer, buffer)
+      kernel.launch @llm.inkling2.copy_rows[%T](%T, %origin, %row_bytes, %no, %count, %residual, %previous) : [index](index, offset, offset, i1, buffer, buffer, buffer)
+    }
+  }
+  %extra_passes = index.sub %passes, %one : index
+  %extra_slots = index.mul %extra_passes, %twelve : index
+  scf.for %p = [%eighteen to %twentyfour step %one] unroll {
+    %slot = index.add %p, %extra_slots : index
+    command.launch @loom_port.inkling2.layer[%p, %slot, %zero, %T](%parameters, %residual, %checked, %map, %cache, %count, %bank, %previous) : [index, index, index, index](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  }
+  command.return
+}

@@ -113,6 +113,72 @@ void Reject(const GgufCatalog &c, const std::string &message) {
   EXPECT_EQ(m.name, "unchanged");
   EXPECT_NE(error.find(message), std::string::npos) << error;
 }
+TEST(ModelDescriptor, DenseGqaReadsGroupedNormAndXDRoPE) {
+  const auto catalog_for = [](std::string family, bool tied) {
+    auto catalog = Model(false, tied);
+    catalog.architecture = std::move(family);
+    for (auto &field : catalog.metadata)
+      field.key.replace(0, 5, catalog.architecture);
+    return catalog;
+  };
+  auto k2 = catalog_for("k2-horizon", false);
+  Scalar(k2, "k2-horizon.attention.group_norm_groups", uint64_t{4});
+  ModelDescriptor descriptor;
+  std::string error;
+  ASSERT_TRUE(LoadModelDescriptor(k2, &descriptor, &error)) << error;
+  EXPECT_EQ(descriptor.rms_norm_groups, 4u);
+  EXPECT_FALSE(descriptor.output_tied_to_embedding);
+  Field(k2, "attention.group_norm_groups").scalar = uint64_t{0};
+  ASSERT_TRUE(LoadModelDescriptor(k2, &descriptor, &error)) << error;
+  EXPECT_EQ(descriptor.rms_norm_groups, 1u);
+  Field(k2, "attention.group_norm_groups").scalar = uint64_t{3};
+  Reject(k2, "attention.group_norm_groups must divide embedding_length");
+
+  auto hunyuan = catalog_for("hunyuan-dense", true);
+  Scalar(hunyuan, "hunyuan-dense.rope.freq_base", 10000.0, 6);
+  Scalar(hunyuan, "hunyuan-dense.rope.scaling.alpha", 2.0, 6);
+  for (int layer = 0; layer < 2; ++layer) {
+    const auto prefix = "blk." + std::to_string(layer) + ".";
+    Tensor(hunyuan, prefix + "attn_q_norm.weight", {4});
+    Tensor(hunyuan, prefix + "attn_k_norm.weight", {4});
+  }
+  ASSERT_TRUE(LoadModelDescriptor(hunyuan, &descriptor, &error)) << error;
+  EXPECT_EQ(descriptor.rope.base, 40000.0);
+  EXPECT_TRUE(descriptor.output_tied_to_embedding);
+}
+
+TEST(ModelDescriptor, RepeatedStackRetainsPhysicalBindings) {
+  auto catalog = Model();
+  catalog.architecture = "nanbeige";
+  for (auto &field : catalog.metadata)
+    field.key.replace(0, 5, catalog.architecture);
+  Scalar(catalog, "nanbeige.rope.freq_base", 10000.0, 6);
+  ModelDescriptor model;
+  std::string error;
+  ASSERT_TRUE(LoadModelDescriptor(catalog, &model, &error)) << error;
+  ASSERT_TRUE(model.repeated_stack);
+  EXPECT_EQ(model.repeated_stack->passes, 1u);
+  EXPECT_TRUE(model.repeated_stack->normalize_between);
+
+  Scalar(catalog, "nanbeige.num_loops", uint64_t{3});
+  Scalar(catalog, "nanbeige.skip_loop_final_norm", true, 7);
+  Scalar(catalog, "nanbeige.attention.scale", 0.125, 6);
+  ASSERT_TRUE(LoadModelDescriptor(catalog, &model, &error)) << error;
+  ASSERT_TRUE(model.repeated_stack);
+  EXPECT_EQ(model.repeated_stack->passes, 3u);
+  EXPECT_FALSE(model.repeated_stack->normalize_between);
+  EXPECT_EQ(model.repeated_stack->attention_scale, 0.125);
+  EXPECT_EQ(model.layers.size(), 2u);
+  EXPECT_EQ(model.layers.back().attention_ordinal, 1u);
+  EXPECT_FALSE(model.output_tied_to_embedding);
+
+  Field(catalog, "num_loops").scalar = uint64_t{257};
+  Reject(catalog, "exceeds the logical layer limit");
+  Field(catalog, "num_loops").scalar = uint64_t{1};
+  Field(catalog, "skip_loop_final_norm").scalar = uint64_t{1};
+  Reject(catalog, "expected boolean metadata");
+}
+
 TEST(ModelDescriptor, Exaone4CouplesSlidingWindowAndRopeInTrunk) {
   auto c = Model();
   c.architecture = "exaone4";
@@ -253,6 +319,23 @@ TEST(ModelDescriptor, Glm4BindsBiasedTrunkAndOmitsPredictor) {
   Array(mrope, "glm4.rope.dimension_sections",
         {uint64_t(1), uint64_t(1), uint64_t(0), uint64_t(0)});
   Reject(mrope, "rope.dimension_sections");
+  for (auto &field : mrope.metadata)
+    if (field.key == "glm4.rope.dimension_count")
+      field.scalar = uint64_t(4);
+  ASSERT_TRUE(LoadModelDescriptor(mrope, &model, &error)) << error;
+  EXPECT_EQ(model.rope.sections, (std::array<uint64_t, 4>{1, 1, 0, 0}));
+  auto no_bias = mrope;
+  no_bias.tensors.erase(
+      std::remove_if(no_bias.tensors.begin(), no_bias.tensors.end(),
+                     [&](const auto &t) {
+                       return t.name == prefix + "attn_q.bias" ||
+                              t.name == prefix + "attn_k.bias" ||
+                              t.name == prefix + "attn_v.bias";
+                     }),
+      no_bias.tensors.end());
+  ASSERT_TRUE(LoadModelDescriptor(no_bias, &model, &error)) << error;
+  Tensor(no_bias, prefix + "attn_v.bias", {4});
+  Reject(no_bias, "inconsistent sectioned QKV bias");
   Tensor(c, prefix + "unbound.bias", {8});
   Reject(c, "unsupported");
 }
@@ -526,7 +609,7 @@ TEST(ModelDescriptor, UnsupportedVariantsRemainCatalogFacts) {
   Reject(c, "unsupported architecture: unknown_test_architecture");
   c = Model();
   Scalar(c, "llama.expert_count", uint64_t(8));
-  Reject(c, "MoE/MTP");
+  Reject(c, "missing required metadata: llama.expert_used_count");
   c = Model();
   Scalar(c, "llama.rope.scaling.type", std::string("unknown_scaling"), 8);
   Reject(c, "RoPE scaling");

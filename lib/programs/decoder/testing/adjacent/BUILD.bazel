@@ -214,6 +214,20 @@ genrule(
     cmd = "$(LOOM_PORT_PYTHON) $(location h64_rotary_fixtures.py) $@",
 )
 
+_GEOMETRY_ROTARY = {
+    "h32": "32 0",
+    "h96": "96 0",
+    "deep_h128": "128 79",
+}
+
+[genrule(
+    name = name + "_rotary_fixtures",
+    testonly = True,
+    srcs = ["h64_rotary_fixtures.py"],
+    outs = [name + "_rotary_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location h64_rotary_fixtures.py) $@ " + dimensions,
+) for name, dimensions in _GEOMETRY_ROTARY.items()]
+
 _PLAIN_PROOFS = {
     "epoch_embedding": _DIRECT["embedding"],
     "plain_embedding": [
@@ -234,6 +248,11 @@ _PLAIN_PROOFS = {
         "//lib/kernels/attention:kv_position.loom",
     ],
 }
+
+_PLAIN_PROOFS.update({
+    name + "_rotary": [":" + name + "_rotary_fixtures"] + _PLAIN_PROOFS["h64_rotary"][1:]
+    for name in _GEOMETRY_ROTARY
+})
 
 [loom_merge(
     name = name + "_" + format,

@@ -1,0 +1,12 @@
+{%- for message in messages %}
+  {%- if message.content is string %}
+    {%- set content = message.content %}
+  {%- else %}
+    {%- set content = namespace(text="") %}
+    {%- for part in message.content %}
+      {%- set content.text = content.text ~ part.text %}
+    {%- endfor %}
+    {%- set content = content.text %}
+  {%- endif %}
+  {{- content }}
+{%- endfor %}

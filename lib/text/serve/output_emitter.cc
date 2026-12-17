@@ -97,6 +97,12 @@ const char *ParserDifference(const TextToolFormat &a, const TextToolFormat &b) {
       return "JSON argument encodings";
     return nullptr;
   }
+  if (a.kind == TextToolKind::FencedJson) {
+    if (a.record_open != b.record_open || a.name_boundary != b.name_boundary ||
+        a.close != b.close || a.record_trailer != b.record_trailer)
+      return "fenced JSON record boundaries";
+    return nullptr;
+  }
   const auto &x = a.tagged;
   const auto &y = b.tagged;
   if (x.name_echoes != y.name_echoes || x.restore_header != y.restore_header ||
@@ -112,8 +118,9 @@ const char *ParserDifference(const TextToolFormat &a, const TextToolFormat &b) {
     if (x.value_codec.wire != y.value_codec.wire ||
         x.value_codec.trim != y.value_codec.trim ||
         x.value_codec.string_open != y.value_codec.string_open ||
-        x.value_codec.string_close != y.value_codec.string_close)
-      return "JSON-like string frames";
+        x.value_codec.string_close != y.value_codec.string_close ||
+        x.value_codec.python_none != y.value_codec.python_none)
+      return "JSON-like value codec";
     return nullptr;
   }
   if (MarkerPieces(x.before_name) != MarkerPieces(y.before_name) ||
@@ -446,6 +453,13 @@ bool EmitOutputParser(std::string_view source_name,
     case TextToolKind::TaggedNamed:
     case TextToolKind::TaggedKeyValue:
       break;
+    case TextToolKind::FencedJson:
+      if (format.tools.open.empty() || format.tools.record_open.empty() ||
+          format.tools.name_boundary.empty() || format.tools.close.empty())
+        return Fail(source_name,
+                    "output emission needs fenced JSON call boundaries", offset,
+                    diagnostic);
+      break;
     case TextToolKind::CallNotation:
       if (format.tools.open.empty() || format.tools.close.empty() ||
           format.tools.repeat_separator.empty() ||
@@ -607,13 +621,22 @@ bool EmitOutputParser(std::string_view source_name,
          {"schemas", "response", "open", "close", "name", "arguments",
           "json_arguments"}});
   }
+  if (tools.kind == TextToolKind::FencedJson) {
+    module.Declare({"output_json.parse_fenced_calls"},
+                   {{"buffer", "buffer", "buffer", "buffer", "buffer"},
+                    {"buffer"},
+                    {"schemas", "response", "prefix", "boundary", "close"}});
+    module.Literal("generated_output.parser.prefix", tools.record_open);
+    module.Literal("generated_output.parser.boundary", tools.name_boundary);
+    module.Literal("generated_output.parser.close", tools.close);
+  }
   if (tools.kind == TextToolKind::JsonLikeMapping) {
-    module.Declare(
-        {"output_json.parse_like_calls"},
-        {{"buffer", "buffer", "buffer", "buffer", "buffer", "buffer", "buffer"},
-         {"buffer"},
-         {"schemas", "response", "prefix", "boundary", "suffix", "string_open",
-          "string_close"}});
+    module.Declare({"output_json.parse_like_calls"},
+                   {{"buffer", "buffer", "buffer", "buffer", "buffer", "buffer",
+                     "buffer", "i1"},
+                    {"buffer"},
+                    {"schemas", "response", "prefix", "boundary", "suffix",
+                     "string_open", "string_close", "python_none"}});
   }
   if (tools.kind == TextToolKind::CallNotation) {
     module.Declare(
@@ -1056,16 +1079,29 @@ func.def public )LOOM"} +
 )LOOM");
     }
 
+  } else if (tools.kind == TextToolKind::FencedJson) {
+    for (const auto *key : {"prefix", "boundary", "close"})
+      source += "  %" + std::string(key) + " = global.load " +
+                SymbolRef{std::string("generated_output.parser.") + key} +
+                " : buffer\n";
+    source += LoomText{"  %calls = func.call "} +
+              SymbolRef{"output_json.parse_fenced_calls"} +
+              " (%schemas, %response, %prefix, %boundary, %close) : "
+              "(buffer, buffer, buffer, buffer, buffer) -> (buffer)\n"
+              "  func.return %calls : buffer\n";
   } else if (tools.kind == TextToolKind::JsonLikeMapping) {
     for (const auto *key :
          {"prefix", "boundary", "suffix", "string_open", "string_close"})
       source += "  %" + std::string(key) + " = global.load " +
                 SymbolRef{std::string("generated_output.parser.") + key} +
                 " : buffer\n";
+    source += std::string("  %python_none = scalar.constant ") +
+              (tools.tagged.value_codec.python_none ? "true" : "false") +
+              " : i1\n";
     source +=
-        (LoomText{"\n  %calls = func.call "} +
+        (LoomText{"  %calls = func.call "} +
          SymbolRef{"output_json.parse_like_calls"} +
-         R"LOOM((%schemas, %response, %prefix, %boundary, %suffix, %string_open, %string_close) : (buffer, buffer, buffer, buffer, buffer, buffer, buffer) -> (buffer)
+         R"LOOM((%schemas, %response, %prefix, %boundary, %suffix, %string_open, %string_close, %python_none) : (buffer, buffer, buffer, buffer, buffer, buffer, buffer, i1) -> (buffer)
   func.return %calls : buffer
 )LOOM");
   } else if (tools.kind == TextToolKind::CallNotation) {

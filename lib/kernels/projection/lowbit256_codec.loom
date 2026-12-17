@@ -1,0 +1,235 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// GGML Q2_K and IQ3_XXS, llama.cpp dace2471. Decode one logical group of 32.
+template.decl @ggml.iq256.values(%tag: index, %weight: buffer, %origin: offset, %group: index) -> (vector<32xf32>)
+
+global.rodata.def @ggml.iq3_xxs.grid = bytes("0404040414040404240404040c0c04041c0c04043e0c040404140404141404040c1c0404142404041c3e04042c3e04040c040c041c040c04040c0c04140c0c040c140c042c140c04041c0c04141c0c040c240c04242c0c04043e0c040404140414041404240414040c0c140404141404141414040c1c14041c1c14043e1c14040c2c14043e2c14042c3e14040c041c043e041c04040c1c04140c1c042c141c04043e1c041c0c24043e1c2404242424043e2c24041c3e24042c3e24040c042c043e042c04141c2c04142c2c042c1c340424343404040c3e04240c3e04340c3e041c243e040c343e040c04040c1c04040c040c040c140c040c0c14040c1c14040c041c040c141c040c241c040c3e24040c042c040c04040c0c14040c0c0c0c0c0c04140c0c14140c0c0c04140c1c04140c040c140c140c140c0c14140c041c140c143e140c04041c0c14041c0c04141c0c0c1c1c0c34241c0c34341c0c0c04240c2c04240c042c240c04142c0c24142c0c34242c0c0c3e2c0c2c04340c14143e0c04243e0c04040414140404140c0c04141c0c04140414041414140414341404140c1c0414142404140c040c141c040c142c040c14040c0c14140c0c140c140c14041c0c141c340c143e340c14043e0c1404041414140414140c0c14143e0c141404141414141414143e1c1414042414142c2c14140c041c14040c1c14240c1c14043e1c14243e1c142c1c24141c2c24141c042c143e142c140c242c14243e2c140c043e141c043e14340c3e142c243e140c04041c040c041c140c041c0c14041c1c14041c042c041c2c34041c143e041c04040c1c14040c1c04140c1c0c1c0c1c24240c1c34240c1c0c04141c1c04141c040c141c2c14141c142c141c143e141c0c0c1c1c1c1c1c1c041c241c3e24241c143e241c04042c1c34042c1c14142c1c2c2c2c1c240c341c341c341c1c34341c1c1c3e1c04343e1c240404243e0c04242c1c04243e1c04241c2c04243e2c0424243e0c24041414243e1c14240424142404341424343414243e041c242c241c24240424240c2c2424243424242c142c241c242c24043e2c242c043e24040c3e24140c3e24041c3e24140c042c0c24042c043e042c04040c2c34040c2c34140c2c2c2c0c2c240c142c141c142c143e142c14041c2c1c2c1c2c040c242c1c14242c3e14242c143e242c14042c2c0c1c2c2c042c342c24143e2c14243e2c241404342424043434240434243404340c140c340c340c343e0c143424341434041c1c34341c1c34242424342c042c34142c2c341c1c34341c043e340c143e341c04043e2c04043e3e04043e040c043e141c043e142c043e34140c3e04240c3e140c143e2c24143e142c143e04041c3e2c0c1c3e1c1c1c3e04341c3e0c14243e0c24243e04042c3e14042c3e24142c3e041c343e")
+
+global.rodata.def @ggml.iq3_xxs.signs = bytes("008182038405068788090a8b0c8d8e0f901112931495961718999a1b9c1d1e9fa02122a324a5a62728a9aa2bac2d2eaf30b1b233b43536b7b8393abb3cbdbe3fc04142c344c5c64748c9ca4bcc4d4ecf50d1d253d45556d7d8595adb5cddde5f60e1e263e46566e7e8696aeb6cedee6ff07172f374f5f67778f9fa7bfc7d7eff")
+
+func.def inline @ggml.q2_k.scale_min(%sm: i8, %d: f32, %dmin: f32) -> (f32, f32) {
+  %mask = scalar.constant 15 : i8
+  %four = scalar.constant 4 : i8
+  %scale_code = scalar.andi %sm, %mask : i8
+  %min_code = scalar.shrui %sm, %four : i8
+  %scale_f = scalar.uitofp %scale_code : i8 to f32
+  %min_f = scalar.uitofp %min_code : i8 to f32
+  %scale = scalar.mulf %d, %scale_f : f32
+  %minimum = scalar.mulf %dmin, %min_f : f32
+  func.return %scale, %minimum : f32, f32
+}
+
+func.def inline @ggml.q2_k.affine16(%codes: vector<16xi8>, %scale: f32, %minimum: f32) -> (vector<16xf32>) {
+  %q = vector.uitofp %codes : vector<16xi8> to vector<16xf32>
+  %scales = vector.splat %scale : vector<16xf32>
+  %mins = vector.splat %minimum : vector<16xf32>
+  %scaled = vector.mulf %q, %scales : vector<16xf32>
+  %values = vector.subf %scaled, %mins : vector<16xf32>
+  func.return %values : vector<16xf32>
+}
+
+func.def inline @ggml.q2_k.codes32(%weight: buffer, %origin: offset, %group: index) -> (vector<32xi8>, f32, f32, f32, f32) {
+  %g = index.assume %group [range(%group, 0, 7)] : index
+  %two = index.constant 2 : index
+  %four = index.constant 4 : index
+  %scale_pair = index.mul %g, %two : index
+  %scale_add = index.cast %scale_pair : index to offset
+  %scale_origin = index.add %origin, %scale_add : offset
+  %scales = buffer.view %weight[%scale_origin] : buffer -> view<2xi8>
+  %s0 = view.load %scales[0] : view<2xi8> -> i8
+  %s1 = view.load %scales[1] : view<2xi8> -> i8
+  %half = index.div %g, %four : index
+  %stride = index.constant 32 : offset
+  %add = index.scale %half, %stride : index, offset -> offset
+  %qbase = index.constant 16 : offset
+  %qstart = index.add %origin, %qbase : offset
+  %qorigin = index.add %qstart, %add : offset
+  %qview = buffer.view %weight[%qorigin] : buffer -> view<32xi8>
+  %packed = vector.load %qview[0] : view<32xi8> -> vector<32xi8>
+  %plane = index.rem %g, %four : index
+  %shift_amount = index.mul %plane, %two : index
+  %shift_i8 = index.cast %shift_amount : index to i8
+  %shift = vector.splat %shift_i8 : vector<32xi8>
+  %shifted = vector.shrui %packed, %shift : vector<32xi8>
+  %mask = vector.splati 3 : vector<32xi8>
+  %codes = vector.andi %shifted, %mask : vector<32xi8>
+  %dm_add = index.constant 80 : offset
+  %dm_origin = index.add %origin, %dm_add : offset
+  %dm = buffer.view %weight[%dm_origin] : buffer -> view<2xf16>
+  %d_half = view.load %dm[0] : view<2xf16> -> f16
+  %min_half = view.load %dm[1] : view<2xf16> -> f16
+  %d = scalar.extf %d_half : f16 to f32
+  %dmin = scalar.extf %min_half : f16 to f32
+  %d0, %m0 = func.call @ggml.q2_k.scale_min(%s0, %d, %dmin) : (i8, f32, f32) -> (f32, f32)
+  %d1, %m1 = func.call @ggml.q2_k.scale_min(%s1, %d, %dmin) : (i8, f32, f32) -> (f32, f32)
+  func.return %codes, %d0, %d1, %m0, %m1 : vector<32xi8>, f32, f32, f32, f32
+}
+
+func.def inline @ggml.q2_k.values(%weight: buffer, %origin: offset, %group: index) -> (vector<32xf32>) {
+  %codes, %d0, %d1, %m0, %m1 = func.call @ggml.q2_k.codes32(%weight, %origin, %group) : (buffer, offset, index) -> (vector<32xi8>, f32, f32, f32, f32)
+  %lo = vector.slice %codes[0] : vector<32xi8> -> vector<16xi8>
+  %hi = vector.slice %codes[16] : vector<32xi8> -> vector<16xi8>
+  %a = func.call @ggml.q2_k.affine16(%lo, %d0, %m0) : (vector<16xi8>, f32, f32) -> (vector<16xf32>)
+  %b = func.call @ggml.q2_k.affine16(%hi, %d1, %m1) : (vector<16xi8>, f32, f32) -> (vector<16xf32>)
+  %values = vector.concat<0> %a, %b : vector<16xf32>, vector<16xf32> -> vector<32xf32>
+  func.return %values : vector<32xf32>
+}
+
+template.decl @ggml.q8_1_x4.block32(%input: buffer, %row: offset, %block: index) -> (vector<32xi8>, f32)
+
+func.decl @ggml.q8_1_x4.scale_dot_halves(%products: vector<8xi32>, %s0: f32, %s1: f32) -> (f32)
+
+func.def inline @ggml.q2_k.q8_dot32(%weight: buffer, %origin: offset, %group: index, %input: buffer, %row: offset, %block: index) -> (f32) {
+  %w, %d0, %d1, %m0, %m1 = func.call @ggml.q2_k.codes32(%weight, %origin, %group) : (buffer, offset, index) -> (vector<32xi8>, f32, f32, f32, f32)
+  %x, %scale = template.apply<@ggml.q8_1_x4.block32>(%input, %row, %block) : (buffer, offset, index) -> (vector<32xi8>, f32)
+  %zero = vector.splati 0 : vector<8xi32>
+  %ones = vector.splati 1 : vector<32xi8>
+  %products = vector.dot4i<s8s8> %w, %x, %zero : vector<32xi8>, vector<32xi8>, vector<8xi32>
+  %sums = vector.dot4i<s8s8> %ones, %x, %zero : vector<32xi8>, vector<32xi8>, vector<8xi32>
+  %weighted = func.call @ggml.q8_1_x4.scale_dot_halves(%products, %d0, %d1) : (vector<8xi32>, f32, f32) -> (f32)
+  %minimum = func.call @ggml.q8_1_x4.scale_dot_halves(%sums, %m0, %m1) : (vector<8xi32>, f32, f32) -> (f32)
+  %centered = scalar.subf %weighted, %minimum : f32
+  %result = scalar.mulf %centered, %scale : f32
+  func.return %result : f32
+}
+
+func.def inline @ggml.iq3_xxs.grid_word(%grid: buffer, %id: i8) -> (i32) {
+  %zero = index.constant 0 : offset
+  %wide = scalar.extui %id : i8 to i32
+  %bounded = scalar.assume %wide [range(%wide, 0, 255)] : i32
+  %i = index.cast %bounded : i32 to index
+  %view = buffer.view %grid[%zero] : buffer -> view<256xi32>
+  %word = view.load %view[%i] : view<256xi32> -> i32
+  func.return %word : i32
+}
+
+func.def inline @ggml.iq3_xxs.sign_mask(%table: buffer, %aux: i32, %shift: i32) -> (i32) {
+  %zero = index.constant 0 : offset
+  %mask = scalar.constant 127 : i32
+  %field = scalar.shrui %aux, %shift : i32
+  %ix = scalar.andi %field, %mask : i32
+  %bounded = scalar.assume %ix [range(%ix, 0, 127)] : i32
+  %i = index.cast %bounded : i32 to index
+  %view = buffer.view %table[%zero] : buffer -> view<128xi8>
+  %byte = view.load %view[%i] : view<128xi8> -> i8
+  %result = scalar.extui %byte : i8 to i32
+  func.return %result : i32
+}
+
+func.def inline @ggml.iq3_xxs.codes32(%weight: buffer, %origin: offset, %group: index) -> (vector<32xi8>, f32) {
+  %g = index.assume %group [range(%group, 0, 7)] : index
+  %codes_stride = index.constant 8 : offset
+  %codes_base = index.constant 2 : offset
+  %aux_stride = index.constant 4 : offset
+  %aux_base = index.constant 66 : offset
+  %cadd = index.scale %g, %codes_stride : index, offset -> offset
+  %cstart = index.add %origin, %codes_base : offset
+  %co = index.add %cstart, %cadd : offset
+  %codes = buffer.view %weight[%co] : buffer -> view<8xi8>
+  // The 98-byte block and aux base are only two-byte aligned. Use byte loads.
+  %aadd = index.scale %g, %aux_stride : index, offset -> offset
+  %astart = index.add %origin, %aux_base : offset
+  %ao = index.add %astart, %aadd : offset
+  %aview = buffer.view %weight[%ao] : buffer -> view<4xi8>
+  %abytes = vector.load %aview[0] : view<4xi8> -> vector<4xi8>
+  %aword = vector.bitcast %abytes : vector<4xi8> to vector<1xi32>
+  %aux = vector.extract %aword[0] : vector<1xi32> -> i32
+  %grid = global.load @ggml.iq3_xxs.grid : buffer
+  %q0 = view.load %codes[0] : view<8xi8> -> i8
+  %w0 = func.call @ggml.iq3_xxs.grid_word(%grid, %q0) : (buffer, i8) -> (i32)
+  %q1 = view.load %codes[1] : view<8xi8> -> i8
+  %w1 = func.call @ggml.iq3_xxs.grid_word(%grid, %q1) : (buffer, i8) -> (i32)
+  %q2 = view.load %codes[2] : view<8xi8> -> i8
+  %w2 = func.call @ggml.iq3_xxs.grid_word(%grid, %q2) : (buffer, i8) -> (i32)
+  %q3 = view.load %codes[3] : view<8xi8> -> i8
+  %w3 = func.call @ggml.iq3_xxs.grid_word(%grid, %q3) : (buffer, i8) -> (i32)
+  %q4 = view.load %codes[4] : view<8xi8> -> i8
+  %w4 = func.call @ggml.iq3_xxs.grid_word(%grid, %q4) : (buffer, i8) -> (i32)
+  %q5 = view.load %codes[5] : view<8xi8> -> i8
+  %w5 = func.call @ggml.iq3_xxs.grid_word(%grid, %q5) : (buffer, i8) -> (i32)
+  %q6 = view.load %codes[6] : view<8xi8> -> i8
+  %w6 = func.call @ggml.iq3_xxs.grid_word(%grid, %q6) : (buffer, i8) -> (i32)
+  %q7 = view.load %codes[7] : view<8xi8> -> i8
+  %w7 = func.call @ggml.iq3_xxs.grid_word(%grid, %q7) : (buffer, i8) -> (i32)
+  %words = vector.from_elements %w0, %w1, %w2, %w3, %w4, %w5, %w6, %w7 : vector<8xi32>
+  %magnitudes = vector.bitcast %words : vector<8xi32> to vector<32xi8>
+  %table = global.load @ggml.iq3_xxs.signs : buffer
+  %s0 = scalar.constant 0 : i32
+  %s1 = scalar.constant 7 : i32
+  %s2 = scalar.constant 14 : i32
+  %s3 = scalar.constant 21 : i32
+  %a = func.call @ggml.iq3_xxs.sign_mask(%table, %aux, %s0) : (buffer, i32, i32) -> (i32)
+  %b = func.call @ggml.iq3_xxs.sign_mask(%table, %aux, %s1) : (buffer, i32, i32) -> (i32)
+  %c = func.call @ggml.iq3_xxs.sign_mask(%table, %aux, %s2) : (buffer, i32, i32) -> (i32)
+  %d = func.call @ggml.iq3_xxs.sign_mask(%table, %aux, %s3) : (buffer, i32, i32) -> (i32)
+  %byte1 = scalar.constant 8 : i32
+  %byte2 = scalar.constant 16 : i32
+  %byte3 = scalar.constant 24 : i32
+  %sbyte1 = scalar.shli %b, %byte1 : i32
+  %sbyte2 = scalar.shli %c, %byte2 : i32
+  %sbyte3 = scalar.shli %d, %byte3 : i32
+  %low = scalar.ori %a, %sbyte1 : i32
+  %high = scalar.ori %sbyte2, %sbyte3 : i32
+  %sign_bits = scalar.ori %low, %high : i32
+  %sv = vector.splat %sign_bits : vector<32xi32>
+  %one_i = scalar.constant 1 : i32
+  %iota = vector.iota %s0 step %one_i : vector<32xi32>
+  %shifted = vector.shrui %sv, %iota : vector<32xi32>
+  %ones_i = vector.splati 1 : vector<32xi32>
+  %bits = vector.andi %shifted, %ones_i : vector<32xi32>
+  %bits8 = vector.trunci %bits : vector<32xi32> to vector<32xi8>
+  %zero8 = vector.splati 0 : vector<32xi8>
+  %mask8 = vector.subi %zero8, %bits8 : vector<32xi8>
+  %flipped = vector.xori %magnitudes, %mask8 : vector<32xi8>
+  %signed_codes = vector.subi %flipped, %mask8 : vector<32xi8>
+  %dview = buffer.view %weight[%origin] : buffer -> view<1xf16>
+  %dhalf = view.load %dview[0] : view<1xf16> -> f16
+  %scale = scalar.extf %dhalf : f16 to f32
+  %s28 = scalar.constant 28 : i32
+  %code = scalar.shrui %aux, %s28 : i32
+  %codef = scalar.uitofp %code : i32 to f32
+  %half = scalar.constant 0.5 : f32
+  %bias = scalar.addf %codef, %half : f32
+  %scaled = scalar.mulf %scale, %bias : f32
+  %db = scalar.mulf %scaled, %half : f32
+  func.return %signed_codes, %db : vector<32xi8>, f32
+}
+
+func.def inline @ggml.iq3_xxs.values(%weight: buffer, %origin: offset, %group: index) -> (vector<32xf32>) {
+  %codes, %db = func.call @ggml.iq3_xxs.codes32(%weight, %origin, %group) : (buffer, offset, index) -> (vector<32xi8>, f32)
+  %signed = vector.sitofp %codes : vector<32xi8> to vector<32xf32>
+  %scale = vector.splat %db : vector<32xf32>
+  %values = vector.mulf %signed, %scale : vector<32xf32>
+  func.return %values : vector<32xf32>
+}
+
+template.def<@ggml.iq256.values> device @ggml.q2_k.group(%tag: index, %weight: buffer, %origin: offset, %group: index) -> (vector<32xf32>) where [eq(%tag, 10)] {
+  %values = func.call @ggml.q2_k.values(%weight, %origin, %group) : (buffer, offset, index) -> (vector<32xf32>)
+  template.return %values : vector<32xf32>
+}
+
+template.def<@ggml.iq256.values> device @ggml.iq3_xxs.group(%tag: index, %weight: buffer, %origin: offset, %group: index) -> (vector<32xf32>) where [eq(%tag, 18)] {
+  %values = func.call @ggml.iq3_xxs.values(%weight, %origin, %group) : (buffer, offset, index) -> (vector<32xf32>)
+  template.return %values : vector<32xf32>
+}
+
+// Row addressing is shared by indexed, BF16 and staged F16 experts.
+func.def public inline @ggml.lowbit256.row_group(%is_q2: i1, %weight: buffer, %row: offset, %group32: index) -> (vector<32xf32>) {
+  %eight = index.constant 8 : index
+  %block = index.div %group32, %eight : index
+  %group = index.rem %group32, %eight : index
+  %q2_stride = index.constant 84 : offset
+  %iq3_stride = index.constant 98 : offset
+  %stride = scf.select %is_q2, %q2_stride, %iq3_stride : offset
+  %advance = index.scale %block, %stride : index, offset -> offset
+  %origin = index.add %row, %advance : offset
+  %values = scf.if %is_q2 -> (vector<32xf32>) {
+    %q = func.call @ggml.q2_k.values(%weight, %origin, %group) : (buffer, offset, index) -> (vector<32xf32>)
+    scf.yield %q : vector<32xf32>
+  } else {
+    %q = func.call @ggml.iq3_xxs.values(%weight, %origin, %group) : (buffer, offset, index) -> (vector<32xf32>)
+    scf.yield %q : vector<32xf32>
+  }
+  func.return %values : vector<32xf32>
+}

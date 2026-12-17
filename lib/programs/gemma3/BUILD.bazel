@@ -13,6 +13,8 @@ filegroup(
     name = "implementation_sources",
     srcs = [
         "//lib/kernels/attention:softcapped_h256.loom",
+        "//lib/kernels/normalization:active_rmsnorm.loom",
+        "//lib/kernels/normalization:pack_q8.loom",
         "//lib/programs/projection:matrix_sources",
         "//lib/programs/decoder:attention_workspace.loom",
         "//lib/programs/decoder:scaled_attention_sources",

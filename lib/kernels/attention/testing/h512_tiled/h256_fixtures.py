@@ -292,17 +292,24 @@ def fixture(
                 else "attend_padded_h256_scaled_tiled"
             )
             command += f"  kernel.launch @llm.attention.{symbol}[%C,%QH]({args}) : [index,index]({types})\n"
+    elif route == "selected":
+        command += f"""  %H = index.constant 256 : index
+  %M = index.constant {M} : index
+  %pages = index.constant {pages} : index
+  %bytes = index.constant {cache_bytes} : index
+  %ki = index.constant {ko} : index
+  %vi = index.constant {vo} : index
+  %origin = index.constant 0 : offset
+  %cv = buffer.view %control[%co] : buffer -> view<5xi32>
+  %mv = buffer.view %map[%mo] : buffer -> view<{pages}xi32>
+  %qv = buffer.view %query[%qo] : buffer -> view<{C}x{QH}x256xf32>
+  %kv = buffer.view %cache[%origin] : buffer -> view<{cache_bytes}xi8>
+  %ov = buffer.view %product[%oo] : buffer -> view<{C}x{QH}x256xf32>
+  template.apply<@llm.attention.padded_evaluate>(%C,%H,%QH,%KH,%M,%capacity,%pool,%window,%pages,%bytes,%ki,%vi,%cv,%mv,%qv,%kv,%ov) : (index,index,index,index,index,index,index,index,index,index,index,index,view<5xi32>,view<{pages}xi32>,view<{C}x{QH}x256xf32>,view<{cache_bytes}xi8>,view<{C}x{QH}x256xf32>)
+"""
     else:
-        suffixes = (
-            ("small", "bulk")
-            if route == "selected" and C > 16
-            else (("tiled",) if route == "tiled" else ("",))
-        )
-        for suffix in suffixes:
-            symbol = "llm.attention.attend_padded_h256" + (
-                "_" + suffix if suffix else ""
-            )
-            command += f"  kernel.launch @{symbol}[%C,%QH](%C,%QH,%KH,%capacity,%window,%pool,%stride,%ko,%vo,%mo,%co,%qo,%oo,%control,%map,%query,%cache,%product) : [index,index](index,index,index,index,index,index,offset,offset,offset,offset,offset,offset,offset,buffer,buffer,buffer,buffer,buffer)\n"
+        suffix = "_tiled" if route == "tiled" else ""
+        command += f"  kernel.launch @llm.attention.attend_padded_h256{suffix}[%C,%QH](%C,%QH,%KH,%capacity,%window,%pool,%stride,%ko,%vo,%mo,%co,%qo,%oo,%control,%map,%query,%cache,%product) : [index,index](index,index,index,index,index,index,offset,offset,offset,offset,offset,offset,offset,buffer,buffer,buffer,buffer,buffer)\n"
     text = scenario(
         name,
         buffers,
@@ -481,7 +488,10 @@ def emit(output, profile, mode="checks"):
     from preparation_subjects_fixtures import scenario
 
     text = ["// Copyright 2026 AMD ROCm™ Software\n// SPDX-License-Identifier: MIT\n"]
-    for suffix in ("", "_small", "_bulk", "_tiled"):
+    text.append(
+        "template.decl @llm.attention.padded_evaluate(%C:index,%H:index,%QH:index,%KH:index,%M:index,%capacity:index,%pool:index,%window:index,%map_count:index,%cache_bytes:index,%key_origin:index,%value_origin:index,%control:view<5xi32>,%map:view<[%map_count]xi32>,%query:view<[%C]x[%QH]x[%H]xf32>,%cache:view<[%cache_bytes]xi8>,%output:view<[%C]x[%QH]x[%H]xf32>)\n"
+    )
+    for suffix in ("", "_tiled"):
         text.append(
             f"kernel.decl @llm.attention.attend_padded_h256{suffix}(%C:index,%heads:index) launch(%C:index,%heads:index,%KH:index,%capacity:index,%window:index,%pool:index,%stride:offset,%ko:offset,%vo:offset,%mo:offset,%co:offset,%qo:offset,%oo:offset,%control:buffer,%map:buffer,%query:buffer,%cache:buffer,%output:buffer)\n"
         )

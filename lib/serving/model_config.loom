@@ -83,6 +83,10 @@ config.decl @loom_port.model.output_arithmetic : index
 
 config.decl @loom_port.model.long_rope : index
 
+config.decl @loom_port.model.has_rope_factors : index
+
+config.decl @loom_port.model.factored_rotary_width : index
+
 config.decl @loom_port.model.post_epsilon : f32
 
 config.decl @loom_port.model.logit_cap : f32

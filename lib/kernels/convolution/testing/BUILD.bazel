@@ -48,9 +48,23 @@ package(default_visibility = ["//visibility:public"])
     "bc",
 ]]
 
+genrule(
+    name = "shortconv3_width_checks",
+    testonly = True,
+    srcs = [
+        "shortconv3_width_fixtures.py",
+        "//lib/programs/projection/testing/matrix:canonical_fixtures.py",
+        "//lib/programs/projection/testing/matrix:preparation_subjects_fixtures.py",
+        "//lib/programs/projection/testing:fixture_config.py",
+    ],
+    outs = ["shortconv3_width_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location shortconv3_width_fixtures.py) $(location //lib/programs/projection/testing/matrix:preparation_subjects_fixtures.py) $@",
+)
+
 [loom_test(
     name = "shortconv3_" + format + "_test",
     srcs = [
+        ":shortconv3_width_checks",
         "shortconv3_checks.loom",
         ":shortconv3_provider_" + format,
     ],

@@ -86,6 +86,15 @@ def normalized(raw, weights, mode, head, h):
     return [f32(value * weight) for value, weight in zip(rms(raw), weights)]
 
 
+def prepare(raw, weights, mode, head, position, step, query):
+    if mode == 9:
+        rotated = rotate(raw, position, mode, step, query)
+        return normalized(rotated, weights, mode, head, len(raw))
+    return rotate(
+        normalized(raw, weights, mode, head, len(raw)), position, mode, step, query
+    )
+
+
 def write_reference(name, args, contents, output=False):
     op = "reference" if output else "init"
     lines = [
@@ -163,12 +172,12 @@ def emit_case(case):
         key, value = [], []
         for head in range(qh):
             start = row * qw + head * h
-            prepared = normalized(q[start : start + h], qp, mode, head, h)
-            q_expected[start : start + h] = rotate(prepared, position, mode, step, True)
+            q_expected[start : start + h] = prepare(
+                q[start : start + h], qp, mode, head, position, step, True
+            )
         for head in range(kh):
             start = row * kw + head * h
-            prepared = normalized(k[start : start + h], kp, mode, head, h)
-            key += rotate(prepared, position, mode, step, False)
+            key += prepare(k[start : start + h], kp, mode, head, position, step, False)
             values = v[start : start + h]
             if mode == 0 and 0 < case.count <= rows and row < case.count:
                 values = normalized(values, vp, mode, head, h)
@@ -330,6 +339,7 @@ def main():
         Case("bias_h128_truncated_epoch", 128, 0, 3, 2, 2, 127),
         Case("plain_h128_distinct", 128, 1, 3, 2, 2, 63),
         Case("plain_h128_paired", 128, 1, 3, 2, 2, 63, paired=True),
+        Case("neox_post_norm_h128", 128, 9, 3, 2, 2, 63),
         Case("yarn_h128", 128, 2, 3, 2, 2, 63),
         Case("adjacent_h128", 128, 3, 3, 2, 2, 63),
         Case("padded_h256_partial", 256, 4, 3, 2, 2, 63),

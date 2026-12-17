@@ -44,6 +44,13 @@ loom_merge(
 )
 
 loom_merge(
+    name = "implementation_text",
+    testonly = True,
+    srcs = [":implementation_sources"],
+    output_format = "text",
+)
+
+loom_merge(
     name = "dflash_implementation",
     srcs = [
         ":implementation_sources",

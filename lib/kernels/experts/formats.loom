@@ -1,5 +1,11 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
+func.decl @ggml_iq2_row_values32(%tag: index, %weight: buffer, %row_origin: offset, %group: index) -> (vector<32xf32>)
+
+func.decl pure @ggml_ultralow_geometry(%tag: index) -> (index, offset)
+
+func.decl @ggml_ultralow_row_values(%tag: index, %weight: buffer, %row_origin: offset, %group32: index) -> (vector<32xf32>)
+
 func.decl @llm.experts.block32_codes(%tag: index, %weight: buffer, %origin: offset) -> (vector<32xi8>, f32, f32)
 
 // Physical weight adapters and precise group contractions for expert split-Q8.
@@ -16,6 +22,8 @@ template.decl @ggml.block32.word(%tag: index, %weight: buffer, %row_origin: offs
 
 template.decl @llm.experts.group_dot32(%tag: index, %weight: buffer, %row_origin: offset, %group32: index, %activation_codes: vector<32xi8>, %activation_scale: f32, %raw_activation_sum: f32) -> (f32)
 
+template.decl @ggml.iq256.values(%tag: index, %weight: buffer, %origin: offset, %group: index) -> (vector<32xf32>)
+
 // All callers establish supported encoding and block divisibility first.
 // One physical encoding table serves both stride validation and device wrappers.
 func.def public pure inline @llm.experts.encoding_block(%tag: index) -> (index, index) {
@@ -23,17 +31,20 @@ func.def public pure inline @llm.experts.encoding_block(%tag: index) -> (index, 
   %q8 = index.constant 8 : index
   %q5_0 = index.constant 6 : index
   %q5_1 = index.constant 7 : index
+  %iq4_nl = index.constant 20 : index
   %q5_k = index.constant 13 : index
   %q6_k = index.constant 14 : index
   %is_q4_0 = index.cmp eq, %tag, %q4_0 : index
   %is_q8 = index.cmp eq, %tag, %q8 : index
   %is_q5_0 = index.cmp eq, %tag, %q5_0 : index
   %is_q5_1 = index.cmp eq, %tag, %q5_1 : index
+  %is_iq4_nl = index.cmp eq, %tag, %iq4_nl : index
   %is_q5_k = index.cmp eq, %tag, %q5_k : index
   %is_q6_k = index.cmp eq, %tag, %q6_k : index
   %signed32 = scalar.ori %is_q8, %is_q5_0 : i1
   %q5_or_q8 = scalar.ori %signed32, %is_q5_1 : i1
-  %block32 = scalar.ori %q5_or_q8, %is_q4_0 : i1
+  %classic32 = scalar.ori %q5_or_q8, %is_q4_0 : i1
+  %block32 = scalar.ori %classic32, %is_iq4_nl : i1
   %v32 = index.constant 32 : index
   %v256 = index.constant 256 : index
   %values = scf.select %block32, %v32, %v256 : index
@@ -44,17 +55,60 @@ func.def public pure inline @llm.experts.encoding_block(%tag: index) -> (index, 
   %b22 = index.constant 22 : index
   %b24 = index.constant 24 : index
   %k_other = scf.select %is_q5_k, %b176, %b144 : index
-  %k_bytes = scf.select %is_q6_k, %b210, %k_other : index
+  %iq4_xs = index.constant 23 : index
+  %is_iq4_xs = index.cmp eq, %tag, %iq4_xs : index
+  %b136 = index.constant 136 : index
+  %k_selected = scf.select %is_q6_k, %b210, %k_other : index
+  %iq3_s = index.constant 21 : index
+  %iq2_s = index.constant 22 : index
+  %is_iq3_s = index.cmp eq, %tag, %iq3_s : index
+  %is_iq2_s = index.cmp eq, %tag, %iq2_s : index
+  %b110 = index.constant 110 : index
+  %b82 = index.constant 82 : index
+  %iq4_bytes = scf.select %is_iq4_xs, %b136, %k_selected : index
+  %iq3_bytes = scf.select %is_iq3_s, %b110, %iq4_bytes : index
+  %iq3_s_or_k = scf.select %is_iq2_s, %b82, %iq3_bytes : index
+  %b66 = index.constant 66 : index
+  %b74 = index.constant 74 : index
+  %iq2_xxs = index.constant 16 : index
+  %iq2_xs = index.constant 17 : index
+  %is_iq2_xxs = index.cmp eq, %tag, %iq2_xxs : index
+  %is_iq2_xs = index.cmp eq, %tag, %iq2_xs : index
+  %is_iq2 = scalar.ori %is_iq2_xxs, %is_iq2_xs : i1
+  %iq2_bytes = scf.select %is_iq2_xs, %b74, %b66 : index
+  %k_bytes = scf.select %is_iq2, %iq2_bytes, %iq3_s_or_k : index
   %q5_bytes = scf.select %is_q5_1, %b24, %b22 : index
   %small_bytes = scf.select %is_q8, %b34, %q5_bytes : index
   %b18 = index.constant 18 : index
-  %classic_bytes = scf.select %is_q4_0, %b18, %small_bytes : index
+  %four_bit32 = scalar.ori %is_q4_0, %is_iq4_nl : i1
+  %classic_bytes = scf.select %four_bit32, %b18, %small_bytes : index
   %bytes = scf.select %block32, %classic_bytes, %k_bytes : index
-  func.return %values, %bytes : index, index
+  %q2 = index.constant 10 : index
+  %iq3 = index.constant 18 : index
+  %is_q2 = index.cmp eq, %tag, %q2 : index
+  %is_iq3 = index.cmp eq, %tag, %iq3 : index
+  %b84 = index.constant 84 : index
+  %b98 = index.constant 98 : index
+  %xxs_bytes = scf.select %is_iq3, %b98, %bytes : index
+  %selected_bytes = scf.select %is_q2, %b84, %xxs_bytes : index
+  %ultra_groups, %ultra_bytes = func.call pure @ggml_ultralow_geometry(%tag) : (index) -> (index, offset)
+  %zero = index.constant 0 : index
+  %ultra = index.cmp ne, %ultra_groups, %zero : index
+  %ultra_values = index.mul %ultra_groups, %v32 : index
+  %ultra_stride = index.cast %ultra_bytes : offset to index
+  %block_width = scf.select %ultra, %ultra_values, %values : index
+  %block_bytes = scf.select %ultra, %ultra_stride, %selected_bytes : index
+  %mxfp4 = index.constant 39 : index
+  %is_mxfp4 = index.cmp eq, %tag, %mxfp4 : index
+  %mxfp4_bytes = index.constant 17 : index
+  %width = scf.select %is_mxfp4, %v32, %block_width : index
+  %stride = scf.select %is_mxfp4, %mxfp4_bytes, %block_bytes : index
+  func.return %width, %stride : index, index
 }
 
 func.def public pure inline @llm.experts.row_bytes(%tag: index, %width: index) -> (offset) {
-  %values, %block_bytes = func.call pure @llm.experts.encoding_block(%tag) : (index) -> (index, index)
+  %values_arg, %block_bytes = func.call pure @llm.experts.encoding_block(%tag) : (index) -> (index, index)
+  %values = index.assume %values_arg [range(%values_arg, 32, 256)] : index
   %blocks = index.div %width, %values : index
   %bytes = index.cast %block_bytes : index to offset
   %result = index.scale %blocks, %bytes : index, offset -> offset
@@ -204,6 +258,20 @@ template.def<@llm.experts.group_dot32> device @llm_experts_q5_0_group_dot32(%tag
   template.return %result : f32
 }
 
+template.def<@llm.experts.group_dot32> device @llm_experts_q5_1_group_dot32(%tag: index, %weight: buffer, %row_origin: offset, %group32: index, %activation_codes: vector<32xi8>, %activation_scale: f32, %raw_activation_sum: f32) -> (f32) where [eq(%tag, 7)] {
+  %block_bytes = index.constant 24 : offset
+  %block_add = index.scale %group32, %block_bytes : index, offset -> offset
+  %origin = index.add %row_origin, %block_add : offset
+  %codes, %scale, %minimum = func.call @llm.experts.block32_codes(%tag, %weight, %origin) : (index, buffer, offset) -> (vector<32xi8>, f32, f32)
+  %integer = func.call @llm.experts.dot_i8x32(%codes, %activation_codes) : (vector<32xi8>, vector<32xi8>) -> (i32)
+  %dot = scalar.sitofp %integer : i32 to f32
+  %weighted = scalar.mulf %dot, %scale : f32
+  %offset = scalar.mulf %raw_activation_sum, %minimum : f32
+  %affine = scalar.addf %weighted, %offset : f32
+  %result = scalar.mulf %affine, %activation_scale : f32
+  template.return %result : f32
+}
+
 template.def<@llm.experts.group_dot32> device @llm_experts_q4_0_group_dot32(%tag: index, %weight: buffer, %row_origin: offset, %group32: index, %activation_codes: vector<32xi8>, %activation_scale: f32, %raw_activation_sum: f32) -> (f32) where [eq(%tag, 2)] {
   %block_bytes = index.constant 18 : offset
   %block_add = index.scale %group32, %block_bytes : index, offset -> offset
@@ -214,6 +282,51 @@ template.def<@llm.experts.group_dot32> device @llm_experts_q4_0_group_dot32(%tag
   %weighted = scalar.mulf %dot, %scale : f32
   %result = scalar.mulf %weighted, %activation_scale : f32
   template.return %result : f32
+}
+
+// Importance-quantized groups use the dense decoder with the existing split-Q8
+// activation packet. Apply its scale after contracting with the signed codes.
+template.def<@llm.experts.group_dot32> device @llm_experts_iq_group_dot32(%tag: index, %weight: buffer, %row_origin: offset, %group32: index, %activation_codes: vector<32xi8>, %activation_scale: f32, %raw_activation_sum: f32) -> (f32) where [range(%tag, 21, 22)] {
+  %unused, %stride_index = func.call pure @llm.experts.encoding_block(%tag) : (index) -> (index, index)
+  %stride = index.cast %stride_index : index to offset
+  %eight = index.constant 8 : index
+  %block = index.div %group32, %eight : index
+  %group = index.rem %group32, %eight : index
+  %block_add = index.scale %block, %stride : index, offset -> offset
+  %origin = index.add %row_origin, %block_add : offset
+  %weights = template.apply<@ggml.iq256.values>(%tag, %weight, %origin, %group) : (index, buffer, offset, index) -> (vector<32xf32>)
+  %codes = vector.sitofp %activation_codes : vector<32xi8> to vector<32xf32>
+  %zero = scalar.constant 0.0 : f32
+  %dot = vector.dotf<reassoc|contract> %weights, %codes, %zero : vector<32xf32>, vector<32xf32>, f32
+  %scaled = scalar.mulf %dot, %activation_scale : f32
+  template.return %scaled : f32
+}
+
+func.decl @ggml.iq4_xs.codes32(%weight: buffer, %origin: offset, %group: index) -> (vector<32xi8>, f32)
+
+template.def<@llm.experts.group_dot32> device @llm_experts_iq4_xs_group_dot32(%tag: index, %weight: buffer, %row_origin: offset, %group32: index, %x: vector<32xi8>, %d: f32, %raw_sum: f32) -> (f32) where [eq(%tag, 23)] {
+  %eight = index.constant 8 : index
+  %block = index.div %group32, %eight : index
+  %group = index.rem %group32, %eight : index
+  %bytes = index.constant 136 : offset
+  %offset = index.scale %block, %bytes : index, offset -> offset
+  %origin = index.add %row_origin, %offset : offset
+  %w, %scale = func.call @ggml.iq4_xs.codes32(%weight, %origin, %group) : (buffer, offset, index) -> (vector<32xi8>, f32)
+  %integer = func.call @llm.experts.dot_i8x32(%w, %x) : (vector<32xi8>, vector<32xi8>) -> (i32)
+  %dot = scalar.sitofp %integer : i32 to f32
+  %weighted = scalar.mulf %dot, %scale : f32
+  %result = scalar.mulf %weighted, %d : f32
+  template.return %result : f32
+}
+
+// Direct indexed consumers already store signed Q8 codes and one F32 scale.
+func.def inline @llm_experts_ultralow_dot(%tag: index, %weight: buffer, %row_origin: offset, %group32: index, %codes: vector<32xi8>, %scale: f32) -> (f32) {
+  %w = func.call @ggml_ultralow_row_values(%tag, %weight, %row_origin, %group32) : (index, buffer, offset, index) -> (vector<32xf32>)
+  %x = vector.sitofp %codes : vector<32xi8> to vector<32xf32>
+  %zero = scalar.constant 0.0 : f32
+  %dot = vector.dotf<reassoc|contract> %w, %x, %zero : vector<32xf32>, vector<32xf32>, f32
+  %value = scalar.mulf %dot, %scale : f32
+  func.return %value : f32
 }
 
 // Indexed launches specialize the codec; every template sees a literal tag.
@@ -248,16 +361,80 @@ func.def public inline @llm.experts.group_dot32_dispatch(%tag: index, %weight: b
             %dot = template.apply<@llm.experts.group_dot32>(%tag6, %weight, %row_origin, %group32, %activation_codes, %activation_scale, %raw_activation_sum) : (index, buffer, offset, index, vector<32xi8>, f32, f32) -> (f32)
             scf.yield %dot : f32
           } else {
-            %tag2 = index.constant 2 : index
-            %is2 = index.cmp eq, %tag, %tag2 : index
-            %dot2 = scf.if %is2 -> (f32) {
-              %dot = template.apply<@llm.experts.group_dot32>(%tag2, %weight, %row_origin, %group32, %activation_codes, %activation_scale, %raw_activation_sum) : (index, buffer, offset, index, vector<32xi8>, f32, f32) -> (f32)
+            %tag7 = index.constant 7 : index
+            %is7 = index.cmp eq, %tag, %tag7 : index
+            %dot7 = scf.if %is7 -> (f32) {
+              %dot = template.apply<@llm.experts.group_dot32>(%tag7, %weight, %row_origin, %group32, %activation_codes, %activation_scale, %raw_activation_sum) : (index, buffer, offset, index, vector<32xi8>, f32, f32) -> (f32)
               scf.yield %dot : f32
             } else {
-              %zero = scalar.constant 0.0 : f32
-              scf.yield %zero : f32
+              %tag2 = index.constant 2 : index
+              %is2 = index.cmp eq, %tag, %tag2 : index
+              %dot2 = scf.if %is2 -> (f32) {
+                %dot = template.apply<@llm.experts.group_dot32>(%tag2, %weight, %row_origin, %group32, %activation_codes, %activation_scale, %raw_activation_sum) : (index, buffer, offset, index, vector<32xi8>, f32, f32) -> (f32)
+                scf.yield %dot : f32
+              } else {
+                %tag20 = index.constant 20 : index
+                %is20 = index.cmp eq, %tag, %tag20 : index
+                %dot20 = scf.if %is20 -> (f32) {
+                  %dot = template.apply<@llm.experts.group_dot32>(%tag20, %weight, %row_origin, %group32, %activation_codes, %activation_scale, %raw_activation_sum) : (index, buffer, offset, index, vector<32xi8>, f32, f32) -> (f32)
+                  scf.yield %dot : f32
+                } else {
+                  %tag21 = index.constant 21 : index
+                  %is21 = index.cmp eq, %tag, %tag21 : index
+                  %dot21 = scf.if %is21 -> (f32) {
+                    %dot = template.apply<@llm.experts.group_dot32>(%tag21, %weight, %row_origin, %group32, %activation_codes, %activation_scale, %raw_activation_sum) : (index, buffer, offset, index, vector<32xi8>, f32, f32) -> (f32)
+                    scf.yield %dot : f32
+                  } else {
+                    %tag22 = index.constant 22 : index
+                    %is22 = index.cmp eq, %tag, %tag22 : index
+                    %dot22 = scf.if %is22 -> (f32) {
+                      %dot = template.apply<@llm.experts.group_dot32>(%tag22, %weight, %row_origin, %group32, %activation_codes, %activation_scale, %raw_activation_sum) : (index, buffer, offset, index, vector<32xi8>, f32, f32) -> (f32)
+                      scf.yield %dot : f32
+                    } else {
+                      %tag23 = index.constant 23 : index
+                      %is23 = index.cmp eq, %tag, %tag23 : index
+                      %dot23 = scf.if %is23 -> (f32) {
+                        %dot = template.apply<@llm.experts.group_dot32>(%tag23, %weight, %row_origin, %group32, %activation_codes, %activation_scale, %raw_activation_sum) : (index, buffer, offset, index, vector<32xi8>, f32, f32) -> (f32)
+                        scf.yield %dot : f32
+                      } else {
+                        %iq2_xxs = index.constant 16 : index
+                        %iq2_xs = index.constant 17 : index
+                        %is_iq2_xxs = index.cmp eq, %tag, %iq2_xxs : index
+                        %is_iq2_xs = index.cmp eq, %tag, %iq2_xs : index
+                        %is_iq2 = scalar.ori %is_iq2_xxs, %is_iq2_xs : i1
+                        %iq2_dot = scf.if %is_iq2 -> (f32) {
+                          %w = func.call @ggml_iq2_row_values32(%tag, %weight, %row_origin, %group32) : (index, buffer, offset, index) -> (vector<32xf32>)
+                          %x = vector.sitofp %activation_codes : vector<32xi8> to vector<32xf32>
+                          %zero = scalar.constant 0.0 : f32
+                          %dot = vector.dotf<reassoc|contract> %w, %x, %zero : vector<32xf32>, vector<32xf32>, f32
+                          %scaled = scalar.mulf %dot, %activation_scale : f32
+                          scf.yield %scaled : f32
+                        } else {
+                          %groups, %unused = func.call pure @ggml_ultralow_geometry(%tag) : (index) -> (index, offset)
+                          %zero_index = index.constant 0 : index
+                          %ultralow = index.cmp ne, %groups, %zero_index : index
+                          %value = scf.if %ultralow -> (f32) {
+                            %dot = func.call @llm_experts_ultralow_dot(%tag, %weight, %row_origin, %group32, %activation_codes, %activation_scale) : (index, buffer, offset, index, vector<32xi8>, f32) -> (f32)
+                            scf.yield %dot : f32
+                          } else {
+                            %dot = func.call @llm.experts.lowbit256_dot(%tag, %weight, %row_origin, %group32, %activation_codes, %activation_scale) : (index, buffer, offset, index, vector<32xi8>, f32) -> (f32)
+                            scf.yield %dot : f32
+                          }
+                          scf.yield %value : f32
+                        }
+                        scf.yield %iq2_dot : f32
+                      }
+                      scf.yield %dot23 : f32
+                    }
+                    scf.yield %dot22 : f32
+                  }
+                  scf.yield %dot21 : f32
+                }
+                scf.yield %dot20 : f32
+              }
+              scf.yield %dot2 : f32
             }
-            scf.yield %dot2 : f32
+            scf.yield %dot7 : f32
           }
           scf.yield %dot6 : f32
         }
@@ -268,4 +445,25 @@ func.def public inline @llm.experts.group_dot32_dispatch(%tag: index, %weight: b
     scf.yield %dot13 : f32
   }
   func.return %dot12 : f32
+}
+
+func.decl @ggml.lowbit256.row_group(%is_q2: i1, %weight: buffer, %row: offset, %group32: index) -> (vector<32xf32>)
+
+func.def inline @llm.experts.lowbit256_dot(%tag: index, %weight: buffer, %row: offset, %group32: index, %codes: vector<32xi8>, %scale: f32) -> (f32) {
+  %q2 = index.constant 10 : index
+  %iq3 = index.constant 18 : index
+  %is_q2 = index.cmp eq, %tag, %q2 : index
+  %is_iq3 = index.cmp eq, %tag, %iq3 : index
+  %valid = scalar.ori %is_q2, %is_iq3 : i1
+  %zero = scalar.constant 0.0 : f32
+  %value = scf.if %valid -> (f32) {
+    %weights = func.call @ggml.lowbit256.row_group(%is_q2, %weight, %row, %group32) : (i1, buffer, offset, index) -> (vector<32xf32>)
+    %q = vector.sitofp %codes : vector<32xi8> to vector<32xf32>
+    %dot = vector.dotf<reassoc|contract> %weights, %q, %zero : vector<32xf32>, vector<32xf32>, f32
+    %result = scalar.mulf %dot, %scale : f32
+    scf.yield %result : f32
+  } else {
+    scf.yield %zero : f32
+  }
+  func.return %value : f32
 }

@@ -78,6 +78,10 @@ const char *GatedDeltaTensorSuffix(std::string_view role, bool is_layer) {
     return "ssm_in.weight";
   if (role == "grouped_beta_alpha")
     return "ssm_ba.weight";
+  if (role == "recurrent_qkv_gate")
+    return "attn_qkv_gate.weight";
+  if (role == "recurrent_beta_alpha")
+    return "ssm_beta_alpha.weight";
   if (role == "recurrent_qkv")
     return "attn_qkv.weight";
   if (role == "recurrent_gate")
@@ -97,6 +101,132 @@ const char *GatedDeltaTensorSuffix(std::string_view role, bool is_layer) {
   if (role == "recurrent_output")
     return "ssm_out.weight";
   return nullptr;
+}
+const char *Mamba2TensorSuffix(std::string_view role, bool is_layer) {
+  if (!is_layer)
+    return nullptr;
+  if (role == "mamba_input")
+    return "ssm_in.weight";
+  if (role == "mamba_convolution")
+    return "ssm_conv1d.weight";
+  if (role == "mamba_convolution_bias")
+    return "ssm_conv1d.bias";
+  if (role == "mamba_dt_bias")
+    return "ssm_dt.bias";
+  if (role == "mamba_decay")
+    return "ssm_a";
+  if (role == "mamba_skip")
+    return "ssm_d";
+  if (role == "mamba_norm")
+    return "ssm_norm.weight";
+  if (role == "mamba_output")
+    return "ssm_out.weight";
+  return nullptr;
+}
+
+void ReadNemotronH(const Loader &l, ModelDescriptor &m,
+                   const ArchitectureSpec &spec) {
+  // The ordinary serving graph consumes the trunk. Upstream llama.cpp also
+  // loads the trunk independently when an optional NextN tail is present.
+  ReadDecoderGeometry(l, m, true, true, "feed_forward_length", false,
+                      DecoderCausality::kCausal, false, true);
+  m.rope.base = l.Real("rope.freq_base", 10000);
+  m.rope.scaling_kind = l.String("rope.scaling.type", "linear");
+  const auto rope_factor = l.Real("rope.scaling.factor", 1, false);
+  if ((m.rope.scaling_kind != "linear" && m.rope.scaling_kind != "none") ||
+      rope_factor <= 0)
+    l.Fail("unsupported Nemotron RoPE scaling");
+  m.rope.scaling_factor = rope_factor;
+  m.rope.original_context =
+      l.Int("rope.scaling.original_context_length", m.training_context);
+  if (const auto *finetuned = l.Field("rope.scaling.finetuned"); finetuned) {
+    const auto *value = std::get_if<bool>(&finetuned->scalar);
+    if (finetuned->source_type != 7 || !value)
+      l.Fail("invalid Nemotron RoPE finetuned flag");
+  }
+  for (auto &layer : m.layers)
+    layer.rope_base = m.rope.base;
+  ReadDecoderExpertsForArchitecture(l, m, spec);
+
+  SsmDescriptor s;
+  s.convolution_kernel = l.Int("ssm.conv_kernel");
+  s.inner_width = l.Int("ssm.inner_size");
+  s.state_width = l.Int("ssm.state_size");
+  s.key_heads = l.Int("ssm.group_count");
+  s.value_heads = l.Int("ssm.time_step_rank");
+  if (s.convolution_kernel < 2 || s.inner_width % s.value_heads ||
+      s.value_heads % s.key_heads || s.state_width % 32)
+    l.Fail("unsupported/inconsistent Mamba2 geometry");
+  const auto conv_width =
+      s.inner_width + 2 * Product(s.key_heads, s.state_width);
+  s.convolution_history_elements =
+      Product(s.convolution_kernel - 1, conv_width);
+  s.recurrent_state_elements = Product(s.state_width, s.inner_width);
+  m.ssm = s;
+
+  const auto E = m.embedding_width, H = m.key_head_width;
+  const auto &experts = *m.routed_experts;
+  BindGlobals(l, m);
+  uint32_t attention_ordinal = 0, recurrent_ordinal = 0;
+  for (auto &d : m.layers) {
+    const auto prefix = "blk." + std::to_string(d.index) + ".";
+    const auto bind = [&](const char *role, const char *suffix,
+                          std::initializer_list<uint64_t> shape,
+                          std::initializer_list<uint32_t> tags) {
+      l.BindNamed(d.tensors, role, prefix + suffix, shape, tags);
+    };
+    bind("input_norm", "attn_norm.weight", {E}, {0});
+    if (d.kv_heads) {
+      if (d.feed_forward_width)
+        l.Fail("Nemotron attention layer cannot also own an FFN");
+      d.kind = LayerKind::kAttention;
+      d.attention_ordinal = attention_ordinal++;
+      const auto Q = Product(d.query_heads, H);
+      const auto KV = Product(d.kv_heads, H);
+      bind("query", "attn_q.weight", {E, Q}, {2, 6, 8, 12, 13, 14});
+      bind("key", "attn_k.weight", {E, KV}, {2, 6, 8, 12, 13, 14});
+      bind("value", "attn_v.weight", {E, KV}, {2, 6, 8, 12, 13, 14});
+      bind("attention_output", "attn_output.weight", {Q, E},
+           {2, 6, 8, 12, 13, 14});
+      continue;
+    }
+    if (d.feed_forward_width) {
+      if (d.feed_forward_width != experts.feed_forward_width)
+        l.Fail("inconsistent Nemotron per-layer expert width");
+      d.kind = LayerKind::kFeedForward;
+      bind("expert_router", "ffn_gate_inp.weight", {E, experts.expert_count},
+           {0});
+      bind("expert_correction_bias", "exp_probs_b.bias", {experts.expert_count},
+           {0});
+      const auto &formats = spec.routing.ExpertFormats();
+      l.BindNamed(d.tensors, "expert_up", prefix + "ffn_up_exps.weight",
+                  {E, experts.feed_forward_width, experts.expert_count},
+                  formats.expert_gate_up);
+      l.BindNamed(d.tensors, "expert_down", prefix + "ffn_down_exps.weight",
+                  {experts.feed_forward_width, E, experts.expert_count},
+                  formats.expert_down);
+      bind("shared_up", "ffn_up_shexp.weight",
+           {E, experts.shared_feed_forward_width}, {8});
+      bind("shared_down", "ffn_down_shexp.weight",
+           {experts.shared_feed_forward_width, E}, {8});
+      continue;
+    }
+    d.kind = LayerKind::kMamba2;
+    d.recurrent_ordinal = recurrent_ordinal++;
+    const auto input_width = s.inner_width + conv_width + s.value_heads;
+    bind("mamba_input", "ssm_in.weight", {E, input_width}, {6, 8});
+    bind("mamba_convolution", "ssm_conv1d.weight",
+         {s.convolution_kernel, conv_width}, {0});
+    bind("mamba_convolution_bias", "ssm_conv1d.bias", {conv_width}, {0});
+    bind("mamba_dt_bias", "ssm_dt.bias", {s.value_heads}, {0});
+    bind("mamba_decay", "ssm_a", {1, s.value_heads}, {0});
+    bind("mamba_skip", "ssm_d", {1, s.value_heads}, {0});
+    bind("mamba_norm", "ssm_norm.weight",
+         {s.inner_width / s.key_heads, s.key_heads}, {0});
+    bind("mamba_output", "ssm_out.weight", {s.inner_width, E}, {8, 12});
+  }
+  if (!attention_ordinal || !recurrent_ordinal)
+    l.Fail("Nemotron requires attention and Mamba2 layers");
 }
 void ReadPaddedDecoderFacts(const Loader &l, ModelDescriptor &m) {
   m.shared_kv_layers = l.Int("attention.shared_kv_layers", 0, false);
@@ -236,6 +366,12 @@ void BindGatedDeltaLayer(const Loader &l, const ModelDescriptor &m,
         FindTensor(l.catalog, prefix + "attn_gate.weight"))
       l.Fail("ambiguous grouped and split GDN projections: " + prefix);
     l.Bind(m, d.tensors, "grouped_qkvz", {e, 2 * k + 2 * v}, d.index);
+  } else if (!grouped &&
+             FindTensor(l.catalog, prefix + "attn_qkv_gate.weight")) {
+    if (FindTensor(l.catalog, prefix + "attn_qkv.weight") ||
+        FindTensor(l.catalog, prefix + "attn_gate.weight"))
+      l.Fail("ambiguous fused and split GDN QKV/gate projections: " + prefix);
+    l.Bind(m, d.tensors, "recurrent_qkv_gate", {e, 2 * k + 2 * v}, d.index);
   } else {
     l.Bind(m, d.tensors, "recurrent_qkv", {e, 2 * k + v}, d.index);
     l.Bind(m, d.tensors, "recurrent_gate", {e, v}, d.index);
@@ -246,6 +382,12 @@ void BindGatedDeltaLayer(const Loader &l, const ModelDescriptor &m,
   l.Bind(m, d.tensors, "decay", {s.value_heads}, d.index);
   if (grouped) {
     l.Bind(m, d.tensors, "grouped_beta_alpha", {e, 2 * s.value_heads}, d.index);
+  } else if (FindTensor(l.catalog, prefix + "ssm_beta_alpha.weight")) {
+    if (FindTensor(l.catalog, prefix + "ssm_beta.weight") ||
+        FindTensor(l.catalog, prefix + "ssm_alpha.weight"))
+      l.Fail("ambiguous fused and split GDN beta/alpha projections: " + prefix);
+    l.Bind(m, d.tensors, "recurrent_beta_alpha", {e, 2 * s.value_heads},
+           d.index);
   } else {
     l.Bind(m, d.tensors, "beta", {e, s.value_heads}, d.index);
     l.Bind(m, d.tensors, "alpha", {e, s.value_heads}, d.index);
@@ -264,6 +406,24 @@ struct RoleName {
 constexpr RoleName kGlobals[] = {
     {"embedding_norm", "token_embd_norm.weight"},
     {"output_residual_query", "output_res_query.weight"},
+};
+constexpr RoleName kLegacyLoopGlobals[] = {
+    {"loop_residual_queries", "loop_res_query.weight"},
+    {"loop_kv_residual_queries", "loop_kv_res_query.weight"},
+};
+constexpr RoleName kLegacyControllers[] = {
+    {"loop_q_down", "loop_attn_down.weight"},
+    {"loop_q_gain", "loop_attn_gain.weight"},
+    {"loop_q_forget", "loop_attn_forget.weight"},
+    {"loop_k_down", "loop_k_down.weight"},
+    {"loop_k_gain", "loop_k_gain.weight"},
+    {"loop_k_forget", "loop_k_forget.weight"},
+    {"loop_v_down", "loop_v_down.weight"},
+    {"loop_v_gain", "loop_v_gain.weight"},
+    {"loop_v_forget", "loop_v_forget.weight"},
+    {"loop_ffn_down", "loop_mlp_down.weight"},
+    {"loop_ffn_gain", "loop_mlp_gain.weight"},
+    {"loop_ffn_forget", "loop_mlp_forget.weight"},
 };
 constexpr RoleName kLayers[] = {
     {"attention_gate", "attn_gate.weight"},
@@ -305,7 +465,17 @@ constexpr RoleName kLayers[] = {
     {"loop_ffn_forget", "loop_ffn_ctrl_forget.weight"},
 };
 } // namespace
-const char *LoopTensorSuffix(std::string_view role, bool layer) {
+const char *LoopTensorSuffix(std::string_view role, bool layer, bool legacy) {
+  if (legacy && layer) {
+    for (const auto &entry : kLegacyControllers)
+      if (role == entry.role)
+        return entry.suffix;
+  }
+  if (legacy && !layer) {
+    for (const auto &entry : kLegacyLoopGlobals)
+      if (role == entry.role)
+        return entry.suffix;
+  }
   if (layer) {
     for (const auto &entry : kLayers)
       if (role == entry.role)
@@ -316,6 +486,53 @@ const char *LoopTensorSuffix(std::string_view role, bool layer) {
         return entry.suffix;
   }
   return nullptr;
+}
+
+void ReadLegacyInklingLoop(const Loader &l, ModelDescriptor &m) {
+  const auto logical = l.Int("block_count");
+  const auto start = l.Int("loop.core_start");
+  const auto end = l.Int("loop.core_end");
+  const auto passes = l.Int("num_loops");
+  if (logical > 512 || start >= end || end > logical || passes < 2 ||
+      passes > 1 + (logical - end) / (end - start))
+    l.Fail("invalid legacy Inkling visit count or loop bounds");
+  const auto span = end - start;
+  const auto extra = (passes - 1) * span;
+  const auto physical = logical - extra;
+  auto normalized = l.catalog;
+  for (auto &field : normalized.metadata) {
+    if (field.key.rfind(l.prefix, 0) != 0)
+      continue;
+    const auto key = field.key.substr(l.prefix.size());
+    if (key == "block_count") {
+      field.scalar = physical;
+    } else if (key == "loop.core_start") {
+      field.key = l.prefix + "loop.start";
+    } else if (key == "loop.core_end") {
+      field.key = l.prefix + "loop.end";
+    } else if (key == "num_loops") {
+      field.key = l.prefix + "loop.count";
+    } else if (field.source_type == 9 &&
+               (key == "attention.head_count" ||
+                key == "attention.head_count_kv" ||
+                key == "attention.sliding_window_pattern" ||
+                key == "feed_forward_length" ||
+                key == "expert_feed_forward_length")) {
+      if (field.elements_omitted || field.elements.size() != logical ||
+          field.element_count != logical)
+        l.Fail("invalid legacy Inkling per-visit metadata: " + field.key);
+      for (uint64_t visit = end; visit < end + extra; ++visit)
+        if (field.elements[visit] !=
+            field.elements[start + (visit - end) % span])
+          l.Fail("varying legacy Inkling loop geometry: " + field.key);
+      field.elements.erase(field.elements.begin() + end,
+                           field.elements.begin() + end + extra);
+      field.element_count = physical;
+    }
+  }
+  const Loader source{normalized, l.prefix};
+  ReadDecoderShape(source, m);
+  ReadLoopFacts(source, m);
 }
 
 void ReadLoopFacts(const Loader &l, ModelDescriptor &m) {
@@ -334,6 +551,7 @@ void ReadLoopFacts(const Loader &l, ModelDescriptor &m) {
     l.Fail("Inkling requires NoPE, equal local/full head widths and no MTP");
   m.rope.scaling_kind = "none";
   Inkling2Descriptor f;
+  f.legacy_loop_layout = l.catalog.architecture == "inkling2";
   f.padded_vocabulary_size = l.Int("vocab_size");
   f.relative_width = l.Int("attention.relative_length");
   f.relative_extent = l.Int("attention.relative_extent");
@@ -351,18 +569,21 @@ void ReadLoopFacts(const Loader &l, ModelDescriptor &m) {
   f.situ_beta = l.Real("activation.situ_beta");
   f.situ_linear_beta = l.Real("activation.situ_linear_beta");
   f.final_logit_softcap = l.Real("final_logit_softcapping");
+  if (const auto *field = l.Field("loop.varying")) {
+    const auto *varying = std::get_if<bool>(&field->scalar);
+    if (field->source_type != 7 || !varying ||
+        (*varying && f.legacy_loop_layout))
+      l.Fail("invalid Inkling loop.varying flag");
+    f.loop_varying = *varying;
+  }
   if (f.padded_vocabulary_size < m.vocabulary_size || f.convolution_taps < 2 ||
       f.convolution_taps > 64 || f.loop_start >= f.loop_end ||
       f.loop_end > layers || f.loop_start % f.residual_block_layers ||
-      f.loop_end % f.residual_block_layers || f.loop_passes < 2 ||
-      f.log_scale_alpha < 0 ||
+      f.loop_end % f.residual_block_layers ||
+      f.loop_passes < (f.loop_varying ? 1u : 2u) ||
+      (f.loop_varying && f.loop_passes > 6) || f.log_scale_alpha < 0 ||
       (f.loop_passes - 1) > (512 - layers) / (f.loop_end - f.loop_start))
     l.Fail("invalid Inkling vocabulary, convolution, loop or scaling geometry");
-  if (const auto *field = l.Field("loop.varying")) {
-    const auto *varying = std::get_if<bool>(&field->scalar);
-    if (field->source_type != 7 || !varying || *varying)
-      l.Fail("unsupported varying Inkling loop");
-  }
   const auto *window_pattern = l.Field("attention.sliding_window_pattern");
   if (!window_pattern || window_pattern->source_type != 9 ||
       window_pattern->element_type != 7 || window_pattern->elements_omitted ||
@@ -386,6 +607,10 @@ void ReadLoopFacts(const Loader &l, ModelDescriptor &m) {
   BindGlobals(l, m, f.padded_vocabulary_size);
   l.Bind(m, m.globals, "embedding_norm", {E});
   l.Bind(m, m.globals, "output_residual_query", {E});
+  if (f.legacy_loop_layout)
+    for (const auto *role :
+         {"loop_residual_queries", "loop_kv_residual_queries"})
+      l.Bind(m, m.globals, role, {E, 2 * (f.loop_end - f.loop_start)});
   for (uint32_t i = 0; i < layers; ++i) {
     const auto *local = std::get_if<bool>(&window_pattern->elements[i]);
     auto &d = m.layers[i];
@@ -455,7 +680,8 @@ void ReadLoopFacts(const Loader &l, ModelDescriptor &m) {
       }
     }
     if (i >= f.loop_start && i < f.loop_end) {
-      bind("loop_message_query", {E, 4});
+      if (!f.legacy_loop_layout)
+        bind("loop_message_query", {E, 4});
       for (const char *controller : {"q", "k", "v", "ffn"}) {
         const auto prefix = std::string("loop_") + controller;
         bind((prefix + "_down").c_str(), {Product(2, E), f.loop_gate_rank});

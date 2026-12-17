@@ -1,13 +1,13 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
-command.decl @llm.convolution.shortconv3(%rows: index, %history_origin: offset, %control_origin: offset) launch(%count: buffer, %epoch: buffer, %input: buffer, %weight: buffer, %state: buffer, %output: buffer)
+command.decl @llm.convolution.shortconv3(%rows: index, %width: index, %history_origin: offset, %control_origin: offset) launch(%count: buffer, %epoch: buffer, %input: buffer, %weight: buffer, %state: buffer, %output: buffer)
 
 command.def @shortconv3.actual() launch(%count: buffer, %epoch: buffer, %input: buffer, %weight: buffer, %state: buffer, %output: buffer) {
   %rows = index.constant 8 : index
   %width = index.constant 2048 : index
   %history_origin = index.constant 16 : offset
   %control_origin = index.constant 0 : offset
-  command.launch @llm.convolution.shortconv3[%rows, %history_origin, %control_origin](%count, %epoch, %input, %weight, %state, %output) : [index, offset, offset](buffer, buffer, buffer, buffer, buffer, buffer)
+  command.launch @llm.convolution.shortconv3[%rows, %width, %history_origin, %control_origin](%count, %epoch, %input, %weight, %state, %output) : [index, index, offset, offset](buffer, buffer, buffer, buffer, buffer, buffer)
   command.return
 }
 
@@ -114,17 +114,17 @@ command.def @shortconv3.chunked() launch(%count: buffer, %epoch: buffer, %input:
   %start0 = index.constant 0 : index
   %n0 = index.constant 1 : index
   kernel.launch @shortconv3.fixture_stage(%start0, %n0, %epoch, %input, %chunk, %chunk_count, %chunk_epoch) : (index, index, buffer, buffer, buffer, buffer, buffer)
-  command.launch @llm.convolution.shortconv3[%rows, %history_origin, %origin](%chunk_count, %chunk_epoch, %chunk, %weight, %state, %chunk_output) : [index, offset, offset](buffer, buffer, buffer, buffer, buffer, buffer)
+  command.launch @llm.convolution.shortconv3[%rows, %width, %history_origin, %origin](%chunk_count, %chunk_epoch, %chunk, %weight, %state, %chunk_output) : [index, index, offset, offset](buffer, buffer, buffer, buffer, buffer, buffer)
   kernel.launch @shortconv3.fixture_collect(%start0, %n0, %chunk_output, %output) : (index, index, buffer, buffer)
   %start1 = index.constant 1 : index
   %n1 = index.constant 2 : index
   kernel.launch @shortconv3.fixture_stage(%start1, %n1, %epoch, %input, %chunk, %chunk_count, %chunk_epoch) : (index, index, buffer, buffer, buffer, buffer, buffer)
-  command.launch @llm.convolution.shortconv3[%rows, %history_origin, %origin](%chunk_count, %chunk_epoch, %chunk, %weight, %state, %chunk_output) : [index, offset, offset](buffer, buffer, buffer, buffer, buffer, buffer)
+  command.launch @llm.convolution.shortconv3[%rows, %width, %history_origin, %origin](%chunk_count, %chunk_epoch, %chunk, %weight, %state, %chunk_output) : [index, index, offset, offset](buffer, buffer, buffer, buffer, buffer, buffer)
   kernel.launch @shortconv3.fixture_collect(%start1, %n1, %chunk_output, %output) : (index, index, buffer, buffer)
   %start2 = index.constant 3 : index
   %n2 = index.constant 5 : index
   kernel.launch @shortconv3.fixture_stage(%start2, %n2, %epoch, %input, %chunk, %chunk_count, %chunk_epoch) : (index, index, buffer, buffer, buffer, buffer, buffer)
-  command.launch @llm.convolution.shortconv3[%rows, %history_origin, %origin](%chunk_count, %chunk_epoch, %chunk, %weight, %state, %chunk_output) : [index, offset, offset](buffer, buffer, buffer, buffer, buffer, buffer)
+  command.launch @llm.convolution.shortconv3[%rows, %width, %history_origin, %origin](%chunk_count, %chunk_epoch, %chunk, %weight, %state, %chunk_output) : [index, index, offset, offset](buffer, buffer, buffer, buffer, buffer, buffer)
   kernel.launch @shortconv3.fixture_collect(%start2, %n2, %chunk_output, %output) : (index, index, buffer, buffer)
   command.return
 }

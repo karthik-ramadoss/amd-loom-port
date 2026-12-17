@@ -198,7 +198,10 @@ TEST(Gemma4Facts, MaterializesAlternateDenseLayerCountAndSoftcap) {
   model::ModelDescriptor m;
   std::string error;
   ASSERT_TRUE(model::LoadModelDescriptor(catalog, &m, &error)) << error;
-  m.rope.proportional_pairs = 64;
+  ASSERT_TRUE(SelectArchitecture("gemma4")->source_facts_reader(
+      nullptr, catalog.file_size, &m, &error))
+      << error;
+  EXPECT_EQ(m.rope.proportional_pairs, 64u);
   testing::CheckPlatformMaterialization(m);
 }
 TEST(Gemma4Facts, MaterializesUnlistedGroupedHeadsWithPaddedRows) {
@@ -320,8 +323,8 @@ TEST(Gemma4Facts, FailedFrequencyDescriptorIsTransactionalAndFileBorrowed) {
   EXPECT_FALSE(a->source_facts_reader(file.get(), c.file_size, &m, &error));
   EXPECT_FALSE(error.empty());
 }
-TEST(Gemma4Facts, FrequencyProfileRejectsUnknownHeaderGeometry) {
-  for (int change = 0; change < 5; ++change) {
+TEST(Gemma4Facts, FrequencySourceFactsRejectOutOfContractGeometry) {
+  for (int change = 0; change < 6; ++change) {
     auto c = testing::Gemma4LayerInputCatalog(true, true);
     model::ModelDescriptor m;
     std::string error;
@@ -329,13 +332,15 @@ TEST(Gemma4Facts, FrequencyProfileRejectsUnknownHeaderGeometry) {
     if (change == 0)
       ++m.embedding_width;
     if (change == 1)
-      m.layers.push_back(m.layers.back());
+      m.layers.resize(257, m.layers.back());
     if (change == 2)
-      ++m.layers.front().query_heads;
+      m.layers.front().query_heads = 129;
     if (change == 3)
       ++m.layer_input_width;
     if (change == 4)
-      --m.shared_kv_layers;
+      m.shared_kv_layers = m.layers.size() - 1;
+    if (change == 5)
+      m.rope.width /= 2;
     const auto before = m.rope.proportional_pairs;
     auto file = FrequencyFile(m);
     ASSERT_TRUE(file);
@@ -475,6 +480,38 @@ TEST(Gemma4Facts, EfficientProfilesUsePublicationEncodingsAndLayerSchedules) {
         << error;
     m.rope.proportional_pairs = 64;
     CheckEfficient(m, small);
+  }
+}
+TEST(Gemma4Facts, SharedConsumersNeedNoKvWeightsAndProducerCanAliasValue) {
+  for (bool small : {true, false}) {
+    SCOPED_TRACE(small);
+    auto catalog = testing::Gemma4LayerInputCatalog(small, true);
+    const unsigned producers = small ? 15 : 24;
+    auto remove = [&](unsigned layer, std::string_view suffix) {
+      const auto name =
+          "blk." + std::to_string(layer) + "." + std::string(suffix);
+      auto &tensors = catalog.tensors;
+      tensors.erase(
+          std::remove_if(tensors.begin(), tensors.end(),
+                         [&](const auto &t) { return t.name == name; }),
+          tensors.end());
+    };
+    for (unsigned i = producers; i < (small ? 35u : 42u); ++i)
+      for (const auto *suffix :
+           {"attn_k.weight", "attn_v.weight", "attn_k_norm.weight"})
+        remove(i, suffix);
+    remove(producers - 2, "attn_v.weight");
+    model::ModelDescriptor m;
+    std::string error;
+    ASSERT_TRUE(model::LoadModelDescriptor(catalog, &m, &error)) << error;
+    EXPECT_EQ(Role(m.layers[producers].tensors, "key"), nullptr);
+    EXPECT_EQ(Role(m.layers[producers].tensors, "key_norm"), nullptr);
+    EXPECT_EQ(Role(m.layers[producers - 2].tensors, "value"), nullptr);
+    m.rope.proportional_pairs = 64;
+    CheckEfficient(m, small);
+    remove(producers - 2, "attn_k.weight");
+    EXPECT_FALSE(model::LoadModelDescriptor(catalog, &m, &error));
+    EXPECT_NE(error.find("attn_k.weight"), std::string::npos);
   }
 }
 TEST(Gemma4Facts, ActualEfficientProfiles) {

@@ -1,0 +1,10 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+template.decl @llm.gdn.slice_weight_pair(%first: index, %second: index, %total: index, %weights: view<[%total]xi8>) -> (view<[%first]xi8>, view<[%second]xi8>)
+
+template.def<@llm.gdn.slice_weight_pair> @llm_gdn_slice_weight_pair(%first: index, %second: index, %total: index, %weights: view<[%total]xi8>) -> (view<[%first]xi8>, view<[%second]xi8>) {
+  %origin = index.constant 0 : index
+  %left = view.subview %weights[%origin] : view<[%total]xi8> -> view<[%first]xi8>
+  %right = view.subview %weights[%first] : view<[%total]xi8> -> view<[%second]xi8>
+  template.return %left, %right : view<[%first]xi8>, view<[%second]xi8>
+}

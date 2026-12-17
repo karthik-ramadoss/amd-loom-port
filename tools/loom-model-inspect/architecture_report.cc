@@ -37,10 +37,10 @@ void Row(std::ostream &out, const std::string &label,
          const std::string &value) {
   out << "  " << std::left << std::setw(22) << label << value << '\n';
 }
-std::string HumanNumber(double value) {
+std::string HumanNumber(double value, int precision = 6) {
   std::ostringstream out;
   out.imbue(std::locale::classic());
-  out << std::defaultfloat << std::setprecision(6) << value;
+  out << std::defaultfloat << std::setprecision(precision) << value;
   return out.str();
 }
 std::string WidthSummary(const std::set<uint64_t> &widths) {
@@ -93,6 +93,13 @@ GroupBindings(const std::vector<model::TensorBinding> &bindings,
       add("Short convolution",
           {"input_norm", "convolution_input", "convolution",
            "convolution_output", "attention_post_norm"});
+    else if (*kind == LayerKind::kMamba2)
+      add("Mamba2", {"input_norm", "mamba_input", "mamba_convolution",
+                     "mamba_convolution_bias", "mamba_dt_bias", "mamba_decay",
+                     "mamba_skip", "mamba_norm", "mamba_output"});
+    else if (*kind == LayerKind::kFeedForward)
+      add("Experts", {"input_norm", "expert_router", "expert_correction_bias",
+                      "expert_up", "expert_down", "shared_up", "shared_down"});
     else
       add("Recurrent", {"input_norm", "recurrent_qkv", "recurrent_gate",
                         "alpha", "beta", "convolution", "dt_bias", "decay",
@@ -238,7 +245,8 @@ bool FormatArchitecture(const model::GgufCatalog &c,
     if (layer.kind == LayerKind::kAttention) {
       ++attention_count;
       attention_heads.emplace(layer.query_heads, layer.kv_heads);
-    } else if (layer.kind == LayerKind::kGatedDeltaNet) {
+    } else if (layer.kind == LayerKind::kGatedDeltaNet ||
+               layer.kind == LayerKind::kMamba2) {
       ++recurrent_count;
     } else if (layer.kind == LayerKind::kShortConvolution) {
       ++convolution_count;
@@ -334,6 +342,35 @@ bool FormatArchitecture(const model::GgufCatalog &c,
         std::to_string(ssm.recurrent_state_elements) +
             " elements / layer / sequence");
   }
+  if (m.low_rank_attention) {
+    const auto &mla = *m.low_rank_attention;
+    Row(out, "Latent rank", std::to_string(mla.kv_rank));
+    Row(out, "MLA query width", std::to_string(mla.query_head_width));
+    Row(out, "MLA value width", std::to_string(mla.projected_value_width));
+    Row(out, "MLA attention scale",
+        HumanNumber(mla.score_scale, std::numeric_limits<float>::max_digits10));
+  }
+  if (m.routed_experts) {
+    const auto &experts = *m.routed_experts;
+    Row(out, "Experts per token", std::to_string(experts.experts_per_token));
+    Row(out, "Expert groups", std::to_string(experts.expert_groups));
+    Row(out, "Kept expert groups", std::to_string(experts.selected_groups));
+    Row(out, "Expert score mode", std::to_string(experts.scoring_function));
+    Row(out, "Normalize experts", std::to_string(experts.normalize_weights));
+    Row(out, "Expert weight scale",
+        HumanNumber(experts.weight_scale,
+                    std::numeric_limits<float>::max_digits10));
+  }
+  if (m.family == "gemma4") {
+    uint64_t padded = 0;
+    for (const auto &layer : m.layers)
+      if (layer.kind == LayerKind::kAttention) {
+        const auto width =
+            layer.key_head_width ? layer.key_head_width : m.key_head_width;
+        padded = std::max(padded, layer.kv_heads * width);
+      }
+    Row(out, "Padded KV width", std::to_string(padded));
+  }
   out << "\nStorage (file totals; encoded formats, not runtime memory)\n";
   Row(out, "Stored tensors", std::to_string(c.tensors.size()));
   Row(out, "Model-role references", std::to_string(reference_count));
@@ -417,6 +454,8 @@ bool FormatArchitecture(const model::GgufCatalog &c,
       out << "\nLayer " << d.index << ' '
           << (d.kind == LayerKind::kAttention          ? "attention"
               : d.kind == LayerKind::kShortConvolution ? "short_convolution"
+              : d.kind == LayerKind::kMamba2           ? "mamba2"
+              : d.kind == LayerKind::kFeedForward      ? "feed_forward"
                                                        : "gated_delta_net")
           << '\n';
       Row(out, "Model index", std::to_string(d.index));
@@ -438,8 +477,14 @@ bool FormatArchitecture(const model::GgufCatalog &c,
             std::to_string(d.query_heads) + " query / " +
                 std::to_string(d.kv_heads) + " KV");
         Row(out, "Head widths",
-            std::to_string(m.key_head_width) + " key / " +
-                std::to_string(m.value_head_width) + " value");
+            std::to_string(d.key_head_width ? d.key_head_width
+                                            : m.key_head_width) +
+                " key / " +
+                std::to_string(d.value_head_width ? d.value_head_width
+                                                  : m.value_head_width) +
+                " value");
+        Row(out, "Attention window",
+            std::to_string(d.attention_window) + " tokens");
       } else if (d.kind == LayerKind::kShortConvolution) {
         Row(out, "Convolution geometry",
             m.short_convolution
@@ -448,7 +493,9 @@ bool FormatArchitecture(const model::GgufCatalog &c,
                       std::to_string(m.short_convolution->history_rows) +
                       " history rows"
                 : "not provided");
-      } else if (d.kind == LayerKind::kGatedDeltaNet && m.ssm) {
+      } else if ((d.kind == LayerKind::kGatedDeltaNet ||
+                  d.kind == LayerKind::kMamba2) &&
+                 m.ssm) {
         Row(out, "Recurrent heads",
             std::to_string(m.ssm->key_heads) + " key / " +
                 std::to_string(m.ssm->value_heads) + " value");

@@ -1,0 +1,21 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+config.decl @loom_port.model.expert_count : index
+
+template.decl @loom_port.llama.routed_post_add(%layer: index, %phase: index, %rows: index, %control_origin: offset, %parameters: buffer, %residual: buffer, %count: buffer, %control: buffer, %addend: buffer) -> (i1)
+
+command.decl @loom_port.decoder.routed_ffn(%layer: index, %phase: index, %rows: index, %publish_next: i1) launch(%parameters: buffer, %residual: buffer, %count: buffer, %next_normalized: buffer)
+
+kernel.decl @llama32_attention_residual(%rows: index) launch(%phase: index, %origin: offset, %begin: index, %control: buffer, %projected: buffer, %residual: buffer)
+
+template.def<@loom_port.llama.routed_post_add> priority(10) @loom_port_llama_routed_post_add(%layer: index, %phase: index, %rows: index, %control_origin: offset, %parameters: buffer, %residual: buffer, %count: buffer, %control: buffer, %addend: buffer) -> (i1) {
+  %experts = config.get @loom_port.model.expert_count : index
+  %zero = index.constant 0 : index
+  %routed = index.cmp ugt, %experts, %zero : index
+  scf.if %routed {
+    kernel.launch @llama32_attention_residual[%rows](%phase, %control_origin, %zero, %control, %addend, %residual) : [index](index, offset, index, buffer, buffer, buffer)
+    %publish_next = scalar.constant false : i1
+    command.launch @loom_port.decoder.routed_ffn[%layer, %phase, %rows, %publish_next](%parameters, %residual, %count, %residual) : [index, index, index, i1](buffer, buffer, buffer, buffer)
+  }
+  template.return %routed : i1
+}

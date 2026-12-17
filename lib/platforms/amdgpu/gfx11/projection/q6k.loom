@@ -183,7 +183,7 @@ template.def<@llm.platform.projection.m256_decode> device @llm_platform_projecti
   template.return %values : vector<16xf16>
 }
 
-template.decl @llm.platform.projection.m256_single_tile(%tag: index, %block_bytes: offset, %compute_zero: i1, %rows_arg: index, %k_arg: index, %n_arg: index, %x: buffer, %scales: buffer, %w: buffer, %y: buffer, %accumulate: i1, %map: buffer, %map_origin: offset, %plane: offset, %cache: buffer, %fresh: i1)
+template.decl @llm.platform.projection.m256_single_tile(%tag: index, %block_bytes: offset, %compute_zero: i1, %column_tail: i1, %rows_arg: index, %k_arg: index, %n_arg: index, %x: buffer, %scales: buffer, %w: buffer, %y: buffer, %accumulate: i1, %map: buffer, %map_origin: offset, %plane: offset, %cache: buffer, %fresh: i1)
 
 kernel.def target(@llm.platform.target.tuned_wave32) @llm.platform.q6k_donor_m256_value_cache(%rows: index, %n: index) {
   %c1 = index.constant 1 : index
@@ -201,7 +201,8 @@ kernel.def target(@llm.platform.target.tuned_wave32) @llm.platform.q6k_donor_m25
   %accumulate = scalar.constant false : i1
   %tag = index.constant 14 : index
   %block_bytes = index.constant 210 : offset
-  template.apply<@llm.platform.projection.m256_single_tile>(%tag, %block_bytes, %fresh, %rows_arg, %k_arg, %n_arg, %x, %scales, %w, %y, %accumulate, %map, %map_origin, %plane, %cache, %fresh) : (index, offset, i1, index, index, index, buffer, buffer, buffer, buffer, i1, buffer, offset, offset, buffer, i1)
+  %column_tail = scalar.constant false : i1
+  template.apply<@llm.platform.projection.m256_single_tile>(%tag, %block_bytes, %fresh, %column_tail, %rows_arg, %k_arg, %n_arg, %x, %scales, %w, %y, %accumulate, %map, %map_origin, %plane, %cache, %fresh) : (index, offset, i1, i1, index, index, index, buffer, buffer, buffer, buffer, i1, buffer, offset, offset, buffer, i1)
   kernel.return
 }
 
@@ -219,7 +220,8 @@ kernel.def target(@llm.platform.target.tuned_wave32) @llm.platform.q6k_donor_m25
   %fresh = scalar.constant false : i1
   %tag = index.constant 14 : index
   %block_bytes = index.constant 210 : offset
-  template.apply<@llm.platform.projection.m256_single_tile>(%tag, %block_bytes, %fresh, %rows_arg, %k_arg, %n_arg, %x, %scales, %w, %y, %accumulate, %y, %zero_offset, %zero_offset, %y, %fresh) : (index, offset, i1, index, index, index, buffer, buffer, buffer, buffer, i1, buffer, offset, offset, buffer, i1)
+  %column_tail = scalar.constant false : i1
+  template.apply<@llm.platform.projection.m256_single_tile>(%tag, %block_bytes, %fresh, %column_tail, %rows_arg, %k_arg, %n_arg, %x, %scales, %w, %y, %accumulate, %y, %zero_offset, %zero_offset, %y, %fresh) : (index, offset, i1, i1, index, index, index, buffer, buffer, buffer, buffer, i1, buffer, offset, offset, buffer, i1)
   kernel.return
 }
 
@@ -237,7 +239,8 @@ kernel.def target(@llm.platform.target.tuned_wave32) @llm.platform.q6k_donor_m25
   %fresh = scalar.constant false : i1
   %tag = index.constant 14 : index
   %block_bytes = index.constant 210 : offset
-  template.apply<@llm.platform.projection.m256_single_tile>(%tag, %block_bytes, %fresh, %rows_arg, %k_arg, %n_arg, %x, %scales, %w, %y, %accumulate, %y, %zero_offset, %zero_offset, %y, %fresh) : (index, offset, i1, index, index, index, buffer, buffer, buffer, buffer, i1, buffer, offset, offset, buffer, i1)
+  %column_tail = scalar.constant false : i1
+  template.apply<@llm.platform.projection.m256_single_tile>(%tag, %block_bytes, %fresh, %column_tail, %rows_arg, %k_arg, %n_arg, %x, %scales, %w, %y, %accumulate, %y, %zero_offset, %zero_offset, %y, %fresh) : (index, offset, i1, i1, index, index, index, buffer, buffer, buffer, buffer, i1, buffer, offset, offset, buffer, i1)
   kernel.return
 }
 

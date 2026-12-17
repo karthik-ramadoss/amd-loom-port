@@ -62,6 +62,77 @@ TEST(Inkling2Descriptor, OwnsAll744PhysicalBindingsWithLogicalVocabulary) {
   c.tensors.clear();
   EXPECT_EQ(m.layers[0].tensors[0].tensor.name, "blk.0.attn_q.weight");
 }
+TEST(Inkling2Descriptor, LegacyVisitDirectoryOwnsPhysicalLoopBindings) {
+  auto c = LegacyInkling2Catalog();
+  ModelDescriptor m;
+  std::string error;
+  ASSERT_TRUE(LoadModelDescriptor(c, &m, &error)) << error;
+  ASSERT_TRUE(m.inkling2);
+  EXPECT_TRUE(m.inkling2->legacy_loop_layout);
+  EXPECT_EQ(m.family, "inkling2_loop");
+  EXPECT_EQ(m.stored_layer_count, 24u);
+  EXPECT_EQ(m.layers.size(), 24u);
+  EXPECT_EQ(m.globals.size(), 7u);
+  std::string name;
+  ASSERT_TRUE(ExpectedTensorName(m, "loop_q_gain", 6, &name));
+  EXPECT_EQ(name, "blk.6.loop_attn_gain.weight");
+  EXPECT_EQ(m.layers[17].attention_window, 0u);
+  EXPECT_EQ(m.layers[18].attention_window, 1024u);
+  for (auto &field : c.metadata)
+    if (field.key == "inkling2.attention.sliding_window_pattern")
+      field.elements[18] = false;
+  EXPECT_FALSE(LoadModelDescriptor(c, &m, &error));
+  EXPECT_NE(error.find("varying legacy Inkling loop geometry"),
+            std::string::npos);
+}
+
+TEST(Inkling2Descriptor, PreservesQuantizedGlobalStorage) {
+  auto catalog = Inkling2Catalog(200058, 201024, 0, true);
+  ModelDescriptor model;
+  std::string error;
+  ASSERT_TRUE(LoadModelDescriptor(catalog, &model, &error)) << error;
+  for (const auto &pair :
+       {std::pair<const char *, uint32_t>{"token_embd.weight", 12},
+        {"output.weight", 14}}) {
+    const auto bound = std::find_if(
+        model.globals.begin(), model.globals.end(),
+        [&](const auto &binding) { return binding.tensor.name == pair.first; });
+    ASSERT_NE(bound, model.globals.end());
+    EXPECT_EQ(bound->tensor.storage_type, pair.second);
+    EXPECT_EQ(bound->tensor.normalized_extents[1], 201024);
+  }
+}
+
+TEST(Inkling2Descriptor, OwnsIndependentMixedExpertBanks) {
+  const auto catalog = Inkling2Catalog(200058, 201024, 0, true, true);
+  ModelDescriptor model;
+  std::string error;
+  ASSERT_TRUE(LoadModelDescriptor(catalog, &model, &error)) << error;
+  ASSERT_EQ(model.layers.size(), 24u);
+  for (const auto &layer : model.layers) {
+    const auto prefix = "blk." + std::to_string(layer.index) + ".";
+    struct Bank {
+      std::string_view role, suffix;
+      unsigned tag;
+    };
+    for (const auto &bank :
+         {Bank{"expert_gate_up", "ffn_gate_up_exps.weight", 12},
+          Bank{"expert_down", "ffn_down_exps.weight",
+               layer.index % 2 ? 6u : 8u}}) {
+      const auto binding = std::find_if(
+          layer.tensors.begin(), layer.tensors.end(),
+          [&](const auto &value) { return value.role == bank.role; });
+      ASSERT_NE(binding, layer.tensors.end());
+      const auto *tensor =
+          FindTensor(catalog, prefix + std::string(bank.suffix));
+      ASSERT_NE(tensor, nullptr);
+      EXPECT_EQ(binding->tensor.storage_type, bank.tag);
+      EXPECT_EQ(binding->tensor.byte_size, tensor->byte_size);
+      EXPECT_EQ(binding->tensor.normalized_extents[2], 128u);
+    }
+  }
+}
+
 TEST(Inkling2Descriptor,
      RejectsMalformedLoopAndNoPeFactsWithoutChangingOutput) {
   for (const auto &v : std::vector<std::pair<const char *, uint64_t>>{
@@ -84,7 +155,7 @@ TEST(Inkling2Descriptor,
     EXPECT_FALSE(error.empty());
   }
   auto c = Inkling2Catalog();
-  Fact(c, "loop.varying").scalar = true;
+  Fact(c, "loop.varying").scalar = uint64_t{1};
   ModelDescriptor m;
   std::string error;
   EXPECT_FALSE(LoadModelDescriptor(c, &m, &error));
@@ -92,6 +163,25 @@ TEST(Inkling2Descriptor,
   Fact(c, "attention.sliding_window_pattern").elements.pop_back();
   EXPECT_FALSE(LoadModelDescriptor(c, &m, &error));
 }
+TEST(Inkling2Descriptor, ReadsBoundedVariableDepth) {
+  auto catalog = Inkling2Catalog();
+  Fact(catalog, "loop.varying").scalar = true;
+  ModelDescriptor descriptor;
+  std::string error;
+  for (uint64_t passes : {1u, 3u, 6u}) {
+    Fact(catalog, "loop.count").scalar = passes;
+    ASSERT_TRUE(LoadModelDescriptor(catalog, &descriptor, &error)) << error;
+    ASSERT_TRUE(descriptor.inkling2);
+    EXPECT_TRUE(descriptor.inkling2->loop_varying);
+    EXPECT_EQ(descriptor.inkling2->loop_passes, passes);
+    EXPECT_EQ(descriptor.stored_layer_count, 24u);
+  }
+  for (uint64_t passes : {0u, 7u}) {
+    Fact(catalog, "loop.count").scalar = passes;
+    EXPECT_FALSE(LoadModelDescriptor(catalog, &descriptor, &error));
+  }
+}
+
 TEST(Inkling2Descriptor, RejectsScaleRankTypeMissingAndUnboundTensors) {
   for (int mutation = 0; mutation != 6; ++mutation) {
     auto c = Inkling2Catalog();

@@ -15,23 +15,45 @@ template.decl @llm.platform.regular_projection(%tag: index, %C: index, %P: index
 
 config.decl @llm.platform.projection.m128_block32_prefill : index
 
+// Keep launch geometry separate from the codec-specific width contracts.
+func.def pure inline @llm.platform.regular_projection.tiles64(%rows: index, %columns: index) -> (index, index) {
+  %tile = index.constant 64 : index
+  %row_tiles = index.div %rows, %tile : index
+  %slop = index.constant 63 : index
+  %rounded = index.add %columns, %slop : index
+  %column_tiles = index.div %rounded, %tile : index
+  func.return %column_tiles, %row_tiles : index, index
+}
+
+func.def pure inline @llm.platform.regular_projection.tiles128(%rows: index, %columns: index) -> (index, index) {
+  %tile = index.constant 128 : index
+  %row_tiles = index.div %rows, %tile : index
+  %column_tiles = index.div %columns, %tile : index
+  func.return %column_tiles, %row_tiles : index, index
+}
+
+template.decl @llm.platform.regular_projection.store_tile(%tag: index, %tile: index, %C: index, %P: index, %K: index, %N: index, %count: buffer, %input: buffer, %scales: buffer, %weight: buffer, %output: buffer)
+
+template.def<@llm.platform.regular_projection.store_tile> @llm_platform_regular_store_tile(%tag: index, %tile: index, %C: index, %P: index, %K: index, %N: index, %count: buffer, %input: buffer, %scales: buffer, %weight: buffer, %output: buffer) {
+  %depth = index.constant 1 : index
+  %factor = index.constant 4 : index
+  %ordinary = index.constant 0 : index
+  %row_bytes = template.apply<@ggml.qk.row_bytes>(%tag, %K) : (index, index) -> (offset)
+  %reject_invalid_count = index.constant 1 : index
+  template.apply<@llm.platform.projection.scaled_f16.product_store>(%reject_invalid_count, %tag, %depth, %factor, %ordinary, %tile, %tile, %C, %P, %K, %N, %row_bytes, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, index, index, index, index, index, offset, buffer, buffer, buffer, buffer, buffer)
+  template.return
+}
+
 kernel.def target(@llm.platform.target.wave32) @llm.platform.regular_projection.codec0(%P: index, %N: index) {
   %one = index.constant 1 : index
-  %tile = index.constant 64 : index
   %threads = index.constant 256 : index
-  %row_tiles = index.div %P, %tile : index
-  %column_tiles = index.div %N, %tile : index
+  %column_tiles, %row_tiles = func.call pure @llm.platform.regular_projection.tiles64(%P, %N) : (index, index) -> (index, index)
   kernel.launch.config workgroups(%column_tiles, %row_tiles, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%C: index, %P: index, %K_arg: index, %N: index, %count: buffer, %input: buffer, %scales: buffer, %weight: buffer, %output: buffer) {
   %tag = index.constant 0 : index
   %tile = index.constant 64 : index
-  %depth = index.constant 1 : index
-  %factor = index.constant 4 : index
-  %ordinary = index.constant 0 : index
-  %K = index.assume %K_arg [range(%K_arg, 64, 32768), multiple_of(%K_arg, 1)] : index
-  %row_bytes = template.apply<@ggml.qk.row_bytes>(%tag, %K) : (index, index) -> (offset)
-  %reject_invalid_count = index.constant 1 : index
-  template.apply<@llm.platform.projection.scaled_f16.product_store>(%reject_invalid_count, %tag, %depth, %factor, %ordinary, %tile, %tile, %C, %P, %K, %N, %row_bytes, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, index, index, index, index, index, offset, buffer, buffer, buffer, buffer, buffer)
+  %K = index.assume %K_arg [range(%K_arg, 32, 32768), multiple_of(%K_arg, 32)] : index
+  template.apply<@llm.platform.regular_projection.store_tile>(%tag, %tile, %C, %P, %K, %N, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
@@ -42,21 +64,14 @@ template.def<@llm.platform.regular_projection> @llm_platform_regular_codec0(%tag
 
 kernel.def target(@llm.platform.target.wave32) @llm.platform.regular_projection.codec1(%P: index, %N: index) {
   %one = index.constant 1 : index
-  %tile = index.constant 64 : index
   %threads = index.constant 256 : index
-  %row_tiles = index.div %P, %tile : index
-  %column_tiles = index.div %N, %tile : index
+  %column_tiles, %row_tiles = func.call pure @llm.platform.regular_projection.tiles64(%P, %N) : (index, index) -> (index, index)
   kernel.launch.config workgroups(%column_tiles, %row_tiles, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%C: index, %P: index, %K_arg: index, %N: index, %count: buffer, %input: buffer, %scales: buffer, %weight: buffer, %output: buffer) {
   %tag = index.constant 1 : index
   %tile = index.constant 64 : index
-  %depth = index.constant 1 : index
-  %factor = index.constant 4 : index
-  %ordinary = index.constant 0 : index
-  %K = index.assume %K_arg [range(%K_arg, 64, 32768), multiple_of(%K_arg, 1)] : index
-  %row_bytes = template.apply<@ggml.qk.row_bytes>(%tag, %K) : (index, index) -> (offset)
-  %reject_invalid_count = index.constant 1 : index
-  template.apply<@llm.platform.projection.scaled_f16.product_store>(%reject_invalid_count, %tag, %depth, %factor, %ordinary, %tile, %tile, %C, %P, %K, %N, %row_bytes, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, index, index, index, index, index, offset, buffer, buffer, buffer, buffer, buffer)
+  %K = index.assume %K_arg [range(%K_arg, 32, 32768), multiple_of(%K_arg, 32)] : index
+  template.apply<@llm.platform.regular_projection.store_tile>(%tag, %tile, %C, %P, %K, %N, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
@@ -67,21 +82,14 @@ template.def<@llm.platform.regular_projection> @llm_platform_regular_codec1(%tag
 
 kernel.def target(@llm.platform.target.wave32) @llm.platform.regular_projection.codec2(%P: index, %N: index) {
   %one = index.constant 1 : index
-  %tile = index.constant 64 : index
   %threads = index.constant 256 : index
-  %row_tiles = index.div %P, %tile : index
-  %column_tiles = index.div %N, %tile : index
+  %column_tiles, %row_tiles = func.call pure @llm.platform.regular_projection.tiles64(%P, %N) : (index, index) -> (index, index)
   kernel.launch.config workgroups(%column_tiles, %row_tiles, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%C: index, %P: index, %K_arg: index, %N: index, %count: buffer, %input: buffer, %scales: buffer, %weight: buffer, %output: buffer) {
   %tag = index.constant 2 : index
   %tile = index.constant 64 : index
-  %depth = index.constant 1 : index
-  %factor = index.constant 4 : index
-  %ordinary = index.constant 0 : index
-  %K = index.assume %K_arg [range(%K_arg, 64, 32768), multiple_of(%K_arg, 32)] : index
-  %row_bytes = template.apply<@ggml.qk.row_bytes>(%tag, %K) : (index, index) -> (offset)
-  %reject_invalid_count = index.constant 1 : index
-  template.apply<@llm.platform.projection.scaled_f16.product_store>(%reject_invalid_count, %tag, %depth, %factor, %ordinary, %tile, %tile, %C, %P, %K, %N, %row_bytes, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, index, index, index, index, index, offset, buffer, buffer, buffer, buffer, buffer)
+  %K = index.assume %K_arg [range(%K_arg, 32, 32768), multiple_of(%K_arg, 32)] : index
+  template.apply<@llm.platform.regular_projection.store_tile>(%tag, %tile, %C, %P, %K, %N, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
@@ -92,21 +100,14 @@ template.def<@llm.platform.regular_projection> @llm_platform_regular_codec2(%tag
 
 kernel.def target(@llm.platform.target.wave32) @llm.platform.regular_projection.codec3(%P: index, %N: index) {
   %one = index.constant 1 : index
-  %tile = index.constant 64 : index
   %threads = index.constant 256 : index
-  %row_tiles = index.div %P, %tile : index
-  %column_tiles = index.div %N, %tile : index
+  %column_tiles, %row_tiles = func.call pure @llm.platform.regular_projection.tiles64(%P, %N) : (index, index) -> (index, index)
   kernel.launch.config workgroups(%column_tiles, %row_tiles, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%C: index, %P: index, %K_arg: index, %N: index, %count: buffer, %input: buffer, %scales: buffer, %weight: buffer, %output: buffer) {
   %tag = index.constant 3 : index
   %tile = index.constant 64 : index
-  %depth = index.constant 1 : index
-  %factor = index.constant 4 : index
-  %ordinary = index.constant 0 : index
-  %K = index.assume %K_arg [range(%K_arg, 64, 32768), multiple_of(%K_arg, 32)] : index
-  %row_bytes = template.apply<@ggml.qk.row_bytes>(%tag, %K) : (index, index) -> (offset)
-  %reject_invalid_count = index.constant 1 : index
-  template.apply<@llm.platform.projection.scaled_f16.product_store>(%reject_invalid_count, %tag, %depth, %factor, %ordinary, %tile, %tile, %C, %P, %K, %N, %row_bytes, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, index, index, index, index, index, offset, buffer, buffer, buffer, buffer, buffer)
+  %K = index.assume %K_arg [range(%K_arg, 32, 32768), multiple_of(%K_arg, 32)] : index
+  template.apply<@llm.platform.regular_projection.store_tile>(%tag, %tile, %C, %P, %K, %N, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
@@ -117,21 +118,14 @@ template.def<@llm.platform.regular_projection> @llm_platform_regular_codec3(%tag
 
 kernel.def target(@llm.platform.target.wave32) @llm.platform.regular_projection.codec6(%P: index, %N: index) {
   %one = index.constant 1 : index
-  %tile = index.constant 64 : index
   %threads = index.constant 256 : index
-  %row_tiles = index.div %P, %tile : index
-  %column_tiles = index.div %N, %tile : index
+  %column_tiles, %row_tiles = func.call pure @llm.platform.regular_projection.tiles64(%P, %N) : (index, index) -> (index, index)
   kernel.launch.config workgroups(%column_tiles, %row_tiles, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%C: index, %P: index, %K_arg: index, %N: index, %count: buffer, %input: buffer, %scales: buffer, %weight: buffer, %output: buffer) {
   %tag = index.constant 6 : index
   %tile = index.constant 64 : index
-  %depth = index.constant 1 : index
-  %factor = index.constant 4 : index
-  %ordinary = index.constant 0 : index
-  %K = index.assume %K_arg [range(%K_arg, 64, 32768), multiple_of(%K_arg, 32)] : index
-  %row_bytes = template.apply<@ggml.qk.row_bytes>(%tag, %K) : (index, index) -> (offset)
-  %reject_invalid_count = index.constant 1 : index
-  template.apply<@llm.platform.projection.scaled_f16.product_store>(%reject_invalid_count, %tag, %depth, %factor, %ordinary, %tile, %tile, %C, %P, %K, %N, %row_bytes, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, index, index, index, index, index, offset, buffer, buffer, buffer, buffer, buffer)
+  %K = index.assume %K_arg [range(%K_arg, 32, 32768), multiple_of(%K_arg, 32)] : index
+  template.apply<@llm.platform.regular_projection.store_tile>(%tag, %tile, %C, %P, %K, %N, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
@@ -142,21 +136,14 @@ template.def<@llm.platform.regular_projection> @llm_platform_regular_codec6(%tag
 
 kernel.def target(@llm.platform.target.wave32) @llm.platform.regular_projection.codec7(%P: index, %N: index) {
   %one = index.constant 1 : index
-  %tile = index.constant 64 : index
   %threads = index.constant 256 : index
-  %row_tiles = index.div %P, %tile : index
-  %column_tiles = index.div %N, %tile : index
+  %column_tiles, %row_tiles = func.call pure @llm.platform.regular_projection.tiles64(%P, %N) : (index, index) -> (index, index)
   kernel.launch.config workgroups(%column_tiles, %row_tiles, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%C: index, %P: index, %K_arg: index, %N: index, %count: buffer, %input: buffer, %scales: buffer, %weight: buffer, %output: buffer) {
   %tag = index.constant 7 : index
   %tile = index.constant 64 : index
-  %depth = index.constant 1 : index
-  %factor = index.constant 4 : index
-  %ordinary = index.constant 0 : index
-  %K = index.assume %K_arg [range(%K_arg, 64, 32768), multiple_of(%K_arg, 32)] : index
-  %row_bytes = template.apply<@ggml.qk.row_bytes>(%tag, %K) : (index, index) -> (offset)
-  %reject_invalid_count = index.constant 1 : index
-  template.apply<@llm.platform.projection.scaled_f16.product_store>(%reject_invalid_count, %tag, %depth, %factor, %ordinary, %tile, %tile, %C, %P, %K, %N, %row_bytes, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, index, index, index, index, index, offset, buffer, buffer, buffer, buffer, buffer)
+  %K = index.assume %K_arg [range(%K_arg, 32, 32768), multiple_of(%K_arg, 32)] : index
+  template.apply<@llm.platform.regular_projection.store_tile>(%tag, %tile, %C, %P, %K, %N, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
@@ -167,21 +154,14 @@ template.def<@llm.platform.regular_projection> @llm_platform_regular_codec7(%tag
 
 kernel.def target(@llm.platform.target.wave32) @llm.platform.regular_projection.codec8(%P: index, %N: index) {
   %one = index.constant 1 : index
-  %tile = index.constant 64 : index
   %threads = index.constant 256 : index
-  %row_tiles = index.div %P, %tile : index
-  %column_tiles = index.div %N, %tile : index
+  %column_tiles, %row_tiles = func.call pure @llm.platform.regular_projection.tiles64(%P, %N) : (index, index) -> (index, index)
   kernel.launch.config workgroups(%column_tiles, %row_tiles, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%C: index, %P: index, %K_arg: index, %N: index, %count: buffer, %input: buffer, %scales: buffer, %weight: buffer, %output: buffer) {
   %tag = index.constant 8 : index
   %tile = index.constant 64 : index
-  %depth = index.constant 1 : index
-  %factor = index.constant 4 : index
-  %ordinary = index.constant 0 : index
-  %K = index.assume %K_arg [range(%K_arg, 64, 32768), multiple_of(%K_arg, 32)] : index
-  %row_bytes = template.apply<@ggml.qk.row_bytes>(%tag, %K) : (index, index) -> (offset)
-  %reject_invalid_count = index.constant 1 : index
-  template.apply<@llm.platform.projection.scaled_f16.product_store>(%reject_invalid_count, %tag, %depth, %factor, %ordinary, %tile, %tile, %C, %P, %K, %N, %row_bytes, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, index, index, index, index, index, offset, buffer, buffer, buffer, buffer, buffer)
+  %K = index.assume %K_arg [range(%K_arg, 32, 32768), multiple_of(%K_arg, 32)] : index
+  template.apply<@llm.platform.regular_projection.store_tile>(%tag, %tile, %C, %P, %K, %N, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
@@ -192,21 +172,14 @@ template.def<@llm.platform.regular_projection> @llm_platform_regular_codec8(%tag
 
 kernel.def target(@llm.platform.target.wave32) @llm.platform.regular_projection.codec11(%P: index, %N: index) {
   %one = index.constant 1 : index
-  %tile = index.constant 64 : index
   %threads = index.constant 256 : index
-  %row_tiles = index.div %P, %tile : index
-  %column_tiles = index.div %N, %tile : index
+  %column_tiles, %row_tiles = func.call pure @llm.platform.regular_projection.tiles64(%P, %N) : (index, index) -> (index, index)
   kernel.launch.config workgroups(%column_tiles, %row_tiles, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%C: index, %P: index, %K_arg: index, %N: index, %count: buffer, %input: buffer, %scales: buffer, %weight: buffer, %output: buffer) {
   %tag = index.constant 11 : index
   %tile = index.constant 64 : index
-  %depth = index.constant 1 : index
-  %factor = index.constant 4 : index
-  %ordinary = index.constant 0 : index
   %K = index.assume %K_arg [range(%K_arg, 64, 32768), multiple_of(%K_arg, 256)] : index
-  %row_bytes = template.apply<@ggml.qk.row_bytes>(%tag, %K) : (index, index) -> (offset)
-  %reject_invalid_count = index.constant 1 : index
-  template.apply<@llm.platform.projection.scaled_f16.product_store>(%reject_invalid_count, %tag, %depth, %factor, %ordinary, %tile, %tile, %C, %P, %K, %N, %row_bytes, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, index, index, index, index, index, offset, buffer, buffer, buffer, buffer, buffer)
+  template.apply<@llm.platform.regular_projection.store_tile>(%tag, %tile, %C, %P, %K, %N, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
@@ -217,21 +190,14 @@ template.def<@llm.platform.regular_projection> @llm_platform_regular_codec11(%ta
 
 kernel.def target(@llm.platform.target.wave32) @llm.platform.regular_projection.codec12(%P: index, %N: index) {
   %one = index.constant 1 : index
-  %tile = index.constant 64 : index
   %threads = index.constant 256 : index
-  %row_tiles = index.div %P, %tile : index
-  %column_tiles = index.div %N, %tile : index
+  %column_tiles, %row_tiles = func.call pure @llm.platform.regular_projection.tiles64(%P, %N) : (index, index) -> (index, index)
   kernel.launch.config workgroups(%column_tiles, %row_tiles, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%C: index, %P: index, %K_arg: index, %N: index, %count: buffer, %input: buffer, %scales: buffer, %weight: buffer, %output: buffer) {
   %tag = index.constant 12 : index
   %tile = index.constant 64 : index
-  %depth = index.constant 1 : index
-  %factor = index.constant 4 : index
-  %ordinary = index.constant 0 : index
   %K = index.assume %K_arg [range(%K_arg, 64, 32768), multiple_of(%K_arg, 256)] : index
-  %row_bytes = template.apply<@ggml.qk.row_bytes>(%tag, %K) : (index, index) -> (offset)
-  %reject_invalid_count = index.constant 1 : index
-  template.apply<@llm.platform.projection.scaled_f16.product_store>(%reject_invalid_count, %tag, %depth, %factor, %ordinary, %tile, %tile, %C, %P, %K, %N, %row_bytes, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, index, index, index, index, index, offset, buffer, buffer, buffer, buffer, buffer)
+  template.apply<@llm.platform.regular_projection.store_tile>(%tag, %tile, %C, %P, %K, %N, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
@@ -268,21 +234,14 @@ template.def<@llm.platform.regular_projection> @llm_platform_regular_codec12(%ta
 
 kernel.def target(@llm.platform.target.wave32) @llm.platform.regular_projection.codec13(%P: index, %N: index) {
   %one = index.constant 1 : index
-  %tile = index.constant 64 : index
   %threads = index.constant 256 : index
-  %row_tiles = index.div %P, %tile : index
-  %column_tiles = index.div %N, %tile : index
+  %column_tiles, %row_tiles = func.call pure @llm.platform.regular_projection.tiles64(%P, %N) : (index, index) -> (index, index)
   kernel.launch.config workgroups(%column_tiles, %row_tiles, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%C: index, %P: index, %K_arg: index, %N: index, %count: buffer, %input: buffer, %scales: buffer, %weight: buffer, %output: buffer) {
   %tag = index.constant 13 : index
   %tile = index.constant 64 : index
-  %depth = index.constant 1 : index
-  %factor = index.constant 4 : index
-  %ordinary = index.constant 0 : index
   %K = index.assume %K_arg [range(%K_arg, 64, 32768), multiple_of(%K_arg, 256)] : index
-  %row_bytes = template.apply<@ggml.qk.row_bytes>(%tag, %K) : (index, index) -> (offset)
-  %reject_invalid_count = index.constant 1 : index
-  template.apply<@llm.platform.projection.scaled_f16.product_store>(%reject_invalid_count, %tag, %depth, %factor, %ordinary, %tile, %tile, %C, %P, %K, %N, %row_bytes, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, index, index, index, index, index, offset, buffer, buffer, buffer, buffer, buffer)
+  template.apply<@llm.platform.regular_projection.store_tile>(%tag, %tile, %C, %P, %K, %N, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
@@ -293,21 +252,14 @@ template.def<@llm.platform.regular_projection> @llm_platform_regular_codec13(%ta
 
 kernel.def target(@llm.platform.target.wave32) @llm.platform.regular_projection.codec14(%P: index, %N: index) {
   %one = index.constant 1 : index
-  %tile = index.constant 64 : index
   %threads = index.constant 256 : index
-  %row_tiles = index.div %P, %tile : index
-  %column_tiles = index.div %N, %tile : index
+  %column_tiles, %row_tiles = func.call pure @llm.platform.regular_projection.tiles64(%P, %N) : (index, index) -> (index, index)
   kernel.launch.config workgroups(%column_tiles, %row_tiles, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%C: index, %P: index, %K_arg: index, %N: index, %count: buffer, %input: buffer, %scales: buffer, %weight: buffer, %output: buffer) {
   %tag = index.constant 14 : index
   %tile = index.constant 64 : index
-  %depth = index.constant 1 : index
-  %factor = index.constant 4 : index
-  %ordinary = index.constant 0 : index
   %K = index.assume %K_arg [range(%K_arg, 64, 32768), multiple_of(%K_arg, 256)] : index
-  %row_bytes = template.apply<@ggml.qk.row_bytes>(%tag, %K) : (index, index) -> (offset)
-  %reject_invalid_count = index.constant 1 : index
-  template.apply<@llm.platform.projection.scaled_f16.product_store>(%reject_invalid_count, %tag, %depth, %factor, %ordinary, %tile, %tile, %C, %P, %K, %N, %row_bytes, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, index, index, index, index, index, offset, buffer, buffer, buffer, buffer, buffer)
+  template.apply<@llm.platform.regular_projection.store_tile>(%tag, %tile, %C, %P, %K, %N, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
@@ -337,21 +289,14 @@ template.def<@llm.platform.regular_projection> @llm_platform_regular_codec14(%ta
 
 kernel.def target(@llm.platform.target.wave32) @llm.platform.regular_projection.codec20(%P: index, %N: index) {
   %one = index.constant 1 : index
-  %tile = index.constant 64 : index
   %threads = index.constant 256 : index
-  %row_tiles = index.div %P, %tile : index
-  %column_tiles = index.div %N, %tile : index
+  %column_tiles, %row_tiles = func.call pure @llm.platform.regular_projection.tiles64(%P, %N) : (index, index) -> (index, index)
   kernel.launch.config workgroups(%column_tiles, %row_tiles, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%C: index, %P: index, %K_arg: index, %N: index, %count: buffer, %input: buffer, %scales: buffer, %weight: buffer, %output: buffer) {
   %tag = index.constant 20 : index
   %tile = index.constant 64 : index
-  %depth = index.constant 1 : index
-  %factor = index.constant 4 : index
-  %ordinary = index.constant 0 : index
-  %K = index.assume %K_arg [range(%K_arg, 64, 32768), multiple_of(%K_arg, 32)] : index
-  %row_bytes = template.apply<@ggml.qk.row_bytes>(%tag, %K) : (index, index) -> (offset)
-  %reject_invalid_count = index.constant 1 : index
-  template.apply<@llm.platform.projection.scaled_f16.product_store>(%reject_invalid_count, %tag, %depth, %factor, %ordinary, %tile, %tile, %C, %P, %K, %N, %row_bytes, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, index, index, index, index, index, offset, buffer, buffer, buffer, buffer, buffer)
+  %K = index.assume %K_arg [range(%K_arg, 32, 32768), multiple_of(%K_arg, 32)] : index
+  template.apply<@llm.platform.regular_projection.store_tile>(%tag, %tile, %C, %P, %K, %N, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
@@ -362,21 +307,14 @@ template.def<@llm.platform.regular_projection> @llm_platform_regular_codec20(%ta
 
 kernel.def target(@llm.platform.target.wave32) @llm.platform.regular_projection.codec21(%P: index, %N: index) {
   %one = index.constant 1 : index
-  %tile = index.constant 64 : index
   %threads = index.constant 256 : index
-  %row_tiles = index.div %P, %tile : index
-  %column_tiles = index.div %N, %tile : index
+  %column_tiles, %row_tiles = func.call pure @llm.platform.regular_projection.tiles64(%P, %N) : (index, index) -> (index, index)
   kernel.launch.config workgroups(%column_tiles, %row_tiles, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%C: index, %P: index, %K_arg: index, %N: index, %count: buffer, %input: buffer, %scales: buffer, %weight: buffer, %output: buffer) {
   %tag = index.constant 21 : index
   %tile = index.constant 64 : index
-  %depth = index.constant 1 : index
-  %factor = index.constant 4 : index
-  %ordinary = index.constant 0 : index
   %K = index.assume %K_arg [range(%K_arg, 64, 32768), multiple_of(%K_arg, 256)] : index
-  %row_bytes = template.apply<@ggml.qk.row_bytes>(%tag, %K) : (index, index) -> (offset)
-  %reject_invalid_count = index.constant 1 : index
-  template.apply<@llm.platform.projection.scaled_f16.product_store>(%reject_invalid_count, %tag, %depth, %factor, %ordinary, %tile, %tile, %C, %P, %K, %N, %row_bytes, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, index, index, index, index, index, offset, buffer, buffer, buffer, buffer, buffer)
+  template.apply<@llm.platform.regular_projection.store_tile>(%tag, %tile, %C, %P, %K, %N, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
@@ -385,23 +323,73 @@ template.def<@llm.platform.regular_projection> @llm_platform_regular_codec21(%ta
   template.return
 }
 
-kernel.def target(@llm.platform.target.wave32) @llm.platform.regular_projection.codec22(%P: index, %N: index) {
+kernel.def target(@llm.platform.target.wave32) @llm.platform.regular_projection.codec_iq2(%weight_tag: index, %P: index, %N: index) {
   %one = index.constant 1 : index
-  %tile = index.constant 64 : index
   %threads = index.constant 256 : index
-  %row_tiles = index.div %P, %tile : index
-  %column_tiles = index.div %N, %tile : index
+  %column_tiles, %row_tiles = func.call pure @llm.platform.regular_projection.tiles64(%P, %N) : (index, index) -> (index, index)
   kernel.launch.config workgroups(%column_tiles, %row_tiles, %one) workgroup_size(%threads, %one, %one) : index
-} launch(%C: index, %P: index, %K_arg: index, %N: index, %count: buffer, %input: buffer, %scales: buffer, %weight: buffer, %output: buffer) {
-  %tag = index.constant 22 : index
+} launch(%tag_arg: index, %C: index, %P: index, %K_arg: index, %N: index, %count: buffer, %input: buffer, %scales: buffer, %weight: buffer, %output: buffer) {
+  %tag = index.assume %tag_arg [range(%tag_arg, 16, 17)] : index
+  %tile = index.constant 64 : index
+  %K = index.assume %K_arg [range(%K_arg, 64, 32768), multiple_of(%K_arg, 256)] : index
+  template.apply<@llm.platform.regular_projection.store_tile>(%tag, %tile, %C, %P, %K, %N, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+template.def<@llm.platform.regular_projection> @llm_platform_regular_codec_iq2(%tag: index, %C: index, %P: index, %K: index, %N: index, %B: index, %count: buffer, %input: buffer, %scales: buffer, %weight: view<[%B]xi8>, %output: buffer) where [range(%tag, 16, 17)] {
+  kernel.launch @llm.platform.regular_projection.codec_iq2[%tag, %P, %N](%tag, %C, %P, %K, %N, %count, %input, %scales, %weight, %output) : [index, index, index](index, index, index, index, index, buffer, buffer, buffer, view<[%B]xi8>, buffer)
+  template.return
+}
+
+template.decl @llm.platform.projection.scaled_f16.panel_epilogue_product_store_bound(%codec_binding: index, %reject_invalid: index, %epilogue: index, %products: index, %tag: index, %up_tag: index, %depth: index, %factor: index, %accumulation: index, %tile_rows_arg: index, %tile_cols_arg: index, %logical_capacity: index, %rows_arg: index, %k_arg: index, %n_arg: index, %row_bytes: offset, %up_row_bytes: offset, %count: buffer, %x: buffer, %scales: buffer, %w: buffer, %up: buffer, %y: buffer, %output_scales: buffer)
+
+kernel.def target(@llm.platform.target.wave32) @llm.platform.regular_projection.codec_lowbit(%weight_tag: index, %P: index, %N: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 256 : index
+  %column_tiles, %row_tiles = func.call pure @llm.platform.regular_projection.tiles64(%P, %N) : (index, index) -> (index, index)
+  kernel.launch.config workgroups(%column_tiles, %row_tiles, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%tag_arg: index, %C: index, %P: index, %K_arg: index, %N: index, %count: buffer, %input: buffer, %scales: buffer, %weight: buffer, %output: buffer) {
   %tile = index.constant 64 : index
   %depth = index.constant 1 : index
   %factor = index.constant 4 : index
   %ordinary = index.constant 0 : index
+  %K = index.assume %K_arg [range(%K_arg, 64, 32768), multiple_of(%K_arg, 64)] : index
+  %row_bytes = template.apply<@ggml.qk.row_bytes>(%tag_arg, %K) : (index, index) -> (offset)
+  %one = index.constant 1 : index
+  template.apply<@llm.platform.projection.scaled_f16.panel_epilogue_product_store_bound>(%one, %one, %ordinary, %one, %tag_arg, %tag_arg, %depth, %factor, %ordinary, %tile, %tile, %C, %P, %K, %N, %row_bytes, %row_bytes, %count, %input, %scales, %weight, %weight, %output, %output) : (index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+template.def<@llm.platform.regular_projection> @llm_platform_regular_codec_lowbit_q2_k(%tag: index, %C: index, %P: index, %K: index, %N: index, %B: index, %count: buffer, %input: buffer, %scales: buffer, %weight: view<[%B]xi8>, %output: buffer) where [eq(%tag, 10)] {
+  kernel.launch @llm.platform.regular_projection.codec_lowbit[%tag, %P, %N](%tag, %C, %P, %K, %N, %count, %input, %scales, %weight, %output) : [index, index, index](index, index, index, index, index, buffer, buffer, buffer, view<[%B]xi8>, buffer)
+  template.return
+}
+
+template.def<@llm.platform.regular_projection> @llm_platform_regular_codec_lowbit_iq(%tag: index, %C: index, %P: index, %K: index, %N: index, %B: index, %count: buffer, %input: buffer, %scales: buffer, %weight: view<[%B]xi8>, %output: buffer) where [range(%tag, 18, 19)] {
+  kernel.launch @llm.platform.regular_projection.codec_lowbit[%tag, %P, %N](%tag, %C, %P, %K, %N, %count, %input, %scales, %weight, %output) : [index, index, index](index, index, index, index, index, buffer, buffer, buffer, view<[%B]xi8>, buffer)
+  template.return
+}
+
+template.def<@llm.platform.regular_projection> @llm_platform_regular_codec_lowbit_iq1_m(%tag: index, %C: index, %P: index, %K: index, %N: index, %B: index, %count: buffer, %input: buffer, %scales: buffer, %weight: view<[%B]xi8>, %output: buffer) where [eq(%tag, 29)] {
+  kernel.launch @llm.platform.regular_projection.codec_lowbit[%tag, %P, %N](%tag, %C, %P, %K, %N, %count, %input, %scales, %weight, %output) : [index, index, index](index, index, index, index, index, buffer, buffer, buffer, view<[%B]xi8>, buffer)
+  template.return
+}
+
+template.def<@llm.platform.regular_projection> @llm_platform_regular_codec_lowbit_q2_0(%tag: index, %C: index, %P: index, %K: index, %N: index, %B: index, %count: buffer, %input: buffer, %scales: buffer, %weight: view<[%B]xi8>, %output: buffer) where [eq(%tag, 42)] {
+  kernel.launch @llm.platform.regular_projection.codec_lowbit[%tag, %P, %N](%tag, %C, %P, %K, %N, %count, %input, %scales, %weight, %output) : [index, index, index](index, index, index, index, index, buffer, buffer, buffer, view<[%B]xi8>, buffer)
+  template.return
+}
+
+kernel.def target(@llm.platform.target.wave32) @llm.platform.regular_projection.codec22(%P: index, %N: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 256 : index
+  %column_tiles, %row_tiles = func.call pure @llm.platform.regular_projection.tiles64(%P, %N) : (index, index) -> (index, index)
+  kernel.launch.config workgroups(%column_tiles, %row_tiles, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%C: index, %P: index, %K_arg: index, %N: index, %count: buffer, %input: buffer, %scales: buffer, %weight: buffer, %output: buffer) {
+  %tag = index.constant 22 : index
+  %tile = index.constant 64 : index
   %K = index.assume %K_arg [range(%K_arg, 64, 32768), multiple_of(%K_arg, 256)] : index
-  %row_bytes = template.apply<@ggml.qk.row_bytes>(%tag, %K) : (index, index) -> (offset)
-  %reject_invalid_count = index.constant 1 : index
-  template.apply<@llm.platform.projection.scaled_f16.product_store>(%reject_invalid_count, %tag, %depth, %factor, %ordinary, %tile, %tile, %C, %P, %K, %N, %row_bytes, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, index, index, index, index, index, offset, buffer, buffer, buffer, buffer, buffer)
+  template.apply<@llm.platform.regular_projection.store_tile>(%tag, %tile, %C, %P, %K, %N, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
@@ -412,21 +400,14 @@ template.def<@llm.platform.regular_projection> @llm_platform_regular_codec22(%ta
 
 kernel.def target(@llm.platform.target.wave32) @llm.platform.regular_projection.codec23(%P: index, %N: index) {
   %one = index.constant 1 : index
-  %tile = index.constant 64 : index
   %threads = index.constant 256 : index
-  %row_tiles = index.div %P, %tile : index
-  %column_tiles = index.div %N, %tile : index
+  %column_tiles, %row_tiles = func.call pure @llm.platform.regular_projection.tiles64(%P, %N) : (index, index) -> (index, index)
   kernel.launch.config workgroups(%column_tiles, %row_tiles, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%C: index, %P: index, %K_arg: index, %N: index, %count: buffer, %input: buffer, %scales: buffer, %weight: buffer, %output: buffer) {
   %tag = index.constant 23 : index
   %tile = index.constant 64 : index
-  %depth = index.constant 1 : index
-  %factor = index.constant 4 : index
-  %ordinary = index.constant 0 : index
   %K = index.assume %K_arg [range(%K_arg, 64, 32768), multiple_of(%K_arg, 256)] : index
-  %row_bytes = template.apply<@ggml.qk.row_bytes>(%tag, %K) : (index, index) -> (offset)
-  %reject_invalid_count = index.constant 1 : index
-  template.apply<@llm.platform.projection.scaled_f16.product_store>(%reject_invalid_count, %tag, %depth, %factor, %ordinary, %tile, %tile, %C, %P, %K, %N, %row_bytes, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, index, index, index, index, index, offset, buffer, buffer, buffer, buffer, buffer)
+  template.apply<@llm.platform.regular_projection.store_tile>(%tag, %tile, %C, %P, %K, %N, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
@@ -437,21 +418,14 @@ template.def<@llm.platform.regular_projection> @llm_platform_regular_codec23(%ta
 
 kernel.def target(@llm.platform.target.wave32) @llm.platform.regular_projection.codec30(%P: index, %N: index) {
   %one = index.constant 1 : index
-  %tile = index.constant 64 : index
   %threads = index.constant 256 : index
-  %row_tiles = index.div %P, %tile : index
-  %column_tiles = index.div %N, %tile : index
+  %column_tiles, %row_tiles = func.call pure @llm.platform.regular_projection.tiles64(%P, %N) : (index, index) -> (index, index)
   kernel.launch.config workgroups(%column_tiles, %row_tiles, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%C: index, %P: index, %K_arg: index, %N: index, %count: buffer, %input: buffer, %scales: buffer, %weight: buffer, %output: buffer) {
   %tag = index.constant 30 : index
   %tile = index.constant 64 : index
-  %depth = index.constant 1 : index
-  %factor = index.constant 4 : index
-  %ordinary = index.constant 0 : index
-  %K = index.assume %K_arg [range(%K_arg, 64, 32768), multiple_of(%K_arg, 1)] : index
-  %row_bytes = template.apply<@ggml.qk.row_bytes>(%tag, %K) : (index, index) -> (offset)
-  %reject_invalid_count = index.constant 1 : index
-  template.apply<@llm.platform.projection.scaled_f16.product_store>(%reject_invalid_count, %tag, %depth, %factor, %ordinary, %tile, %tile, %C, %P, %K, %N, %row_bytes, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, index, index, index, index, index, offset, buffer, buffer, buffer, buffer, buffer)
+  %K = index.assume %K_arg [range(%K_arg, 32, 32768), multiple_of(%K_arg, 32)] : index
+  template.apply<@llm.platform.regular_projection.store_tile>(%tag, %tile, %C, %P, %K, %N, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
@@ -462,21 +436,14 @@ template.def<@llm.platform.regular_projection> @llm_platform_regular_codec30(%ta
 
 kernel.def target(@llm.platform.target.wave32) @llm.platform.regular_projection.codec41(%P: index, %N: index) {
   %one = index.constant 1 : index
-  %tile = index.constant 64 : index
   %threads = index.constant 256 : index
-  %row_tiles = index.div %P, %tile : index
-  %column_tiles = index.div %N, %tile : index
+  %column_tiles, %row_tiles = func.call pure @llm.platform.regular_projection.tiles64(%P, %N) : (index, index) -> (index, index)
   kernel.launch.config workgroups(%column_tiles, %row_tiles, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%C: index, %P: index, %K_arg: index, %N: index, %count: buffer, %input: buffer, %scales: buffer, %weight: buffer, %output: buffer) {
   %tag = index.constant 41 : index
   %tile = index.constant 64 : index
-  %depth = index.constant 1 : index
-  %factor = index.constant 4 : index
-  %ordinary = index.constant 0 : index
   %K = index.assume %K_arg [range(%K_arg, 64, 32768), multiple_of(%K_arg, 128)] : index
-  %row_bytes = template.apply<@ggml.qk.row_bytes>(%tag, %K) : (index, index) -> (offset)
-  %reject_invalid_count = index.constant 1 : index
-  template.apply<@llm.platform.projection.scaled_f16.product_store>(%reject_invalid_count, %tag, %depth, %factor, %ordinary, %tile, %tile, %C, %P, %K, %N, %row_bytes, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, index, index, index, index, index, offset, buffer, buffer, buffer, buffer, buffer)
+  template.apply<@llm.platform.regular_projection.store_tile>(%tag, %tile, %C, %P, %K, %N, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
@@ -514,177 +481,121 @@ kernel.def target(@llm.platform.target.wave32) @llm.platform.regular_projection.
 // carries the physical row extent for the shared panel and publication.
 kernel.def target(@llm.platform.target.wave32) @llm.platform.regular_projection.codec0_m128(%P: index, %N: index) {
   %one = index.constant 1 : index
-  %tile = index.constant 128 : index
   %threads = index.constant 256 : index
-  %row_tiles = index.div %P, %tile : index
-  %column_tiles = index.div %N, %tile : index
+  %column_tiles, %row_tiles = func.call pure @llm.platform.regular_projection.tiles128(%P, %N) : (index, index) -> (index, index)
   kernel.launch.config workgroups(%column_tiles, %row_tiles, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%C: index, %rows_arg: index, %K_arg: index, %columns_arg: index, %count: buffer, %input: buffer, %scales: buffer, %weight: buffer, %output: buffer) {
   %tag = index.constant 0 : index
   %tile = index.constant 128 : index
-  %depth = index.constant 1 : index
-  %factor = index.constant 4 : index
-  %ordinary = index.constant 0 : index
   %K = index.assume %K_arg [range(%K_arg, 64, 32768), multiple_of(%K_arg, 1)] : index
   %P = index.assume %rows_arg [range(%rows_arg, 128, 512), multiple_of(%rows_arg, 128)] : index
   %N = index.assume %columns_arg [range(%columns_arg, 128, 32768), multiple_of(%columns_arg, 128)] : index
-  %row_bytes = template.apply<@ggml.qk.row_bytes>(%tag, %K) : (index, index) -> (offset)
-  %reject_invalid_count = index.constant 1 : index
-  template.apply<@llm.platform.projection.scaled_f16.product_store>(%reject_invalid_count, %tag, %depth, %factor, %ordinary, %tile, %tile, %C, %P, %K, %N, %row_bytes, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, index, index, index, index, index, offset, buffer, buffer, buffer, buffer, buffer)
+  template.apply<@llm.platform.regular_projection.store_tile>(%tag, %tile, %C, %P, %K, %N, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
 kernel.def target(@llm.platform.target.wave32) @llm.platform.regular_projection.codec1_m128(%P: index, %N: index) {
   %one = index.constant 1 : index
-  %tile = index.constant 128 : index
   %threads = index.constant 256 : index
-  %row_tiles = index.div %P, %tile : index
-  %column_tiles = index.div %N, %tile : index
+  %column_tiles, %row_tiles = func.call pure @llm.platform.regular_projection.tiles128(%P, %N) : (index, index) -> (index, index)
   kernel.launch.config workgroups(%column_tiles, %row_tiles, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%C: index, %rows_arg: index, %K_arg: index, %columns_arg: index, %count: buffer, %input: buffer, %scales: buffer, %weight: buffer, %output: buffer) {
   %tag = index.constant 1 : index
   %tile = index.constant 128 : index
-  %depth = index.constant 1 : index
-  %factor = index.constant 4 : index
-  %ordinary = index.constant 0 : index
   %K = index.assume %K_arg [range(%K_arg, 64, 32768), multiple_of(%K_arg, 1)] : index
   %P = index.assume %rows_arg [range(%rows_arg, 128, 512), multiple_of(%rows_arg, 128)] : index
   %N = index.assume %columns_arg [range(%columns_arg, 128, 32768), multiple_of(%columns_arg, 128)] : index
-  %row_bytes = template.apply<@ggml.qk.row_bytes>(%tag, %K) : (index, index) -> (offset)
-  %reject_invalid_count = index.constant 1 : index
-  template.apply<@llm.platform.projection.scaled_f16.product_store>(%reject_invalid_count, %tag, %depth, %factor, %ordinary, %tile, %tile, %C, %P, %K, %N, %row_bytes, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, index, index, index, index, index, offset, buffer, buffer, buffer, buffer, buffer)
+  template.apply<@llm.platform.regular_projection.store_tile>(%tag, %tile, %C, %P, %K, %N, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
 kernel.def target(@llm.platform.target.wave32) @llm.platform.regular_projection.codec2_m128(%P: index, %N: index) {
   %one = index.constant 1 : index
-  %tile = index.constant 128 : index
   %threads = index.constant 256 : index
-  %row_tiles = index.div %P, %tile : index
-  %column_tiles = index.div %N, %tile : index
+  %column_tiles, %row_tiles = func.call pure @llm.platform.regular_projection.tiles128(%P, %N) : (index, index) -> (index, index)
   kernel.launch.config workgroups(%column_tiles, %row_tiles, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%C: index, %rows_arg: index, %K_arg: index, %columns_arg: index, %count: buffer, %input: buffer, %scales: buffer, %weight: buffer, %output: buffer) {
   %tag = index.constant 2 : index
   %tile = index.constant 128 : index
-  %depth = index.constant 1 : index
-  %factor = index.constant 4 : index
-  %ordinary = index.constant 0 : index
   %K = index.assume %K_arg [range(%K_arg, 64, 32768), multiple_of(%K_arg, 32)] : index
   %P = index.assume %rows_arg [range(%rows_arg, 128, 512), multiple_of(%rows_arg, 128)] : index
   %N = index.assume %columns_arg [range(%columns_arg, 128, 32768), multiple_of(%columns_arg, 128)] : index
-  %row_bytes = template.apply<@ggml.qk.row_bytes>(%tag, %K) : (index, index) -> (offset)
-  %reject_invalid_count = index.constant 1 : index
-  template.apply<@llm.platform.projection.scaled_f16.product_store>(%reject_invalid_count, %tag, %depth, %factor, %ordinary, %tile, %tile, %C, %P, %K, %N, %row_bytes, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, index, index, index, index, index, offset, buffer, buffer, buffer, buffer, buffer)
+  template.apply<@llm.platform.regular_projection.store_tile>(%tag, %tile, %C, %P, %K, %N, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
 kernel.def target(@llm.platform.target.wave32) @llm.platform.regular_projection.codec6_m128(%P: index, %N: index) {
   %one = index.constant 1 : index
-  %tile = index.constant 128 : index
   %threads = index.constant 256 : index
-  %row_tiles = index.div %P, %tile : index
-  %column_tiles = index.div %N, %tile : index
+  %column_tiles, %row_tiles = func.call pure @llm.platform.regular_projection.tiles128(%P, %N) : (index, index) -> (index, index)
   kernel.launch.config workgroups(%column_tiles, %row_tiles, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%C: index, %rows_arg: index, %K_arg: index, %columns_arg: index, %count: buffer, %input: buffer, %scales: buffer, %weight: buffer, %output: buffer) {
   %tag = index.constant 6 : index
   %tile = index.constant 128 : index
-  %depth = index.constant 1 : index
-  %factor = index.constant 4 : index
-  %ordinary = index.constant 0 : index
   %K = index.assume %K_arg [range(%K_arg, 64, 32768), multiple_of(%K_arg, 32)] : index
   %P = index.assume %rows_arg [range(%rows_arg, 128, 512), multiple_of(%rows_arg, 128)] : index
   %N = index.assume %columns_arg [range(%columns_arg, 128, 32768), multiple_of(%columns_arg, 128)] : index
-  %row_bytes = template.apply<@ggml.qk.row_bytes>(%tag, %K) : (index, index) -> (offset)
-  %reject_invalid_count = index.constant 1 : index
-  template.apply<@llm.platform.projection.scaled_f16.product_store>(%reject_invalid_count, %tag, %depth, %factor, %ordinary, %tile, %tile, %C, %P, %K, %N, %row_bytes, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, index, index, index, index, index, offset, buffer, buffer, buffer, buffer, buffer)
+  template.apply<@llm.platform.regular_projection.store_tile>(%tag, %tile, %C, %P, %K, %N, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
 kernel.def target(@llm.platform.target.wave32) @llm.platform.regular_projection.codec8_m128(%P: index, %N: index) {
   %one = index.constant 1 : index
-  %tile = index.constant 128 : index
   %threads = index.constant 256 : index
-  %row_tiles = index.div %P, %tile : index
-  %column_tiles = index.div %N, %tile : index
+  %column_tiles, %row_tiles = func.call pure @llm.platform.regular_projection.tiles128(%P, %N) : (index, index) -> (index, index)
   kernel.launch.config workgroups(%column_tiles, %row_tiles, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%C: index, %rows_arg: index, %K_arg: index, %columns_arg: index, %count: buffer, %input: buffer, %scales: buffer, %weight: buffer, %output: buffer) {
   %tag = index.constant 8 : index
   %tile = index.constant 128 : index
-  %depth = index.constant 1 : index
-  %factor = index.constant 4 : index
-  %ordinary = index.constant 0 : index
   %K = index.assume %K_arg [range(%K_arg, 64, 32768), multiple_of(%K_arg, 32)] : index
   %P = index.assume %rows_arg [range(%rows_arg, 128, 512), multiple_of(%rows_arg, 128)] : index
   %N = index.assume %columns_arg [range(%columns_arg, 128, 32768), multiple_of(%columns_arg, 128)] : index
-  %row_bytes = template.apply<@ggml.qk.row_bytes>(%tag, %K) : (index, index) -> (offset)
-  %reject_invalid_count = index.constant 1 : index
-  template.apply<@llm.platform.projection.scaled_f16.product_store>(%reject_invalid_count, %tag, %depth, %factor, %ordinary, %tile, %tile, %C, %P, %K, %N, %row_bytes, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, index, index, index, index, index, offset, buffer, buffer, buffer, buffer, buffer)
+  template.apply<@llm.platform.regular_projection.store_tile>(%tag, %tile, %C, %P, %K, %N, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
 kernel.def target(@llm.platform.target.wave32) @llm.platform.regular_projection.codec12_m128(%P: index, %N: index) {
   %one = index.constant 1 : index
-  %tile = index.constant 128 : index
   %threads = index.constant 256 : index
-  %row_tiles = index.div %P, %tile : index
-  %column_tiles = index.div %N, %tile : index
+  %column_tiles, %row_tiles = func.call pure @llm.platform.regular_projection.tiles128(%P, %N) : (index, index) -> (index, index)
   kernel.launch.config workgroups(%column_tiles, %row_tiles, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%C: index, %rows_arg: index, %K_arg: index, %columns_arg: index, %count: buffer, %input: buffer, %scales: buffer, %weight: buffer, %output: buffer) {
   %tag = index.constant 12 : index
   %tile = index.constant 128 : index
-  %depth = index.constant 1 : index
-  %factor = index.constant 4 : index
-  %ordinary = index.constant 0 : index
   %K = index.assume %K_arg [range(%K_arg, 64, 32768), multiple_of(%K_arg, 256)] : index
   %P = index.assume %rows_arg [range(%rows_arg, 128, 512), multiple_of(%rows_arg, 128)] : index
   %N = index.assume %columns_arg [range(%columns_arg, 128, 32768), multiple_of(%columns_arg, 128)] : index
-  %row_bytes = template.apply<@ggml.qk.row_bytes>(%tag, %K) : (index, index) -> (offset)
-  %reject_invalid_count = index.constant 1 : index
-  template.apply<@llm.platform.projection.scaled_f16.product_store>(%reject_invalid_count, %tag, %depth, %factor, %ordinary, %tile, %tile, %C, %P, %K, %N, %row_bytes, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, index, index, index, index, index, offset, buffer, buffer, buffer, buffer, buffer)
+  template.apply<@llm.platform.regular_projection.store_tile>(%tag, %tile, %C, %P, %K, %N, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
 kernel.def target(@llm.platform.target.wave32) @llm.platform.regular_projection.codec13_m128(%P: index, %N: index) {
   %one = index.constant 1 : index
-  %tile = index.constant 128 : index
   %threads = index.constant 256 : index
-  %row_tiles = index.div %P, %tile : index
-  %column_tiles = index.div %N, %tile : index
+  %column_tiles, %row_tiles = func.call pure @llm.platform.regular_projection.tiles128(%P, %N) : (index, index) -> (index, index)
   kernel.launch.config workgroups(%column_tiles, %row_tiles, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%C: index, %rows_arg: index, %K_arg: index, %columns_arg: index, %count: buffer, %input: buffer, %scales: buffer, %weight: buffer, %output: buffer) {
   %tag = index.constant 13 : index
   %tile = index.constant 128 : index
-  %depth = index.constant 1 : index
-  %factor = index.constant 4 : index
-  %ordinary = index.constant 0 : index
   %K = index.assume %K_arg [range(%K_arg, 64, 32768), multiple_of(%K_arg, 256)] : index
   %P = index.assume %rows_arg [range(%rows_arg, 128, 512), multiple_of(%rows_arg, 128)] : index
   %N = index.assume %columns_arg [range(%columns_arg, 128, 32768), multiple_of(%columns_arg, 128)] : index
-  %row_bytes = template.apply<@ggml.qk.row_bytes>(%tag, %K) : (index, index) -> (offset)
-  %reject_invalid_count = index.constant 1 : index
-  template.apply<@llm.platform.projection.scaled_f16.product_store>(%reject_invalid_count, %tag, %depth, %factor, %ordinary, %tile, %tile, %C, %P, %K, %N, %row_bytes, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, index, index, index, index, index, offset, buffer, buffer, buffer, buffer, buffer)
+  template.apply<@llm.platform.regular_projection.store_tile>(%tag, %tile, %C, %P, %K, %N, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
 kernel.def target(@llm.platform.target.wave32) @llm.platform.regular_projection.codec30_m128(%P: index, %N: index) {
   %one = index.constant 1 : index
-  %tile = index.constant 128 : index
   %threads = index.constant 256 : index
-  %row_tiles = index.div %P, %tile : index
-  %column_tiles = index.div %N, %tile : index
+  %column_tiles, %row_tiles = func.call pure @llm.platform.regular_projection.tiles128(%P, %N) : (index, index) -> (index, index)
   kernel.launch.config workgroups(%column_tiles, %row_tiles, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%C: index, %rows_arg: index, %K_arg: index, %columns_arg: index, %count: buffer, %input: buffer, %scales: buffer, %weight: buffer, %output: buffer) {
   %tag = index.constant 30 : index
   %tile = index.constant 128 : index
-  %depth = index.constant 1 : index
-  %factor = index.constant 4 : index
-  %ordinary = index.constant 0 : index
   %K = index.assume %K_arg [range(%K_arg, 64, 32768), multiple_of(%K_arg, 1)] : index
   %P = index.assume %rows_arg [range(%rows_arg, 128, 512), multiple_of(%rows_arg, 128)] : index
   %N = index.assume %columns_arg [range(%columns_arg, 128, 32768), multiple_of(%columns_arg, 128)] : index
-  %row_bytes = template.apply<@ggml.qk.row_bytes>(%tag, %K) : (index, index) -> (offset)
-  %reject_invalid_count = index.constant 1 : index
-  template.apply<@llm.platform.projection.scaled_f16.product_store>(%reject_invalid_count, %tag, %depth, %factor, %ordinary, %tile, %tile, %C, %P, %K, %N, %row_bytes, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, index, index, index, index, index, offset, buffer, buffer, buffer, buffer, buffer)
+  template.apply<@llm.platform.regular_projection.store_tile>(%tag, %tile, %C, %P, %K, %N, %count, %input, %scales, %weight, %output) : (index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
@@ -733,6 +644,48 @@ template.def<@llm.platform.regular_projection> priority(20) @llm_platform_regula
   template.return
 }
 
+kernel.decl @llm.platform.q8_scaled_m256(%rows: index, %n: index) launch(%rows_arg: index, %k_arg: index, %n_arg: index, %x: buffer, %scales: buffer, %w: buffer, %y: buffer)
+
+func.def public pure inline @llm.projection.q8_scaled_m256_shape(%rows: index, %k: index, %n: index, %tag: index, %bytes: index) -> (i1) {
+  %C = index.constant 256 : index
+  %K = index.constant 256 : index
+  %N = index.constant 128 : index
+  %limit = index.constant 32768 : index
+  %q8 = index.constant 8 : index
+  %zero = index.constant 0 : index
+  %q8_columns = index.constant 32 : index
+  %q8_bytes = index.constant 34 : index
+  %max_rows = index.constant 512 : index
+  %row_remainder = index.rem %rows, %C : index
+  %row_aligned = index.cmp eq, %row_remainder, %zero : index
+  %row_min = index.cmp uge, %rows, %C : index
+  %row_max = index.cmp ule, %rows, %max_rows : index
+  %row_range = scalar.andi %row_min, %row_max : i1
+  %row_tile = scalar.andi %row_range, %row_aligned : i1
+  %codec = index.cmp eq, %tag, %q8 : index
+  %k_remainder = index.rem %k, %K : index
+  %n_remainder = index.rem %n, %N : index
+  %k_aligned = index.cmp eq, %k_remainder, %zero : index
+  %n_aligned = index.cmp eq, %n_remainder, %zero : index
+  %k_min = index.cmp uge, %k, %K : index
+  %n_min = index.cmp uge, %n, %N : index
+  %k_max = index.cmp ule, %k, %limit : index
+  %n_max = index.cmp ule, %n, %limit : index
+  %blocks = index.div %k, %q8_columns : index
+  %row_bytes = index.mul %blocks, %q8_bytes : index
+  %extent = index.mul %row_bytes, %n : index
+  %compact = index.cmp eq, %bytes, %extent : index
+  %k_range = scalar.andi %k_min, %k_max : i1
+  %n_range = scalar.andi %n_min, %n_max : i1
+  %k_tile = scalar.andi %k_range, %k_aligned : i1
+  %n_tile = scalar.andi %n_range, %n_aligned : i1
+  %tiles = scalar.andi %k_tile, %n_tile : i1
+  %matrix = scalar.andi %tiles, %row_tile : i1
+  %q8_storage = scalar.andi %codec, %compact : i1
+  %eligible = scalar.andi %matrix, %q8_storage : i1
+  func.return %eligible : i1
+}
+
 template.def<@llm.platform.regular_projection> priority(20) @llm_platform_regular_codec8_full_m128(%tag: index, %C: index, %P: index, %K: index, %N: index, %B: index, %count: buffer, %input: buffer, %scales: buffer, %weight: view<[%B]xi8>, %output: buffer) where [eq(%tag, 8), eq(%C, %P), range(%P, 256, 512), multiple_of(%P, 256), range(%N, 128, 32768), multiple_of(%N, 128), range(%K, 64, 32768), multiple_of(%K, 64)] {
   %zero = index.constant 0 : index
   %existing_rows = index.constant 256 : index
@@ -746,9 +699,17 @@ template.def<@llm.platform.regular_projection> priority(20) @llm_platform_regula
   %use_tuned_shape = scalar.andi %use_tuned, %large : i1
   %use_existing = index.cmp eq, %P, %existing_rows : index
   %use_m128 = scalar.ori %use_existing, %use_tuned_shape : i1
-  %regular_rows = scf.if %use_m128 -> (index) {
+  %m256_available = template.apply<@llm.platform.projection.m256_enabled>() : () -> (i1)
+  %m256_shape = func.call pure @llm.projection.q8_scaled_m256_shape(%C, %K, %N, %tag, %B) : (index, index, index, index, index) -> (i1)
+  %use_m256 = scalar.andi %m256_available, %m256_shape : i1
+  %use_full_tile = scalar.ori %use_m128, %use_m256 : i1
+  %regular_rows = scf.if %use_full_tile -> (index) {
     %full_rows, %fallback_rows = func.call readonly @llm.platform.projection.full_count_rows(%P, %count) : (index, buffer) -> (index, index)
-    kernel.launch @llm.platform.regular_projection.codec8_m128[%full_rows, %N](%C, %P, %K, %N, %count, %input, %scales, %weight, %output) : [index, index](index, index, index, index, buffer, buffer, buffer, view<[%B]xi8>, buffer)
+    scf.if %use_m256 {
+      kernel.launch @llm.platform.q8_scaled_m256[%full_rows, %N](%P, %K, %N, %input, %scales, %weight, %output) : [index, index](index, index, index, buffer, buffer, view<[%B]xi8>, buffer)
+    } else {
+      kernel.launch @llm.platform.regular_projection.codec8_m128[%full_rows, %N](%C, %P, %K, %N, %count, %input, %scales, %weight, %output) : [index, index](index, index, index, index, buffer, buffer, buffer, view<[%B]xi8>, buffer)
+    }
     scf.yield %fallback_rows : index
   } else {
     scf.yield %P : index
@@ -851,6 +812,94 @@ template.def<@llm.platform.regular_projection> priority(20) @llm_platform_regula
     kernel.launch @llm.platform.q4k_donor_m256[%launch_rows, %N](%P, %K, %N, %input, %scales, %weight, %output) : [index, index](index, index, index, buffer, buffer, view<[%B]xi8>, buffer)
   } else {
     kernel.launch @llm.platform.regular_projection.codec12[%P, %N](%C, %P, %K, %N, %count, %input, %scales, %weight, %output) : [index, index](index, index, index, index, buffer, buffer, buffer, view<[%B]xi8>, buffer)
+  }
+  template.return
+}
+
+template.decl @llm.projection.policy_qkv_packed(%profile: index, %rows: index, %hidden: index, %q_size: index, %kv: index, %q_tag: index, %k_tag: index, %v_tag: index, %q_bytes: index, %k_bytes: index, %v_bytes: index, %count: buffer, %normalized: buffer, %q_weight: view<[%q_bytes]xi8>, %k_weight: view<[%k_bytes]xi8>, %v_weight: view<[%v_bytes]xi8>, %q: buffer, %k: buffer, %v: buffer)
+
+template.decl @llm.projection.policy_qkv(%profile: index, %rows: index, %hidden: index, %q_size: index, %kv: index, %q_tag: index, %k_tag: index, %v_tag: index, %q_bytes: index, %k_bytes: index, %v_bytes: index, %count: buffer, %normalized: buffer, %q_weight: view<[%q_bytes]xi8>, %k_weight: view<[%k_bytes]xi8>, %v_weight: view<[%v_bytes]xi8>, %q: buffer, %k: buffer, %v: buffer)
+
+config.decl @llm.platform.projection.full_count_f16_qkv : index
+
+kernel.decl @llm.projection.prepare_scaled_f16(%capacity: index, %padded: index, %width: index) launch(%capacity_arg: index, %padded_arg: index, %width_arg: index, %count_origin: offset, %count: buffer, %input: buffer, %scales: buffer, %output: buffer)
+
+template.decl @llm.projection.prepare_canonical_prefix_rows(%capacity: index, %launch_rows: index, %input_width: index, %count: buffer, %input: buffer, %packed: buffer)
+
+kernel.decl @llm.projection.q5_0_rows16(%rows: index, %input_width: index, %output_width: index) launch(%capacity: index, %input_width_arg: index, %output_width_arg: index, %packed: buffer, %weight: buffer, %output: buffer)
+
+kernel.decl @ggml_linear_q8_0_q8_1_x4(%rows: index, %input_width: index, %output_width: index) launch(%capacity: index, %input_width_arg: index, %output_width_arg: index, %packed: buffer, %weight: buffer, %output: buffer)
+
+func.def pure inline @llm_gfx11_full_count_f16_qkv_weight(%tag: index, %hidden: index, %width: index, %bytes: index) -> (i1) {
+  %q5 = index.constant 6 : index
+  %q8 = index.constant 8 : index
+  %block = index.constant 32 : index
+  %q5_bytes = index.constant 22 : index
+  %q8_bytes = index.constant 34 : index
+  %is_q5 = index.cmp eq, %tag, %q5 : index
+  %is_q8 = index.cmp eq, %tag, %q8 : index
+  %codec_ok = scalar.ori %is_q5, %is_q8 : i1
+  %block_bytes = scf.select %is_q5, %q5_bytes, %q8_bytes : index
+  %row_blocks = index.div %hidden, %block : index
+  %blocks = index.mul %row_blocks, %width : index
+  %expected = index.mul %blocks, %block_bytes : index
+  %size_ok = index.cmp eq, %expected, %bytes : index
+  %eligible = scalar.andi %codec_ok, %size_ok : i1
+  func.return %eligible : i1
+}
+
+template.decl @llm.platform.projection.full_count_f16_leg(%tag: index, %rows: index, %K: index, %N: index, %B: index, %full: index, %partial: index, %count: buffer, %activation: buffer, %scales: buffer, %weight: view<[%B]xi8>, %output: buffer)
+
+template.def<@llm.platform.projection.full_count_f16_leg> @llm_gfx11_full_count_f16_leg_6(%tag: index, %rows: index, %K: index, %N: index, %B: index, %full: index, %partial: index, %count: buffer, %activation: buffer, %scales: buffer, %weight: view<[%B]xi8>, %output: buffer) where [eq(%tag, 6)] {
+  kernel.launch @llm.platform.regular_projection.codec6[%full, %N](%rows, %rows, %K, %N, %count, %activation, %scales, %weight, %output) : [index, index](index, index, index, index, buffer, buffer, buffer, view<[%B]xi8>, buffer)
+  kernel.launch @llm.projection.q5_0_rows16[%partial, %K, %N](%rows, %K, %N, %activation, %weight, %output) : [index, index, index](index, index, index, buffer, view<[%B]xi8>, buffer)
+  template.return
+}
+
+template.def<@llm.platform.projection.full_count_f16_leg> @llm_gfx11_full_count_f16_leg_8(%tag: index, %rows: index, %K: index, %N: index, %B: index, %full: index, %partial: index, %count: buffer, %activation: buffer, %scales: buffer, %weight: view<[%B]xi8>, %output: buffer) where [eq(%tag, 8)] {
+  %enabled = template.apply<@llm.platform.projection.m256_enabled>() : () -> (i1)
+  %shape = func.call pure @llm.projection.q8_scaled_m256_shape(%rows, %K, %N, %tag, %B) : (index, index, index, index, index) -> (i1)
+  %use_m256 = scalar.andi %enabled, %shape : i1
+  scf.if %use_m256 {
+    kernel.launch @llm.platform.q8_scaled_m256[%full, %N](%rows, %K, %N, %activation, %scales, %weight, %output) : [index, index](index, index, index, buffer, buffer, view<[%B]xi8>, buffer)
+  } else {
+    kernel.launch @llm.platform.regular_projection.codec8[%full, %N](%rows, %rows, %K, %N, %count, %activation, %scales, %weight, %output) : [index, index](index, index, index, index, buffer, buffer, buffer, view<[%B]xi8>, buffer)
+  }
+  kernel.launch @ggml_linear_q8_0_q8_1_x4[%partial, %K, %N](%rows, %K, %N, %activation, %weight, %output) : [index, index, index](index, index, index, buffer, view<[%B]xi8>, buffer)
+  template.return
+}
+
+// The packed Q5_0 fallback also requires 128-aligned K and at least 256 columns.
+// Reuse one activation allocation for the mutually exclusive QKV writers.
+template.def<@llm.projection.policy_qkv> priority(20) @llm_gfx11_full_count_f16_qkv(%profile: index, %rows: index, %hidden: index, %q_size: index, %kv: index, %q_tag: index, %k_tag: index, %v_tag: index, %q_bytes: index, %k_bytes: index, %v_bytes: index, %count: buffer, %normalized: buffer, %q_weight: view<[%q_bytes]xi8>, %k_weight: view<[%k_bytes]xi8>, %v_weight: view<[%v_bytes]xi8>, %q: buffer, %k: buffer, %v: buffer) where [eq(%profile, 1), range(%rows, 256, 512), multiple_of(%rows, 64), range(%hidden, 128, 32768), multiple_of(%hidden, 128), range(%q_size, 256, 32768), multiple_of(%q_size, 64), range(%kv, 256, 32768), multiple_of(%kv, 64)] {
+  %zero = index.constant 0 : index
+  %enabled = config.get @llm.platform.projection.full_count_f16_qkv : index
+  %tuned = index.cmp ne, %enabled, %zero : index
+  %q_ok = func.call pure @llm_gfx11_full_count_f16_qkv_weight(%q_tag, %hidden, %q_size, %q_bytes) : (index, index, index, index) -> (i1)
+  %k_ok = func.call pure @llm_gfx11_full_count_f16_qkv_weight(%k_tag, %hidden, %kv, %k_bytes) : (index, index, index, index) -> (i1)
+  %v_ok = func.call pure @llm_gfx11_full_count_f16_qkv_weight(%v_tag, %hidden, %kv, %v_bytes) : (index, index, index, index) -> (i1)
+  %qk_ok = scalar.andi %q_ok, %k_ok : i1
+  %qkv_ok = scalar.andi %qk_ok, %v_ok : i1
+  %eligible = scalar.andi %tuned, %qkv_ok : i1
+  scf.if %eligible {
+    %full, %partial = func.call readonly @llm.platform.projection.full_count_rows(%rows, %count) : (index, buffer) -> (index, index)
+    %origin = index.constant 0 : offset
+    %half = index.constant 2 : offset
+    %pair = index.constant 8 : offset
+    %elements = index.mul %rows, %hidden : index
+    %activation_bytes = index.scale %elements, %half : index, offset -> offset
+    %scale_bytes = index.scale %rows, %pair : index, offset -> offset
+    // The canonical packet is smaller than F16 for this width. Both writers
+    // use the same allocation, and only the nonzero-grid writer touches it.
+    %activation = buffer.alloca<global> align(256) %activation_bytes : buffer
+    %scales = buffer.alloca<global> align(256) %scale_bytes : buffer
+    kernel.launch @llm.projection.prepare_scaled_f16[%rows, %full, %hidden](%rows, %rows, %hidden, %origin, %count, %normalized, %scales, %activation) : [index, index, index](index, index, index, offset, buffer, buffer, buffer, buffer)
+    template.apply<@llm.projection.prepare_canonical_prefix_rows>(%rows, %partial, %hidden, %count, %normalized, %activation) : (index, index, index, buffer, buffer, buffer)
+    template.apply<@llm.platform.projection.full_count_f16_leg>(%q_tag, %rows, %hidden, %q_size, %q_bytes, %full, %partial, %count, %activation, %scales, %q_weight, %q) : (index, index, index, index, index, index, index, buffer, buffer, buffer, view<[%q_bytes]xi8>, buffer)
+    template.apply<@llm.platform.projection.full_count_f16_leg>(%k_tag, %rows, %hidden, %kv, %k_bytes, %full, %partial, %count, %activation, %scales, %k_weight, %k) : (index, index, index, index, index, index, index, buffer, buffer, buffer, view<[%k_bytes]xi8>, buffer)
+    template.apply<@llm.platform.projection.full_count_f16_leg>(%v_tag, %rows, %hidden, %kv, %v_bytes, %full, %partial, %count, %activation, %scales, %v_weight, %v) : (index, index, index, index, index, index, index, buffer, buffer, buffer, view<[%v_bytes]xi8>, buffer)
+  } else {
+    template.apply<@llm.projection.policy_qkv_packed>(%profile, %rows, %hidden, %q_size, %kv, %q_tag, %k_tag, %v_tag, %q_bytes, %k_bytes, %v_bytes, %count, %normalized, %q_weight, %k_weight, %v_weight, %q, %k, %v) : (index, index, index, index, index, index, index, index, index, index, index, buffer, buffer, view<[%q_bytes]xi8>, view<[%k_bytes]xi8>, view<[%v_bytes]xi8>, buffer, buffer, buffer)
   }
   template.return
 }

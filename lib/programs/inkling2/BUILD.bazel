@@ -7,6 +7,7 @@ exports_files([
     "slots.loom",
     "layer.loom",
     "output.loom",
+    "projection.loom",
 ])
 
 filegroup(
@@ -15,6 +16,7 @@ filegroup(
         "//lib/serving:model_config.loom",
         "layer.loom",
         "output.loom",
+        "projection.loom",
         "slots.loom",
         ":publication_sources",
         "//lib/kernels/inkling2:attention_sources",

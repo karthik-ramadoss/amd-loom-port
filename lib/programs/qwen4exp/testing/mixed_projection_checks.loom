@@ -1,0 +1,231 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+command.decl @qwen4exp_project(%rows: index, %K: index, %N: index, %weight_base: offset, %tag: index) launch(%count: buffer, %input: buffer, %weight: buffer, %output: buffer)
+
+func.def @mixed_projection_seed(%input: buffer) {
+  %zero = index.constant 0 : offset
+  %x = buffer.view %input[%zero] : buffer -> view<2x256xi16>
+  %one = scalar.constant 16256 : i16
+  view.store %one, %x[0, 0] : i16, view<2x256xi16>
+  func.return
+}
+
+func.def @mixed_projection_12_seed(%input: buffer, %weight: buffer) {
+  func.call @mixed_projection_seed(%input) : (buffer)
+  %zero = index.constant 0 : offset
+  %w = buffer.view %weight[%zero] : buffer -> view<432xi8>
+  %v1 = scalar.constant 40 : i8
+  view.store %v1, %w[145] : i8, view<432xi8>
+  %v4 = scalar.constant 1 : i8
+  view.store %v4, %w[148] : i8, view<432xi8>
+  %v16 = scalar.constant 2 : i8
+  view.store %v16, %w[160] : i8, view<432xi8>
+  func.return
+}
+
+kernel.def @mixed_projection_12_seed_gpu() {
+  %one = index.constant 1 : index
+  kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%one, %one, %one) : index
+} launch(%input: buffer, %weight: buffer) {
+  func.call @mixed_projection_12_seed(%input, %weight) : (buffer, buffer)
+  kernel.return
+}
+
+command.def public @mixed_projection_12_actual() launch(%count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  kernel.launch @mixed_projection_12_seed_gpu(%input, %weight) : (buffer, buffer)
+  %rows = index.constant 2 : index
+  %K = index.constant 256 : index
+  %N = index.constant 2 : index
+  %base = index.constant 144 : offset
+  %tag = index.constant 12 : index
+  command.launch @qwen4exp_project[%rows, %K, %N, %base, %tag](%count, %input, %weight, %output) : [index, index, index, offset, index](buffer, buffer, buffer, buffer)
+  command.return
+}
+
+func.def @mixed_projection_12_expected(%count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  func.call @mixed_projection_12_seed(%input, %weight) : (buffer, buffer)
+  %zero = index.constant 0 : offset
+  %y = buffer.view %output[%zero] : buffer -> view<2x2xi16>
+  %value = scalar.constant 15744 : i16
+  %empty = scalar.constant 0 : i16
+  view.store %value, %y[0, 0] : i16, view<2x2xi16>
+  view.store %empty, %y[0, 1] : i16, view<2x2xi16>
+  func.return
+}
+
+check.scenario @mixed_projection_12 {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %count = check.generate.fill value(1) : tensor<3xi32>
+    %input = check.generate.fill value(0) : tensor<512xi16>
+    %weight = check.generate.fill value(0) : tensor<432xi8>
+    %output = check.generate.fill value(32704) : tensor<4xi16>
+    check.compare<@mixed_projection_12_actual, @mixed_projection_12_expected>(%count, %input, %weight, %output) : (tensor<3xi32>, tensor<512xi16>, tensor<432xi8>, tensor<4xi16>) -> () {
+      check.expect.bitwise actual(%output) expected(%output) : tensor<4xi16>
+    }
+  }
+  check.return
+}
+
+func.def @mixed_projection_13_seed(%input: buffer, %weight: buffer) {
+  func.call @mixed_projection_seed(%input) : (buffer)
+  %zero = index.constant 0 : offset
+  %w = buffer.view %weight[%zero] : buffer -> view<528xi8>
+  %v1 = scalar.constant 40 : i8
+  view.store %v1, %w[177] : i8, view<528xi8>
+  %v4 = scalar.constant 1 : i8
+  view.store %v4, %w[180] : i8, view<528xi8>
+  %v16 = scalar.constant 1 : i8
+  view.store %v16, %w[192] : i8, view<528xi8>
+  %v48 = scalar.constant 2 : i8
+  view.store %v48, %w[224] : i8, view<528xi8>
+  func.return
+}
+
+kernel.def @mixed_projection_13_seed_gpu() {
+  %one = index.constant 1 : index
+  kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%one, %one, %one) : index
+} launch(%input: buffer, %weight: buffer) {
+  func.call @mixed_projection_13_seed(%input, %weight) : (buffer, buffer)
+  kernel.return
+}
+
+command.def public @mixed_projection_13_actual() launch(%count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  kernel.launch @mixed_projection_13_seed_gpu(%input, %weight) : (buffer, buffer)
+  %rows = index.constant 2 : index
+  %K = index.constant 256 : index
+  %N = index.constant 2 : index
+  %base = index.constant 176 : offset
+  %tag = index.constant 13 : index
+  command.launch @qwen4exp_project[%rows, %K, %N, %base, %tag](%count, %input, %weight, %output) : [index, index, index, offset, index](buffer, buffer, buffer, buffer)
+  command.return
+}
+
+func.def @mixed_projection_13_expected(%count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  func.call @mixed_projection_13_seed(%input, %weight) : (buffer, buffer)
+  %zero = index.constant 0 : offset
+  %y = buffer.view %output[%zero] : buffer -> view<2x2xi16>
+  %value = scalar.constant 16144 : i16
+  %empty = scalar.constant 0 : i16
+  view.store %value, %y[0, 0] : i16, view<2x2xi16>
+  view.store %empty, %y[0, 1] : i16, view<2x2xi16>
+  func.return
+}
+
+check.scenario @mixed_projection_13 {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %count = check.generate.fill value(1) : tensor<3xi32>
+    %input = check.generate.fill value(0) : tensor<512xi16>
+    %weight = check.generate.fill value(0) : tensor<528xi8>
+    %output = check.generate.fill value(32704) : tensor<4xi16>
+    check.compare<@mixed_projection_13_actual, @mixed_projection_13_expected>(%count, %input, %weight, %output) : (tensor<3xi32>, tensor<512xi16>, tensor<528xi8>, tensor<4xi16>) -> () {
+      check.expect.bitwise actual(%output) expected(%output) : tensor<4xi16>
+    }
+  }
+  check.return
+}
+
+func.def @mixed_projection_14_seed(%input: buffer, %weight: buffer) {
+  func.call @mixed_projection_seed(%input) : (buffer)
+  %zero = index.constant 0 : offset
+  %w = buffer.view %weight[%zero] : buffer -> view<630xi8>
+  %v192 = scalar.constant 1 : i8
+  view.store %v192, %w[402] : i8, view<630xi8>
+  %v209 = scalar.constant 60 : i8
+  view.store %v209, %w[419] : i8, view<630xi8>
+  func.return
+}
+
+kernel.def @mixed_projection_14_seed_gpu() {
+  %one = index.constant 1 : index
+  kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%one, %one, %one) : index
+} launch(%input: buffer, %weight: buffer) {
+  func.call @mixed_projection_14_seed(%input, %weight) : (buffer, buffer)
+  kernel.return
+}
+
+command.def public @mixed_projection_14_actual() launch(%count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  kernel.launch @mixed_projection_14_seed_gpu(%input, %weight) : (buffer, buffer)
+  %rows = index.constant 2 : index
+  %K = index.constant 256 : index
+  %N = index.constant 2 : index
+  %base = index.constant 210 : offset
+  %tag = index.constant 14 : index
+  command.launch @qwen4exp_project[%rows, %K, %N, %base, %tag](%count, %input, %weight, %output) : [index, index, index, offset, index](buffer, buffer, buffer, buffer)
+  command.return
+}
+
+func.def @mixed_projection_14_expected(%count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  func.call @mixed_projection_14_seed(%input, %weight) : (buffer, buffer)
+  %zero = index.constant 0 : offset
+  %y = buffer.view %output[%zero] : buffer -> view<2x2xi16>
+  %value = scalar.constant -15872 : i16
+  %empty = scalar.constant 0 : i16
+  view.store %value, %y[0, 0] : i16, view<2x2xi16>
+  view.store %empty, %y[0, 1] : i16, view<2x2xi16>
+  func.return
+}
+
+check.scenario @mixed_projection_14 {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %count = check.generate.fill value(1) : tensor<3xi32>
+    %input = check.generate.fill value(0) : tensor<512xi16>
+    %weight = check.generate.fill value(0) : tensor<630xi8>
+    %output = check.generate.fill value(32704) : tensor<4xi16>
+    check.compare<@mixed_projection_14_actual, @mixed_projection_14_expected>(%count, %input, %weight, %output) : (tensor<3xi32>, tensor<512xi16>, tensor<630xi8>, tensor<4xi16>) -> () {
+      check.expect.bitwise actual(%output) expected(%output) : tensor<4xi16>
+    }
+  }
+  check.return
+}
+
+func.def @mixed_projection_30_seed(%input: buffer, %weight: buffer) {
+  func.call @mixed_projection_seed(%input) : (buffer)
+  %zero = index.constant 0 : offset
+  %w = buffer.view %weight[%zero] : buffer -> view<1536xi8>
+  %v1 = scalar.constant 63 : i8
+  view.store %v1, %w[513] : i8, view<1536xi8>
+  func.return
+}
+
+kernel.def @mixed_projection_30_seed_gpu() {
+  %one = index.constant 1 : index
+  kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%one, %one, %one) : index
+} launch(%input: buffer, %weight: buffer) {
+  func.call @mixed_projection_30_seed(%input, %weight) : (buffer, buffer)
+  kernel.return
+}
+
+command.def public @mixed_projection_30_actual() launch(%count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  kernel.launch @mixed_projection_30_seed_gpu(%input, %weight) : (buffer, buffer)
+  %rows = index.constant 2 : index
+  %K = index.constant 256 : index
+  %N = index.constant 2 : index
+  %base = index.constant 512 : offset
+  %tag = index.constant 30 : index
+  command.launch @qwen4exp_project[%rows, %K, %N, %base, %tag](%count, %input, %weight, %output) : [index, index, index, offset, index](buffer, buffer, buffer, buffer)
+  command.return
+}
+
+func.def @mixed_projection_30_expected(%count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  func.call @mixed_projection_30_seed(%input, %weight) : (buffer, buffer)
+  %zero = index.constant 0 : offset
+  %y = buffer.view %output[%zero] : buffer -> view<2x2xi16>
+  %value = scalar.constant 16128 : i16
+  %empty = scalar.constant 0 : i16
+  view.store %value, %y[0, 0] : i16, view<2x2xi16>
+  view.store %empty, %y[0, 1] : i16, view<2x2xi16>
+  func.return
+}
+
+check.scenario @mixed_projection_30 {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %count = check.generate.fill value(1) : tensor<3xi32>
+    %input = check.generate.fill value(0) : tensor<512xi16>
+    %weight = check.generate.fill value(0) : tensor<1536xi8>
+    %output = check.generate.fill value(32704) : tensor<4xi16>
+    check.compare<@mixed_projection_30_actual, @mixed_projection_30_expected>(%count, %input, %weight, %output) : (tensor<3xi32>, tensor<512xi16>, tensor<1536xi8>, tensor<4xi16>) -> () {
+      check.expect.bitwise actual(%output) expected(%output) : tensor<4xi16>
+    }
+  }
+  check.return
+}

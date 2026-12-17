@@ -1,0 +1,109 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+config.decl @loom_port.kda.history_origin : offset
+
+config.decl @loom_port.kda.history_bytes : offset
+
+config.decl @loom_port.kda.layer_stride : offset
+
+config.decl @loom_port.kda.width : index
+
+config.decl @loom_port.kda.taps : index
+
+config.decl @loom_port.kda.lower_bound : f32
+
+config.decl @loom_port.model.hidden_size : index
+
+config.decl @loom_port.model.query_heads : index
+
+config.decl @loom_port.model.rms_epsilon : f32
+
+func.decl pure @loom_port.config.absorbed_slot(%layer: index) -> (index, index)
+
+func.decl pure @loom_port.config.kda_projections(%layer: index) -> (index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, index)
+
+func.decl pure @llm.attention.latent_row_bytes(%rows: index, %width: index) -> (offset)
+
+template.decl @llm.decoder.kda_separate(%rows: index, %heads: index, %width: index, %taps: index, %channels: index, %conv_channels: index, %epsilon: f32, %lower: f32, %control: buffer, %q_input: buffer, %k_input: buffer, %v_input: buffer, %decay_input: buffer, %beta_input: buffer, %gate_input: buffer, %conv_q: view<[%conv_channels]xf32>, %conv_k: view<[%conv_channels]xf32>, %conv_v: view<[%conv_channels]xf32>, %control_origin: offset, %history_origin: offset, %state_origin: offset, %decay_scale: view<[%heads]xf32>, %decay_bias: view<[%channels]xf32>, %norm: view<[%width]xf32>, %history: buffer, %state: buffer, %output: buffer)
+
+template.decl @llm.projection.policy_rows(%profile: index, %rows: index, %input: index, %output: index, %tag: index, %bytes: index, %count: buffer, %x: buffer, %weight: view<[%bytes]xi8>, %y: buffer)
+
+kernel.decl @llm.decoder.residual(%rows: index, %width: index) launch(%width_arg: index, %count: buffer, %input: buffer, %residual: buffer)
+
+command.decl @loom_port.decoder.absorbed_attention(%layer: index, %phase: index, %rows: index, %control_origin: offset) launch(%parameters: buffer, %normalized: buffer, %residual: buffer, %count: buffer, %epoch: buffer, %map: buffer, %cache: buffer)
+
+command.def @loom_port.decoder.attention(%layer: index, %phase: index, %rows: index, %control_origin: offset) launch(%parameters: buffer, %normalized: buffer, %residual: buffer, %count: buffer, %epoch: buffer, %map: buffer, %cache: buffer) where [range(%rows, 1, 512), range(%phase, 0, 1)] {
+  %zero = index.constant 0 : index
+  %kind, %ordinal = func.call pure @loom_port.config.absorbed_slot(%layer) : (index) -> (index, index)
+  %is_latent = index.cmp eq, %kind, %zero : index
+  scf.if %is_latent {
+    command.launch @loom_port.decoder.absorbed_attention[%layer, %phase, %rows, %control_origin](%parameters, %normalized, %residual, %count, %epoch, %map, %cache) : [index, index, index, offset](buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  } else {
+    %profile = index.constant 1 : index
+    %hidden = config.get @loom_port.model.hidden_size : index
+    %heads = config.get @loom_port.model.query_heads : index
+    %width = config.get @loom_port.kda.width : index
+    %taps = config.get @loom_port.kda.taps : index
+    %epsilon = config.get @loom_port.model.rms_epsilon : f32
+    %lower = config.get @loom_port.kda.lower_bound : f32
+    %history_base = config.get @loom_port.kda.history_origin : offset
+    %history_bytes = config.get @loom_port.kda.history_bytes : offset
+    %stride = config.get @loom_port.kda.layer_stride : offset
+    %local = index.scale %ordinal, %stride : index, offset -> offset
+    %history = index.add %history_base, %local : offset
+    %state = index.add %history, %history_bytes : offset
+    %channels = index.mul %heads, %width : index
+    %features = func.call pure @llm.attention.latent_row_bytes(%rows, %channels) : (index, index) -> (offset)
+    %head_bytes = func.call pure @llm.attention.latent_row_bytes(%rows, %heads) : (index, index) -> (offset)
+    %hidden_bytes = func.call pure @llm.attention.latent_row_bytes(%rows, %hidden) : (index, index) -> (offset)
+    %q_tag, %q_bytes, %k_tag, %k_bytes, %v_tag, %v_bytes, %decay_tag, %decay_bytes, %decay_legacy, %beta_tag, %beta_bytes, %gate_tag, %gate_bytes, %gate_legacy, %o_tag, %o_bytes = func.call pure @loom_port.config.kda_projections(%layer) : (index) -> (index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, index)
+    %q_weight = command.parameter %parameters, "blk.{}.attn_q.weight"[%layer] : view<[%q_bytes]xi8>
+    %q = buffer.alloca<global> align(256) %features : buffer
+    template.apply<@llm.projection.policy_rows>(%profile, %rows, %hidden, %channels, %q_tag, %q_bytes, %count, %normalized, %q_weight, %q) : (index, index, index, index, index, index, buffer, buffer, view<[%q_bytes]xi8>, buffer)
+    %k_weight = command.parameter %parameters, "blk.{}.attn_k.weight"[%layer] : view<[%k_bytes]xi8>
+    %k = buffer.alloca<global> align(256) %features : buffer
+    template.apply<@llm.projection.policy_rows>(%profile, %rows, %hidden, %channels, %k_tag, %k_bytes, %count, %normalized, %k_weight, %k) : (index, index, index, index, index, index, buffer, buffer, view<[%k_bytes]xi8>, buffer)
+    %v_weight = command.parameter %parameters, "blk.{}.attn_v.weight"[%layer] : view<[%v_bytes]xi8>
+    %v = buffer.alloca<global> align(256) %features : buffer
+    template.apply<@llm.projection.policy_rows>(%profile, %rows, %hidden, %channels, %v_tag, %v_bytes, %count, %normalized, %v_weight, %v) : (index, index, index, index, index, index, buffer, buffer, view<[%v_bytes]xi8>, buffer)
+    %decay_old = index.cmp ne, %decay_legacy, %zero : index
+    %decay_weight = scf.if %decay_old -> (view<[%decay_bytes]xi8>) {
+      %w = command.parameter %parameters, "blk.{}.ssm_f.weight"[%layer] : view<[%decay_bytes]xi8>
+      scf.yield %w : view<[%decay_bytes]xi8>
+    } else {
+      %w = command.parameter %parameters, "blk.{}.ssm_f_a.weight"[%layer] : view<[%decay_bytes]xi8>
+      scf.yield %w : view<[%decay_bytes]xi8>
+    }
+    %decay = buffer.alloca<global> align(256) %features : buffer
+    template.apply<@llm.projection.policy_rows>(%profile, %rows, %hidden, %channels, %decay_tag, %decay_bytes, %count, %normalized, %decay_weight, %decay) : (index, index, index, index, index, index, buffer, buffer, view<[%decay_bytes]xi8>, buffer)
+    %beta_weight = command.parameter %parameters, "blk.{}.ssm_beta.weight"[%layer] : view<[%beta_bytes]xi8>
+    %beta = buffer.alloca<global> align(256) %head_bytes : buffer
+    template.apply<@llm.projection.policy_rows>(%profile, %rows, %hidden, %heads, %beta_tag, %beta_bytes, %count, %normalized, %beta_weight, %beta) : (index, index, index, index, index, index, buffer, buffer, view<[%beta_bytes]xi8>, buffer)
+    %gate_old = index.cmp ne, %gate_legacy, %zero : index
+    %gate_weight = scf.if %gate_old -> (view<[%gate_bytes]xi8>) {
+      %w = command.parameter %parameters, "blk.{}.ssm_g.weight"[%layer] : view<[%gate_bytes]xi8>
+      scf.yield %w : view<[%gate_bytes]xi8>
+    } else {
+      %w = command.parameter %parameters, "blk.{}.ssm_g_a.weight"[%layer] : view<[%gate_bytes]xi8>
+      scf.yield %w : view<[%gate_bytes]xi8>
+    }
+    %gate = buffer.alloca<global> align(256) %features : buffer
+    template.apply<@llm.projection.policy_rows>(%profile, %rows, %hidden, %channels, %gate_tag, %gate_bytes, %count, %normalized, %gate_weight, %gate) : (index, index, index, index, index, index, buffer, buffer, view<[%gate_bytes]xi8>, buffer)
+    %o_weight = command.parameter %parameters, "blk.{}.attn_output.weight"[%layer] : view<[%o_bytes]xi8>
+
+    %conv_channels = index.mul %channels, %taps : index
+    %conv_q = command.parameter %parameters, "blk.{}.ssm_conv1d_q.weight"[%layer] : view<[%conv_channels]xf32>
+    %conv_k = command.parameter %parameters, "blk.{}.ssm_conv1d_k.weight"[%layer] : view<[%conv_channels]xf32>
+    %conv_v = command.parameter %parameters, "blk.{}.ssm_conv1d_v.weight"[%layer] : view<[%conv_channels]xf32>
+    %decay_scale = command.parameter %parameters, "blk.{}.ssm_a"[%layer] : view<[%heads]xf32>
+    %decay_bias = command.parameter %parameters, "blk.{}.ssm_dt.bias"[%layer] : view<[%channels]xf32>
+    %norm = command.parameter %parameters, "blk.{}.ssm_norm.weight"[%layer] : view<[%width]xf32>
+    %output = buffer.alloca<global> align(256) %features : buffer
+    %projected = buffer.alloca<global> align(256) %hidden_bytes : buffer
+    template.apply<@llm.decoder.kda_separate>(%rows, %heads, %width, %taps, %channels, %conv_channels, %epsilon, %lower, %epoch, %q, %k, %v, %decay, %beta, %gate, %conv_q, %conv_k, %conv_v, %control_origin, %history, %state, %decay_scale, %decay_bias, %norm, %cache, %cache, %output) : (index, index, index, index, index, index, f32, f32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, view<[%conv_channels]xf32>, view<[%conv_channels]xf32>, view<[%conv_channels]xf32>, offset, offset, offset, view<[%heads]xf32>, view<[%channels]xf32>, view<[%width]xf32>, buffer, buffer, buffer)
+    template.apply<@llm.projection.policy_rows>(%profile, %rows, %channels, %hidden, %o_tag, %o_bytes, %count, %output, %o_weight, %projected) : (index, index, index, index, index, index, buffer, buffer, view<[%o_bytes]xi8>, buffer)
+    kernel.launch @llm.decoder.residual[%rows, %hidden](%hidden, %count, %projected, %residual) : [index, index](index, buffer, buffer, buffer)
+  }
+  command.return
+}

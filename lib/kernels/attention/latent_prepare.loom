@@ -1,0 +1,122 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+// The per-head projection has already written the nonrotary query prefix.
+// This launch writes the remaining query lanes and the whole retained key.
+func.decl @llm.attention.descriptor_position(%row: index, %rows: index, %capacity: index, %origin: offset, %epoch: buffer) -> (i1, index)
+
+template.decl @llm.attention.rope_neox_sincos(%pair: index, %step: f32, %position: i32, %factor: f32) -> (f32, f32)
+
+template.decl @llm.attention.yarn_frequency_phase(%pair: index, %step: f32, %position: i32, %factor: f32, %low: f32, %high: f32) -> (f32, f32)
+
+template.decl @llm.attention.rope_phase_sincos(%phase: f32) -> (f32, f32)
+
+template.decl @llm.attention.rope_neox_rotate(%value: f32, %partner: f32, %sine: f32, %cosine: f32, %low_half: i1) -> (f32)
+
+kernel.def @llm.attention.prepare_latent_qk(%rows: index, %planes: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%rows, %planes, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%rows: index, %heads: index, %rank: index, %nope: index, %rope: index, %capacity: index, %control_origin: offset, %epsilon: f32, %step: f32, %factor: f32, %yarn: i1, %adjacent: i1, %low: f32, %high: f32, %amplitude: f32, %epoch: buffer, %query_input: buffer, %key_input: buffer, %gamma: buffer, %query: buffer, %key: buffer) {
+  %zero = index.constant 0 : offset
+  %word = index.constant 4 : offset
+  %two = index.constant 2 : index
+  %threads = index.constant 256 : index
+  %row0 = kernel.workgroup.id<x> : index
+  %row = index.assume %row0 [lt(%row0, %rows)] : index
+  %plane = kernel.workgroup.id<y> : index
+  %lane = kernel.workitem.id<x> : index
+  %valid, %position = func.call @llm.attention.descriptor_position(%row, %rows, %capacity, %control_origin, %epoch) : (index, index, index, offset, buffer) -> (i1, index)
+  scf.if %valid {
+    %width = index.add %rank, %rope : index
+    %query_width = index.add %nope, %rope : index
+    %key_plane = index.cmp eq, %plane, %heads : index
+    %position32 = index.cast %position : index to i32
+    %half = index.div %rope, %two : index
+    %source, %target = scf.if %key_plane -> (view<[%rope]xf32>, view<[%rope]xf32>) {
+      %source_view = buffer.view %key_input[%zero] : buffer -> view<[%rows]x[%width]xf32>
+      %target_view = buffer.view %key[%zero] : buffer -> view<[%rows]x[%width]xf32>
+      %gamma_view = buffer.view %gamma[%zero] : buffer -> view<[%rank]xf32>
+      %fzero = scalar.constant 0.0 : f32
+      %local = scf.for %i = [%lane to %rank step %threads](%partial = %fzero : f32) -> (f32) {
+        %x = view.load %source_view[%row, %i] : view<[%rows]x[%width]xf32> -> f32
+        %square = scalar.mulf %x, %x : f32
+        %sum = scalar.addf %partial, %square : f32
+        scf.yield %sum : f32
+      }
+      %total = kernel.workgroup.reduce<addf> %local : f32
+      %rank32 = index.cast %rank : index to i32
+      %rank_float = scalar.uitofp %rank32 : i32 to f32
+      %mean = scalar.divf %total, %rank_float : f32
+      %biased = scalar.addf %mean, %epsilon : f32
+      %inverse = scalar.rsqrtf<afn> %biased : f32
+      scf.for %i = [%lane to %rank step %threads] {
+        %x = view.load %source_view[%row, %i] : view<[%rows]x[%width]xf32> -> f32
+        %g = view.load %gamma_view[%i] : view<[%rank]xf32> -> f32
+        %normal = scalar.mulf %x, %inverse : f32
+        %scaled = scalar.mulf %normal, %g : f32
+        view.store %scaled, %target_view[%row, %i] : f32, view<[%rows]x[%width]xf32>
+      }
+      %base = index.mul %row, %width : index
+      %tail = index.add %base, %rank : index
+      %offset = index.scale %tail, %word : index, offset -> offset
+      %input = buffer.view %key_input[%offset] : buffer -> view<[%rope]xf32>
+      %output = buffer.view %key[%offset] : buffer -> view<[%rope]xf32>
+      scf.yield %input, %output : view<[%rope]xf32>, view<[%rope]xf32>
+    } else {
+      %row0_base = index.mul %row, %heads : index
+      %row_head = index.add %row0_base, %plane : index
+      %qbase = index.mul %row_head, %query_width : index
+      %qtail = index.add %qbase, %nope : index
+      %qoff = index.scale %qtail, %word : index, offset -> offset
+      %base = index.mul %row_head, %width : index
+      %tail = index.add %base, %rank : index
+      %offset = index.scale %tail, %word : index, offset -> offset
+      %input = buffer.view %query_input[%qoff] : buffer -> view<[%rope]xf32>
+      %output = buffer.view %query[%offset] : buffer -> view<[%rope]xf32>
+      scf.yield %input, %output : view<[%rope]xf32>, view<[%rope]xf32>
+    }
+    %has_lane = index.cmp ult, %lane, %rope : index
+    scf.if %has_lane {
+      %i = index.assume %lane [range(%lane, 0, 255), lt(%lane, %rope)] : index
+      %low_half, %pair, %partner0 = scf.if %adjacent -> (i1, index, index) {
+        %parity = index.rem %i, %two : index
+        %zero_index = index.constant 0 : index
+        %one_index = index.constant 1 : index
+        %low = index.cmp eq, %parity, %zero_index : index
+        %pair = index.div %i, %two : index
+        %lower = index.mul %pair, %two : index
+        %upper = index.add %lower, %one_index : index
+        %peer = scf.select %low, %upper, %lower : index
+        scf.yield %low, %pair, %peer : i1, index, index
+      } else {
+        %low = index.cmp ult, %i, %half : index
+        %pair = index.rem %i, %half : index
+        %upper = index.add %pair, %half : index
+        %peer = scf.select %low, %upper, %pair : index
+        scf.yield %low, %pair, %peer : i1, index, index
+      }
+      %partner = index.assume %partner0 [lt(%partner0, %rope)] : index
+      %x = view.load %source[%i] : view<[%rope]xf32> -> f32
+      %other = view.load %source[%partner] : view<[%rope]xf32> -> f32
+      %rotated = scf.if %yarn -> (f32) {
+        %frequency, %phase = template.apply<@llm.attention.yarn_frequency_phase>(%pair, %step, %position32, %factor, %low, %high) : (index, f32, i32, f32, f32, f32) -> (f32, f32)
+        %sin0, %cos0 = template.apply<@llm.attention.rope_phase_sincos>(%phase) : (f32) -> (f32, f32)
+        %sin = scalar.mulf %sin0, %amplitude : f32
+        %cos = scalar.mulf %cos0, %amplitude : f32
+        %a = scalar.mulf %x, %cos : f32
+        %b = scalar.mulf %other, %sin : f32
+        %lo = scalar.subf %a, %b : f32
+        %hi = scalar.addf %a, %b : f32
+        %v = scf.select %low_half, %lo, %hi : f32
+        scf.yield %v : f32
+      } else {
+        %sin, %cos = template.apply<@llm.attention.rope_neox_sincos>(%pair, %step, %position32, %factor) : (index, f32, i32, f32) -> (f32, f32)
+        %v = template.apply<@llm.attention.rope_neox_rotate>(%x, %other, %sin, %cos, %low_half) : (f32, f32, f32, f32, i1) -> (f32)
+        %scaled = scalar.mulf %v, %amplitude : f32
+        scf.yield %scaled : f32
+      }
+      view.store %rotated, %target[%i] : f32, view<[%rope]xf32>
+    }
+  }
+  kernel.return
+}

@@ -8,6 +8,8 @@ config.def @qwen4exp.model.ple_width = 160 : index
 
 config.def @qwen4exp.model.ple_embedding_tag = 20 : index
 
+config.def @qwen4exp.model.ple_block_bytes = 18 : index
+
 config.def @loom_port.model.token_capacity = 17 : index
 
 config.def @qwen4exp.model.ple_table_rows = 16 : index

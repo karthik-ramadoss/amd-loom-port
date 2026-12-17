@@ -1,0 +1,28 @@
+{%- set state = namespace(first=false) %}
+{%- for message in messages %}
+  {%- if message.role == "assistant" %}
+    {%- if message.tool_calls %}
+      {%- set state.first = false %}
+      {%- for tool_call in message.tool_calls %}
+        {%- set arguments = tool_call.function.arguments %}
+        {%- if arguments is not string %}
+          {%- set arguments = arguments | tojson %}
+        {%- endif %}
+        {%- if not state.first %}
+          {%- if message.content is none %}
+            {{- "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>" + tool_call.function.name + "\n```json\n" + arguments + "\n```<｜tool▁call▁end｜>" }}
+          {%- else %}
+            {{- message.content + "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>" + tool_call.function.name + "\n```json\n" + arguments + "\n```<｜tool▁call▁end｜>" }}
+          {%- endif %}
+          {%- set state.first = true %}
+        {%- else %}
+          {{- "\n<｜tool▁call▁begin｜>function<｜tool▁sep｜>" + tool_call.function.name + "\n```json\n" + arguments + "\n```<｜tool▁call▁end｜>" }}
+        {%- endif %}
+      {%- endfor %}
+      {{- "<｜tool▁calls▁end｜></turn>" }}
+    {%- else %}
+      {{- "<assistant>" + message.content + "</turn>" }}
+    {%- endif %}
+  {%- endif %}
+{%- endfor %}
+{%- if add_generation_prompt %}{{- "<assistant>" }}{%- endif %}

@@ -14,7 +14,14 @@ func.def public pure inline @ggml.qk.storage_geometry(%tag: index) -> (index, in
   %c24 = index.constant 24 : index
   %c32 = index.constant 32 : index
   %c34 = index.constant 34 : index
+  %c50 = index.constant 50 : index
+  %c56 = index.constant 56 : index
+  %c64 = index.constant 64 : index
+  %c66 = index.constant 66 : index
+  %c74 = index.constant 74 : index
   %c82 = index.constant 82 : index
+  %c84 = index.constant 84 : index
+  %c98 = index.constant 98 : index
   %c110 = index.constant 110 : index
   %c128 = index.constant 128 : index
   %c136 = index.constant 136 : index
@@ -30,16 +37,23 @@ func.def public pure inline @ggml.qk.storage_geometry(%tag: index) -> (index, in
     6 = (%c32, %c22),
     7 = (%c32, %c24),
     8 = (%c32, %c34),
+    10 = (%c256, %c84),
     11 = (%c256, %c110),
     12 = (%c256, %c144),
     13 = (%c256, %c176),
     14 = (%c256, %c210),
+    16 = (%c256, %c66),
+    17 = (%c256, %c74),
+    18 = (%c256, %c98),
+    19 = (%c256, %c50),
     20 = (%c32, %c18),
     21 = (%c256, %c110),
     22 = (%c256, %c82),
     23 = (%c256, %c136),
+    29 = (%c256, %c56),
     30 = (%c1, %c2),
-    41 = (%c128, %c18)
+    41 = (%c128, %c18),
+    42 = (%c64, %c18)
   } default(%c0, %c0) : index, index
   func.return %block, %size : index, index
 }

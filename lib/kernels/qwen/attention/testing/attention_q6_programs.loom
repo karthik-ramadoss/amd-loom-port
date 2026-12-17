@@ -31,6 +31,16 @@ config.def @loom_port.model.kv_size = 512 : index
 
 config.def @qwen.model.query_gate_size = 4096 : index
 
+config.def @loom_port.model.rope_yarn = 0 : index
+
+config.def @loom_port.model.rope_factor = 1.0 : f32
+
+config.def @loom_port.model.rope_correction_low = 0.0 : f32
+
+config.def @loom_port.model.rope_correction_high = 0.0 : f32
+
+config.def @loom_port.model.rope_amplitude = 1.0 : f32
+
 config.def @qwen.model.rope_size = 64 : index
 
 config.def @qwen.model.rope_half = 32 : index

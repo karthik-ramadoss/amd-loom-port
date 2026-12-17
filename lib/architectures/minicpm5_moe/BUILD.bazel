@@ -1,0 +1,27 @@
+# Copyright 2026 AMD ROCm™ Software
+# SPDX-License-Identifier: MIT
+load("//build_tools:loom_testing.bzl", "AMD_GPU_HARDWARE_PROFILE", "loom_provider_checks")
+load("//build_tools:model_assembly.bzl", "ordinary_products")
+load("//lib/architectures:assemblies.bzl", "assembly")
+
+package(default_visibility = ["//visibility:public"])
+
+ordinary_products(assembly("minicpm5_moe"))
+
+genrule(
+    name = "sigmoid_fixtures",
+    srcs = ["testing/sigmoid_fixtures.py"],
+    outs = ["sigmoid_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location testing/sigmoid_fixtures.py) $@",
+)
+
+loom_provider_checks(
+    name = "sigmoid",
+    checks = [":sigmoid_fixtures"],
+    execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    provider_name = "sigmoid_provider",
+    provider_srcs = [
+        "//lib/kernels/epoch:active_rows.loom",
+        "//lib/programs/minicpm5_moe:sigmoid.loom",
+    ],
+)

@@ -16,11 +16,11 @@ command.decl @loom_port.decoder.attention_body(%layer: index, %phase: index, %ro
 
 command.decl @loom_port.decoder.ffn(%layer: index, %phase: index, %rows: index) launch(%parameters: buffer, %residual: buffer, %count: buffer)
 
-template.decl @llm.decoder.post_embedding(%rows: index, %width: index, %count: buffer, %residual: buffer)
+template.decl @llm.decoder.post_embedding(%rows: index, %width: index, %origin: offset, %epoch: buffer, %parameters: buffer, %count: buffer, %residual: buffer)
 
 template.decl @llm.decoder.attention_ffn(%layer: index, %phase: index, %rows: index, %origin: offset, %parameters: buffer, %normalized: buffer, %residual: buffer, %count: buffer, %epoch: buffer, %map: buffer, %cache: buffer)
 
-template.def<@llm.decoder.post_embedding> priority(10) @granite_scale_embedding(%rows: index, %width: index, %count: buffer, %residual: buffer) {
+template.def<@llm.decoder.post_embedding> priority(10) @granite_scale_embedding(%rows: index, %width: index, %origin: offset, %epoch: buffer, %parameters: buffer, %count: buffer, %residual: buffer) {
   %scale = config.get @llm.decoder.checkpoint_embedding_scale : f32
   kernel.launch @llm.decoder.scale_rows[%rows](%width, %rows, %scale, %count, %residual, %residual) : [index](index, index, f32, buffer, buffer, buffer)
   template.return

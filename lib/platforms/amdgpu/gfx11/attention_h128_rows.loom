@@ -120,7 +120,7 @@ template.def<@llm.platform.attention.h128_register_rows> device @llm_platform_h1
   %repeat = index.assume %repeat_arg [range(%repeat_arg, 1, 2)] : index
   %rows = index.assume %rows_arg [range(%rows_arg, 1, 512)] : index
   %kh = index.assume %kh_arg [range(%kh_arg, 1, 64)] : index
-  %layer = index.assume %layer0 [range(%layer0, 0, 63), lt(%layer0, %layers)] : index
+  %layer = index.assume %layer0 [lt(%layer0, %layers)] : index
   %capacity = index.assume %capacity0 [range(%capacity0, 1, 262144)] : index
   %pool = index.assume %pool0 [range(%pool0, 0, 4194304), multiple_of(%pool0, 64)] : index
   %zero = index.constant 0 : index

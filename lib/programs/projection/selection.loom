@@ -112,11 +112,11 @@ func.def pure inline @llm.projection.bulk_prefix(%policy: index, %rows: index, %
 template.def<@llm.projection.canonical_quad_domain> @llm_projection_canonical_quad_domain(%launch_rows: index, %row_capacity: index, %output_width: index, %row_origin: index, %fixed_count: i32, %count_origin: offset) -> (i1) {
   %zero = index.constant 0 : index
   %origin = index.constant 0 : offset
-  %four = index.constant 4 : index
+  %two = index.constant 2 : index
   %sixteen = index.constant 16 : index
   %max_columns = index.constant 32768 : index
   %dynamic = scalar.constant -1 : i32
-  %enough = index.cmp uge, %launch_rows, %four : index
+  %enough = index.cmp uge, %launch_rows, %two : index
   %short = index.cmp ule, %launch_rows, %sixteen : index
   %columns_fit = index.cmp ule, %output_width, %max_columns : index
   %row_zero = index.cmp eq, %row_origin, %zero : index
@@ -179,7 +179,25 @@ func.def pure inline @llm.projection.packed_tag(%tag: index) -> (i1) {
   %c13 = index.constant 41 : index
   %t13 = index.cmp eq, %tag, %c13 : index
   %p13 = scalar.ori %p12, %t13 : i1
-  func.return %p13 : i1
+  %q2 = index.constant 10 : index
+  %iq3 = index.constant 18 : index
+  %is_q2 = index.cmp eq, %tag, %q2 : index
+  %is_iq3 = index.cmp eq, %tag, %iq3 : index
+  %lowbit = scalar.ori %is_q2, %is_iq3 : i1
+  %xxs = index.constant 16 : index
+  %xs = index.constant 17 : index
+  %is_xxs = index.cmp eq, %tag, %xxs : index
+  %is_xs = index.cmp eq, %tag, %xs : index
+  %iq2 = scalar.ori %is_xxs, %is_xs : i1
+  %extra = scalar.ori %lowbit, %iq2 : i1
+  %supported = scalar.ori %p13, %extra : i1
+  %yes = scalar.constant true : i1
+  %packed = scf.lookup %tag {
+    19 = (%yes),
+    29 = (%yes),
+    42 = (%yes)
+  } default(%supported) : i1
+  func.return %packed : i1
 }
 
 // Internal operation intent, not a tuning flag for architecture authors.
@@ -319,13 +337,16 @@ func.def public pure inline @llm.projection.post_add_packet_eligible(%width: ind
 func.def public pure inline @llm.projection.block32_eligible(%width: index, %columns: index, %tag: index) -> (i1) {
   %K = index.constant 2112 : index
   %N = index.constant 2816 : index
+  %q4 = index.constant 2 : index
   %q5 = index.constant 6 : index
   %q8 = index.constant 8 : index
   %k = index.cmp eq, %width, %K : index
   %n = index.cmp eq, %columns, %N : index
   %a = index.cmp eq, %tag, %q5 : index
   %b = index.cmp eq, %tag, %q8 : index
-  %format = scalar.ori %a, %b : i1
+  %c = index.cmp eq, %tag, %q4 : index
+  %original = scalar.ori %a, %b : i1
+  %format = scalar.ori %original, %c : i1
   %shape = scalar.andi %k, %n : i1
   %eligible = scalar.andi %shape, %format : i1
   func.return %eligible : i1
@@ -388,7 +409,7 @@ func.def public pure inline @llm.projection.regular_eligible(%capacity: index, %
   %zero = index.constant 0 : index
   %one = index.constant 1 : index
   %sixteen = index.constant 16 : index
-  %tile = index.constant 64 : index
+  %block32 = index.constant 32 : index
   %max_rows = index.constant 512 : index
   %limit = index.constant 32768 : index
   %block, %bytes = func.call pure @ggml.qk.storage_geometry(%tag) : (index) -> (index, index)
@@ -396,20 +417,17 @@ func.def public pure inline @llm.projection.regular_eligible(%capacity: index, %
   %safe_block = scf.select %known, %block, %one : index
   %wire_remainder = index.rem %width, %safe_block : index
   %wire = index.cmp eq, %wire_remainder, %zero : index
-  %kr = index.rem %width, %tile : index
-  %nr = index.rem %columns, %tile : index
+  %kr = index.rem %width, %block32 : index
   %ka = index.cmp eq, %kr, %zero : index
-  %na = index.cmp eq, %nr, %zero : index
-  %kl = index.cmp uge, %width, %tile : index
+  %kl = index.cmp uge, %width, %block32 : index
   %ku = index.cmp ule, %width, %limit : index
-  %nl = index.cmp uge, %columns, %tile : index
+  %nl = index.cmp ugt, %columns, %zero : index
   %nu = index.cmp ule, %columns, %limit : index
   %cl = index.cmp ugt, %capacity, %sixteen : index
   %cu = index.cmp ule, %capacity, %max_rows : index
   %k0 = scalar.andi %ka, %kl : i1
   %k1 = scalar.andi %k0, %ku : i1
-  %n0 = scalar.andi %na, %nl : i1
-  %n1 = scalar.andi %n0, %nu : i1
+  %n1 = scalar.andi %nl, %nu : i1
   %c = scalar.andi %cl, %cu : i1
   %format = scalar.andi %known, %wire : i1
   %shape = scalar.andi %k1, %n1 : i1
@@ -418,10 +436,19 @@ func.def public pure inline @llm.projection.regular_eligible(%capacity: index, %
   func.return %result : i1
 }
 
-// Ordered-pair admission is the conjunction of independent physical codecs.
+// Both wire formats must admit the same K. The shared panel masks K and N
+// tails, so a complete storage block is sufficient even for a mixed pair.
 func.def public pure inline @llm.projection.regular_pair_eligible(%C: index, %K: index, %N: index, %gt: index, %ut: index) -> (i1) {
   %gate = func.call pure @llm.projection.regular_eligible(%C, %K, %N, %gt) : (index, index, index, index) -> (i1)
   %up = func.call pure @llm.projection.regular_eligible(%C, %K, %N, %ut) : (index, index, index, index) -> (i1)
   %eligible = scalar.andi %gate, %up : i1
   func.return %eligible : i1
+}
+
+template.def<@llm.projection.prepared_packed_contract> @llm_projection_prepared_iq1_m_contract(%policy: index, %tag: index, %rows: index, %capacity: index) where [eq(%policy, 1), eq(%tag, 29), range(%rows, 1, 512), range(%capacity, 1, 512), le(%rows, %capacity)] {
+  template.return
+}
+
+template.def<@llm.projection.prepared_packed_contract> @llm_projection_prepared_q2_0_contract(%policy: index, %tag: index, %rows: index, %capacity: index) where [eq(%policy, 1), eq(%tag, 42), range(%rows, 1, 512), range(%capacity, 1, 512), le(%rows, %capacity)] {
+  template.return
 }

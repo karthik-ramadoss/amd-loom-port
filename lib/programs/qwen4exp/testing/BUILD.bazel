@@ -110,8 +110,8 @@ cc_test(
     srcs = ["sparse_materialization_test.cc"],
     copts = ["-std=c++17"],
     data = [
-        ":sparse_provider_text",
         ":sparse_provider_bc",
+        ":sparse_provider_text",
     ],
     linkstatic = True,
     deps = [
@@ -154,8 +154,8 @@ loom_provider_checks(
     provider_srcs = [
         "//lib/architectures/qwen4exp:recurrent_packet.loom",
         "//lib/kernels/epoch:recurrent_counts.loom",
-        "//lib/kernels/projection:iq4_nl.loom",
-        "//lib/kernels/projection:iq4_xs.loom",
+        "//lib/kernels/projection:bf16_q8.loom",
+        "//lib/programs/qwen4exp:endpoint_storage_sources",
         "//lib/kernels/projection:q8_values.loom",
         "//lib/kernels/qwen:ple_hash.loom",
         "//lib/kernels/qwen:ple_lookup.loom",
@@ -172,11 +172,176 @@ loom_provider_checks(
     provider_srcs = [
         "//lib/architectures/qwen4exp:recurrent_packet.loom",
         "//lib/kernels/epoch:recurrent_counts.loom",
-        "//lib/kernels/projection:iq4_nl.loom",
-        "//lib/kernels/projection:iq4_xs.loom",
+        "//lib/kernels/projection:bf16_q8.loom",
+        "//lib/programs/qwen4exp:endpoint_storage_sources",
         "//lib/kernels/projection:q8_values.loom",
         "//lib/kernels/qwen:ple_hash.loom",
         "//lib/kernels/qwen:ple_lookup.loom",
         "//lib/platforms/amdgpu/gfx11:targets.loom",
+    ],
+)
+
+loom_provider_checks(
+    name = "mixed_projection",
+    checks = ["mixed_projection_checks.loom"],
+    execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    provider_name = "mixed_projection_provider",
+    provider_srcs = [
+        "//lib/programs/qwen4exp:ple_sources",
+        "//lib/platforms/amdgpu/gfx11:targets.loom",
+    ] + _PROJECTION_PROVIDERS,
+)
+
+genrule(
+    name = "ple_q2_fixtures",
+    testonly = True,
+    srcs = [
+        "ple_storage_fixtures.py",
+        "//lib/programs/projection/testing:fixture_config.py",
+        "//lib/programs/projection/testing/matrix:canonical_fixtures.py",
+        "//lib/programs/projection/testing/matrix:iq3_s_fixtures.py",
+        "//lib/programs/projection/testing/matrix:ultralow_fixtures.py",
+    ],
+    outs = ["ple_q2_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location ple_storage_fixtures.py) $(location //lib/programs/projection/testing/matrix:ultralow_fixtures.py) $(location //lib/programs/projection/testing/matrix:canonical_fixtures.py) $@",
+)
+
+loom_provider_checks(
+    name = "ple_q2_lookup",
+    checks = [":ple_q2_fixtures"],
+    execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    parity = True,
+    provider_name = "ple_q2_lookup_provider",
+    provider_srcs = [
+        "//lib/architectures/qwen4exp:recurrent_packet.loom",
+        "//lib/kernels/epoch:recurrent_counts.loom",
+        "//lib/kernels/projection:bf16_q8.loom",
+        "//lib/programs/qwen4exp:endpoint_storage_sources",
+        "//lib/kernels/projection:q8_values.loom",
+        "//lib/kernels/qwen:ple_hash.loom",
+        "//lib/kernels/qwen:ple_lookup.loom",
+        "//lib/platforms/amdgpu/gfx11:targets.loom",
+    ],
+)
+
+genrule(
+    name = "endpoint_codec_fixtures",
+    testonly = True,
+    srcs = [
+        "tensor_roles_fixtures.py",
+        "//lib/programs/ffn/testing/routed:fixtures.py",
+    ],
+    outs = ["endpoint_codec_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location tensor_roles_fixtures.py) $(location //lib/programs/ffn/testing/routed:fixtures.py) --endpoint-codecs $@",
+)
+
+loom_provider_checks(
+    name = "endpoint_codec",
+    args = ["--sanitizer=access"],
+    checks = [":endpoint_codec_fixtures"],
+    execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    parity = True,
+    provider_name = "endpoint_codec_provider",
+    provider_srcs = [
+        "//lib/kernels/epoch:recurrent_counts.loom",
+        "//lib/kernels/projection:bf16_q8.loom",
+        "//lib/kernels/projection:q8_values.loom",
+        "//lib/kernels/qwen:bf16_model_io.loom",
+        "//lib/kernels/quantization:q8_1_x4.loom",
+        "//lib/kernels/selection:greedy_argmax.loom",
+        "//lib/platforms/amdgpu/gfx11:targets.loom",
+        "//lib/programs/qwen4exp:endpoint_storage_sources",
+    ],
+)
+
+genrule(
+    name = "tensor_roles_fixtures",
+    testonly = True,
+    srcs = [
+        "tensor_roles_fixtures.py",
+        "//lib/programs/ffn/testing/routed:fixtures.py",
+    ],
+    outs = ["tensor_roles_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location tensor_roles_fixtures.py) $(location //lib/programs/ffn/testing/routed:fixtures.py) $@",
+)
+
+loom_provider_checks(
+    name = "tensor_roles",
+    args = ["--sanitizer=access"],
+    checks = [":tensor_roles_fixtures"],
+    execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    parity = True,
+    provider_name = "tensor_roles_provider",
+    provider_srcs = [
+        "//lib/kernels/epoch:active_rows.loom",
+        "//lib/kernels/projection:f32_rows.loom",
+        "//lib/kernels/qwen/gdn:common.loom",
+        "//lib/kernels/qwen/gdn:prefill.loom",
+        "//lib/platforms/amdgpu/gfx11:targets.loom",
+        "//lib/programs/projection:contract.loom",
+        "//lib/programs/projection:rows.loom",
+        "//lib/programs/qwen35moe:combine.loom",
+        "//lib/programs/qwen35moe:shared_router.loom",
+        "//lib/programs/qwen4exp:model_io_sources",
+    ],
+)
+
+genrule(
+    name = "ple_q51_fixtures",
+    testonly = True,
+    srcs = [
+        "ple_storage_fixtures.py",
+        "//lib/kernels/experts/testing:bf16_fixture_generator",
+        "//lib/programs/projection/testing:fixture_config.py",
+        "//lib/programs/projection/testing/matrix:canonical_fixtures.py",
+        "//lib/programs/projection/testing/matrix:iq3_s_fixtures.py",
+        "//lib/programs/projection/testing/matrix:ultralow_fixtures.py",
+    ],
+    outs = ["ple_q51_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location ple_storage_fixtures.py) $(location //lib/programs/projection/testing/matrix:ultralow_fixtures.py) $(location //lib/programs/projection/testing/matrix:canonical_fixtures.py) $(location //lib/kernels/experts/testing:bf16_fixture_generator) $@",
+)
+
+loom_provider_checks(
+    name = "ple_q51_lookup",
+    checks = [":ple_q51_fixtures"],
+    execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    parity = True,
+    provider_name = "ple_q51_lookup_provider",
+    provider_srcs = [
+        "//lib/architectures/qwen4exp:recurrent_packet.loom",
+        "//lib/kernels/epoch:recurrent_counts.loom",
+        "//lib/kernels/projection:bf16_q8.loom",
+        "//lib/programs/qwen4exp:endpoint_storage_sources",
+        "//lib/kernels/projection:q8_values.loom",
+        "//lib/kernels/qwen:ple_hash.loom",
+        "//lib/kernels/qwen:ple_lookup.loom",
+        "//lib/platforms/amdgpu/gfx11:targets.loom",
+    ],
+)
+
+genrule(
+    name = "residual_storage_fixtures",
+    testonly = True,
+    srcs = [
+        "tensor_roles_fixtures.py",
+        "//lib/programs/ffn/testing/routed:fixtures.py",
+    ],
+    outs = ["residual_storage_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location tensor_roles_fixtures.py) $(location //lib/programs/ffn/testing/routed:fixtures.py) --residual-storage $@",
+)
+
+loom_provider_checks(
+    name = "residual_storage",
+    args = ["--sanitizer=access"],
+    checks = [":residual_storage_fixtures"],
+    execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    parity = True,
+    provider_name = "residual_storage_provider",
+    provider_srcs = [
+        "//lib/kernels/experts:bf16_sources",
+        "//lib/kernels/qwen:ple_hash.loom",
+        "//lib/kernels/qwen:ple_lookup.loom",
+        "//lib/platforms/amdgpu/gfx11:targets.loom",
+        "//lib/programs/qwen4exp:model_io_sources",
     ],
 )

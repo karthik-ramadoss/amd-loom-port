@@ -1,0 +1,55 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+// Shared classic Q4 packed-word decode for projection and embedding.
+func.def inline @ggml_classic_q4_word(%weight: buffer, %base: offset, %payload: offset, %word: index) -> (vector<4xi8>, f32) {
+  %four = index.constant 4 : index
+  %four_bytes = index.constant 4 : offset
+  %payload_word = index.rem %word, %four : index
+  %word_add = index.scale %payload_word, %four_bytes : index, offset -> offset
+  %origin = index.add %payload, %word_add : offset
+  %scale_view = buffer.view %weight[%base] : buffer -> view<1xf16>
+  %code_view = buffer.view %weight[%origin] : buffer -> view<4xi8>
+  %d16 = view.load %scale_view[0] : view<1xf16> -> f16
+  %packed_bytes = vector.load %code_view[0] : view<4xi8> -> vector<4xi8>
+  %packed = vector.bitcast %packed_bytes : vector<4xi8> to vector<1xi32>
+  %half = index.div %word, %four : index
+  %bits = index.mul %half, %four : index
+  %bits32 = index.cast %bits : index to i32
+  %shift = vector.splat %bits32 : vector<1xi32>
+  %mask = vector.splati 252645135 : vector<1xi32>
+  %shifted = vector.shrui %packed, %shift : vector<1xi32>
+  %nibbles = vector.andi %shifted, %mask : vector<1xi32>
+  %codes = vector.bitcast %nibbles : vector<1xi32> to vector<4xi8>
+  %scale = scalar.extf %d16 : f16 to f32
+  func.return %codes, %scale : vector<4xi8>, f32
+}
+
+template.decl @ggml.block32.word(%tag: index, %weight: buffer, %row_origin: offset, %block: index, %word: index) -> (vector<4xi8>, f32, f32)
+
+template.def<@ggml.block32.word> device @ggml_block32_q4_0_word(%tag: index, %weight: buffer, %row_origin: offset, %block: index, %word: index) -> (vector<4xi8>, f32, f32) where [eq(%tag, 2)] {
+  %block_bytes = index.constant 18 : offset
+  %two = index.constant 2 : offset
+  %block_add = index.scale %block, %block_bytes : index, offset -> offset
+  %base = index.add %row_origin, %block_add : offset
+  %payload = index.add %base, %two : offset
+  %unsigned_codes, %scale = func.call @ggml_classic_q4_word(%weight, %base, %payload, %word) : (buffer, offset, offset, index) -> (vector<4xi8>, f32)
+  %eight = vector.splati 8 : vector<4xi8>
+  %codes = vector.subi %unsigned_codes, %eight : vector<4xi8>
+  %minimum = scalar.constant 0.0 : f32
+  template.return %codes, %scale, %minimum : vector<4xi8>, f32, f32
+}
+
+template.def<@ggml.block32.word> device @ggml_block32_q4_1_word(%tag: index, %weight: buffer, %row_origin: offset, %block: index, %word: index) -> (vector<4xi8>, f32, f32) where [eq(%tag, 3)] {
+  %block_bytes = index.constant 20 : offset
+  %two = index.constant 2 : offset
+  %four = index.constant 4 : offset
+  %block_add = index.scale %block, %block_bytes : index, offset -> offset
+  %base = index.add %row_origin, %block_add : offset
+  %minimum_origin = index.add %base, %two : offset
+  %payload = index.add %base, %four : offset
+  %codes, %scale = func.call @ggml_classic_q4_word(%weight, %base, %payload, %word) : (buffer, offset, offset, index) -> (vector<4xi8>, f32)
+  %minimum_view = buffer.view %weight[%minimum_origin] : buffer -> view<1xf16>
+  %m16 = view.load %minimum_view[0] : view<1xf16> -> f16
+  %minimum = scalar.extf %m16 : f16 to f32
+  template.return %codes, %scale, %minimum : vector<4xi8>, f32, f32
+}

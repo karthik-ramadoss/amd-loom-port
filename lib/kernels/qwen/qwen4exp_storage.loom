@@ -1,0 +1,355 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+func.decl @ggml_ultralow_row_values(%tag: index, %weight: buffer, %row_origin: offset, %group32: index) -> (vector<32xf32>)
+
+// Storage adapters for the existing BF16 endpoint kernels. Decode in F32 so
+// the only BF16 rounding is at the existing publication boundary.
+func.def pure inline @qwen4exp.storage_row_bytes(%width: index, %tag: index) -> (offset) {
+  %one = index.constant 1 : index
+  %small = index.constant 32 : index
+  %large = index.constant 256 : index
+  %q2_width = index.constant 64 : index
+  %q2 = index.constant 18 : offset
+  %unknown = index.constant 0 : offset
+  %f32 = index.constant 4 : offset
+  %half = index.constant 2 : offset
+  %iq4 = index.constant 18 : offset
+  %q5 = index.constant 22 : offset
+  %q51 = index.constant 24 : offset
+  %q8 = index.constant 34 : offset
+  %q4k = index.constant 144 : offset
+  %q5k = index.constant 176 : offset
+  %q6k = index.constant 210 : offset
+  %iq3s = index.constant 110 : offset
+  %iq2s = index.constant 82 : offset
+  %iq4xs = index.constant 136 : offset
+  %mxfp4 = index.constant 17 : offset
+  %block, %bytes = scf.lookup %tag {
+    0 = (%one, %f32),
+    1 = (%one, %half),
+    2 = (%small, %iq4),
+    6 = (%small, %q5),
+    7 = (%small, %q51),
+    8 = (%small, %q8),
+    12 = (%large, %q4k),
+    13 = (%large, %q5k),
+    14 = (%large, %q6k),
+    20 = (%small, %iq4),
+    21 = (%large, %iq3s),
+    22 = (%large, %iq2s),
+    23 = (%large, %iq4xs),
+    30 = (%one, %half),
+    39 = (%small, %mxfp4),
+    42 = (%q2_width, %q2)
+  } default(%one, %unknown) : index, offset
+  %blocks = index.div %width, %block : index
+  %row_bytes = index.scale %blocks, %bytes : index, offset -> offset
+  func.return %row_bytes : offset
+}
+
+func.decl @llm.experts.block32_codes(%tag: index, %weight: buffer, %origin: offset) -> (vector<32xi8>, f32, f32)
+
+func.decl @ggml.q8_0.values32(%weight: buffer, %row_origin: offset, %block: index) -> (vector<32xf32>)
+
+func.decl @ggml.q5_0.codes16(%weight: buffer, %row_origin: offset, %column: index) -> (vector<16xi8>, f16)
+
+func.decl @ggml.iq4_nl.codes32(%weight: buffer, %origin: offset) -> (vector<32xi8>, f32)
+
+template.decl @llm.embedding.k_block.chunk(%tag: index, %weight: buffer, %row_origin: offset, %block: index, %group: index, %half: index) -> (vector<16xi8>, f32, f32)
+
+template.decl @ggml.q6k.f32_vector4(%weight: buffer, %row_origin: offset, %block: index, %group: index, %packet: index) -> (vector<4xf32>)
+
+template.decl @qwen4exp.storage_values32(%tag: index, %weight: buffer, %row_origin: offset, %group: index) -> (vector<32xf32>)
+
+template.decl @llm.embedding.lowbit_values32(%tag: index, %weight: buffer, %row_origin: offset, %group: index) -> (vector<32xf32>)
+
+template.def<@qwen4exp.storage_values32> device @qwen4exp_storage_f16(%tag: index, %weight: buffer, %row_origin: offset, %group: index) -> (vector<32xf32>) where [eq(%tag, 1)] {
+  %stride = index.constant 64 : offset
+  %delta = index.scale %group, %stride : index, offset -> offset
+  %origin = index.add %row_origin, %delta : offset
+  %block = buffer.view %weight[%origin] : buffer -> view<32xf16>
+  %values = vector.load %block[0] : view<32xf16> -> vector<32xf16>
+  %expanded = vector.extf %values : vector<32xf16> to vector<32xf32>
+  template.return %expanded : vector<32xf32>
+}
+
+template.def<@qwen4exp.storage_values32> device @qwen4exp_storage_iq_s(%tag: index, %weight: buffer, %row_origin: offset, %group: index) -> (vector<32xf32>) where [range(%tag, 21, 22)] {
+  %values = template.apply<@llm.embedding.lowbit_values32>(%tag, %weight, %row_origin, %group) : (index, buffer, offset, index) -> (vector<32xf32>)
+  template.return %values : vector<32xf32>
+}
+
+template.def<@qwen4exp.storage_values32> device @qwen4exp_storage_mxfp4(%tag: index, %weight: buffer, %row_origin: offset, %group: index) -> (vector<32xf32>) where [eq(%tag, 39)] {
+  %values = template.apply<@llm.embedding.lowbit_values32>(%tag, %weight, %row_origin, %group) : (index, buffer, offset, index) -> (vector<32xf32>)
+  template.return %values : vector<32xf32>
+}
+
+func.decl @ggml_iq4_xs_values(%weight: buffer, %origin: offset, %group: index) -> (vector<32xf32>)
+
+template.def<@qwen4exp.storage_values32> device @qwen4exp_storage_iq4xs(%tag: index, %weight: buffer, %row_origin: offset, %group: index) -> (vector<32xf32>) where [eq(%tag, 23)] {
+  %groups = index.constant 8 : index
+  %bytes = index.constant 136 : offset
+  %block = index.div %group, %groups : index
+  %within = index.rem %group, %groups : index
+  %delta = index.scale %block, %bytes : index, offset -> offset
+  %origin = index.add %row_origin, %delta : offset
+  %value = func.call @ggml_iq4_xs_values(%weight, %origin, %within) : (buffer, offset, index) -> (vector<32xf32>)
+  template.return %value : vector<32xf32>
+}
+
+template.def<@qwen4exp.storage_values32> device @qwen4exp_storage_q2(%tag: index, %weight: buffer, %row_origin: offset, %group: index) -> (vector<32xf32>) where [eq(%tag, 42)] {
+  %values = func.call @ggml_ultralow_row_values(%tag, %weight, %row_origin, %group) : (index, buffer, offset, index) -> (vector<32xf32>)
+  template.return %values : vector<32xf32>
+}
+
+template.def<@qwen4exp.storage_values32> device @qwen4exp_storage_q8(%tag: index, %weight: buffer, %row_origin: offset, %group: index) -> (vector<32xf32>) where [eq(%tag, 8)] {
+  %values = func.call @ggml.q8_0.values32(%weight, %row_origin, %group) : (buffer, offset, index) -> (vector<32xf32>)
+  template.return %values : vector<32xf32>
+}
+
+template.def<@qwen4exp.storage_values32> device @qwen4exp_storage_iq4(%tag: index, %weight: buffer, %row_origin: offset, %group: index) -> (vector<32xf32>) where [eq(%tag, 20)] {
+  %stride = index.constant 18 : offset
+  %delta = index.scale %group, %stride : index, offset -> offset
+  %origin = index.add %row_origin, %delta : offset
+  %codes, %scale = func.call @ggml.iq4_nl.codes32(%weight, %origin) : (buffer, offset) -> (vector<32xi8>, f32)
+  %raw = vector.sitofp %codes : vector<32xi8> to vector<32xf32>
+  %scale_v = vector.splat %scale : vector<32xf32>
+  %values = vector.mulf %raw, %scale_v : vector<32xf32>
+  template.return %values : vector<32xf32>
+}
+
+template.def<@qwen4exp.storage_values32> device @qwen4exp_storage_q5(%tag: index, %weight: buffer, %row_origin: offset, %group: index) -> (vector<32xf32>) where [eq(%tag, 6)] {
+  %width = index.constant 32 : index
+  %half = index.constant 16 : index
+  %first = index.mul %group, %width : index
+  %second = index.add %first, %half : index
+  %left, %scale = func.call @ggml.q5_0.codes16(%weight, %row_origin, %first) : (buffer, offset, index) -> (vector<16xi8>, f16)
+  %right, %unused = func.call @ggml.q5_0.codes16(%weight, %row_origin, %second) : (buffer, offset, index) -> (vector<16xi8>, f16)
+  %codes = vector.concat<0> %left, %right : vector<16xi8>, vector<16xi8> -> vector<32xi8>
+  %raw = vector.sitofp %codes : vector<32xi8> to vector<32xf32>
+  %d = scalar.extf %scale : f16 to f32
+  %scale_v = vector.splat %d : vector<32xf32>
+  %values = vector.mulf %raw, %scale_v : vector<32xf32>
+  template.return %values : vector<32xf32>
+}
+
+template.def<@qwen4exp.storage_values32> device @qwen4exp_storage_q4_0(%tag: index, %weight: buffer, %row_origin: offset, %group: index) -> (vector<32xf32>) where [eq(%tag, 2)] {
+  %stride = index.constant 18 : offset
+  %delta = index.scale %group, %stride : index, offset -> offset
+  %origin = index.add %row_origin, %delta : offset
+  %codes, %scale, %minimum = func.call @llm.experts.block32_codes(%tag, %weight, %origin) : (index, buffer, offset) -> (vector<32xi8>, f32, f32)
+  %raw = vector.sitofp %codes : vector<32xi8> to vector<32xf32>
+  %scale_v = vector.splat %scale : vector<32xf32>
+  %values = vector.mulf %raw, %scale_v : vector<32xf32>
+  template.return %values : vector<32xf32>
+}
+
+template.def<@qwen4exp.storage_values32> device @qwen4exp_storage_q5_1(%tag: index, %weight: buffer, %row_origin: offset, %group: index) -> (vector<32xf32>) where [eq(%tag, 7)] {
+  %stride = index.constant 24 : offset
+  %delta = index.scale %group, %stride : index, offset -> offset
+  %origin = index.add %row_origin, %delta : offset
+  %codes, %scale, %minimum = func.call @llm.experts.block32_codes(%tag, %weight, %origin) : (index, buffer, offset) -> (vector<32xi8>, f32, f32)
+  %raw = vector.uitofp %codes : vector<32xi8> to vector<32xf32>
+  %scale_v = vector.splat %scale : vector<32xf32>
+  %min_v = vector.splat %minimum : vector<32xf32>
+  %scaled = vector.mulf %raw, %scale_v : vector<32xf32>
+  %values = vector.addf %scaled, %min_v : vector<32xf32>
+  template.return %values : vector<32xf32>
+}
+
+template.def<@qwen4exp.storage_values32> device @qwen4exp_storage_q4k_q5k(%tag: index, %weight: buffer, %row_origin: offset, %group: index) -> (vector<32xf32>) where [range(%tag, 12, 13)] {
+  %eight = index.constant 8 : index
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %block = index.div %group, %eight : index
+  %local = index.rem %group, %eight : index
+  %left, %scale, %minimum = template.apply<@llm.embedding.k_block.chunk>(%tag, %weight, %row_origin, %block, %local, %zero) : (index, buffer, offset, index, index, index) -> (vector<16xi8>, f32, f32)
+  %right, %unused_scale, %unused_min = template.apply<@llm.embedding.k_block.chunk>(%tag, %weight, %row_origin, %block, %local, %one) : (index, buffer, offset, index, index, index) -> (vector<16xi8>, f32, f32)
+  %codes = vector.concat<0> %left, %right : vector<16xi8>, vector<16xi8> -> vector<32xi8>
+  %raw = vector.uitofp %codes : vector<32xi8> to vector<32xf32>
+  %scale_v = vector.splat %scale : vector<32xf32>
+  %min_v = vector.splat %minimum : vector<32xf32>
+  %scaled = vector.mulf %raw, %scale_v : vector<32xf32>
+  %values = vector.subf %scaled, %min_v : vector<32xf32>
+  template.return %values : vector<32xf32>
+}
+
+template.def<@qwen4exp.storage_values32> device @qwen4exp_storage_q6k(%tag: index, %weight: buffer, %row_origin: offset, %group: index) -> (vector<32xf32>) where [eq(%tag, 14)] {
+  %eight = index.constant 8 : index
+  %block = index.div %group, %eight : index
+  %local = index.rem %group, %eight : index
+  %p0 = index.constant 0 : index
+  %v0 = template.apply<@ggml.q6k.f32_vector4>(%weight, %row_origin, %block, %local, %p0) : (buffer, offset, index, index, index) -> (vector<4xf32>)
+  %p1 = index.constant 1 : index
+  %v1 = template.apply<@ggml.q6k.f32_vector4>(%weight, %row_origin, %block, %local, %p1) : (buffer, offset, index, index, index) -> (vector<4xf32>)
+  %p2 = index.constant 2 : index
+  %v2 = template.apply<@ggml.q6k.f32_vector4>(%weight, %row_origin, %block, %local, %p2) : (buffer, offset, index, index, index) -> (vector<4xf32>)
+  %p3 = index.constant 3 : index
+  %v3 = template.apply<@ggml.q6k.f32_vector4>(%weight, %row_origin, %block, %local, %p3) : (buffer, offset, index, index, index) -> (vector<4xf32>)
+  %p4 = index.constant 4 : index
+  %v4 = template.apply<@ggml.q6k.f32_vector4>(%weight, %row_origin, %block, %local, %p4) : (buffer, offset, index, index, index) -> (vector<4xf32>)
+  %p5 = index.constant 5 : index
+  %v5 = template.apply<@ggml.q6k.f32_vector4>(%weight, %row_origin, %block, %local, %p5) : (buffer, offset, index, index, index) -> (vector<4xf32>)
+  %p6 = index.constant 6 : index
+  %v6 = template.apply<@ggml.q6k.f32_vector4>(%weight, %row_origin, %block, %local, %p6) : (buffer, offset, index, index, index) -> (vector<4xf32>)
+  %p7 = index.constant 7 : index
+  %v7 = template.apply<@ggml.q6k.f32_vector4>(%weight, %row_origin, %block, %local, %p7) : (buffer, offset, index, index, index) -> (vector<4xf32>)
+  %pair4_0 = vector.concat<0> %v0, %v1 : vector<4xf32>, vector<4xf32> -> vector<8xf32>
+  %pair4_1 = vector.concat<0> %v2, %v3 : vector<4xf32>, vector<4xf32> -> vector<8xf32>
+  %pair4_2 = vector.concat<0> %v4, %v5 : vector<4xf32>, vector<4xf32> -> vector<8xf32>
+  %pair4_3 = vector.concat<0> %v6, %v7 : vector<4xf32>, vector<4xf32> -> vector<8xf32>
+  %pair8_0 = vector.concat<0> %pair4_0, %pair4_1 : vector<8xf32>, vector<8xf32> -> vector<16xf32>
+  %pair8_1 = vector.concat<0> %pair4_2, %pair4_3 : vector<8xf32>, vector<8xf32> -> vector<16xf32>
+  %pair16_0 = vector.concat<0> %pair8_0, %pair8_1 : vector<16xf32>, vector<16xf32> -> vector<32xf32>
+  template.return %pair16_0 : vector<32xf32>
+}
+
+template.def<@qwen4exp.storage_values32> device @qwen4exp_storage_f32(%tag: index, %weight: buffer, %row_origin: offset, %group: index) -> (vector<32xf32>) where [eq(%tag, 0)] {
+  %bytes = index.constant 128 : offset
+  %delta = index.scale %group, %bytes : index, offset -> offset
+  %origin = index.add %row_origin, %delta : offset
+  %view = buffer.view %weight[%origin] : buffer -> view<32xf32>
+  %values = vector.load %view[0] : view<32xf32> -> vector<32xf32>
+  template.return %values : vector<32xf32>
+}
+
+template.def<@qwen4exp.storage_values32> device @qwen4exp_storage_bf16(%tag: index, %weight: buffer, %row_origin: offset, %group: index) -> (vector<32xf32>) where [eq(%tag, 30)] {
+  %bytes = index.constant 64 : offset
+  %delta = index.scale %group, %bytes : index, offset -> offset
+  %origin = index.add %row_origin, %delta : offset
+  %view = buffer.view %weight[%origin] : buffer -> view<32xbf16>
+  %stored = vector.load %view[0] : view<32xbf16> -> vector<32xbf16>
+  %values = vector.extf %stored : vector<32xbf16> to vector<32xf32>
+  template.return %values : vector<32xf32>
+}
+
+template.decl @qwen4exp.storage_bf16_partial(%tag: index, %width: index, %input_origin: offset, %weight_origin: offset, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (f32)
+
+template.def<@qwen4exp.storage_bf16_partial> device @qwen4exp_storage_bf16_partial(%tag: index, %width: index, %input_origin: offset, %weight_origin: offset, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (f32) {
+  %width32 = index.constant 32 : index
+  %groups = index.div %width, %width32 : index
+  %view = buffer.view %input[%input_origin] : buffer -> view<[%groups]x32xbf16>
+  %zero = index.constant 0 : index
+  %empty = vector.splatf 0.0 : vector<32xf32>
+  %sum = scf.for %group = [%lane to %groups step %stride](%acc = %empty : vector<32xf32>) -> (vector<32xf32>) {
+    %bounded = index.assume %group [lt(%group, %groups)] : index
+    %x = vector.load %view[%bounded, %zero] : view<[%groups]x32xbf16> -> vector<32xbf16>
+    %values = vector.extf %x : vector<32xbf16> to vector<32xf32>
+    %weights = template.apply<@qwen4exp.storage_values32>(%tag, %weight, %weight_origin, %bounded) : (index, buffer, offset, index) -> (vector<32xf32>)
+    %next = vector.fmaf %values, %weights, %acc : vector<32xf32>
+    scf.yield %next : vector<32xf32>
+  }
+  %zero_f32 = scalar.constant 0.0 : f32
+  %result = vector.reduce<addf> %sum, %zero_f32 : vector<32xf32>, f32
+  template.return %result : f32
+}
+
+func.decl @ggml.q8_0.bf16_partial(%width: index, %input_origin: offset, %weight_origin: offset, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (f32)
+
+template.decl @qwen4exp.weight_bf16_partial(%tag: index, %width: index, %input_origin: offset, %weight_origin: offset, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (f32)
+
+template.def<@qwen4exp.weight_bf16_partial> device @qwen4exp_weight_bf16_partial(%tag: index, %width: index, %input_origin: offset, %weight_origin: offset, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (f32) {
+  %q8 = index.constant 8 : index
+  %fast = index.cmp eq, %tag, %q8 : index
+  %dot = scf.if %fast -> (f32) {
+    %part = func.call @ggml.q8_0.bf16_partial(%width, %input_origin, %weight_origin, %lane, %stride, %input, %weight) : (index, offset, offset, index, index, buffer, buffer) -> (f32)
+    scf.yield %part : f32
+  } else {
+    %part = scf.switch %tag -> (f32) {
+      case 0 {
+        %codec = index.constant 0 : index
+        %value = template.apply<@qwen4exp.storage_bf16_partial>(%codec, %width, %input_origin, %weight_origin, %lane, %stride, %input, %weight) : (index, index, offset, offset, index, index, buffer, buffer) -> (f32)
+        scf.yield %value : f32
+      }
+      case 2 {
+        %codec = index.constant 2 : index
+        %value = template.apply<@qwen4exp.storage_bf16_partial>(%codec, %width, %input_origin, %weight_origin, %lane, %stride, %input, %weight) : (index, index, offset, offset, index, index, buffer, buffer) -> (f32)
+        scf.yield %value : f32
+      }
+      case 12 {
+        %codec = index.constant 12 : index
+        %value = template.apply<@qwen4exp.storage_bf16_partial>(%codec, %width, %input_origin, %weight_origin, %lane, %stride, %input, %weight) : (index, index, offset, offset, index, index, buffer, buffer) -> (f32)
+        scf.yield %value : f32
+      }
+      case 13 {
+        %codec = index.constant 13 : index
+        %value = template.apply<@qwen4exp.storage_bf16_partial>(%codec, %width, %input_origin, %weight_origin, %lane, %stride, %input, %weight) : (index, index, offset, offset, index, index, buffer, buffer) -> (f32)
+        scf.yield %value : f32
+      }
+      case 14 {
+        %codec = index.constant 14 : index
+        %value = template.apply<@qwen4exp.storage_bf16_partial>(%codec, %width, %input_origin, %weight_origin, %lane, %stride, %input, %weight) : (index, index, offset, offset, index, index, buffer, buffer) -> (f32)
+        scf.yield %value : f32
+      }
+      case 23 {
+        %codec = index.constant 23 : index
+        %value = template.apply<@qwen4exp.storage_bf16_partial>(%codec, %width, %input_origin, %weight_origin, %lane, %stride, %input, %weight) : (index, index, offset, offset, index, index, buffer, buffer) -> (f32)
+        scf.yield %value : f32
+      }
+      case 30 {
+        %codec = index.constant 30 : index
+        %value = template.apply<@qwen4exp.storage_bf16_partial>(%codec, %width, %input_origin, %weight_origin, %lane, %stride, %input, %weight) : (index, index, offset, offset, index, index, buffer, buffer) -> (f32)
+        scf.yield %value : f32
+      }
+      default {
+        %zero = scalar.constant 0.0 : f32
+        scf.yield %zero : f32
+      }
+    }
+    scf.yield %part : f32
+  }
+  template.return %dot : f32
+}
+
+target.decl @llm.platform.target.wave32
+
+func.decl @llm.epoch.recurrent_token_count(%count: buffer, %capacity: index) -> (index)
+
+func.decl pure @llm.epoch.recurrent_token_workers(%capacity: index, %groups: index, %units: index) -> (index)
+
+kernel.def target(@llm.platform.target.wave32) @qwen4exp_counted_bf16_mixed(%rows: index, %columns: index, %tag: index) {
+  %four = index.constant 4 : index
+  %tail = index.constant 3 : index
+  %padded = index.add %columns, %tail : index
+  %groups = index.div %padded, %four : index
+  %units = target.execution.unit.count : index
+  %workers = func.call pure @llm.epoch.recurrent_token_workers(%rows, %groups, %units) : (index, index, index) -> (index)
+  %threads = index.constant 128 : index
+  %one = index.constant 1 : index
+  kernel.launch.config workgroups(%groups, %workers, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%tag: index, %width_arg: index, %columns_arg: index, %capacity: index, %weight_base: offset, %count_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
+  %count, %input, %weight, %output = buffer.assume.noalias %count_arg, %input_arg, %weight_arg, %output_arg : buffer, buffer, buffer, buffer
+  %K = index.assume %width_arg [range(%width_arg, 32, 32768), multiple_of(%width_arg, 32)] : index
+  %N = index.assume %columns_arg [range(%columns_arg, 1, 32768)] : index
+  %T = index.assume %capacity [range(%capacity, 1, 32768)] : index
+  %end = func.call @llm.epoch.recurrent_token_count(%count, %T) : (buffer, index) -> (index)
+  %group = kernel.workgroup.id<x> : index
+  %wave = kernel.subgroup.id : index
+  %four = index.constant 4 : index
+  %row = index.madd %group, %four, %wave : index
+  %live_row = index.cmp ult, %row, %N : index
+  scf.if %live_row {
+    %lane = kernel.subgroup.lane.id : index
+    %step = index.constant 32 : index
+    %two = index.constant 2 : offset
+    %row_bytes = func.call pure @qwen4exp.storage_row_bytes(%K, %tag) : (index, index) -> (offset)
+    %row_origin = index.scale %row, %row_bytes : index, offset -> offset
+    %wo = index.add %weight_base, %row_origin : offset
+    %input_bytes = index.scale %K, %two : index, offset -> offset
+    %first = kernel.workgroup.id<y> : index
+    %stride = kernel.workgroup.count<y> : index
+    %o = index.constant 0 : offset
+    %out = buffer.view %output[%o] : buffer -> view<[%T]x[%N]xbf16>
+    scf.for %token = [%first to %end step %stride] {
+      %io = index.scale %token, %input_bytes : index, offset -> offset
+      %partial = template.apply<@qwen4exp.weight_bf16_partial>(%tag, %K, %io, %wo, %lane, %step, %input, %weight) : (index, index, offset, offset, index, index, buffer, buffer) -> (f32)
+      %sum = kernel.subgroup.reduce<addf> %partial : f32
+      %z = index.constant 0 : index
+      %leader = index.cmp eq, %lane, %z : index
+      scf.if %leader {
+        %packed = scalar.fptrunc %sum : f32 to bf16
+        view.store %packed, %out[%token, %row] : bf16, view<[%T]x[%N]xbf16>
+      }
+    }
+  }
+  kernel.return
+}

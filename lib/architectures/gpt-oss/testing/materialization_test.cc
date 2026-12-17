@@ -123,32 +123,46 @@ TEST(GptOssMaterialization, FullRootConsumesBiasedAttentionAndExperts) {
       for (const auto *kernel :
            {"llm.decoder.prepare_qk_bias_yarn_h64",
             "llm.decoder.add_bias_active", "llm.decoder.publish_kv_h64",
-            "llm.attention.attend_sink_h64", "llm.routing.weighted_topk"})
+            "llm.attention.attend_sink_h64"})
         EXPECT_NE(text.find(std::string("kernel.launch @") + kernel + "["),
                   std::string::npos)
             << kernel;
-      const std::vector<const char *> small_route =
-          rows == 8
-              ? std::vector<
-                    const char *>{"llm.routing.softmax_selected_top4_pairs",
-                                  "llm.experts.mxfp4_gate_up_cohort",
-                                  "llm.experts.mxfp4_down_cohort"}
-              : std::vector<const char *>{"llm.routing.softmax_selected_topk",
-                                          "llm.experts.mxfp4_gate_up_small",
-                                          "llm.experts.mxfp4_down_small"};
+      const auto weighted =
+          text.find("kernel.launch @llm.routing.weighted_topk[");
+      if (rows == 1)
+        EXPECT_EQ(weighted, std::string::npos);
+      else
+        EXPECT_NE(weighted, std::string::npos);
+      std::vector<const char *> small_route;
+      if (rows == 1) {
+        small_route = {"llm.routing.softmax_selected_topk",
+                       "llm.experts.mxfp4_gate_up_decode",
+                       "llm.experts.mxfp4_down_residual"};
+      } else if (rows == 8) {
+        small_route = {"llm.routing.softmax_selected_top4_pairs",
+                       "llm.experts.mxfp4_gate_up_cohort",
+                       "llm.experts.mxfp4_down_cohort"};
+      } else {
+        small_route = {"llm.routing.softmax_selected_topk",
+                       "llm.experts.mxfp4_gate_up_small",
+                       "llm.experts.mxfp4_down_small"};
+      }
       for (const auto *kernel : small_route)
         EXPECT_NE(text.find(std::string("kernel.launch @") + kernel + "["),
                   std::string::npos)
             << kernel;
-      // The production epoch must select the existing operation, rather than
-      // merely link a grouped implementation that remains unreachable.
+      // The 17-row epoch retains both paths because grouped execution depends
+      // on the live rows' expert reuse. The smaller epochs use indexed paths.
+      const auto small_grouping =
+          text.find("kernel.launch @llm.experts.mxfp4_small_grouping_count");
+      EXPECT_EQ(small_grouping != std::string::npos, rows == 17);
       for (const auto *kernel :
            {"llm.experts.group_counts_g64_x32_t4_large",
             "llm.platform.experts.grouped_half.mxfp4_gate_up_large",
             "llm.platform.experts.grouped_half.mxfp4_down_large"}) {
         const auto launch =
             text.find(std::string("kernel.launch @") + kernel + "[");
-        if (rows >= 64)
+        if (rows == 17 || rows >= 64)
           EXPECT_NE(launch, std::string::npos) << kernel;
         else
           EXPECT_EQ(launch, std::string::npos) << kernel;

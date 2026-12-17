@@ -46,7 +46,7 @@ def _label(value):
         if part in ["", ".", ".."]:
             fail("invalid assembly source/product path: " + value)
 
-def ordinary_assembly(family, resource_stem, unsupported, publication = None, context_limit = None, runtime_pool_keys = ["loom_port.attention.pool_capacity"], architecture_srcs = [], implementation_srcs = [], publisher_symbol = None, source_facts_symbol = None, specialized_decode = True, execution_backbone = None, backbone_excluded_srcs = [], owning_package = None):
+def ordinary_assembly(family, resource_stem, unsupported, publication = None, context_limit = None, runtime_pool_keys = ["loom_port.attention.pool_capacity"], architecture_srcs = [], implementation_srcs = [], publisher_symbol = None, source_facts_symbol = None, specialized_decode = True, execution_backbone = None, backbone_excluded_srcs = [], owning_package = None, shared_kv_plane = False):
     """Declare an existing ordinary seven-buffer boundary and its source closure."""
     owning_package = owning_package or "lib/architectures/" + family
     return struct(
@@ -58,6 +58,7 @@ def ordinary_assembly(family, resource_stem, unsupported, publication = None, co
         implementation_srcs = implementation_srcs,
         execution_backbone = execution_backbone,
         backbone_excluded_srcs = backbone_excluded_srcs,
+        shared_kv_plane = shared_kv_plane,
         publication = publication,
         context_limit = context_limit,
         unsupported = unsupported,
@@ -224,6 +225,13 @@ func.def public inline @ordinary.unsupported() -> (buffer) {
   func.return %value : buffer
 }
 '''.replace("ROOT_HEX", _hex_ascii(entry.roots[0])).replace("DIAGNOSTIC_HEX", _hex_ascii(entry.unsupported))
+    if entry.shared_kv_plane:
+        source += """template.decl @ordinary.kv_planes_per_layer() -> (i64)
+template.def<@ordinary.kv_planes_per_layer> priority(10) @ordinary_shared_kv_plane() -> (i64) {
+  %one = scalar.constant 1 : i64
+  template.return %one : i64
+}
+"""
     if entry.decode_root:
         source += '''config.decl @loom_port.serving.token_capacity : index
 global.rodata.def @ordinary_decode_root = bytes("DECODE_HEX")

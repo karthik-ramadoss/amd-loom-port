@@ -21,7 +21,7 @@ text = ["""// Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 kernel.decl @loom_port.phi3.validate_chunk(%rows:index,%capacity:index) launch(%rows:index,%capacity:index,%origin:offset,%count:buffer,%epoch:buffer,%checked_count:buffer,%checked_epoch:buffer)
 kernel.decl @llm.projection.split_gate_up(%rows:index,%width:index) launch(%rows:index,%width:index,%count:buffer,%fused:buffer,%gate:buffer,%up:buffer)
-kernel.decl @llm.attention.prepare_qk_partial_factored_h128(%rows:index,%heads:index) launch(%capacity:index,%step:f32,%amplitude:f32,%origin:offset,%epoch:buffer,%projection:buffer,%factors:buffer,%output:buffer)
+kernel.decl @llm.attention.prepare_qk_factored_width(%rows:index,%heads:index) launch(%h:index,%r:index,%factored:i1,%capacity:index,%step:f32,%amplitude:f32,%origin:offset,%epoch:buffer,%projection:buffer,%factors:buffer,%output:buffer)
 """]
 
 
@@ -203,7 +203,14 @@ LONG_FACTORS = [
     44.15999984741211,
     47.77000045776367,
 ]
-for rows, heads in [(1, 24), (1, 8), (17, 2), (65, 2)]:
+for rows, heads, width in [
+    (1, 24, 128),
+    (1, 8, 128),
+    (17, 2, 128),
+    (65, 2, 128),
+    (1, 32, 96),
+    (17, 2, 96),
+]:
     for capacity, base, active, nonuniform, original in dict.fromkeys(
         [
             (4096, 0, rows, False, False),
@@ -238,13 +245,16 @@ for rows, heads in [(1, 24), (1, 8), (17, 2), (65, 2)]:
         for row in range(rows):
             for head in range(heads):
                 valid = 0 < active <= rows and row < active and base + row < capacity
-                x = [f32(((j * 7 + head * 3 + row) % 29 - 14) / 4) for j in range(128)]
+                x = [
+                    f32(((j * 7 + head * 3 + row) % 29 - 14) / 4) for j in range(width)
+                ]
                 for j, value in zip(
-                    range(96, 102), [-0.0, 0.0, 2**-149, math.inf, -math.inf, math.nan]
+                    range(96, min(width, 102)),
+                    [-0.0, 0.0, 2**-149, math.inf, -math.inf, math.nan],
                 ):
                     x[j] = value
-                raw += x if valid else [math.nan] * 128
-                y = [0.0] * 128
+                raw += x if valid else [math.nan] * width
+                y = [0.0] * width
                 if valid:
                     y = x.copy()
                     for j in range(48):
@@ -255,11 +265,12 @@ for rows, heads in [(1, 24), (1, 8), (17, 2), (65, 2)]:
                         y[j + 48] = f32(amplitude * (x[j + 48] * c + x[j] * s))
                 at = len(out)
                 out += y
-                tails.append(("output", at + 96, 32))
+                if width > 96:
+                    tails.append(("output", at + 96, width - 96))
         # Same predeclared local trigonometric budget motif as YaRN fixtures.
         budget = 2e-5 + 2e-5 * 3.5 * amplitude
         case(
-            f"rope_r{rows}_h{heads}_c{capacity}_p{base}_n{active}_f{int(nonuniform)}",
+            f"rope_w{width}_r{rows}_h{heads}_c{capacity}_p{base}_n{active}_f{int(nonuniform)}",
             dict(
                 epoch=bytes([71]) * 20 + struct.pack("<5i", active, base, 7, 9, 0),
                 input=floats(raw),
@@ -272,7 +283,10 @@ for rows, heads in [(1, 24), (1, 8), (17, 2), (65, 2)]:
  %origin = index.constant 20 : offset
  %step = scalar.constant {step:.17e} : f32
  %amplitude = scalar.constant {amplitude:.17e} : f32
- kernel.launch @llm.attention.prepare_qk_partial_factored_h128[%rows,%heads](%capacity,%step,%amplitude,%origin,%epoch,%input,%factors,%output) : [index,index](index,f32,f32,offset,buffer,buffer,buffer,buffer)
+ %H = index.constant {width} : index
+ %R = index.constant 96 : index
+ %factored = scalar.constant true : i1
+ kernel.launch @llm.attention.prepare_qk_factored_width[%rows,%heads](%H,%R,%factored,%capacity,%step,%amplitude,%origin,%epoch,%input,%factors,%output) : [index,index](index,index,i1,index,f32,f32,offset,buffer,buffer,buffer,buffer)
 """,
             budget=budget,
             tails=tails,

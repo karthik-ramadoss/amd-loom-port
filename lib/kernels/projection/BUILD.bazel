@@ -10,10 +10,11 @@ filegroup(
         ["*.loom"],
         exclude = [
             "counted_bf16_q8.loom",
+            "decode_qkv.loom",
             "direct_f32.loom",
             "singleton_gemv.loom",
         ],
-    ),
+    ) + ["//lib/kernels/attention:descriptor.loom"],
 )
 
 filegroup(

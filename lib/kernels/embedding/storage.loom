@@ -23,7 +23,7 @@ template.def<@llm.embedding.block_bytes> @llm_embedding_q6k_bytes(%tag: index) -
   template.return %bytes : index
 }
 
-template.def<@llm.embedding.block_bytes> @llm_embedding_q1_bytes(%tag: index) -> (index) where [eq(%tag, 41)] {
+template.def<@llm.embedding.block_bytes> @llm_embedding_ultralow_bytes(%tag: index) -> (index) where [range(%tag, 41, 42)] {
   %bytes = index.constant 18 : index
   template.return %bytes : index
 }
@@ -35,6 +35,41 @@ template.def<@llm.embedding.block_bytes> @llm_embedding_q5_1_bytes(%tag: index) 
 
 template.def<@llm.embedding.block_bytes> @llm_embedding_q5_0_bytes(%tag: index) -> (index) where [eq(%tag, 6)] {
   %bytes = index.constant 22 : index
+  template.return %bytes : index
+}
+
+template.def<@llm.embedding.block_bytes> @llm_embedding_iq4_nl_bytes(%tag: index) -> (index) where [eq(%tag, 20)] {
+  %bytes = index.constant 18 : index
+  template.return %bytes : index
+}
+
+template.def<@llm.embedding.block_bytes> @llm_embedding_iq3_s_bytes(%tag: index) -> (index) where [eq(%tag, 21)] {
+  %bytes = index.constant 110 : index
+  template.return %bytes : index
+}
+
+template.def<@llm.embedding.block_bytes> @llm_embedding_iq2_s_bytes(%tag: index) -> (index) where [eq(%tag, 22)] {
+  %bytes = index.constant 82 : index
+  template.return %bytes : index
+}
+
+template.def<@llm.embedding.block_bytes> @llm_embedding_iq4_xs_bytes(%tag: index) -> (index) where [eq(%tag, 23)] {
+  %bytes = index.constant 136 : index
+  template.return %bytes : index
+}
+
+template.def<@llm.embedding.block_bytes> @llm_embedding_q4_0_bytes(%tag: index) -> (index) where [eq(%tag, 2)] {
+  %bytes = index.constant 18 : index
+  template.return %bytes : index
+}
+
+template.def<@llm.embedding.block_bytes> @llm_embedding_q3k_bytes(%tag: index) -> (index) where [eq(%tag, 11)] {
+  %bytes = index.constant 110 : index
+  template.return %bytes : index
+}
+
+template.def<@llm.embedding.block_bytes> @llm_embedding_mxfp4_bytes(%tag: index) -> (index) where [eq(%tag, 39)] {
+  %bytes = index.constant 17 : index
   template.return %bytes : index
 }
 
@@ -74,11 +109,35 @@ template.def<@llm.embedding.row_geometry> @llm_embedding_q8_geometry(%hidden: in
   template.return
 }
 
+template.def<@llm.embedding.row_geometry> @llm_embedding_q4_0_geometry(%hidden: index, %tag: index) where [eq(%tag, 2), range(%hidden, 32, 32768), multiple_of(%hidden, 32)] {
+  template.return
+}
+
+template.def<@llm.embedding.row_geometry> @llm_embedding_q3k_geometry(%hidden: index, %tag: index) where [eq(%tag, 11), range(%hidden, 256, 32768), multiple_of(%hidden, 256)] {
+  template.return
+}
+
 template.def<@llm.embedding.row_geometry> @llm_embedding_k_geometry(%hidden: index, %tag: index) where [range(%tag, 12, 14), ge(%hidden, 256), multiple_of(%hidden, 256)] {
   template.return
 }
 
 template.def<@llm.embedding.row_geometry> @llm_embedding_q1_geometry(%hidden: index, %tag: index) where [eq(%tag, 41), range(%hidden, 128, 32768), multiple_of(%hidden, 128)] {
+  template.return
+}
+
+template.def<@llm.embedding.row_geometry> @llm_embedding_q2_0_geometry(%hidden: index, %tag: index) where [eq(%tag, 42), range(%hidden, 64, 32768), multiple_of(%hidden, 64)] {
+  template.return
+}
+
+template.def<@llm.embedding.row_geometry> @llm_embedding_iq4_nl_geometry(%hidden: index, %tag: index) where [eq(%tag, 20), range(%hidden, 32, 32768), multiple_of(%hidden, 32)] {
+  template.return
+}
+
+template.def<@llm.embedding.row_geometry> @llm_embedding_iq256_geometry(%hidden: index, %tag: index) where [range(%tag, 21, 23), range(%hidden, 256, 32768), multiple_of(%hidden, 256)] {
+  template.return
+}
+
+template.def<@llm.embedding.row_geometry> @llm_embedding_mxfp4_geometry(%hidden: index, %tag: index) where [eq(%tag, 39), range(%hidden, 32, 32768), multiple_of(%hidden, 32)] {
   template.return
 }
 
@@ -108,7 +167,16 @@ template.def<@llm.embedding.table_contract> @llm_embedding_table_contract(%rows:
     %q5_0_tag = index.constant 6 : index
     %q5_0 = index.cmp eq, %tag, %q5_0_tag : index
     %q5 = scalar.ori %q5_0, %q5_1 : i1
-    %small_encoding = scalar.ori %q8, %q5 : i1
+    %iq4_nl_tag = index.constant 20 : index
+    %iq4_nl = index.cmp eq, %tag, %iq4_nl_tag : index
+    %q8_or_q5 = scalar.ori %q8, %q5 : i1
+    %q4_0_tag = index.constant 2 : index
+    %q4_0 = index.cmp eq, %tag, %q4_0_tag : index
+    %other_small = scalar.ori %iq4_nl, %q4_0 : i1
+    %mxfp4_tag = index.constant 39 : index
+    %mxfp4 = index.cmp eq, %tag, %mxfp4_tag : index
+    %small_or_mx = scalar.ori %other_small, %mxfp4 : i1
+    %small_encoding = scalar.ori %q8_or_q5, %small_or_mx : i1
     scf.if %small_encoding {
       %q8_limit = index.constant 32768 : index
       template.apply<@llm.embedding.bounded_extent>(%hidden, %q8_limit) : (index, index)
@@ -119,7 +187,11 @@ template.def<@llm.embedding.table_contract> @llm_embedding_table_contract(%rows:
     %q1 = index.cmp eq, %tag, %q1_tag : index
     %q1_block = index.constant 128 : index
     %other_values = scf.select %small_encoding, %small_block, %large_block : index
-    %block_values = scf.select %q1, %q1_block, %other_values : index
+    %q2_tag = index.constant 42 : index
+    %q2 = index.cmp eq, %tag, %q2_tag : index
+    %q2_block = index.constant 64 : index
+    %q1_or_other = scf.select %q1, %q1_block, %other_values : index
+    %block_values = scf.select %q2, %q2_block, %q1_or_other : index
     %block_bytes = template.apply<@llm.embedding.block_bytes>(%tag) : (index) -> (index)
     %blocks = index.div %hidden, %block_values : index
     %block_limit = index.div %maximum, %block_bytes : index
@@ -154,9 +226,13 @@ template.decl @llm.token_embedding_q5_1_f32.row(%hidden: index, %token: i32, %ou
 
 template.decl @llm.token_embedding_q5_0_f32.row(%hidden: index, %token: i32, %output_origin: offset, %weight: buffer, %output: buffer)
 
+func.decl @llm.embedding.iq4_row(%hidden: index, %nl: i1, %token: i32, %output_origin: offset, %weight: buffer, %output: buffer)
+
 template.decl @llm.embedding.decode_f32_row(%hidden: index, %tag: index, %token: i32, %output_origin: offset, %weight: buffer, %output: buffer)
 
-template.def<@llm.embedding.decode_f32_row> device @llm_embedding_decode_f32_row(%hidden: index, %tag: index, %token: i32, %output_origin: offset, %weight: buffer, %output: buffer) {
+template.decl @llm.embedding.decode_existing_f32_row(%hidden: index, %tag: index, %token: i32, %output_origin: offset, %weight: buffer, %output: buffer)
+
+template.def<@llm.embedding.decode_existing_f32_row> device @llm_embedding_decode_existing_f32_row(%hidden: index, %tag: index, %token: i32, %output_origin: offset, %weight: buffer, %output: buffer) {
   %q5_0_tag = index.constant 6 : index
   %q5_0 = index.cmp eq, %tag, %q5_0_tag : index
   scf.if %q5_0 {
@@ -196,32 +272,109 @@ template.def<@llm.embedding.decode_f32_row> device @llm_embedding_decode_f32_row
               %scale = scalar.constant 1.0 : f32
               template.apply<@llm.token_embedding_q8_0_f32.row>(%q8_hidden, %token, %output_origin, %scale, %weight, %output) : (index, i32, offset, f32, buffer, buffer)
             } else {
-              %k_hidden = index.assume %hidden [ge(%hidden, 256), multiple_of(%hidden, 256)] : index
-              %q4_tag = index.constant 12 : index
-              %q5_tag = index.constant 13 : index
-              %q4 = index.cmp eq, %tag, %q4_tag : index
-              %q5 = index.cmp eq, %tag, %q5_tag : index
-              %q4_bytes = index.constant 144 : index
-              %q5_bytes = index.constant 176 : index
-              %q6_bytes = index.constant 210 : index
-              %other_bytes = scf.select %q5, %q5_bytes, %q6_bytes : index
-              %block_bytes = scf.select %q4, %q4_bytes, %other_bytes : index
-              %block_values = index.constant 256 : index
-              %blocks = index.div %k_hidden, %block_values : index
-              %row_bytes = index.mul %blocks, %block_bytes : index
-              scf.if %q4 {
-                template.apply<@llm.token_embedding_q4k_f32.row>(%k_hidden, %row_bytes, %token, %output_origin, %weight, %output) : (index, index, i32, offset, buffer, buffer)
+              %nl_tag = index.constant 20 : index
+              %xs_tag = index.constant 23 : index
+              %nl = index.cmp eq, %tag, %nl_tag : index
+              %xs = index.cmp eq, %tag, %xs_tag : index
+              %iq4 = scalar.ori %nl, %xs : i1
+              scf.if %iq4 {
+                func.call @llm.embedding.iq4_row(%hidden, %nl, %token, %output_origin, %weight, %output) : (index, i1, i32, offset, buffer, buffer)
               } else {
-                scf.if %q5 {
-                  template.apply<@llm.token_embedding_q5k_f32.row>(%k_hidden, %row_bytes, %token, %output_origin, %weight, %output) : (index, index, i32, offset, buffer, buffer)
+                %k_hidden = index.assume %hidden [ge(%hidden, 256), multiple_of(%hidden, 256)] : index
+                %q4_tag = index.constant 12 : index
+                %q5_tag = index.constant 13 : index
+                %q4 = index.cmp eq, %tag, %q4_tag : index
+                %q5 = index.cmp eq, %tag, %q5_tag : index
+                %q4_bytes = index.constant 144 : index
+                %q5_bytes = index.constant 176 : index
+                %q6_bytes = index.constant 210 : index
+                %other_bytes = scf.select %q5, %q5_bytes, %q6_bytes : index
+                %block_bytes = scf.select %q4, %q4_bytes, %other_bytes : index
+                %block_values = index.constant 256 : index
+                %blocks = index.div %k_hidden, %block_values : index
+                %row_bytes = index.mul %blocks, %block_bytes : index
+                scf.if %q4 {
+                  template.apply<@llm.token_embedding_q4k_f32.row>(%k_hidden, %row_bytes, %token, %output_origin, %weight, %output) : (index, index, i32, offset, buffer, buffer)
                 } else {
-                  template.apply<@llm.token_embedding_q6k_f32.row>(%k_hidden, %row_bytes, %token, %output_origin, %weight, %output) : (index, index, i32, offset, buffer, buffer)
+                  scf.if %q5 {
+                    template.apply<@llm.token_embedding_q5k_f32.row>(%k_hidden, %row_bytes, %token, %output_origin, %weight, %output) : (index, index, i32, offset, buffer, buffer)
+                  } else {
+                    template.apply<@llm.token_embedding_q6k_f32.row>(%k_hidden, %row_bytes, %token, %output_origin, %weight, %output) : (index, index, i32, offset, buffer, buffer)
+                  }
                 }
               }
             }
           }
         }
       }
+    }
+  }
+  template.return
+}
+
+template.decl @llm.token_embedding_q4_0_f32.row(%hidden: index, %token: i32, %output_origin: offset, %weight: buffer, %output: buffer)
+
+template.decl @llm.token_embedding_q3k_f32.row(%hidden: index, %token: i32, %output_origin: offset, %weight: buffer, %output: buffer)
+
+template.decl @llm.embedding.lowbit_values32(%tag: index, %weight: buffer, %row_origin: offset, %group: index) -> (vector<32xf32>)
+
+template.decl @llm.embedding.decode_lowbit_row(%width: index, %block_values: index, %tag: index, %token: i32, %output_origin: offset, %weight: buffer, %output: buffer)
+
+template.def<@llm.embedding.decode_lowbit_row> device @llm_embedding_decode_lowbit_row(%width: index, %block_values: index, %tag: index, %token: i32, %output_origin: offset, %weight: buffer, %output: buffer) {
+  %thirty_two = index.constant 32 : index
+  %threads = index.constant 256 : index
+  %thread = kernel.workitem.id<x> : index
+  %groups = index.div %width, %thirty_two : index
+  %blocks = index.div %width, %block_values : index
+  %bytes = template.apply<@llm.embedding.block_bytes>(%tag) : (index) -> (index)
+  %row_bytes_i = index.mul %blocks, %bytes : index
+  %row_bytes = index.cast %row_bytes_i : index to offset
+  %id = index.cast %token : i32 to index
+  %row_origin = index.scale %id, %row_bytes : index, offset -> offset
+  %out = buffer.view %output[%output_origin] : buffer -> view<[%width]xf32>
+  scf.for %group = [%thread to %groups step %threads] {
+    %decoded = template.apply<@llm.embedding.lowbit_values32>(%tag, %weight, %row_origin, %group) : (index, buffer, offset, index) -> (vector<32xf32>)
+    %column = index.mul %group, %thirty_two : index
+    vector.store %decoded, %out[%column] : vector<32xf32>, view<[%width]xf32>
+  }
+  template.return
+}
+
+template.def<@llm.embedding.decode_f32_row> device priority(10) @llm_embedding_decode_iq_s_row(%hidden: index, %tag: index, %token: i32, %output_origin: offset, %weight: buffer, %output: buffer) where [range(%tag, 21, 22)] {
+  %width = index.assume %hidden [range(%hidden, 256, 32768), multiple_of(%hidden, 256)] : index
+  %block = index.constant 256 : index
+  template.apply<@llm.embedding.decode_lowbit_row>(%width, %block, %tag, %token, %output_origin, %weight, %output) : (index, index, index, i32, offset, buffer, buffer)
+  template.return
+}
+
+template.def<@llm.embedding.decode_f32_row> device priority(10) @llm_embedding_decode_mxfp4_row(%hidden: index, %tag: index, %token: i32, %output_origin: offset, %weight: buffer, %output: buffer) where [eq(%tag, 39)] {
+  %width = index.assume %hidden [range(%hidden, 32, 32768), multiple_of(%hidden, 32)] : index
+  %block = index.constant 32 : index
+  template.apply<@llm.embedding.decode_lowbit_row>(%width, %block, %tag, %token, %output_origin, %weight, %output) : (index, index, index, i32, offset, buffer, buffer)
+  template.return
+}
+
+template.def<@llm.embedding.decode_f32_row> device priority(10) @llm_embedding_decode_q2_0_row(%hidden: index, %tag: index, %token: i32, %output_origin: offset, %weight: buffer, %output: buffer) where [eq(%tag, 42)] {
+  %width = index.assume %hidden [range(%hidden, 64, 32768), multiple_of(%hidden, 64)] : index
+  %block = index.constant 64 : index
+  template.apply<@llm.embedding.decode_lowbit_row>(%width, %block, %tag, %token, %output_origin, %weight, %output) : (index, index, index, i32, offset, buffer, buffer)
+  template.return
+}
+
+template.def<@llm.embedding.decode_f32_row> device @llm_embedding_decode_f32_row(%hidden: index, %tag: index, %token: i32, %output_origin: offset, %weight: buffer, %output: buffer) {
+  %q4_tag = index.constant 2 : index
+  %q4 = index.cmp eq, %tag, %q4_tag : index
+  scf.if %q4 {
+    %width = index.assume %hidden [range(%hidden, 32, 32768), multiple_of(%hidden, 32)] : index
+    template.apply<@llm.token_embedding_q4_0_f32.row>(%width, %token, %output_origin, %weight, %output) : (index, i32, offset, buffer, buffer)
+  } else {
+    %q3_tag = index.constant 11 : index
+    %q3 = index.cmp eq, %tag, %q3_tag : index
+    scf.if %q3 {
+      %width = index.assume %hidden [range(%hidden, 256, 32768), multiple_of(%hidden, 256)] : index
+      template.apply<@llm.token_embedding_q3k_f32.row>(%width, %token, %output_origin, %weight, %output) : (index, i32, offset, buffer, buffer)
+    } else {
+      template.apply<@llm.embedding.decode_existing_f32_row>(%hidden, %tag, %token, %output_origin, %weight, %output) : (index, index, i32, offset, buffer, buffer)
     }
   }
   template.return

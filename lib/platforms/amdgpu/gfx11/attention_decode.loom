@@ -278,17 +278,40 @@ kernel.def target(@llm.platform.target.wave32) @llm.platform.attention.decode_st
   kernel.return
 }
 
+template.decl @llm.attention.combine_partitions(%h: index, %heads: index, %head: index, %slots: index, %parts: index, %state_origin: offset, %output_origin: offset, %state: buffer, %output: buffer)
+
 template.decl @llm.platform.attention.combine_decode_body(%shared_fold: i1, %H0: index, %QH0: index, %capacity: index, %window: index, %slots0: index, %co: offset, %so: offset, %oo: offset, %has_sink: i1, %sink_origin: offset, %control: buffer, %state: buffer, %sinks: buffer, %output: buffer)
 
 kernel.def target(@llm.platform.target.wave32) @llm.platform.attention.combine_decode_state(%heads0: index) {
   %one = index.constant 1 : index
-  %thirtytwo = index.constant 32 : index
+  %threads = index.constant 128 : index
   %heads = index.assume %heads0 [range(%heads0, 0, 128)] : index
-  kernel.launch.config workgroups(%heads, %one, %one) workgroup_size(%thirtytwo, %one, %one) : index
+  kernel.launch.config workgroups(%heads, %one, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%H0: index, %QH0: index, %capacity: index, %window: index, %slots0: index, %co: offset, %so: offset, %oo: offset, %has_sink: i1, %sink_origin: offset, %control: buffer, %state: buffer, %sinks: buffer, %output: buffer) {
-  %wide = index.constant 128 : index
-  %shared_fold = index.cmp eq, %H0, %wide : index
-  template.apply<@llm.platform.attention.combine_decode_body>(%shared_fold, %H0, %QH0, %capacity, %window, %slots0, %co, %so, %oo, %has_sink, %sink_origin, %control, %state, %sinks, %output) : (i1, index, index, index, index, index, offset, offset, offset, i1, offset, buffer, buffer, buffer, buffer)
+  %valid, %begin, %visible, %parts = func.call readonly @llm.attention.decode_interval(%capacity, %window, %slots0, %co, %control) : (index, index, index, offset, buffer) -> (i1, index, index, index)
+  %threshold = index.constant 16 : index
+  %long = index.cmp uge, %parts, %threshold : index
+  %yes = scalar.constant true : i1
+  %plain = scalar.xori %has_sink, %yes : i1
+  %wave = index.constant 32 : index
+  %zero = index.constant 0 : index
+  %remainder = index.rem %H0, %wave : index
+  %aligned = index.cmp eq, %remainder, %zero : index
+  %plain_aligned = scalar.andi %plain, %aligned : i1
+  %parallel = scalar.andi %long, %plain_aligned : i1
+  scf.if %parallel {
+    %head = kernel.workgroup.id<x> : index
+    template.apply<@llm.attention.combine_partitions>(%H0, %QH0, %head, %slots0, %parts, %so, %oo, %state, %output) : (index, index, index, index, index, offset, offset, buffer, buffer)
+  } else {
+    %thread = kernel.workitem.id<x> : index
+    %lanes = index.constant 32 : index
+    %first = index.cmp ult, %thread, %lanes : index
+    scf.if %first {
+      %wide = index.constant 128 : index
+      %shared_fold = index.cmp eq, %H0, %wide : index
+      template.apply<@llm.platform.attention.combine_decode_body>(%shared_fold, %H0, %QH0, %capacity, %window, %slots0, %co, %so, %oo, %has_sink, %sink_origin, %control, %state, %sinks, %output) : (i1, index, index, index, index, index, offset, offset, offset, i1, offset, buffer, buffer, buffer, buffer)
+    }
+  }
   kernel.return
 }
 
@@ -304,7 +327,7 @@ kernel.def target(@llm.platform.target.wave32) @llm.platform.attention.combine_d
 }
 
 template.def<@llm.platform.attention.combine_decode_body> @llm_attention_combine_decode_body(%shared_fold: i1, %H0: index, %QH0: index, %capacity: index, %window: index, %slots0: index, %co: offset, %so: offset, %oo: offset, %has_sink: i1, %sink_origin: offset, %control: buffer, %state: buffer, %sinks: buffer, %output: buffer) {
-  %H = index.assume %H0 [range(%H0, 64, 128), multiple_of(%H0, 64)] : index
+  %H = index.assume %H0 [range(%H0, 1, 128)] : index
   %QH = index.assume %QH0 [range(%QH0, 1, 128)] : index
   %slots = index.assume %slots0 [range(%slots0, 1, 64)] : index
   %head0 = kernel.workgroup.id<x> : index
@@ -314,7 +337,9 @@ template.def<@llm.platform.attention.combine_decode_body> @llm_attention_combine
   %one = index.constant 1 : index
   %two = index.constant 2 : index
   %thirtytwo = index.constant 32 : index
-  %columns = index.div %H, %thirtytwo : index
+  %thirtyone = index.constant 31 : index
+  %rounded = index.add %H, %thirtyone : index
+  %columns = index.div %rounded, %thirtytwo : index
   %record_values = index.add %H, %two : index
   %width = index.mul %QH, %H : index
   %head_base = index.mul %head, %H : index
@@ -370,31 +395,37 @@ template.def<@llm.platform.attention.combine_decode_body> @llm_attention_combine
     } else {
       scf.for %j = [%zero to %columns step %one] unroll {
         %column = index.add %lane_base, %j : index
-        %acc_column = index.add %column, %two : index
-        %l, %n = scf.for %part = [%zero to %parts step %one](%old_l = %zero_value : f32, %old_n = %zero_value : f32) -> (f32, f32) {
-          %m = view.load %partials[%head, %part, 0] : view<[%QH]x[%slots]x[%record_values]xf32> -> f32
-          %den = view.load %partials[%head, %part, 1] : view<[%QH]x[%slots]x[%record_values]xf32> -> f32
-          %num = view.load %partials[%head, %part, %acc_column] : view<[%QH]x[%slots]x[%record_values]xf32> -> f32
-          %shift = scalar.subf %m, %maximum : f32
-          %weight = scalar.expf<afn> %shift : f32
-          %wl = scalar.mulf<reassoc|nnan|ninf|nsz> %weight, %den : f32
-          %wn = scalar.mulf<reassoc|nnan|ninf|nsz> %weight, %num : f32
-          %next_l = scalar.addf<reassoc|nnan|ninf|nsz> %old_l, %wl : f32
-          %next_n = scalar.addf<reassoc|nnan|ninf|nsz> %old_n, %wn : f32
-          scf.yield %next_l, %next_n : f32, f32
+        %inside = index.cmp ult, %column, %H : index
+        scf.if %inside {
+          %acc_column = index.add %column, %two : index
+          %l, %n = scf.for %part = [%zero to %parts step %one](%old_l = %zero_value : f32, %old_n = %zero_value : f32) -> (f32, f32) {
+            %m = view.load %partials[%head, %part, 0] : view<[%QH]x[%slots]x[%record_values]xf32> -> f32
+            %den = view.load %partials[%head, %part, 1] : view<[%QH]x[%slots]x[%record_values]xf32> -> f32
+            %num = view.load %partials[%head, %part, %acc_column] : view<[%QH]x[%slots]x[%record_values]xf32> -> f32
+            %shift = scalar.subf %m, %maximum : f32
+            %weight = scalar.expf<afn> %shift : f32
+            %wl = scalar.mulf<reassoc|nnan|ninf|nsz> %weight, %den : f32
+            %wn = scalar.mulf<reassoc|nnan|ninf|nsz> %weight, %num : f32
+            %next_l = scalar.addf<reassoc|nnan|ninf|nsz> %old_l, %wl : f32
+            %next_n = scalar.addf<reassoc|nnan|ninf|nsz> %old_n, %wn : f32
+            scf.yield %next_l, %next_n : f32, f32
+          }
+          %value = func.call @llm.attention.decode_normalize(%maximum, %l, %n, %has_sink, %sink) : (f32, f32, f32, i1, f32) -> (f32)
+          %element0 = index.add %head_base, %column : index
+          %element = index.assume %element0 [range(%element0, 0, 16383), lt(%element0, %width)] : index
+          view.store %value, %out[%element] : f32, view<[%width]xf32>
         }
-        %value = func.call @llm.attention.decode_normalize(%maximum, %l, %n, %has_sink, %sink) : (f32, f32, f32, i1, f32) -> (f32)
-        %element0 = index.add %head_base, %column : index
-        %element = index.assume %element0 [range(%element0, 0, 16383), lt(%element0, %width)] : index
-        view.store %value, %out[%element] : f32, view<[%width]xf32>
       }
     }
   } else {
     scf.for %j = [%zero to %columns step %one] unroll {
       %column = index.add %lane_base, %j : index
-      %element0 = index.add %head_base, %column : index
-      %element = index.assume %element0 [range(%element0, 0, 16383), lt(%element0, %width)] : index
-      view.store %zero_value, %out[%element] : f32, view<[%width]xf32>
+      %inside = index.cmp ult, %column, %H : index
+      scf.if %inside {
+        %element0 = index.add %head_base, %column : index
+        %element = index.assume %element0 [range(%element0, 0, 16383), lt(%element0, %width)] : index
+        view.store %zero_value, %out[%element] : f32, view<[%width]xf32>
+      }
     }
   }
   template.return

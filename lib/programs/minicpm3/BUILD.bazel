@@ -15,6 +15,7 @@ filegroup(
     srcs = _SOURCES + [
         "//lib/programs/decoder:layer.loom",
         "//lib/programs/decoder:scaled_ffn.loom",
+        "//lib/kernels/normalization:pack_q8.loom",
         "//lib/kernels/decoder:scale.loom",
         "//lib/programs/attention:decode_scalar.loom",
         "//lib/kernels/epoch:chunk.loom",

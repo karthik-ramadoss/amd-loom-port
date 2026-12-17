@@ -93,6 +93,22 @@ TEST(PlatformMaterialization, lagunaGroupedPrefillPreservesSmallDecode) {
   }
 }
 
+TEST(LagunaConfiguration, CorrectedRoutingFanoutIsBoundedByCapacity) {
+  for (const auto fanout : {9u, 10u, 16u, 17u}) {
+    auto catalog = testing::laguna::Catalog();
+    Field(catalog, "laguna.expert_used_count").scalar = uint64_t{fanout};
+    model::ModelDescriptor descriptor;
+    std::string error;
+    ASSERT_TRUE(model::LoadModelDescriptor(catalog, &descriptor, &error))
+        << error;
+    ConfigurationFacts facts;
+    EXPECT_EQ(
+        DeriveConfiguration(descriptor, "fixture", {17, 32768}, &facts, &error),
+        fanout <= 16)
+        << error;
+  }
+}
+
 TEST(LagunaConfiguration, PreservesDenseRoutedSharedAndBothAttentionProfiles) {
   const auto c = testing::laguna::Catalog();
   model::ModelDescriptor m;
@@ -182,7 +198,7 @@ TEST(LagunaConfiguration, RejectsMalformedFactsTransactionally) {
       m.routed_experts->shared_feed_forward_width = 1024;
       break;
     case 13:
-      m.routed_experts->experts_per_token = 5;
+      m.routed_experts->experts_per_token = 17;
       break;
     case 14:
       Binding(m, "expert_gate").tensor.rank = 2;

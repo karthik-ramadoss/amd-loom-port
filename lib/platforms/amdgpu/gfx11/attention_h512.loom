@@ -174,7 +174,7 @@ func.def inline @llm.platform.attention.padded_tiled_body(%group_heads: index, %
     %kb = index.scale %kelements, %half_bytes : index, offset -> offset
     %vb = index.scale %velements, %half_bytes : index, offset -> offset
     // K and V are shared by the workgroup. Each head gets its own score tiles.
-    %score_rows_per_head = index.constant 64 : index
+    %score_rows_per_head = index.mul %waves, %c16 : index
     %score_rows = index.mul %score_rows_per_head, %group_heads : index
     %score_row_bytes = index.constant 64 : offset
     %sb = index.scale %score_rows, %score_row_bytes : index, offset -> offset

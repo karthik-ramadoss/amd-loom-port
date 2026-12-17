@@ -1,0 +1,9 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+config.def @llm.experts.bf16.hidden_size = 2048 : index
+
+config.def @llm.experts.bf16.expert_width = 512 : index
+
+config.def @llm.experts.bf16.expert_count = 256 : index
+
+config.def @llm.experts.bf16.active_experts = 8 : index

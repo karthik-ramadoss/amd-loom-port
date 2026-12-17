@@ -1,5 +1,11 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
+func.decl @ggml_iq2_f16_values16(%tag: index, %weight: buffer, %row_origin: offset, %column: index) -> (vector<16xf16>)
+
+func.decl pure @ggml_ultralow_geometry(%tag: index) -> (index, offset)
+
+func.decl @ggml_ultralow_f16_values16(%tag: index, %weight: buffer, %row_origin: offset, %column: index) -> (vector<16xf16>)
+
 target.decl @llm.platform.target.wave32
 
 template.decl @ggml.qk.f16_fma16(%tag: index, %weight: buffer, %row_origin: offset, %column: index) -> (vector<16xf16>)
@@ -48,9 +54,29 @@ func.def inline @llm_grouped_generic_load(%tag: index, %weight: buffer, %row_ori
               %value2 = template.apply<@ggml.qk.f16_fma16>(%t2, %weight, %row_origin, %column) : (index, buffer, offset, index) -> (vector<16xf16>)
               scf.yield %value2 : vector<16xf16>
             } else {
-              %t39 = index.assume %tag [eq(%tag, 39)] : index
-              %value39 = template.apply<@ggml.qk.f16_fma16>(%t39, %weight, %row_origin, %column) : (index, buffer, offset, index) -> (vector<16xf16>)
-              scf.yield %value39 : vector<16xf16>
+              %iq2_xxs = index.constant 16 : index
+              %iq2_xs = index.constant 17 : index
+              %is_iq2_xxs = index.cmp eq, %tag, %iq2_xxs : index
+              %is_iq2_xs = index.cmp eq, %tag, %iq2_xs : index
+              %is_iq2 = scalar.ori %is_iq2_xxs, %is_iq2_xs : i1
+              %value = scf.if %is_iq2 -> (vector<16xf16>) {
+                %iq2 = func.call @ggml_iq2_f16_values16(%tag, %weight, %row_origin, %column) : (index, buffer, offset, index) -> (vector<16xf16>)
+                scf.yield %iq2 : vector<16xf16>
+              } else {
+                %groups, %unused = func.call pure @ggml_ultralow_geometry(%tag) : (index) -> (index, offset)
+                %zero = index.constant 0 : index
+                %ultralow = index.cmp ne, %groups, %zero : index
+                %values = scf.if %ultralow -> (vector<16xf16>) {
+                  %half = func.call @ggml_ultralow_f16_values16(%tag, %weight, %row_origin, %column) : (index, buffer, offset, index) -> (vector<16xf16>)
+                  scf.yield %half : vector<16xf16>
+                } else {
+                  %t39 = index.assume %tag [eq(%tag, 39)] : index
+                  %value39 = template.apply<@ggml.qk.f16_fma16>(%t39, %weight, %row_origin, %column) : (index, buffer, offset, index) -> (vector<16xf16>)
+                  scf.yield %value39 : vector<16xf16>
+                }
+                scf.yield %values : vector<16xf16>
+              }
+              scf.yield %value : vector<16xf16>
             }
             scf.yield %v2 : vector<16xf16>
           }
@@ -82,6 +108,8 @@ func.def public pure inline @llm.experts.grouped_generic.wire_geometry(%tag: ind
   %s12 = index.constant 144 : offset
   %s13 = index.constant 176 : offset
   %s14 = index.constant 210 : offset
+  %s16 = index.constant 66 : offset
+  %s17 = index.constant 74 : offset
   %s39 = index.constant 17 : offset
   %block, %size = scf.lookup %tag {
     2 = (%n32, %s2),
@@ -90,9 +118,16 @@ func.def public pure inline @llm.experts.grouped_generic.wire_geometry(%tag: ind
     12 = (%n256, %s12),
     13 = (%n256, %s13),
     14 = (%n256, %s14),
+    16 = (%n256, %s16),
+    17 = (%n256, %s17),
     39 = (%n32, %s39)
   } default(%zero, %no_bytes) : index, offset
-  func.return %block, %size : index, offset
+  %ultra_groups, %ultra_size = func.call pure @ggml_ultralow_geometry(%tag) : (index) -> (index, offset)
+  %ultra = index.cmp ne, %ultra_groups, %zero : index
+  %ultra_block = index.mul %ultra_groups, %n32 : index
+  %values = scf.select %ultra, %ultra_block, %block : index
+  %bytes = scf.select %ultra, %ultra_size, %size : offset
+  func.return %values, %bytes : index, offset
 }
 
 template.decl @llm.platform.experts.grouped_generic.body(%kind: index, %tag: index, %up_tag: index, %G: index, %M: index, %K_arg: index, %N_arg: index, %X_arg: index, %T_arg: index, %tiles: buffer, %map: buffer, %input: buffer, %factors: buffer, %gate: buffer, %up: buffer, %output: buffer, %clip: i1, %activation_limit: f32)
@@ -181,8 +216,14 @@ template.def<@llm.ffn.grouped_generic.compact_tiles> priority(10) @llm_ffn_gfx11
   template.return %clip : i1
 }
 
-// For top-eight K-quant blocks, dispatch only the buckets with assignments.
-template.def<@llm.ffn.grouped_generic.compact_tiles> priority(10) @llm_ffn_gfx11_grouped_compact_top8_k(%D: index, %F: index, %X: index, %T: index, %gt: index, %ut: index, %dt: index) -> (i1) where [range(%D, 1024, 3072), range(%F, 512, 1536), eq(%X, 64), eq(%T, 8), eq(%gt, 12), eq(%ut, 12), range(%dt, 12, 14), multiple_of(%dt, 2)] {
+// Skip empty WMMA row waves for common prefill fanout geometries. This is a
+// property of the assignment map, independent of the three weight codecs.
+template.def<@llm.ffn.grouped_generic.compact_tiles> priority(10) @llm_ffn_gfx11_grouped_compact_x64_top8(%D: index, %F: index, %X: index, %T: index, %gt: index, %ut: index, %dt: index) -> (i1) where [range(%D, 1024, 8192), multiple_of(%D, 256), range(%F, 512, 8192), multiple_of(%F, 64), eq(%X, 64), eq(%T, 8)] {
+  %clip = scalar.constant true : i1
+  template.return %clip : i1
+}
+
+template.def<@llm.ffn.grouped_generic.compact_tiles> priority(10) @llm_ffn_gfx11_grouped_compact_x64_top4(%D: index, %F: index, %X: index, %T: index, %gt: index, %ut: index, %dt: index) -> (i1) where [range(%D, 1024, 8192), multiple_of(%D, 256), range(%F, 512, 8192), multiple_of(%F, 64), eq(%X, 64), eq(%T, 4)] {
   %clip = scalar.constant true : i1
   template.return %clip : i1
 }

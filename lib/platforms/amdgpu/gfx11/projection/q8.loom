@@ -26,3 +26,49 @@ kernel.def target(@llm.platform.target.wave32) export("llm.platform.q8_scaled_f1
   template.apply<@llm.platform.projection.scaled_f16.product_store>(%reject_invalid_count, %tag, %depth, %factor, %matrix_accumulation, %matrix_tile, %matrix_tile, %rows_arg, %rows_arg, %k, %n_arg, %matrix_row_bytes, %count, %x, %scales, %w, %y) : (index, index, index, index, index, index, index, index, index, index, index, offset, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
+
+target.decl @llm.platform.target.tuned_wave32
+
+template.decl @llm.platform.projection.m256_prefetch(%tag: index, %weight: buffer, %row: offset, %column: index) -> (vector<4xi32>, vector<4xi32>, i8, f16)
+
+template.decl @llm.platform.projection.m256_decode(%tag: index, %column: index, %words0: vector<4xi32>, %words1: vector<4xi32>, %scale_code: i8, %block_scale: f16) -> (vector<16xf16>)
+
+template.decl @llm.platform.projection.m256_single_tile(%tag: index, %block_bytes: offset, %compute_zero: i1, %column_tail: i1, %rows_arg: index, %k_arg: index, %n_arg: index, %x: buffer, %scales: buffer, %w: buffer, %y: buffer, %accumulate: i1, %map: buffer, %map_origin: offset, %plane: offset, %cache: buffer, %fresh: i1)
+
+func.decl @ggml.q8_0.codes16(%weight: buffer, %row_origin: offset, %column: index) -> (vector<16xi8>, f16)
+
+template.def<@llm.platform.projection.m256_prefetch> device @llm_platform_projection_m256_prefetch_8(%tag: index, %weight: buffer, %row: offset, %column: index) -> (vector<4xi32>, vector<4xi32>, i8, f16) where [eq(%tag, 8)] {
+  %codes, %scale = func.call @ggml.q8_0.codes16(%weight, %row, %column) : (buffer, offset, index) -> (vector<16xi8>, f16)
+  %words = vector.bitcast %codes : vector<16xi8> to vector<4xi32>
+  %unused = vector.splati 0 : vector<4xi32>
+  %no_code = scalar.constant 0 : i8
+  template.return %words, %unused, %no_code, %scale : vector<4xi32>, vector<4xi32>, i8, f16
+}
+
+template.def<@llm.platform.projection.m256_decode> device @llm_platform_projection_m256_decode_8(%tag: index, %column: index, %words0: vector<4xi32>, %words1: vector<4xi32>, %scale_code: i8, %block_scale: f16) -> (vector<16xf16>) where [eq(%tag, 8)] {
+  %codes = vector.bitcast %words0 : vector<4xi32> to vector<16xi8>
+  %values = vector.sitofp %codes : vector<16xi8> to vector<16xf16>
+  %scales = vector.splat %block_scale : vector<16xf16>
+  %scaled = vector.mulf %values, %scales : vector<16xf16>
+  template.return %scaled : vector<16xf16>
+}
+
+kernel.def target(@llm.platform.target.tuned_wave32) @llm.platform.q8_scaled_m256(%rows: index, %n: index) {
+  %c1 = index.constant 1 : index
+  %c256 = index.constant 256 : index
+  %cnt = index.constant 256 : index
+  %tn = index.constant 128 : index
+  %row_tiles = index.div %rows, %c256 : index
+  %out_tiles = index.div %n, %tn : index
+  kernel.launch.config workgroups(%out_tiles, %row_tiles, %c1) workgroup_size(%cnt, %c1, %c1) : index
+} launch(%rows_arg: index, %k_arg: index, %n_arg: index, %x: buffer, %scales: buffer, %w: buffer, %y: buffer) {
+  %accumulate = scalar.constant false : i1
+  %zero_offset = index.constant 0 : offset
+  %fresh = scalar.constant false : i1
+  %tag = index.constant 8 : index
+  %block_bytes = index.constant 272 : offset
+  %compute_zero = scalar.constant true : i1
+  %column_tail = scalar.constant false : i1
+  template.apply<@llm.platform.projection.m256_single_tile>(%tag, %block_bytes, %compute_zero, %column_tail, %rows_arg, %k_arg, %n_arg, %x, %scales, %w, %y, %accumulate, %y, %zero_offset, %zero_offset, %y, %fresh) : (index, offset, i1, i1, index, index, index, buffer, buffer, buffer, buffer, i1, buffer, offset, offset, buffer, i1)
+  kernel.return
+}

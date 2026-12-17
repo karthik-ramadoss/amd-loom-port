@@ -1,0 +1,17 @@
+{%- for message in messages %}
+  {%- if message.content is string %}
+    {%- set content = message.content %}
+  {%- else %}
+    {%- set content = namespace(text="") %}
+    {%- for part in message.content %}
+      {%- if part.type == "text" %}
+        {%- set content.text = content.text ~ part.text %}
+      {%- endif %}
+    {%- endfor %}
+    {%- set content = content.text %}
+  {%- endif %}
+  {%- if message.role == "assistant" %}
+    {{- "<assistant>" + content + "</turn>" }}
+  {%- endif %}
+{%- endfor %}
+{%- if add_generation_prompt %}{{- "<assistant>" }}{%- endif %}

@@ -1,0 +1,93 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+config.decl @loom_port.decoder.stack_passes : index
+
+config.decl @loom_port.decoder.stack_norm_between : index
+
+func.decl @llm.decoder.active_row(%row: index, %rows: index, %count: buffer) -> (i1)
+
+template.decl @llm.rmsnorm.row_inverse(%hidden: index, %divisor: f32, %rows: index, %row: index, %epsilon: f32, %input: view<[%rows]x[%hidden]xf32>) -> (f32)
+
+kernel.def @llm.rmsnorm.active_in_place(%rows: index, %hidden: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%rows, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%rows_arg: index, %hidden_arg: index, %epsilon: f32, %count: buffer, %gamma: buffer, %residual: buffer) {
+  %rows = index.assume %rows_arg [range(%rows_arg, 1, 512)] : index
+  %hidden = index.assume %hidden_arg [range(%hidden_arg, 1, 32768)] : index
+  %row = kernel.workgroup.id<x> : index
+  %active = func.call @llm.decoder.active_row(%row, %rows, %count) : (index, index, buffer) -> (i1)
+  %inside = index.cmp ult, %row, %rows : index
+  %live = scalar.andi %inside, %active : i1
+  scf.if %live {
+    %origin = index.constant 0 : offset
+    %weights = buffer.view %gamma[%origin] : buffer -> view<[%hidden]xf32>
+    %input = buffer.view %residual[%origin] : buffer -> view<[%rows]x[%hidden]xf32>
+    %width = index.cast %hidden : index to i32
+    %divisor = scalar.uitofp %width : i32 to f32
+    %inverse = template.apply<@llm.rmsnorm.row_inverse>(%hidden, %divisor, %rows, %row, %epsilon, %input) : (index, f32, index, index, f32, view<[%rows]x[%hidden]xf32>) -> (f32)
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %lane = kernel.workitem.id<x> : index
+    %step = index.constant 256 : index
+    scf.for %col = [%lane to %hidden step %step] {
+      %x = view.load %input[%row, %col] : view<[%rows]x[%hidden]xf32> -> f32
+      %w = view.load %weights[%col] : view<[%hidden]xf32> -> f32
+      %normalized = scalar.mulf %x, %inverse : f32
+      %value = scalar.mulf %normalized, %w : f32
+      view.store %value, %input[%row, %col] : f32, view<[%rows]x[%hidden]xf32>
+    }
+  }
+  kernel.return
+}
+
+template.decl @loom_port.decoder.run_layers(%rows: index, %hidden: index, %phase: index, %descriptor_origin: offset, %parameters: buffer, %residual: buffer, %epoch: buffer, %map: buffer, %cache: buffer, %count: buffer)
+
+command.decl @loom_port.decoder.layer(%layer: index, %phase: index, %rows: index, %control_origin: offset) launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %map: buffer, %cache: buffer, %count: buffer)
+
+template.decl @loom_port.decoder.run_stack(%rows: index, %hidden: index, %phase: index, %descriptor_origin: offset, %parameters: buffer, %residual: buffer, %epoch: buffer, %map: buffer, %cache: buffer, %count: buffer, %gamma: view<[%hidden]xf32>)
+
+template.def<@loom_port.decoder.run_stack> @loom_port_decoder_run_stack(%rows: index, %hidden: index, %phase: index, %descriptor_origin: offset, %parameters: buffer, %residual: buffer, %epoch: buffer, %map: buffer, %cache: buffer, %count: buffer, %gamma: view<[%hidden]xf32>) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %layers = config.get @loom_port.model.layer_count : index
+  %passes = config.get @loom_port.decoder.stack_passes : index
+  %norm_kind = config.get @loom_port.decoder.stack_norm_between : index
+  %norm_between = index.cmp ne, %norm_kind, %zero : index
+  %epsilon = config.get @loom_port.model.rms_epsilon : f32
+  %pool = config.get @loom_port.attention.pool_capacity : index
+  %capacity = config.get @loom_port.attention.cache_capacity : index
+  %pooled = index.cmp ne, %pool, %zero : index
+  %slots = scf.select %pooled, %pool, %capacity : index
+  %kv = config.get @loom_port.model.kv_size : index
+  %cache_base = config.get @loom_port.attention.cache_base : offset
+  // Two f16 planes per physical layer. Each pass reuses its weight indices
+  // while binding a different KV range with the ordinary cache base intact.
+  %kv_element_bytes = index.constant 4 : index
+  %kv_bytes = index.mul %kv, %kv_element_bytes : index
+  %layer_bytes = index.mul %kv_bytes, %slots : index
+  %pass_bytes = index.mul %layer_bytes, %layers : index
+  %base_bytes = index.cast %cache_base : offset to index
+  %cache_extent = index.add %base_bytes, %pass_bytes : index
+  %last = index.sub %passes, %one : index
+  scf.for %pass = [%zero to %passes step %one] unroll {
+    %byte = index.constant 1 : offset
+    %pass_stride = index.scale %pass_bytes, %byte : index, offset -> offset
+    %origin = index.scale %pass, %pass_stride : index, offset -> offset
+    %cache_window = buffer.view %cache[%origin] : buffer -> view<[%cache_extent]xi8>
+    scf.for %layer = [%zero to %layers step %one] unroll {
+      command.launch @loom_port.decoder.layer[%layer, %phase, %rows, %descriptor_origin](%parameters, %residual, %epoch, %map, %cache_window, %count) : [index, index, index, offset](buffer, buffer, buffer, buffer, view<[%cache_extent]xi8>, buffer)
+    }
+    %has_next = index.cmp ult, %pass, %last : index
+    %normalize = scalar.andi %norm_between, %has_next : i1
+    scf.if %normalize {
+      kernel.launch @llm.rmsnorm.active_in_place[%rows, %hidden](%rows, %hidden, %epsilon, %count, %gamma, %residual) : [index, index](index, index, f32, buffer, view<[%hidden]xf32>, buffer)
+    }
+  }
+  template.return
+}
+
+template.def<@loom_port.decoder.run_layers> priority(10) @loom_port_decoder_run_repeated_stack(%rows: index, %hidden: index, %phase: index, %descriptor_origin: offset, %parameters: buffer, %residual: buffer, %epoch: buffer, %map: buffer, %cache: buffer, %count: buffer) {
+  %gamma = command.parameter %parameters, "output_norm.weight" : view<[%hidden]xf32>
+  template.apply<@loom_port.decoder.run_stack>(%rows, %hidden, %phase, %descriptor_origin, %parameters, %residual, %epoch, %map, %cache, %count, %gamma) : (index, index, index, offset, buffer, buffer, buffer, buffer, buffer, buffer, view<[%hidden]xf32>)
+  template.return
+}

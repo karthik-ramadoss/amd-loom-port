@@ -1,0 +1,240 @@
+# Copyright 2026 AMD ROCm™ Software
+# SPDX-License-Identifier: MIT
+
+load("@hrx_system//loom/build_tools/bazel:defs.bzl", "loom_test")
+load("@rules_python//python:defs.bzl", "py_binary", "py_library", "py_test")
+load("//build_tools:loom_merge.bzl", "loom_merge")
+load("//build_tools:loom_testing.bzl", "AMD_GPU_HARDWARE_PROFILE")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["core_suite.py"])
+
+py_library(
+    name = "core_suite",
+    srcs = ["core_suite.py"],
+)
+
+py_library(
+    name = "gguf_hotspots",
+    srcs = [
+        "exact_fixtures.py",
+        "exact_subjects.py",
+        "fixture_support.py",
+        "gguf_hotspots.py",
+    ],
+)
+
+py_test(
+    name = "gguf_hotspots_test",
+    srcs = ["gguf_hotspots_test.py"],
+    deps = [":gguf_hotspots"],
+)
+
+py_test(
+    name = "core_suite_test",
+    srcs = ["core_suite_test.py"],
+    deps = [":core_suite"],
+)
+
+py_binary(
+    name = "loom-bench",
+    srcs = ["loom_bench.py"],
+    main = "loom_bench.py",
+    deps = [
+        ":core_suite",
+        ":gguf_hotspots",
+    ],
+)
+
+py_test(
+    name = "loom_bench_test",
+    srcs = [
+        "loom_bench.py",
+        "loom_bench_test.py",
+    ],
+    deps = [
+        ":core_suite",
+        ":gguf_hotspots",
+    ],
+)
+
+loom_merge(
+    name = "attention_provider",
+    srcs = [
+        "//lib/programs/decoder:padded_attention_sources",
+        "//lib/programs/attention:decode_scalar.loom",
+        "//lib/programs/attention:decode_window_scalar.loom",
+        "//lib/programs/attention:decode_sink_scalar.loom",
+        "//lib/programs/attention:prefill_sink.loom",
+        "//lib/kernels/attention:sinks.loom",
+        "//lib/kernels/attention:factored_rows.loom",
+        "//lib/platforms/amdgpu/gfx11:targets.loom",
+        "//lib/platforms/amdgpu/gfx11:wmma_abi",
+        "//lib/platforms/amdgpu/gfx11:attention_h128_implementation_text",
+        "//lib/platforms/amdgpu/gfx11:attention_h256_implementation",
+        "//lib/platforms/amdgpu/gfx11:attention_h512_implementation",
+        "//lib/platforms/amdgpu/gfx11:attention_decode_implementation",
+        "//lib/platforms/amdgpu/gfx11:attention_paged16.loom",
+    ],
+    output_format = "text",
+)
+
+loom_merge(
+    name = "shortconv_provider",
+    srcs = [
+        "//lib/kernels/convolution:shortconv3.loom",
+        "//lib/kernels/decoder:implementation_sources",
+    ],
+    output_format = "text",
+)
+
+loom_merge(
+    name = "mamba2_provider",
+    srcs = ["//lib/architectures/nemotron_h:mamba.loom"],
+    output_format = "text",
+)
+
+_MOE_SOURCES = [
+    "//lib/programs/ffn:direct_routed_sources",
+    "//lib/platforms/amdgpu/gfx11:targets.loom",
+    "//lib/platforms/amdgpu/gfx11:wmma_abi",
+    "//lib/platforms/amdgpu/gfx11/experts:decode_sources",
+    "//lib/platforms/amdgpu/gfx11/experts:grouped_generic_sources",
+    "//lib/platforms/amdgpu/gfx11/experts:indexed_r8.loom",
+]
+
+loom_merge(
+    name = "moe_provider",
+    srcs = _MOE_SOURCES,
+    output_format = "text",
+)
+
+loom_merge(
+    name = "latent_moe_provider",
+    srcs = _MOE_SOURCES + ["//lib/programs/ffn:latent_expert_routing.loom"],
+    output_format = "text",
+)
+
+loom_merge(
+    name = "shared_provider",
+    srcs = [
+        "//lib/programs/ffn:corrected_shared.loom",
+        "//lib/programs/ffn:matrix_products_sources",
+        "//lib/programs/projection:packed_sources",
+        "//lib/platforms/amdgpu/gfx11:targets.loom",
+        "//lib/platforms/amdgpu/gfx11:wmma_abi.loom",
+        "//lib/platforms/amdgpu/gfx11/projection:sources",
+    ],
+    output_format = "text",
+)
+
+loom_merge(
+    name = "mxfp4_provider",
+    srcs = [
+        "//lib/programs/ffn:grouped_half_selection_sources",
+        "//lib/platforms/amdgpu/gfx11:targets.loom",
+        "//lib/platforms/amdgpu/gfx11:wmma_abi",
+        "//lib/platforms/amdgpu/gfx11/experts:grouped_half_implementation",
+    ],
+    output_format = "text",
+)
+
+loom_merge(
+    name = "gdn_provider",
+    srcs = [
+        "//lib/programs/qwen35:gdn.loom",
+        "//lib/kernels/qwen:common/spans.loom",
+        "//lib/kernels/qwen/gdn:common.loom",
+        "//lib/kernels/qwen/gdn:prefill.loom",
+        "//lib/kernels/qwen/gdn:spans.loom",
+        "//lib/platforms/amdgpu/gfx11:targets.loom",
+        "//lib/platforms/amdgpu/gfx11:wmma_abi",
+        "//lib/platforms/amdgpu/gfx11:gdn_chunked_implementation",
+    ],
+    output_format = "text",
+)
+
+_ROUTED_WORKLOADS = [
+    ("bailing_router", ":latent_moe_provider"),
+    ("bailing_experts", ":moe_provider"),
+    ("mixtral_experts", ":moe_provider"),
+]
+
+[genrule(
+    name = "%s_r%d_fixture" % (section, rows),
+    testonly = True,
+    srcs = [
+        "exact_subjects.py",
+        "fixture_support.py",
+        "routed_workload_fixtures.py",
+        "//lib/programs/projection/testing/matrix:benchmark_fixture_helpers",
+    ],
+    outs = ["%s_r%d_checks.loom" % (section, rows)],
+    cmd = "$(LOOM_PORT_PYTHON) $(location routed_workload_fixtures.py) %s %d $@" % (section, rows),
+) for section, _ in _ROUTED_WORKLOADS for rows in (1, 512)]
+
+[loom_merge(
+    name = "%s_r%d_%s" % (section, rows, form),
+    testonly = True,
+    srcs = [
+        ":%s_r%d_fixture" % (section, rows),
+        provider,
+    ],
+    output_format = form,
+) for section, provider in _ROUTED_WORKLOADS for rows in (1, 512) for form in ("text", "bc")]
+
+[loom_merge(
+    name = "kda_routed_" + form,
+    testonly = True,
+    srcs = [
+        "//lib/kernels/decoder/testing:kda_fixtures",
+        "//lib/kernels/decoder/testing:kda_provider_" + form,
+    ],
+    output_format = form,
+) for form in ("text", "bc")]
+
+[genrule(
+    name = "long_attention" + kind + "_fixtures",
+    testonly = True,
+    srcs = [
+        "core_suite.py",
+        "fixture_support.py",
+        "long_attention_fixtures.py",
+        "//lib/programs/projection/testing/matrix:benchmark_fixture_helpers",
+    ],
+    outs = ["long_attention" + kind + "_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location long_attention_fixtures.py) " + mode + " $@",
+) for kind, mode in [
+    ("", "bench"),
+    ("_ragged", "check"),
+]]
+
+[loom_merge(
+    name = "long_attention" + kind + "_" + form,
+    testonly = True,
+    srcs = [
+        ":attention_provider",
+        ":long_attention" + kind + "_fixtures",
+        "//lib/kernels/attention:latent_prefix.loom",
+        "//lib/kernels/attention:scaled_rows.loom",
+        "//lib/programs/attention:latent_prefix.loom",
+        "//lib/programs/decoder:scaled_attention.loom",
+    ],
+    declarations = "//lib/serving:model_config.loom",
+    output_format = form,
+) for kind in ("", "_ragged") for form in ("text", "bc")]
+
+[loom_test(
+    name = "long_attention_ragged_" + form + "_test",
+    srcs = [":long_attention_ragged_" + form],
+    args = ["--sanitizer=access"],
+    benchmark_smoke = False,
+    config = {
+        "llm.platform.attention.direct_flash2": "1",
+        "llm.platform.attention.grouped_h128_decode": "1",
+        "loom_port.attention.grouped_h128_gqa7": "1",
+    },
+    execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    tags = ["manual"],
+) for form in ("text", "bc")]

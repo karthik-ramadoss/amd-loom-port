@@ -1,0 +1,17 @@
+{
+  "cases": [
+    {
+      "id": "core_q4k_qkv_m512",
+      "rows": 512,
+      "hidden": 1024,
+      "query": 1024,
+      "kv": 256,
+      "qkv_tags": [12, 12, 14],
+      "ffn": 3072,
+      "gate_tag": 12,
+      "up_tag": 12,
+      "down_tag": 14,
+      "epsilon": 0.000001
+    }
+  ]
+}

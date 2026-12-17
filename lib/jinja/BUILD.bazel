@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 load("@hrx_system//build_tools/bazel:cc.bzl", "iree_cc_library")
 load("@hrx_system//build_tools/bazel:cc_test.bzl", "cc_test")
+load("//build_tools:cc_options.bzl", "CXX17_OPTS")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -9,7 +10,7 @@ iree_cc_library(
     name = "ast",
     srcs = [],
     hdrs = ["ast.h"],
-    cxxopts = ["-std=c++17"],
+    cxxopts = CXX17_OPTS,
     deps = [],
 )
 
@@ -17,7 +18,7 @@ iree_cc_library(
     name = "diagnostic",
     srcs = ["diagnostic.cc"],
     hdrs = ["diagnostic.h"],
-    cxxopts = ["-std=c++17"],
+    cxxopts = CXX17_OPTS,
     deps = [],
 )
 
@@ -25,7 +26,7 @@ iree_cc_library(
     name = "ast_tools",
     srcs = ["ast_tools.cc"],
     hdrs = ["ast_tools.h"],
-    cxxopts = ["-std=c++17"],
+    cxxopts = CXX17_OPTS,
     deps = [":ast"],
 )
 
@@ -33,7 +34,7 @@ iree_cc_library(
     name = "analysis",
     srcs = ["analysis.cc"],
     hdrs = ["analysis.h"],
-    cxxopts = ["-std=c++17"],
+    cxxopts = CXX17_OPTS,
     deps = [
         ":ast",
         ":ast_tools",
@@ -44,7 +45,7 @@ iree_cc_library(
     name = "parser",
     srcs = ["parser.cc"],
     hdrs = ["parser.h"],
-    cxxopts = ["-std=c++17"],
+    cxxopts = CXX17_OPTS,
     deps = [
         ":ast",
         ":diagnostic",
@@ -55,7 +56,7 @@ iree_cc_library(
     name = "source",
     srcs = ["source_template.cc"],
     hdrs = ["source_template.h"],
-    cxxopts = ["-std=c++17"],
+    cxxopts = CXX17_OPTS,
     deps = [
         ":analysis",
         ":parser",
@@ -80,7 +81,7 @@ iree_cc_library(
         "encoding.h",
         "loom_builder.h",
     ],
-    cxxopts = ["-std=c++17"],
+    cxxopts = CXX17_OPTS,
     deps = [
         ":analysis",
         ":ast",

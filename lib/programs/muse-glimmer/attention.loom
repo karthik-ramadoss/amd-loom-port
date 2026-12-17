@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 kernel.decl @muse_glimmer.head_norm(%rows: index, %heads: index) launch(%capacity: index, %epsilon: f32, %origin: offset, %epoch: buffer, %input: buffer, %gamma: buffer, %output: buffer)
 
-kernel.decl @llm.decoder.prepare_plain_qk_h128(%rows: index, %heads: index) launch(%capacity: index, %step: f32, %width: index, %enabled: i1, %adjacent_layout: i1, %origin: offset, %epoch: buffer, %input: buffer, %output: buffer)
+template.decl @llm.decoder.prepare_plain_qk_pair_h128(%rows: index, %qh: index, %kh: index, %capacity: index, %step: f32, %width: index, %enabled: i1, %adjacent: i1, %control_origin: offset, %epoch: buffer, %q: buffer, %k: buffer, %query: buffer, %key: buffer)
 
 func.decl pure @loom_port.config.layer_window(%layer: index) -> (index, index)
 
@@ -26,10 +26,8 @@ template.def<@llm.decoder.prepare_qkv> @muse_glimmer_prepare_qkv(%layer: index, 
   %knormalized = buffer.alloca<global> align(256) %kb : buffer
   kernel.launch @muse_glimmer.head_norm[%rows, %qh](%capacity, %epsilon, %control_origin, %epoch, %q, %qnorm, %qnormalized) : [index, index](index, f32, offset, buffer, buffer, view<[%head]xf32>, buffer)
   kernel.launch @muse_glimmer.head_norm[%rows, %kh](%capacity, %epsilon, %control_origin, %epoch, %k, %knorm, %knormalized) : [index, index](index, f32, offset, buffer, buffer, view<[%head]xf32>, buffer)
-  %adjacent_layout = scalar.constant true : i1
-  %rotary = index.constant 128 : index
-  kernel.launch @llm.decoder.prepare_plain_qk_h128[%rows, %qh](%capacity, %rope_step, %rotary, %enabled, %adjacent_layout, %control_origin, %epoch, %qnormalized, %query) : [index, index](index, f32, index, i1, i1, offset, buffer, buffer, buffer)
-  kernel.launch @llm.decoder.prepare_plain_qk_h128[%rows, %kh](%capacity, %rope_step, %rotary, %enabled, %adjacent_layout, %control_origin, %epoch, %knormalized, %key) : [index, index](index, f32, index, i1, i1, offset, buffer, buffer, buffer)
+  %adjacent = scalar.constant true : i1
+  template.apply<@llm.decoder.prepare_plain_qk_pair_h128>(%rows, %qh, %kh, %capacity, %rope_step, %head, %enabled, %adjacent, %control_origin, %epoch, %qnormalized, %knormalized, %query, %key) : (index, index, index, index, f32, index, i1, i1, offset, buffer, buffer, buffer, buffer, buffer)
   template.return
 }
 

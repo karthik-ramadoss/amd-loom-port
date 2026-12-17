@@ -1,0 +1,181 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+target.decl @llm.platform.target.wave32
+
+func.decl @ggml_block32_q8_1_x4_row_lane(%tag: index, %width: index, %weight: buffer, %weight_row: offset, %packed: buffer, %origin: offset, %lane: index) -> (f32)
+
+func.decl @ggml_q4k_q8_1_x4_row_lane(%width: index, %weight: buffer, %weight_row: offset, %packed: buffer, %origin: offset, %lane: index) -> (f32)
+
+func.decl @ggml_q5k_q8_1_x4_row_lane(%width: index, %weight: buffer, %weight_row: offset, %stride: offset, %packed: buffer, %origin: offset, %lane: index) -> (f32)
+
+func.decl @ggml_q6k_q8_1_x4_row_lane(%width: index, %weight: buffer, %weight_row: offset, %packed: buffer, %origin: offset, %lane: index) -> (f32)
+
+func.def pure inline @llm.projection.decode_qkv_tiles(%columns: index) -> (index) {
+  %tail = index.constant 7 : index
+  %waves = index.constant 8 : index
+  %rounded = index.add %columns, %tail : index
+  %tiles = index.div %rounded, %waves : index
+  func.return %tiles : index
+}
+
+template.decl @llm.projection.decode_packed_dot(%tag: index, %width: index, %column: index, %weight: buffer, %packed: buffer) -> (f32)
+
+template.def<@llm.projection.decode_packed_dot> device @llm_decode_packed_dot(%tag: index, %width: index, %column: index, %weight: buffer, %packed: buffer) -> (f32) {
+  %origin = index.constant 0 : offset
+  %lane = kernel.subgroup.lane.id : index
+  %block32 = index.constant 32 : index
+  %block256 = index.constant 256 : index
+  %blocks32 = index.div %width, %block32 : index
+  %blocks256 = index.div %width, %block256 : index
+  %partial = scf.switch %tag -> (f32) {
+    case 8 {
+      %block_bytes = index.constant 34 : offset
+      %stride = index.scale %blocks32, %block_bytes : index, offset -> offset
+      %row = index.scale %column, %stride : index, offset -> offset
+      %value = func.call @ggml_block32_q8_1_x4_row_lane(%tag, %width, %weight, %row, %packed, %origin, %lane) : (index, index, buffer, offset, buffer, offset, index) -> (f32)
+      scf.yield %value : f32
+    }
+    case 12 {
+      %block_bytes = index.constant 144 : offset
+      %stride = index.scale %blocks256, %block_bytes : index, offset -> offset
+      %row = index.scale %column, %stride : index, offset -> offset
+      %value = func.call @ggml_q4k_q8_1_x4_row_lane(%width, %weight, %row, %packed, %origin, %lane) : (index, buffer, offset, buffer, offset, index) -> (f32)
+      scf.yield %value : f32
+    }
+    case 13 {
+      %block_bytes = index.constant 176 : offset
+      %stride = index.scale %blocks256, %block_bytes : index, offset -> offset
+      %row = index.scale %column, %stride : index, offset -> offset
+      %value = func.call @ggml_q5k_q8_1_x4_row_lane(%width, %weight, %row, %block_bytes, %packed, %origin, %lane) : (index, buffer, offset, offset, buffer, offset, index) -> (f32)
+      scf.yield %value : f32
+    }
+    case 14 {
+      %block_bytes = index.constant 210 : offset
+      %stride = index.scale %blocks256, %block_bytes : index, offset -> offset
+      %row = index.scale %column, %stride : index, offset -> offset
+      %value = func.call @ggml_q6k_q8_1_x4_row_lane(%width, %weight, %row, %packed, %origin, %lane) : (index, buffer, offset, buffer, offset, index) -> (f32)
+      scf.yield %value : f32
+    }
+    default {
+      %value = scalar.constant 0.0 : f32
+      scf.yield %value : f32
+    }
+  }
+  %sum = kernel.subgroup.reduce<addf> %partial : f32
+  template.return %sum : f32
+}
+
+template.decl @llm.projection.stage_decode_packet(%width: index, %packed: buffer) -> (buffer)
+
+template.def<@llm.projection.stage_decode_packet> device @llm_stage_decode_packet(%width: index, %packed: buffer) -> (buffer) {
+  %zero = index.constant 0 : offset
+  %group = index.constant 128 : index
+  %vectors = index.constant 9 : index
+  %bytes = index.constant 144 : offset
+  %threads = index.constant 256 : index
+  %groups = index.div %width, %group : index
+  %length = index.mul %groups, %vectors : index
+  %four = index.constant 4 : index
+  %words = index.mul %length, %four : index
+  %size = index.scale %groups, %bytes : index, offset -> offset
+  %scratch = buffer.alloca<workgroup> align(16) %size : buffer
+  %src = buffer.view %packed[%zero] : buffer -> view<[%words]xi32>
+  %dst = buffer.view %scratch[%zero] : buffer -> view<[%words]xi32>
+  %thread = kernel.workitem.id<x> : index
+  scf.for %slot = [%thread to %length step %threads] {
+    %word = index.mul %slot, %four : index
+    %packet = vector.load %src[%word] : view<[%words]xi32> -> vector<4xi32>
+    vector.store %packet, %dst[%word] : vector<4xi32>, view<[%words]xi32>
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  template.return %scratch : buffer
+}
+
+kernel.def target(@llm.platform.target.wave32) @llm.projection.decode_qkv(%query: index, %kv: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 256 : index
+  %q = func.call pure @llm.projection.decode_qkv_tiles(%query) : (index) -> (index)
+  %k = func.call pure @llm.projection.decode_qkv_tiles(%kv) : (index) -> (index)
+  %qk = index.add %q, %k : index
+  %groups = index.add %qk, %k : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%width0: index, %query: index, %kv: index, %qt: index, %kt: index, %vt: index, %packed: buffer, %qw: buffer, %kw: buffer, %vw: buffer, %qo: buffer, %ko: buffer, %vo: buffer) {
+  %width = index.assume %width0 [range(%width0, 256, 8192), multiple_of(%width0, 256)] : index
+  %packet = template.apply<@llm.projection.stage_decode_packet>(%width, %packed) : (index, buffer) -> (buffer)
+  %q = func.call pure @llm.projection.decode_qkv_tiles(%query) : (index) -> (index)
+  %k = func.call pure @llm.projection.decode_qkv_tiles(%kv) : (index) -> (index)
+  %qk = index.add %q, %k : index
+  %group = kernel.workgroup.id<x> : index
+  %query_tile = index.cmp ult, %group, %q : index
+  %key_tile = index.cmp ult, %group, %qk : index
+  %tile, %columns, %tag, %weight, %output = scf.if %query_tile -> (index, index, index, buffer, buffer) {
+    scf.yield %group, %query, %qt, %qw, %qo : index, index, index, buffer, buffer
+  } else {
+    %tile, %tag, %weight, %output = scf.if %key_tile -> (index, index, buffer, buffer) {
+      %key = index.sub %group, %q : index
+      scf.yield %key, %kt, %kw, %ko : index, index, buffer, buffer
+    } else {
+      %value = index.sub %group, %qk : index
+      scf.yield %value, %vt, %vw, %vo : index, index, buffer, buffer
+    }
+    scf.yield %tile, %kv, %tag, %weight, %output : index, index, index, buffer, buffer
+  }
+  %waves = index.constant 8 : index
+  %wave = kernel.subgroup.id : index
+  %column0 = index.madd %tile, %waves, %wave : index
+  %live = index.cmp ult, %column0, %columns : index
+  scf.if %live {
+    %column = index.assume %column0 [range(%column0, 0, 32767), lt(%column0, %columns)] : index
+    %value = template.apply<@llm.projection.decode_packed_dot>(%tag, %width, %column, %weight, %packet) : (index, index, index, buffer, buffer) -> (f32)
+    %zero = index.constant 0 : index
+    %origin = index.constant 0 : offset
+    %lane = kernel.subgroup.lane.id : index
+    %leader = index.cmp eq, %lane, %zero : index
+    scf.if %leader {
+      %result = buffer.view %output[%origin] : buffer -> view<[%columns]xf32>
+      view.store %value, %result[%column] : f32, view<[%columns]xf32>
+    }
+  }
+  kernel.return
+}
+
+func.decl @llm.active_row(%row: index, %begin: index, %fixed_count: i32, %origin: offset, %count: buffer) -> (i1)
+
+kernel.def target(@llm.platform.target.wave32) @llm.projection.decode_gate_up(%columns: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 256 : index
+  %groups = func.call pure @llm.projection.decode_qkv_tiles(%columns) : (index) -> (index)
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%width0: index, %columns: index, %gt: index, %ut: index, %count: buffer, %packed: buffer, %gw: buffer, %uw: buffer, %output: buffer) {
+  %width = index.assume %width0 [range(%width0, 256, 8192), multiple_of(%width0, 256)] : index
+  %packet = template.apply<@llm.projection.stage_decode_packet>(%width, %packed) : (index, buffer) -> (buffer)
+  %zero = index.constant 0 : index
+  %origin = index.constant 0 : offset
+  %dynamic = scalar.constant -1 : i32
+  %active = func.call @llm.active_row(%zero, %zero, %dynamic, %origin, %count) : (index, index, i32, offset, buffer) -> (i1)
+  %waves = index.constant 8 : index
+  %tile = kernel.workgroup.id<x> : index
+  %wave = kernel.subgroup.id : index
+  %column0 = index.madd %tile, %waves, %wave : index
+  %valid = index.cmp ult, %column0, %columns : index
+  scf.if %valid {
+    %column = index.assume %column0 [range(%column0, 0, 32767), lt(%column0, %columns)] : index
+    %product = scf.if %active -> (f32) {
+      %gate = template.apply<@llm.projection.decode_packed_dot>(%gt, %width, %column, %gw, %packet) : (index, index, index, buffer, buffer) -> (f32)
+      %up = template.apply<@llm.projection.decode_packed_dot>(%ut, %width, %column, %uw, %packet) : (index, index, index, buffer, buffer) -> (f32)
+      %activated = scalar.siluf<afn> %gate : f32
+      %value = scalar.mulf<nnan|ninf|nsz> %activated, %up : f32
+      scf.yield %value : f32
+    } else {
+      %clear = scalar.constant 0.0 : f32
+      scf.yield %clear : f32
+    }
+    %lane = kernel.subgroup.lane.id : index
+    %leader = index.cmp eq, %lane, %zero : index
+    scf.if %leader {
+      %result = buffer.view %output[%origin] : buffer -> view<[%columns]xf32>
+      view.store %product, %result[%column] : f32, view<[%columns]xf32>
+    }
+  }
+  kernel.return
+}

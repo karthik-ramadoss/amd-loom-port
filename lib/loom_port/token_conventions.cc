@@ -22,7 +22,10 @@ struct SourceProfile {
   std::vector<std::string> pieces;
   size_t terminal_index;
   size_t eos_index;
-  bool optional_message_stop = false;
+  unsigned optional_stops = 0;
+  bool require_special_eos = false;
+  bool allow_sentence_text_stop = false;
+  bool allow_chatml_turn = false;
 };
 bool SelectSourceProfile(PublicationLayout layout,
                          const model::TextMetadata &text,
@@ -31,6 +34,7 @@ bool SelectSourceProfile(PublicationLayout layout,
   TokenIdentity identity;
   if (!eos || !ReadTokenIdentity(text, *eos, &identity, error))
     return Fail(error, "publication requires declared EOS identity");
+  constexpr std::string_view kSentenceEnd = u8"<｜end▁of▁sentence｜>";
   switch (layout) {
   case PublicationLayout::kEos:
     // A single stop is defined by its declared role, not its spelling.
@@ -49,13 +53,31 @@ bool SelectSourceProfile(PublicationLayout layout,
       return true;
     }
     if (identity.piece == "<|eot_id|>") {
-      *profile = {{"<|end_of_text|>", "<|eom_id|>", "<|eot_id|>"}, 2, 2, true};
+      *profile = {
+          {"<|end_of_text|>", "<|eom_id|>", "<|eot_id|>"}, 2, 2, 1 << 1};
+      return true;
+    }
+    if (identity.piece == kSentenceEnd) {
+      *profile = {{identity.piece, "<|eom_id|>", "<|eot_id|>"},
+                  0,
+                  0,
+                  (1 << 1) | (1 << 2),
+                  true};
+      return true;
+    }
+    if (identity.piece == "<|endoftext|>") {
+      *profile = {{identity.piece, "<|im_end|>", "<|im_end|>"},
+                  1,
+                  0,
+                  (1 << 1) | (1 << 2),
+                  true};
       return true;
     }
     if (identity.piece == "<|im_end|>") {
       // ChatML has text and message stops. Alias the message identity into
       // the spare turn slot without introducing another source stop token.
-      *profile = {{"<|endoftext|>", "<|im_end|>", "<|im_end|>"}, 1, 1};
+      *profile = {
+          {"<|endoftext|>", "<|im_end|>", "<|im_end|>"}, 1, 1, 0, false, true};
       return true;
     }
     if (identity.piece == "<|endofturn|>") {
@@ -64,6 +86,14 @@ bool SelectSourceProfile(PublicationLayout layout,
     }
     break;
   case PublicationLayout::kTextAndTurn:
+    if (identity.piece == "</s>" || identity.piece == kSentenceEnd) {
+      *profile = {{identity.piece, "<|im_end|>"}, 1, 0, 1 << 1, true};
+      return true;
+    }
+    if (identity.piece == "<|endoftext|>") {
+      *profile = {{identity.piece, "<|end|>"}, 1, 0, 0, true, false, true};
+      return true;
+    }
     if (identity.piece == "<eos>") {
       *profile = {{"<eos>", "<turn|>"}, 1, 0};
       return true;
@@ -88,7 +118,8 @@ bool SelectSourceProfile(PublicationLayout layout,
       const auto *text_stop = text.pre_tokenizer == "deepseek-v3"
                                   ? u8"<｜end▁of▁sentence｜>"
                                   : "<|endoftext|>";
-      *profile = {{text_stop, identity.piece}, 1, 1};
+      *profile = {{text_stop, identity.piece},        1, 1, 0, false,
+                  text.pre_tokenizer != "deepseek-v3"};
       return true;
     }
     break;
@@ -108,9 +139,26 @@ bool ResolveSourceProfile(FILE *file, const model::TextMetadata &text,
   facts->terminal_index = profile.terminal_index;
   facts->raw_stops.resize(profile.pieces.size());
   std::vector<bool> present(profile.pieces.size());
+  std::optional<TokenIdentity> sentence_stop, chatml_turn;
+  bool duplicate_chatml_turn = false;
+  bool duplicate_sentence_stop = false;
   if (!model::VisitGgufStringArray(
           file, *text.vocabulary,
           [&](uint64_t id, std::string_view piece, std::string *issue) {
+            if (profile.allow_chatml_turn && piece == "<|im_end|>") {
+              duplicate_chatml_turn |=
+                  chatml_turn.has_value() || id > uint64_t(INT32_MAX);
+              if (!duplicate_chatml_turn)
+                chatml_turn =
+                    TokenIdentity{static_cast<int32_t>(id), std::string(piece)};
+            }
+            if (profile.allow_sentence_text_stop && piece == "</s>") {
+              duplicate_sentence_stop |=
+                  sentence_stop.has_value() || id > uint64_t(INT32_MAX);
+              if (!duplicate_sentence_stop)
+                sentence_stop =
+                    TokenIdentity{static_cast<int32_t>(id), std::string(piece)};
+            }
             for (size_t i = 0; i < profile.pieces.size(); ++i) {
               if (piece != profile.pieces[i])
                 continue;
@@ -126,16 +174,51 @@ bool ResolveSourceProfile(FILE *file, const model::TextMetadata &text,
           },
           error))
     return false;
-  // Earlier EOT vocabularies have no message stop. Alias its numerical slot
-  // only after the complete scan proves both mandatory source stops unique.
-  if (profile.optional_message_stop && !present[1] && present[0] &&
-      present[2]) {
-    facts->raw_stops[1] = facts->raw_stops[2];
+  const bool using_chatml_turn = profile.allow_chatml_turn && !present[1] &&
+                                 chatml_turn && !duplicate_chatml_turn;
+  if (using_chatml_turn) {
+    facts->raw_stops[1] = *chatml_turn;
     present[1] = true;
   }
-  for (size_t i = 0; i < profile.pieces.size(); ++i)
+  // A missing optional source stop aliases the declared EOS in the fixed
+  // numerical ABI. Ordinary vocabulary pieces cannot become optional stops.
+  const auto is_special = [](int32_t type) { return type == 3 || type == 4; };
+  std::vector<bool> special(profile.pieces.size(), !text.token_types);
+  bool sentence_special = false;
+  if ((profile.require_special_eos || (!present[0] && sentence_stop)) &&
+      text.token_types &&
+      !model::VisitGgufInt32Array(
+          file, *text.token_types,
+          [&](uint64_t id, int32_t type, std::string *) {
+            for (size_t i = 0; i < profile.pieces.size(); ++i)
+              if (present[i] &&
+                  id == static_cast<uint64_t>(facts->raw_stops[i].id))
+                special[i] = is_special(type);
+            if (sentence_stop && id == static_cast<uint64_t>(sentence_stop->id))
+              sentence_special = is_special(type);
+            return true;
+          },
+          error))
+    return false;
+  if (profile.require_special_eos &&
+      (!text.token_types || !special[profile.eos_index]))
+    return Fail(error, "publication requires a classified special EOS");
+  if (using_chatml_turn && (!text.token_types || !special[1]))
+    return Fail(error, "publication requires a classified ChatML turn stop");
+  // ChatML can use a separate sentence stop without the GPT-style text stop.
+  if (!present[0] && sentence_special && !duplicate_sentence_stop) {
+    facts->raw_stops[0] = *sentence_stop;
+    present[0] = true;
+  }
+  for (size_t i = 0; i < profile.pieces.size(); ++i) {
+    if ((profile.optional_stops & (1u << i)) && present[profile.eos_index] &&
+        (!present[i] || (profile.require_special_eos && !special[i]))) {
+      facts->raw_stops[i] = facts->raw_stops[profile.eos_index];
+      present[i] = true;
+    }
     if (!present[i])
       return Fail(error, "publication requires " + profile.pieces[i]);
+  }
   const auto *eos = DeclaredRole(text, "tokenizer.ggml.eos_token_id");
   if (!eos ||
       eos->id != static_cast<uint64_t>(facts->raw_stops[profile.eos_index].id))
@@ -315,6 +398,7 @@ bool ResolveTokenConventions(FILE *file, const model::TextMetadata &text,
         result.rules.end())
       result.rules.push_back(std::move(name));
   };
+  bool inferred_chatml = false;
   for (const auto &[name, aliases] : Aliases()) {
     const auto key = RoleKey(name);
     if (result.roles.count(key))
@@ -344,6 +428,17 @@ bool ResolveTokenConventions(FILE *file, const model::TextMetadata &text,
       candidates = {pieces.at("<|im_end|>")};
       rule("chatml-declared-turn-eot");
     }
+    if (name == "eot" && eos == result.roles.end() && candidates.size() == 2 &&
+        pieces.count("<|im_end|>") && pieces.count("<|endoftext|>") &&
+        classified.count(pieces.at("<|im_end|>").id) &&
+        classified.at(pieces.at("<|im_end|>").id) == 3 &&
+        classified.count(pieces.at("<|endoftext|>").id) &&
+        classified.at(pieces.at("<|endoftext|>").id) == 3) {
+      // ChatML has separate text and turn stops even without declared roles.
+      candidates = {pieces.at("<|im_end|>")};
+      inferred_chatml = true;
+      rule("chatml-distinct-text-and-turn");
+    }
     if (candidates.size() > 1) {
       std::string message = "ambiguous fallback token role " + key + ":";
       for (const auto &c : candidates)
@@ -371,6 +466,7 @@ bool ResolveTokenConventions(FILE *file, const model::TextMetadata &text,
   }
   for (const auto &[piece, token] : pieces) {
     if (EogPieces().count(piece) ||
+        (inferred_chatml && piece == "<|endoftext|>") ||
         (text.pre_tokenizer == "flint" &&
          (piece == "<|user|>" || piece == "<|observation|>"))) {
       const std::string why =

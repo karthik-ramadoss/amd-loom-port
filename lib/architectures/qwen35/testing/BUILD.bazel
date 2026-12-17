@@ -4,7 +4,7 @@ load("@hrx_system//build_tools/bazel:cc.bzl", "cc_binary")
 load("@hrx_system//build_tools/bazel:cc_test.bzl", "cc_test")
 load("@hrx_system//loom/build_tools/bazel:defs.bzl", "loom_test")
 load("//build_tools:loom_merge.bzl", "loom_merge")
-load("//build_tools:loom_testing.bzl", "AMD_GPU_HARDWARE_PROFILE")
+load("//build_tools:loom_testing.bzl", "AMD_GPU_HARDWARE_PROFILE", "loom_provider_checks")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -285,3 +285,31 @@ genrule(
     "text",
     "bc",
 ]]
+
+genrule(
+    name = "fused_gdn_projection_config",
+    testonly = True,
+    srcs = ["//lib/programs/projection/testing:fixture_config.py"],
+    outs = ["fused_gdn_projection_config.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location //lib/programs/projection/testing:fixture_config.py) $@ --tokens=16",
+)
+
+loom_provider_checks(
+    name = "fused_gdn_projection",
+    args = ["--sanitizer=access"],
+    checks = ["fused_gdn_projection_checks.loom"],
+    declarations = "//lib/serving:model_config.loom",
+    execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    parity = True,
+    provider_name = "fused_gdn_projection_provider",
+    provider_srcs = [
+        ":fused_gdn_projection_config",
+        "//lib/kernels/experts:bf16_sources",
+        "//lib/programs/qwen35:gdn_weights.loom",
+        "//lib/programs/projection:matrix_sources",
+        "//lib/programs/projection:packed_sources",
+        "//lib/programs/projection:prepared_rows_sources",
+        "//lib/platforms/amdgpu/gfx11:targets.loom",
+        "//lib/platforms/amdgpu/gfx11/projection:sources",
+    ],
+)

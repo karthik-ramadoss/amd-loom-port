@@ -92,7 +92,7 @@ func.decl pure @loom_port.config.layer_ffn(%layer: index) -> (index, index, inde
 
 config.decl @loom_port.model.hidden_size : index
 
-command.def public @qwen38_ffn_gate_up_decode(%layer: index) launch(%parameters: buffer, %post_normalized_q8: buffer, %swiglu: buffer) where [range(%layer, 0, 63)] {
+command.def public @qwen38_ffn_gate_up_decode(%layer: index) launch(%parameters: buffer, %post_normalized_q8: buffer, %swiglu: buffer) where [range(%layer, 0, 127)] {
   %projection_implementation = config.get @qwen.model.projection_implementation : index
   %recipe_zero = index.constant 0 : index
   %use_generic_quantized_projections = index.cmp ne, %projection_implementation, %recipe_zero : index
@@ -124,7 +124,7 @@ config.decl @qwen.model.ffn_row_bytes : index
 
 config.decl @qwen.model.ffn_size : index
 
-command.def @loom_port.qwen.ffn_gate_up_prefill(%token_count: index, %schedule_token_count: index, %layer: index, %verification_depth: index, %span_capacity: index, %flat_extent: i1) launch(%parameters: buffer, %post_normalized: buffer, %control: buffer, %swiglu: buffer) where [range(%token_count, 1, 512), range(%schedule_token_count, 1, 512), range(%layer, 0, 63), range(%verification_depth, 0, 4), range(%span_capacity, 0, 64)] {
+command.def @loom_port.qwen.ffn_gate_up_prefill(%token_count: index, %schedule_token_count: index, %layer: index, %verification_depth: index, %span_capacity: index, %flat_extent: i1) launch(%parameters: buffer, %post_normalized: buffer, %control: buffer, %swiglu: buffer) where [range(%token_count, 1, 512), range(%schedule_token_count, 1, 512), range(%layer, 0, 127), range(%verification_depth, 0, 4), range(%span_capacity, 0, 64)] {
   %projection_implementation = config.get @qwen.model.projection_implementation : index
   %recipe_zero = index.constant 0 : index
   %use_generic_quantized_projections = index.cmp ne, %projection_implementation, %recipe_zero : index
@@ -206,7 +206,7 @@ config.decl @qwen.model.hidden_q8_capacity_bytes : index
 config.decl @qwen.model.hidden_q8_depth4_bytes : index
 
 // Tensor names and per-layer weight facts stay in the model adapter.
-command.def public @qwen38_ffn_down_decode(%layer: index) launch(%parameters: buffer, %swiglu: buffer, %residual: buffer) where [range(%layer, 0, 63)] {
+command.def public @qwen38_ffn_down_decode(%layer: index) launch(%parameters: buffer, %swiglu: buffer, %residual: buffer) where [range(%layer, 0, 127)] {
   %projection_implementation = config.get @qwen.model.projection_implementation : index
   %recipe_zero = index.constant 0 : index
   %use_generic_quantized_projections = index.cmp ne, %projection_implementation, %recipe_zero : index
@@ -244,7 +244,7 @@ command.def public @qwen38_ffn_down_decode(%layer: index) launch(%parameters: bu
 
 config.decl @qwen.model.hidden_row_bytes : index
 
-command.def @loom_port.qwen.ffn_down_prefill(%token_count: index, %schedule_token_count: index, %layer: index, %verification_depth: index, %span_capacity: index, %flat_extent: i1) launch(%parameters: buffer, %control: buffer, %swiglu: buffer, %residual: buffer) where [range(%token_count, 1, 512), range(%schedule_token_count, 1, 512), range(%layer, 0, 63), range(%verification_depth, 0, 4), range(%span_capacity, 0, 64)] {
+command.def @loom_port.qwen.ffn_down_prefill(%token_count: index, %schedule_token_count: index, %layer: index, %verification_depth: index, %span_capacity: index, %flat_extent: i1) launch(%parameters: buffer, %control: buffer, %swiglu: buffer, %residual: buffer) where [range(%token_count, 1, 512), range(%schedule_token_count, 1, 512), range(%layer, 0, 127), range(%verification_depth, 0, 4), range(%span_capacity, 0, 64)] {
   %projection_implementation = config.get @qwen.model.projection_implementation : index
   %recipe_zero = index.constant 0 : index
   %use_generic_quantized_projections = index.cmp ne, %projection_implementation, %recipe_zero : index
@@ -326,7 +326,7 @@ config.decl @qwen.model.hidden_capacity_bytes : index
 
 // Public component admission remains unchanged. The internal complete-layer
 // continuation owns the stronger defined-flat-extent input contract.
-command.def public @qwen38_ffn_gate_up_prefill(%token_count: index, %schedule_token_count: index, %layer: index, %verification_depth: index, %span_capacity: index) launch(%parameters: buffer, %post_normalized: buffer, %control: buffer, %swiglu: buffer) where [range(%token_count, 1, 512), range(%schedule_token_count, 1, 512), range(%layer, 0, 63), range(%verification_depth, 0, 4), range(%span_capacity, 0, 64)] {
+command.def public @qwen38_ffn_gate_up_prefill(%token_count: index, %schedule_token_count: index, %layer: index, %verification_depth: index, %span_capacity: index) launch(%parameters: buffer, %post_normalized: buffer, %control: buffer, %swiglu: buffer) where [range(%token_count, 1, 512), range(%schedule_token_count, 1, 512), range(%layer, 0, 127), range(%verification_depth, 0, 4), range(%span_capacity, 0, 64)] {
   %flat_extent = scalar.constant false : i1
   command.launch @loom_port.qwen.ffn_gate_up_prefill[%token_count, %schedule_token_count, %layer, %verification_depth, %span_capacity, %flat_extent](%parameters, %post_normalized, %control, %swiglu) : [index, index, index, index, index, i1](buffer, buffer, buffer, buffer)
   command.return
@@ -334,7 +334,7 @@ command.def public @qwen38_ffn_gate_up_prefill(%token_count: index, %schedule_to
 
 // Public component admission remains unchanged. The internal complete-layer
 // continuation owns the stronger defined-flat-extent input contract.
-command.def public @qwen38_ffn_down_prefill(%token_count: index, %schedule_token_count: index, %layer: index, %verification_depth: index, %span_capacity: index) launch(%parameters: buffer, %control: buffer, %swiglu: buffer, %residual: buffer) where [range(%token_count, 1, 512), range(%schedule_token_count, 1, 512), range(%layer, 0, 63), range(%verification_depth, 0, 4), range(%span_capacity, 0, 64)] {
+command.def public @qwen38_ffn_down_prefill(%token_count: index, %schedule_token_count: index, %layer: index, %verification_depth: index, %span_capacity: index) launch(%parameters: buffer, %control: buffer, %swiglu: buffer, %residual: buffer) where [range(%token_count, 1, 512), range(%schedule_token_count, 1, 512), range(%layer, 0, 127), range(%verification_depth, 0, 4), range(%span_capacity, 0, 64)] {
   %flat_extent = scalar.constant false : i1
   command.launch @loom_port.qwen.ffn_down_prefill[%token_count, %schedule_token_count, %layer, %verification_depth, %span_capacity, %flat_extent](%parameters, %control, %swiglu, %residual) : [index, index, index, index, index, i1](buffer, buffer, buffer, buffer)
   command.return

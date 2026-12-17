@@ -1,0 +1,157 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+// Corrected sigmoid top-6, classic up-only ReLU2 experts, and one shared expert.
+config.decl @nemotron.model.expert_scale : f32
+
+config.decl @nemotron.model.shared_width : index
+
+config.decl @loom_port.model.hidden_size : index
+
+config.decl @loom_port.model.expert_width : index
+
+config.decl @loom_port.model.expert_count : index
+
+config.decl @loom_port.model.experts_per_token : index
+
+func.decl pure @nemotron.config.experts(%ordinal: index) -> (index, index, index, index)
+
+func.decl pure @nemotron.config.shared(%ordinal: index) -> (index, index, index, index)
+
+func.decl @llm.experts.active(%rows: index, %multiplier: index, %row: index, %count: buffer) -> (i1)
+
+kernel.decl @llm.routing.sigmoid_topk(%tokens: index, %experts: index, %width: index, %topk: index) launch(%tokens_arg: index, %experts_arg: index, %width_arg: index, %topk_arg: index, %scale: f32, %biased: i1, %x: buffer, %w: buffer, %count: buffer, %bias: buffer, %ids: buffer, %wts: buffer)
+
+template.decl @llm.experts.pack_small(%rows: index, %width: index, %repeat: index, %minimum: index, %count: buffer, %input: buffer, %packed: buffer)
+
+template.decl @llm.experts.indexed_matmul(%assignments: index, %K: index, %N: index, %experts: index, %per_token: index, %input_repeat: index, %tag: index, %weight_bytes: index, %count: buffer, %ids: buffer, %packed: buffer, %weight: view<[%weight_bytes]xi8>, %output: buffer)
+
+template.decl @llm.projection.matrix(%rows: index, %input_width: index, %output_width: index, %tag: index, %weight_bytes: index, %count: buffer, %input: buffer, %weight: view<[%weight_bytes]xi8>, %output: buffer)
+
+kernel.def @nemotron.relu_squared(%rows: index, %width: index, %repeat: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%rows, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%rows_arg: index, %width_arg: index, %repeat_arg: index, %count: buffer, %values: buffer) {
+  %zero = index.constant 0 : offset
+  %rows = index.assume %rows_arg [range(%rows_arg, 1, 5120)] : index
+  %width = index.assume %width_arg [range(%width_arg, 32, 8192), multiple_of(%width_arg, 32)] : index
+  %repeat = index.assume %repeat_arg [range(%repeat_arg, 1, 8)] : index
+  // Both callers pass the launch row count as the runtime buffer extent.
+  %row_id = kernel.workgroup.id<x> : index
+  %one = index.constant 1 : index
+  %last_row = index.sub %rows, %one : index
+  %row = index.assume %row_id [range(%row_id, 0, %last_row), lt(%row_id, %rows)] : index
+  %lane = kernel.workitem.id<x> : index
+  %step = index.constant 256 : index
+  %data = buffer.view %values[%zero] : buffer -> view<[%rows]x[%width]xf32>
+  %active = func.call @llm.experts.active(%rows, %repeat, %row, %count) : (index, index, index, buffer) -> (i1)
+  scf.for %column = [%lane to %width step %step] {
+    %value = view.load %data[%row, %column] : view<[%rows]x[%width]xf32> -> f32
+    %positive = scalar.constant 0.0 : f32
+    %clamped = scalar.maxnumf %value, %positive : f32
+    %square = scalar.mulf %clamped, %clamped : f32
+    %result = scf.select %active, %square, %positive : f32
+    view.store %result, %data[%row, %column] : f32, view<[%rows]x[%width]xf32>
+  }
+  kernel.return
+}
+
+kernel.def @nemotron.combine_experts(%rows: index, %hidden: index, %top: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%rows, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%rows_arg: index, %hidden_arg: index, %top_arg: index, %count: buffer, %weights: buffer, %slots: buffer, %shared: buffer, %residual: buffer) {
+  %zero_offset = index.constant 0 : offset
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %rows = index.assume %rows_arg [range(%rows_arg, 1, 512)] : index
+  %hidden = index.assume %hidden_arg [range(%hidden_arg, 1024, 8192), multiple_of(%hidden_arg, 128)] : index
+  %top = index.assume %top_arg [range(%top_arg, 1, 8)] : index
+  %row = kernel.workgroup.id<x> : index
+  %lane = kernel.workitem.id<x> : index
+  %step = index.constant 256 : index
+  %active = func.call @llm.experts.active(%rows, %one, %row, %count) : (index, index, index, buffer) -> (i1)
+  %w = buffer.view %weights[%zero_offset] : buffer -> view<[%rows]x[%top]xf32>
+  %products = buffer.view %slots[%zero_offset] : buffer -> view<[%rows]x[%top]x[%hidden]xf32>
+  %shared_view = buffer.view %shared[%zero_offset] : buffer -> view<[%rows]x[%hidden]xf32>
+  %output = buffer.view %residual[%zero_offset] : buffer -> view<[%rows]x[%hidden]xf32>
+  scf.if %active {
+    scf.for %column = [%lane to %hidden step %step] {
+      %seed = view.load %shared_view[%row, %column] : view<[%rows]x[%hidden]xf32> -> f32
+      %sum = scf.for %slot = [%zero to %top step %one](%acc = %seed : f32) -> (f32) {
+        %weight = view.load %w[%row, %slot] : view<[%rows]x[%top]xf32> -> f32
+        %value = view.load %products[%row, %slot, %column] : view<[%rows]x[%top]x[%hidden]xf32> -> f32
+        %next = scalar.fmaf %weight, %value, %acc : f32
+        scf.yield %next : f32
+      }
+      %prior = view.load %output[%row, %column] : view<[%rows]x[%hidden]xf32> -> f32
+      %result = scalar.addf %prior, %sum : f32
+      view.store %result, %output[%row, %column] : f32, view<[%rows]x[%hidden]xf32>
+    }
+  }
+  kernel.return
+}
+
+command.def @nemotron.experts(%layer: index, %ordinal: index, %rows: index) launch(%parameters: buffer, %normalized: buffer, %residual: buffer, %count: buffer) where [range(%rows, 1, 512)] {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %origin = index.constant 0 : offset
+  %word = index.constant 4 : offset
+  %packet_group_bytes = index.constant 40 : offset
+  %hidden = config.get @loom_port.model.hidden_size : index
+  %ffn = config.get @loom_port.model.expert_width : index
+  %experts = config.get @loom_port.model.expert_count : index
+  %top = config.get @loom_port.model.experts_per_token : index
+  %scale = config.get @nemotron.model.expert_scale : f32
+  %assignments = index.mul %rows, %top : index
+  %selection_elements = index.mul %rows, %top : index
+  %selection_bytes = index.scale %selection_elements, %word : index, offset -> offset
+  %ids = buffer.alloca<global> align(256) %selection_bytes : buffer
+  %weights = buffer.alloca<global> align(256) %selection_bytes : buffer
+  %count_view = buffer.view %count[%origin] : buffer -> view<3xi32>
+  %input_view = buffer.view %normalized[%origin] : buffer -> view<[%rows]x[%hidden]xf32>
+  %ids_view = buffer.view %ids[%origin] : buffer -> view<[%rows]x[%top]xi32>
+  %weights_view = buffer.view %weights[%origin] : buffer -> view<[%rows]x[%top]xf32>
+  %router = command.parameter %parameters, "blk.{}.ffn_gate_inp.weight"[%layer] : view<[%experts]x[%hidden]xf32>
+  %bias = command.parameter %parameters, "blk.{}.exp_probs_b.bias"[%layer] : view<[%experts]xf32>
+  %biased = scalar.constant true : i1
+  kernel.launch @llm.routing.sigmoid_topk[%rows, %experts, %hidden, %top](%rows, %experts, %hidden, %top, %scale, %biased, %normalized, %router, %count, %bias, %ids, %weights) : [index, index, index, index](index, index, index, index, f32, i1, buffer, view<[%experts]x[%hidden]xf32>, buffer, view<[%experts]xf32>, buffer, buffer)
+  %up_tag, %down_tag, %up_bytes, %down_bytes = func.call pure @nemotron.config.experts(%ordinal) : (index) -> (index, index, index, index)
+  %up_weight = command.parameter %parameters, "blk.{}.ffn_up_exps.weight"[%layer] : view<[%up_bytes]xi8>
+  %down_weight = command.parameter %parameters, "blk.{}.ffn_down_exps.weight"[%layer] : view<[%down_bytes]xi8>
+  %group_values = index.constant 32 : index
+  %input_groups = index.div %hidden, %group_values : index
+  %packed_input_stride = index.scale %input_groups, %packet_group_bytes : index, offset -> offset
+  %packed_input_bytes = index.scale %rows, %packed_input_stride : index, offset -> offset
+  %packed_input = buffer.alloca<global> align(256) %packed_input_bytes : buffer
+  template.apply<@llm.experts.pack_small>(%rows, %hidden, %one, %zero, %count, %normalized, %packed_input) : (index, index, index, index, buffer, buffer, buffer)
+  %up_elements = index.mul %assignments, %ffn : index
+  %up_storage = index.scale %up_elements, %word : index, offset -> offset
+  %up = buffer.alloca<global> align(256) %up_storage : buffer
+  template.apply<@llm.experts.indexed_matmul>(%assignments, %hidden, %ffn, %experts, %top, %top, %up_tag, %up_bytes, %count, %ids, %packed_input, %up_weight, %up) : (index, index, index, index, index, index, index, index, buffer, buffer, buffer, view<[%up_bytes]xi8>, buffer)
+  kernel.launch @nemotron.relu_squared[%assignments, %ffn, %top](%assignments, %ffn, %top, %count, %up) : [index, index, index](index, index, index, buffer, buffer)
+  %ffn_groups = index.div %ffn, %group_values : index
+  %packed_up_stride = index.scale %ffn_groups, %packet_group_bytes : index, offset -> offset
+  %packed_up_bytes = index.scale %assignments, %packed_up_stride : index, offset -> offset
+  %packed_up = buffer.alloca<global> align(256) %packed_up_bytes : buffer
+  template.apply<@llm.experts.pack_small>(%assignments, %ffn, %top, %zero, %count, %up, %packed_up) : (index, index, index, index, buffer, buffer, buffer)
+  %slot_elements = index.mul %assignments, %hidden : index
+  %slot_bytes = index.scale %slot_elements, %word : index, offset -> offset
+  %slots = buffer.alloca<global> align(256) %slot_bytes : buffer
+  template.apply<@llm.experts.indexed_matmul>(%assignments, %ffn, %hidden, %experts, %top, %one, %down_tag, %down_bytes, %count, %ids, %packed_up, %down_weight, %slots) : (index, index, index, index, index, index, index, index, buffer, buffer, buffer, view<[%down_bytes]xi8>, buffer)
+  %shared_width = config.get @nemotron.model.shared_width : index
+  %shared_up_tag, %shared_down_tag, %shared_up_bytes, %shared_down_bytes = func.call pure @nemotron.config.shared(%ordinal) : (index) -> (index, index, index, index)
+  %shared_up_weight = command.parameter %parameters, "blk.{}.ffn_up_shexp.weight"[%layer] : view<[%shared_up_bytes]xi8>
+  %shared_down_weight = command.parameter %parameters, "blk.{}.ffn_down_shexp.weight"[%layer] : view<[%shared_down_bytes]xi8>
+  %shared_elements = index.mul %rows, %shared_width : index
+  %shared_bytes = index.scale %shared_elements, %word : index, offset -> offset
+  %shared_up = buffer.alloca<global> align(256) %shared_bytes : buffer
+  template.apply<@llm.projection.matrix>(%rows, %hidden, %shared_width, %shared_up_tag, %shared_up_bytes, %count, %normalized, %shared_up_weight, %shared_up) : (index, index, index, index, index, buffer, buffer, view<[%shared_up_bytes]xi8>, buffer)
+  kernel.launch @nemotron.relu_squared[%rows, %shared_width, %one](%rows, %shared_width, %one, %count, %shared_up) : [index, index, index](index, index, index, buffer, buffer)
+  %shared_output_elements = index.mul %rows, %hidden : index
+  %shared_output_bytes = index.scale %shared_output_elements, %word : index, offset -> offset
+  %shared_output = buffer.alloca<global> align(256) %shared_output_bytes : buffer
+  template.apply<@llm.projection.matrix>(%rows, %shared_width, %hidden, %shared_down_tag, %shared_down_bytes, %count, %shared_up, %shared_down_weight, %shared_output) : (index, index, index, index, index, buffer, buffer, view<[%shared_down_bytes]xi8>, buffer)
+  kernel.launch @nemotron.combine_experts[%rows, %hidden, %top](%rows, %hidden, %top, %count, %weights, %slots, %shared_output, %residual) : [index, index, index](index, index, index, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}

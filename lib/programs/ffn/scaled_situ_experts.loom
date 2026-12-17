@@ -13,30 +13,97 @@ kernel.decl @llm.experts.prepare_grouped_scaled_f16(%T$27: index, %R$28: index, 
 
 kernel.decl @llm.platform.experts.compressed_mma(%R$39: index, %K$40: index, %N$41: index) launch(%R$42: index, %K$43: index, %N$44: index, %nv: i1, %tiles: buffer, %inverse: buffer, %input: buffer, %scales: buffer, %outer: buffer, %weight: buffer, %output: buffer)
 
+kernel.decl @llm.platform.experts.compressed_mixed_mma(%R$39: index, %K$40: index, %N$41: index) launch(%R$42: index, %K$43: index, %N$44: index, %tag: index, %row_bytes: offset, %tiles: buffer, %inverse: buffer, %input: buffer, %scales: buffer, %weight: buffer, %output: buffer)
+
 kernel.decl @llm.experts.situ_grouped(%R$53: index) launch(%R$54: index, %inverse: buffer, %input: buffer, %output: buffer)
 
 kernel.decl @llm.experts.combine_grouped(%T$58: index, %R$59: index) launch(%T$60: index, %R$61: index, %count: buffer, %forward: buffer, %weights: buffer, %input: buffer, %output: buffer)
+
+template.decl @ggml.qk.row_bytes(%tag: index, %width: index) -> (offset)
 
 template.decl @llm.projection.contract(%bytes: index, %expected: index, %rows: index, %row_limit: index, %width: index, %width_limit: index)
 
 template.decl @llm.ffn.scaled_situ_experts(%T: index, %nv: i1, %gate_up_bytes: index, %down_bytes: index, %count: buffer, %input: buffer, %ids: buffer, %weights: buffer, %gate_up_weight: view<[%gate_up_bytes]xi8>, %down_weight: view<[%down_bytes]xi8>, %gate_up_scale: buffer, %down_scale: buffer, %output: buffer)
 
+template.decl @llm.ffn.situ_grouped_body(%T: index, %nv: i1, %gt: index, %dt: index, %gate_up_bytes: index, %down_bytes: index, %count: buffer, %input: buffer, %ids: buffer, %weights: buffer, %gate_up_weight: view<[%gate_up_bytes]xi8>, %down_weight: view<[%down_bytes]xi8>, %gate_up_scale: buffer, %down_scale: buffer, %output: buffer)
+
+template.decl @llm.ffn.mixed_situ_experts(%T: index, %gt: index, %dt: index, %gate_up_bytes: index, %down_bytes: index, %count: buffer, %input: buffer, %ids: buffer, %weights: buffer, %gate_up_weight: view<[%gate_up_bytes]xi8>, %down_weight: view<[%down_bytes]xi8>, %output: buffer)
+
 template.def<@llm.ffn.scaled_situ_experts> @llm_ffn_scaled_situ_experts(%T: index, %nv: i1, %gate_up_bytes: index, %down_bytes: index, %count: buffer, %input: buffer, %ids: buffer, %weights: buffer, %gate_up_weight: view<[%gate_up_bytes]xi8>, %down_weight: view<[%down_bytes]xi8>, %gate_up_scale: buffer, %down_scale: buffer, %output: buffer) where [range(%T, 1, 512)] {
+  %gt = index.constant 8 : index
+  %dt = index.constant 8 : index
+  template.apply<@llm.ffn.situ_grouped_body>(%T, %nv, %gt, %dt, %gate_up_bytes, %down_bytes, %count, %input, %ids, %weights, %gate_up_weight, %down_weight, %gate_up_scale, %down_scale, %output) : (index, i1, index, index, index, index, buffer, buffer, buffer, buffer, view<[%gate_up_bytes]xi8>, view<[%down_bytes]xi8>, buffer, buffer, buffer)
+  template.return
+}
+
+template.decl @llm.ffn.situ_mixed_gate(%supported: index)
+
+template.def<@llm.ffn.situ_mixed_gate> @llm_ffn_situ_mixed_gate(%supported: index) where [eq(%supported, 1)] {
+  template.return
+}
+
+template.def<@llm.ffn.mixed_situ_experts> @llm_mixed_situ_experts(%T: index, %gt: index, %dt: index, %gate_up_bytes: index, %down_bytes: index, %count: buffer, %input: buffer, %ids: buffer, %weights: buffer, %gate_up_weight: view<[%gate_up_bytes]xi8>, %down_weight: view<[%down_bytes]xi8>, %output: buffer) where [range(%T, 1, 512), range(%gt, 8, 42), range(%dt, 6, 42)] {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %gate = scf.lookup %gt {
+    8 = (%one),
+    10 = (%one),
+    12 = (%one),
+    13 = (%one),
+    14 = (%one),
+    16 = (%one),
+    17 = (%one),
+    18 = (%one),
+    19 = (%one),
+    20 = (%one),
+    21 = (%one),
+    22 = (%one),
+    29 = (%one),
+    42 = (%one)
+  } default(%zero) : index
+  %down = scf.lookup %dt {
+    6 = (%one),
+    7 = (%one),
+    8 = (%one),
+    20 = (%one),
+    42 = (%one)
+  } default(%zero) : index
+  template.apply<@llm.ffn.situ_mixed_gate>(%gate) : (index)
+  template.apply<@llm.ffn.situ_mixed_gate>(%down) : (index)
+  %nv = scalar.constant false : i1
+  template.apply<@llm.ffn.situ_grouped_body>(%T, %nv, %gt, %dt, %gate_up_bytes, %down_bytes, %count, %input, %ids, %weights, %gate_up_weight, %down_weight, %input, %input, %output) : (index, i1, index, index, index, index, buffer, buffer, buffer, buffer, view<[%gate_up_bytes]xi8>, view<[%down_bytes]xi8>, buffer, buffer, buffer)
+  template.return
+}
+
+template.def<@llm.ffn.situ_grouped_body> @llm_situ_grouped_body(%T: index, %nv: i1, %gt: index, %dt: index, %gate_up_bytes: index, %down_bytes: index, %count: buffer, %input: buffer, %ids: buffer, %weights: buffer, %gate_up_weight: view<[%gate_up_bytes]xi8>, %down_weight: view<[%down_bytes]xi8>, %gate_up_scale: buffer, %down_scale: buffer, %output: buffer) {
   %R = func.call @llm.experts.group_capacity(%T) : (index) -> (index)
   %E = index.constant 2304 : index
   %F = index.constant 1152 : index
   %X = index.constant 128 : index
-  %block = index.constant 64 : index
-  %nv_block_bytes = index.constant 36 : index
-  %q8_block_bytes = index.constant 68 : index
-  %unit = scf.select %nv, %nv_block_bytes, %q8_block_bytes : index
-  %gate_up_blocks = index.div %E, %block : index
-  %down_blocks = index.div %F, %block : index
+  %nv_block = index.constant 64 : index
+  %nv_bytes = index.constant 36 : index
+  %eight_tag = index.constant 8 : index
+  %gate_q8 = index.cmp eq, %gt, %eight_tag : index
+  %down_q8 = index.cmp eq, %dt, %eight_tag : index
+  %no_mixed = scalar.constant false : i1
+  %gate_mixed = scalar.cmpi eq, %gate_q8, %no_mixed : i1
+  %down_mixed = scalar.cmpi eq, %down_q8, %no_mixed : i1
   %output_rows = index.mul %E, %X : index
-  %gate_up_row_bytes = index.mul %gate_up_blocks, %unit : index
-  %down_row_bytes = index.mul %down_blocks, %unit : index
-  %expected_gate_up = index.mul %output_rows, %gate_up_row_bytes : index
-  %expected_down = index.mul %output_rows, %down_row_bytes : index
+  %gate_byte_extent, %down_byte_extent = scf.if %nv -> (index, index) {
+    %gate_blocks = index.div %E, %nv_block : index
+    %down_blocks = index.div %F, %nv_block : index
+    %gate_bytes = index.mul %gate_blocks, %nv_bytes : index
+    %down_bytes = index.mul %down_blocks, %nv_bytes : index
+    scf.yield %gate_bytes, %down_bytes : index, index
+  } else {
+    %gate_row = template.apply<@ggml.qk.row_bytes>(%gt, %E) : (index, index) -> (offset)
+    %down_row = template.apply<@ggml.qk.row_bytes>(%dt, %F) : (index, index) -> (offset)
+    %gate_bytes = index.cast %gate_row : offset to index
+    %down_bytes = index.cast %down_row : offset to index
+    scf.yield %gate_bytes, %down_bytes : index, index
+  }
+  %expected_gate_up = index.mul %output_rows, %gate_byte_extent : index
+  %expected_down = index.mul %output_rows, %down_byte_extent : index
   %row_limit = index.constant 512 : index
   template.apply<@llm.projection.contract>(%gate_up_bytes, %expected_gate_up, %T, %row_limit, %E, %E) : (index, index, index, index, index, index)
   template.apply<@llm.projection.contract>(%down_bytes, %expected_down, %T, %row_limit, %F, %F) : (index, index, index, index, index, index)
@@ -76,10 +143,20 @@ template.def<@llm.ffn.scaled_situ_experts> @llm_ffn_scaled_situ_experts(%T: inde
   kernel.launch @llm.experts.group_offsets[%T, %R](%T, %R, %counts, %offsets, %inverse, %forward, %tiles) : [index, index](index, index, buffer, buffer, buffer, buffer, buffer)
   kernel.launch @llm.experts.group_pack[%T, %R](%T, %R, %count, %ids, %counts, %offsets, %inverse, %forward, %tiles) : [index, index](index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   kernel.launch @llm.experts.prepare_grouped_scaled_f16[%T, %R, %E](%T, %R, %E, %gather, %count, %inverse, %input, %gate_up_metadata, %gate_up_half) : [index, index, index](index, index, index, i1, buffer, buffer, buffer, buffer, buffer)
-  kernel.launch @llm.platform.experts.compressed_mma[%R, %E, %E](%R, %E, %E, %nv, %tiles, %inverse, %gate_up_half, %gate_up_metadata, %gate_up_scale, %gate_up_weight, %gate_up) : [index, index, index](index, index, index, i1, buffer, buffer, buffer, buffer, buffer, view<[%gate_up_bytes]xi8>, buffer)
+  scf.if %gate_mixed {
+    %row_bytes = index.cast %gate_byte_extent : index to offset
+    kernel.launch @llm.platform.experts.compressed_mixed_mma[%R, %E, %E](%R, %E, %E, %gt, %row_bytes, %tiles, %inverse, %gate_up_half, %gate_up_metadata, %gate_up_weight, %gate_up) : [index, index, index](index, index, index, index, offset, buffer, buffer, buffer, buffer, view<[%gate_up_bytes]xi8>, buffer)
+  } else {
+    kernel.launch @llm.platform.experts.compressed_mma[%R, %E, %E](%R, %E, %E, %nv, %tiles, %inverse, %gate_up_half, %gate_up_metadata, %gate_up_scale, %gate_up_weight, %gate_up) : [index, index, index](index, index, index, i1, buffer, buffer, buffer, buffer, buffer, view<[%gate_up_bytes]xi8>, buffer)
+  }
   kernel.launch @llm.experts.situ_grouped[%R](%R, %inverse, %gate_up, %activated) : [index](index, buffer, buffer, buffer)
   kernel.launch @llm.experts.prepare_grouped_scaled_f16[%T, %R, %F](%T, %R, %F, %grouped, %count, %inverse, %activated, %down_metadata, %down_half) : [index, index, index](index, index, index, i1, buffer, buffer, buffer, buffer, buffer)
-  kernel.launch @llm.platform.experts.compressed_mma[%R, %F, %E](%R, %F, %E, %nv, %tiles, %inverse, %down_half, %down_metadata, %down_scale, %down_weight, %down) : [index, index, index](index, index, index, i1, buffer, buffer, buffer, buffer, buffer, view<[%down_bytes]xi8>, buffer)
+  scf.if %down_mixed {
+    %row_bytes = index.cast %down_byte_extent : index to offset
+    kernel.launch @llm.platform.experts.compressed_mixed_mma[%R, %F, %E](%R, %F, %E, %dt, %row_bytes, %tiles, %inverse, %down_half, %down_metadata, %down_weight, %down) : [index, index, index](index, index, index, index, offset, buffer, buffer, buffer, buffer, view<[%down_bytes]xi8>, buffer)
+  } else {
+    kernel.launch @llm.platform.experts.compressed_mma[%R, %F, %E](%R, %F, %E, %nv, %tiles, %inverse, %down_half, %down_metadata, %down_scale, %down_weight, %down) : [index, index, index](index, index, index, i1, buffer, buffer, buffer, buffer, buffer, view<[%down_bytes]xi8>, buffer)
+  }
   kernel.launch @llm.experts.combine_grouped[%T, %R](%T, %R, %count, %forward, %weights, %down, %output) : [index, index](index, index, buffer, buffer, buffer, buffer, buffer)
   template.return
 }

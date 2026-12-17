@@ -42,13 +42,24 @@ package(default_visibility = ["//visibility:public"])
     testonly = True,
     srcs = [
         "baseline_fixtures.py",
+        "//lib/programs/projection/testing/matrix:iq2_s_fixtures.py",
+        "//lib/programs/projection/testing/matrix:iq3_s_fixtures.py",
+        "//lib/programs/projection/testing/matrix:iq4_xs_fixtures.py",
         "//lib/programs/ffn/testing/routed:fixtures.py",
         "//lib/programs/ffn/testing/routed:real_weight_fixtures.py",
     ],
     outs = ["baseline_" + family + ("" if family == "mxfp4" else "_q" + str(tag)) + "_c" + str(capacity) + ".loom"],
-    cmd = "$(LOOM_PORT_PYTHON) $(location baseline_fixtures.py) $(location //lib/programs/ffn/testing/routed:fixtures.py) $(location //lib/programs/ffn/testing/routed:real_weight_fixtures.py) $@ " + family + " " + str(capacity) + " " + str(tag),
+    cmd = "PYTHONPATH=$$(dirname $(location //lib/programs/projection/testing/matrix:iq3_s_fixtures.py)) $(LOOM_PORT_PYTHON) $(location baseline_fixtures.py) $(location //lib/programs/ffn/testing/routed:fixtures.py) $(location //lib/programs/ffn/testing/routed:real_weight_fixtures.py) $@ " + family + " " + str(capacity) + " " + str(tag),
 ) for family, tag in [
     ("indexed", 8),
+    ("indexed", 6),
+    ("indexed", 7),
+    ("indexed", 21),
+    ("indexed", 22),
+    ("indexed", 23),
+    ("biased_q8", 8),
+    ("gemma4", 2),
+    ("gemma4_q8_gate", 8),
     ("mxfp4", 8),
     ("gemma4", 8),
     ("gemma4", 6),
@@ -61,18 +72,32 @@ package(default_visibility = ["//visibility:public"])
     name = "baseline_provider_" + format,
     testonly = True,
     srcs = [
-        "//lib/platforms/amdgpu/gfx11:targets.loom",
-        "//lib/programs/ffn:direct_routed_sources",
-        "//lib/platforms/amdgpu/gfx11/experts:grouped_generic_sources",
         "//lib/kernels/experts:bf16_sources",
-        "//lib/kernels/projection:block32_launch_sources",
-        "//lib/kernels/quantization:q8_1_x4.loom",
-        "//lib/programs/ffn:mxfp4_biased_experts_sources",
         "//lib/kernels/experts:gemma4_routed.loom",
+        "//lib/kernels/projection:block32_launch_sources",
         "//lib/kernels/projection:block32_raw.loom",
+        "//lib/kernels/quantization:q8_1_x4.loom",
+        "//lib/platforms/amdgpu/gfx11:targets.loom",
+        "//lib/platforms/amdgpu/gfx11/experts:grouped_generic_sources",
+        "//lib/programs/ffn:direct_routed_sources",
+        "//lib/programs/ffn:mxfp4_biased_experts_sources",
     ],
     output_format = format,
 ) for format in [
+    "text",
+    "bc",
+]]
+
+[loom_merge(
+    name = "benchmark_mxfp4_" + form,
+    testonly = True,
+    srcs = [
+        ":baseline_provider_" + form,
+        ":baseline_mxfp4_c17_fixtures",
+        ":baseline_mxfp4_c1_fixtures",
+    ],
+    output_format = form,
+) for form in [
     "text",
     "bc",
 ]]
@@ -87,6 +112,14 @@ package(default_visibility = ["//visibility:public"])
     provider_name = "baseline_provider",
 ) for family, tag in [
     ("indexed", 8),
+    ("indexed", 6),
+    ("indexed", 7),
+    ("indexed", 21),
+    ("indexed", 22),
+    ("indexed", 23),
+    ("biased_q8", 8),
+    ("gemma4", 2),
+    ("gemma4_q8_gate", 8),
     ("mxfp4", 8),
     ("gemma4", 8),
     ("gemma4", 6),
@@ -118,8 +151,8 @@ genrule(
     name = "inkling_rows_provider_" + format,
     testonly = True,
     srcs = [
-        "//lib/kernels/inkling2:rows.loom",
         "//lib/kernels/experts:common.loom",
+        "//lib/kernels/inkling2:rows.loom",
         "//lib/kernels/selection:greedy_argmax.loom",
         "//lib/platforms/amdgpu/gfx11:targets.loom",
     ],
@@ -186,9 +219,9 @@ genrule(
     name = "grouping_provider_" + format,
     testonly = True,
     srcs = [
-        "//lib/platforms/amdgpu/gfx11:targets.loom",
         "//lib/kernels/experts:assignment_grouping.loom",
         "//lib/kernels/experts:common.loom",
+        "//lib/platforms/amdgpu/gfx11:targets.loom",
     ],
     output_format = format,
 ) for format in [
@@ -220,19 +253,19 @@ genrule(
     name = "compressed_mma_provider_" + format,
     testonly = True,
     srcs = [
-        "//lib/platforms/amdgpu/gfx11:targets.loom",
-        "//lib/platforms/amdgpu/gfx11/experts:sources",
         "//lib/kernels/experts:bf16_sources",
+        "//lib/kernels/experts:compressed_f16.loom",
+        "//lib/kernels/experts:nvfp4.loom",
         "//lib/kernels/projection:block32_launch_sources",
         "//lib/kernels/quantization:q8_1_x4.loom",
+        "//lib/platforms/amdgpu/gfx11:targets.loom",
+        "//lib/platforms/amdgpu/gfx11/experts:sources",
         "//lib/platforms/amdgpu/gfx11/projection:q8_sources",
-        "//lib/kernels/experts:compressed_f16.loom",
-        "//lib/programs/projection:q8_matrix_sources",
+        "//lib/platforms/amdgpu/gfx11/projection:sources",
         "//lib/programs/projection:matrix_sources",
         "//lib/programs/projection:packed_sources",
         "//lib/programs/projection:prepared_rows_sources",
-        "//lib/platforms/amdgpu/gfx11/projection:sources",
-        "//lib/kernels/experts:nvfp4.loom",
+        "//lib/programs/projection:q8_matrix_sources",
     ],
     output_format = format,
 ) for format in [
@@ -296,14 +329,32 @@ loom_checks(
     name = "mxfp4_experts_provider_" + format,
     testonly = True,
     srcs = [
-        "//lib/programs/ffn:mxfp4_biased_experts_sources",
         "//lib/platforms/amdgpu/gfx11:targets.loom",
+        "//lib/programs/ffn:mxfp4_biased_experts_sources",
     ],
     output_format = format,
 ) for format in [
     "text",
     "bc",
 ]]
+
+genrule(
+    name = "mxfp4_decode_residual_fixtures",
+    testonly = True,
+    srcs = [
+        "mxfp4_fixtures.py",
+        "//lib/programs/ffn/testing/routed:real_weight_generator",
+    ],
+    outs = ["mxfp4_decode_residual_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location mxfp4_fixtures.py) $(locations //lib/programs/ffn/testing/routed:real_weight_generator) $@ decode_residual",
+)
+
+loom_checks(
+    name = "mxfp4_decode_residual",
+    checks = [":mxfp4_decode_residual_fixtures"],
+    execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    provider_name = "mxfp4_experts_provider",
+)
 
 [loom_checks(
     name = "mxfp4_" + stage,
@@ -333,9 +384,9 @@ genrule(
     name = "grouped_preparation_provider_" + format,
     testonly = True,
     srcs = [
+        "//lib/kernels/experts:assignment_grouping.loom",
         "//lib/kernels/experts:common.loom",
         "//lib/kernels/experts:grouped_scaled_f16.loom",
-        "//lib/kernels/experts:assignment_grouping.loom",
         "//lib/kernels/projection:scaled_f16_policy.loom",
     ],
     output_format = format,
@@ -358,21 +409,34 @@ genrule(
         "scaled_situ_fixtures.py",
         "baseline_fixtures.py",
         "nvfp4_fixtures.py",
+        "//lib/programs/projection/testing/matrix:ultralow_fixtures.py",
+        "//lib/programs/projection/testing/matrix:lowbit256_fixture_generator",
         "//lib/programs/ffn/testing/routed:real_weight_generator",
+        "//lib/programs/projection/testing/matrix:iq2_s_fixtures.py",
+        "//lib/programs/projection/testing/matrix:iq3_s_fixtures.py",
+        "//lib/programs/projection/testing/matrix:canonical_fixtures.py",
+        "//lib/programs/projection/testing:fixture_config.py",
     ],
     outs = ["scaled_situ_checks.loom"],
-    cmd = "$(LOOM_PORT_PYTHON) $(location scaled_situ_fixtures.py) $(location baseline_fixtures.py) $(locations //lib/programs/ffn/testing/routed:real_weight_generator) $(location nvfp4_fixtures.py) $@",
+    cmd = "$(LOOM_PORT_PYTHON) $(location scaled_situ_fixtures.py) $(location baseline_fixtures.py) $(locations //lib/programs/ffn/testing/routed:real_weight_generator) $(location nvfp4_fixtures.py) $(location //lib/programs/projection/testing/matrix:lowbit256_fixture_generator) $(location //lib/programs/projection/testing/matrix:ultralow_fixtures.py) $(location //lib/programs/projection/testing/matrix:iq2_s_fixtures.py) $(location //lib/programs/projection/testing/matrix:iq3_s_fixtures.py) $(location //lib/programs/projection/testing/matrix:canonical_fixtures.py) $@",
 )
 
 [loom_merge(
     name = "scaled_situ_provider_" + format,
     testonly = True,
     srcs = [
-        "//lib/platforms/amdgpu/gfx11:targets.loom",
-        "//lib/platforms/amdgpu/gfx11/experts:sources",
         "//lib/kernels/experts:bf16_sources",
         "//lib/kernels/projection:block32_launch_sources",
+        "//lib/kernels/projection:iq4_nl.loom",
+        "//lib/kernels/projection:q1_0_codec.loom",
+        "//lib/kernels/projection:q3k_codec.loom",
+        "//lib/kernels/projection:storage_f16.loom",
+        "//lib/kernels/projection:storage_geometry.loom",
         "//lib/kernels/quantization:q8_1_x4.loom",
+        "//lib/platforms/amdgpu/gfx11:targets.loom",
+        "//lib/platforms/amdgpu/gfx11:wmma_abi.loom",
+        "//lib/platforms/amdgpu/gfx11/experts:sources",
+        "//lib/platforms/amdgpu/gfx11/projection/testing/raw_bulk:finite_fragment.loom",
         "//lib/programs/ffn:scaled_situ_experts_sources",
     ],
     output_format = format,
@@ -383,8 +447,10 @@ genrule(
 
 loom_checks(
     name = "scaled_situ",
+    args = ["--sanitizer=access"],
     checks = [":scaled_situ_fixtures"],
     execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    parity = True,
     provider_name = "scaled_situ_provider",
 )
 
@@ -405,14 +471,14 @@ genrule(
     name = "direct_situ_provider_" + format,
     testonly = True,
     srcs = [
-        "//lib/platforms/amdgpu/gfx11:targets.loom",
-        "//lib/platforms/amdgpu/gfx11/experts:decode_sources",
-        "//lib/programs/ffn:direct_situ_experts_sources",
-        "//lib/programs/ffn:scaled_situ_experts_sources",
-        "//lib/platforms/amdgpu/gfx11/experts:sources",
         "//lib/kernels/experts:bf16_sources",
         "//lib/kernels/projection:block32_launch_sources",
         "//lib/kernels/quantization:q8_1_x4.loom",
+        "//lib/platforms/amdgpu/gfx11:targets.loom",
+        "//lib/platforms/amdgpu/gfx11/experts:decode_sources",
+        "//lib/platforms/amdgpu/gfx11/experts:sources",
+        "//lib/programs/ffn:direct_situ_experts_sources",
+        "//lib/programs/ffn:scaled_situ_experts_sources",
     ],
     output_format = format,
 ) for format in [
@@ -457,9 +523,9 @@ genrule(
     name = "bf16_provider_" + format,
     testonly = True,
     srcs = [
-        "//lib/platforms/amdgpu/gfx11:targets.loom",
         "//lib/kernels/experts:bf16_sources",
         "//lib/kernels/routing:softmax_top10.loom",
+        "//lib/platforms/amdgpu/gfx11:targets.loom",
     ],
     output_format = format,
 ) for format in [
@@ -490,10 +556,10 @@ genrule(
     name = "bf16_ffn_provider_" + format,
     testonly = True,
     srcs = [
-        "//lib/platforms/amdgpu/gfx11:targets.loom",
-        "//lib/programs/ffn:bf16_routed_sources",
-        "//lib/platforms/amdgpu/gfx11/experts:bucket_q8.loom",
         "bf16_ffn_config.loom",
+        "//lib/platforms/amdgpu/gfx11:targets.loom",
+        "//lib/platforms/amdgpu/gfx11/experts:bucket_q8.loom",
+        "//lib/programs/ffn:bf16_routed_sources",
     ],
     output_format = format,
 ) for format in [
@@ -506,6 +572,46 @@ loom_checks(
     checks = [":bf16_ffn_fixtures"],
     execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
     provider_name = "bf16_ffn_provider",
+)
+
+genrule(
+    name = "bf16_ffn_qwen4_fixtures",
+    testonly = True,
+    srcs = [
+        "bf16_ffn_fixtures.py",
+        "bf16_fixtures.py",
+        "//lib/programs/projection/testing/matrix:ultralow_fixtures.py",
+        "//lib/programs/ffn/testing/routed:real_weight_generator",
+        "//lib/programs/projection/testing/matrix:lowbit256_fixture_generator",
+        "//lib/programs/projection/testing/matrix:iq2_s_fixtures.py",
+        "//lib/programs/projection/testing/matrix:iq3_s_fixtures.py",
+        "//lib/programs/projection/testing/matrix:canonical_fixtures.py",
+        "//lib/programs/projection/testing:fixture_config.py",
+    ],
+    outs = ["bf16_ffn_qwen4_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location bf16_ffn_fixtures.py) --qwen4 $(location bf16_fixtures.py) $(locations //lib/programs/ffn/testing/routed:real_weight_generator) $(location //lib/programs/projection/testing/matrix:lowbit256_fixture_generator) $(location //lib/programs/projection/testing/matrix:ultralow_fixtures.py) $(location //lib/programs/projection/testing/matrix:iq2_s_fixtures.py) $(location //lib/programs/projection/testing/matrix:iq3_s_fixtures.py) $(location //lib/programs/projection/testing/matrix:canonical_fixtures.py) $@",
+)
+
+[loom_merge(
+    name = "bf16_ffn_qwen4_provider_" + format,
+    testonly = True,
+    srcs = [
+        "bf16_ffn_qwen4_config.loom",
+        "//lib/platforms/amdgpu/gfx11:targets.loom",
+        "//lib/platforms/amdgpu/gfx11/experts:bucket_q8.loom",
+        "//lib/programs/ffn:bf16_routed_sources",
+    ],
+    output_format = format,
+) for format in [
+    "text",
+    "bc",
+]]
+
+loom_checks(
+    name = "bf16_ffn_qwen4",
+    checks = [":bf16_ffn_qwen4_fixtures"],
+    execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    provider_name = "bf16_ffn_qwen4_provider",
 )
 
 filegroup(
@@ -529,11 +635,11 @@ genrule(
     name = "inkling_routing_provider_" + format,
     testonly = True,
     srcs = [
+        "//lib/kernels/experts:common.loom",
         "//lib/kernels/routing:inkling2.loom",
         "//lib/kernels/routing:project_f32.loom",
         "//lib/kernels/routing:selected_weights.loom",
         "//lib/kernels/routing:sigmoid_topk.loom",
-        "//lib/kernels/experts:common.loom",
         "//lib/platforms/amdgpu/gfx11:targets.loom",
     ],
     output_format = format,
@@ -623,8 +729,8 @@ genrule(
     name = "inkling_depth_provider_" + format,
     testonly = True,
     srcs = [
-        "//lib/kernels/inkling2:depth_mix.loom",
         "//lib/kernels/experts:common.loom",
+        "//lib/kernels/inkling2:depth_mix.loom",
     ],
     output_format = format,
 ) for format in [
@@ -665,6 +771,7 @@ genrule(
 
 loom_checks(
     name = "inkling_controller",
+    args = ["--sanitizer=access"],
     checks = [":inkling_controller_fixtures"],
     execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
     provider_name = "inkling_controller_provider",
@@ -790,6 +897,7 @@ genrule(
     name = "grouped_half_adoption_provider_" + format,
     testonly = True,
     srcs = [
+        "//lib/kernels/experts:bf16_sources",
         "//lib/kernels/routing:weighted_top8.loom",
         "//lib/platforms/amdgpu/gfx11:targets.loom",
         "//lib/platforms/amdgpu/gfx11/experts:grouped_half_sources",
@@ -847,14 +955,14 @@ genrule(
     name = "grouped_generic_provider_" + format,
     testonly = True,
     srcs = [
-        "//lib/platforms/amdgpu/gfx11:targets.loom",
-        "//lib/platforms/amdgpu/gfx11:wmma_abi.loom",
-        "//lib/platforms/amdgpu/gfx11/projection/testing/raw_bulk:finite_fragment.loom",
-        "//lib/programs/ffn:grouped_generic_program_sources",
-        "//lib/platforms/amdgpu/gfx11/experts:grouped_generic_sources",
         "//lib/kernels/experts:bf16_sources",
         "//lib/kernels/projection:block32_launch_sources",
         "//lib/kernels/quantization:q8_1_x4.loom",
+        "//lib/platforms/amdgpu/gfx11:targets.loom",
+        "//lib/platforms/amdgpu/gfx11:wmma_abi.loom",
+        "//lib/platforms/amdgpu/gfx11/experts:grouped_generic_sources",
+        "//lib/platforms/amdgpu/gfx11/projection/testing/raw_bulk:finite_fragment.loom",
+        "//lib/programs/ffn:grouped_generic_program_sources",
     ],
     output_format = format,
 ) for format in [
@@ -867,4 +975,72 @@ loom_checks(
     checks = [":grouped_generic_fixtures"],
     execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
     provider_name = "grouped_generic_provider",
+)
+
+genrule(
+    name = "core_benchmark_fixtures",
+    testonly = True,
+    srcs = [
+        "core_benchmark_fixtures.py",
+        "grouped_generic_fixtures.py",
+        "grouped_half_fixtures.py",
+        "baseline_fixtures.py",
+        "//lib/programs/ffn/testing/routed:fixtures.py",
+        "//lib/programs/projection/testing/matrix:scenario_helpers",
+    ],
+    outs = ["core_benchmark_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location core_benchmark_fixtures.py) $(SRCS) $@",
+)
+
+[loom_merge(
+    name = "core_benchmark_provider_" + format,
+    testonly = True,
+    srcs = [
+        "//lib/kernels/experts:bf16_sources",
+        "//lib/kernels/projection:block32_launch_sources",
+        "//lib/kernels/quantization:q8_1_x4.loom",
+        "//lib/platforms/amdgpu/gfx11:targets.loom",
+        "//lib/platforms/amdgpu/gfx11:wmma_abi.loom",
+        "//lib/platforms/amdgpu/gfx11/experts:grouped_generic_sources",
+        "//lib/platforms/amdgpu/gfx11/projection/testing/raw_bulk:finite_fragment.loom",
+        "//lib/programs/ffn:direct_routed_sources",
+    ],
+    output_format = format,
+) for format in [
+    "text",
+    "bc",
+]]
+
+loom_checks(
+    name = "core_benchmark",
+    checks = [":core_benchmark_fixtures"],
+    execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    provider_name = "core_benchmark_provider",
+)
+
+[genrule(
+    name = "lowbit256_q" + str(tag) + "_fixtures",
+    testonly = True,
+    srcs = [
+        "baseline_fixtures.py",
+        "//lib/programs/ffn/testing/routed:fixtures.py",
+        "//lib/programs/ffn/testing/routed:real_weight_fixtures.py",
+        "//lib/programs/projection/testing/matrix:lowbit256_fixture_generator",
+    ],
+    outs = ["lowbit256_q" + str(tag) + "_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location baseline_fixtures.py) $(location //lib/programs/ffn/testing/routed:fixtures.py) $(location //lib/programs/ffn/testing/routed:real_weight_fixtures.py) $@ indexed 3 " + str(tag) + " $(location //lib/programs/projection/testing/matrix:lowbit256_fixture_generator)",
+) for tag in [
+    10,
+    18,
+]]
+
+loom_checks(
+    name = "lowbit256",
+    args = ["--sanitizer=access"],
+    checks = [
+        ":lowbit256_q10_fixtures",
+        ":lowbit256_q18_fixtures",
+    ],
+    execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    provider_name = "baseline_provider",
 )

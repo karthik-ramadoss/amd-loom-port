@@ -1,0 +1,165 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+config.decl @loom_port.model.hidden_size : index
+
+config.decl @loom_port.model.absorbed_gate : index
+
+config.decl @loom_port.model.absorbed_adjacent_rope : index
+
+config.decl @loom_port.model.query_heads : index
+
+config.decl @loom_port.model.q_lora_rank : index
+
+config.decl @loom_port.model.kv_lora_rank : index
+
+config.decl @loom_port.model.qk_nope_head_dim : index
+
+config.decl @loom_port.model.qk_rope_head_dim : index
+
+config.decl @loom_port.model.value_head_size : index
+
+config.decl @loom_port.model.rms_epsilon : f32
+
+config.decl @loom_port.model.rope_log_step : f32
+
+config.decl @loom_port.model.rope_factor : f32
+
+config.decl @loom_port.model.rope_yarn : index
+
+config.decl @loom_port.model.rope_correction_low : f32
+
+config.decl @loom_port.model.rope_correction_high : f32
+
+config.decl @loom_port.model.rope_amplitude : f32
+
+config.decl @loom_port.model.attention_scale : f32
+
+config.decl @loom_port.attention.cache_capacity : index
+
+config.decl @loom_port.attention.pool_capacity : index
+
+config.decl @loom_port.attention.cache_base : offset
+
+config.decl @loom_port.attention.map_origin : offset
+
+func.decl pure @loom_port.config.absorbed_slot(%layer: index) -> (index, index)
+
+func.decl pure @loom_port.config.absorbed_gate(%layer: index) -> (index, index)
+
+func.decl pure @loom_port.config.absorbed_attention(%layer: index) -> (index, index, index, index, index, index, index, index, index, index, index, index)
+
+template.decl @llm.attention.gated_latent_prefix(%rows: index, %heads: index, %width: index, %prefix: index, %value_width: index, %v_tag: index, %v_bytes: index, %capacity: index, %pool: index, %cache_origin: offset, %control_origin: offset, %map_origin: offset, %scale: f32, %control: buffer, %map: buffer, %query: buffer, %key: buffer, %cache: buffer, %gate_logits: buffer, %value_weight: view<[%v_bytes]xi8>, %output: buffer)
+
+template.decl @llm.attention.latent_prefix(%rows: index, %heads: index, %width: index, %prefix: index, %capacity: index, %pool: index, %cache_origin: offset, %control_origin: offset, %map_origin: offset, %scale: f32, %control: buffer, %map: buffer, %query: buffer, %key: buffer, %cache: buffer, %output: buffer)
+
+template.decl @llm.projection.policy_rows(%profile: index, %rows: index, %input: index, %output: index, %tag: index, %bytes: index, %count: buffer, %x: buffer, %weight: view<[%bytes]xi8>, %y: buffer)
+
+template.decl @llm.projection.per_head(%rows: index, %heads: index, %input_width: index, %output_width: index, %input_stride: index, %output_stride: index, %tag: index, %bytes: index, %count: buffer, %input: buffer, %weight: view<[%bytes]xi8>, %output: buffer)
+
+kernel.decl @llm.decoder.rmsnorm_active(%rows: index, %width: index) launch(%rows_arg: index, %width_arg: index, %epsilon: f32, %count: buffer, %input: buffer, %gamma: buffer, %output: buffer)
+
+kernel.decl @llm.decoder.residual(%rows: index, %width: index) launch(%width_arg: index, %count: buffer, %input: buffer, %residual: buffer)
+
+kernel.decl @llm.attention.prepare_latent_qk(%rows: index, %planes: index) launch(%rows_arg: index, %heads: index, %rank: index, %nope: index, %rope: index, %capacity: index, %control_origin: offset, %epsilon: f32, %step: f32, %factor: f32, %yarn: i1, %adjacent: i1, %low: f32, %high: f32, %amplitude: f32, %epoch: buffer, %query_input: buffer, %key_input: buffer, %gamma: buffer, %query: buffer, %key: buffer)
+
+func.def pure @llm.attention.latent_row_bytes(%rows: index, %width: index) -> (offset) {
+  %word = index.constant 4 : offset
+  %elements = index.mul %rows, %width : index
+  %bytes = index.scale %elements, %word : index, offset -> offset
+  func.return %bytes : offset
+}
+
+command.def @loom_port.decoder.absorbed_attention(%layer: index, %phase: index, %rows: index, %control_origin: offset) launch(%parameters: buffer, %normalized: buffer, %residual: buffer, %count: buffer, %epoch: buffer, %map: buffer, %cache: buffer) where [range(%rows, 1, 512), range(%phase, 0, 1)] {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %two_bytes = index.constant 2 : offset
+  %hidden = config.get @loom_port.model.hidden_size : index
+  %heads = config.get @loom_port.model.query_heads : index
+  %qa_rank = config.get @loom_port.model.q_lora_rank : index
+  %rank = config.get @loom_port.model.kv_lora_rank : index
+  %nope = config.get @loom_port.model.qk_nope_head_dim : index
+  %rope = config.get @loom_port.model.qk_rope_head_dim : index
+  %value = config.get @loom_port.model.value_head_size : index
+  %epsilon = config.get @loom_port.model.rms_epsilon : f32
+  %step = config.get @loom_port.model.rope_log_step : f32
+  %factor = config.get @loom_port.model.rope_factor : f32
+  %yarn_mode = config.get @loom_port.model.rope_yarn : index
+  %yarn = index.cmp ne, %yarn_mode, %zero : index
+  %rotary = config.get @loom_port.model.absorbed_adjacent_rope : index
+  %adjacent = index.cmp ne, %rotary, %zero : index
+  %gate_mode = config.get @loom_port.model.absorbed_gate : index
+  %gated = index.cmp ne, %gate_mode, %zero : index
+  %low = config.get @loom_port.model.rope_correction_low : f32
+  %high = config.get @loom_port.model.rope_correction_high : f32
+  %amplitude = config.get @loom_port.model.rope_amplitude : f32
+  %capacity = config.get @loom_port.attention.cache_capacity : index
+  %pool = config.get @loom_port.attention.pool_capacity : index
+  %cache_base = config.get @loom_port.attention.cache_base : offset
+  %map_origin = config.get @loom_port.attention.map_origin : offset
+  %scale = config.get @loom_port.model.attention_scale : f32
+  %width = index.add %rank, %rope : index
+  %raw_head = index.add %nope, %rope : index
+  %raw_width = index.mul %heads, %raw_head : index
+  %query_width = index.mul %heads, %width : index
+  %output_width = index.mul %heads, %value : index
+  %planes = index.add %heads, %one : index
+  %qt_a, %qb_a, %qt, %qb, %kt, %kb, %kbt, %kbb, %vbt, %vbb, %ot, %ob = func.call pure @loom_port.config.absorbed_attention(%layer) : (index) -> (index, index, index, index, index, index, index, index, index, index, index, index)
+  %raw_bytes = func.call pure @llm.attention.latent_row_bytes(%rows, %raw_width) : (index, index) -> (offset)
+  %raw_query = buffer.alloca<global> align(256) %raw_bytes : buffer
+  %has_q_rank = index.cmp ne, %qa_rank, %zero : index
+  scf.if %has_q_rank {
+    %qa_w = command.parameter %parameters, "blk.{}.attn_q_a.weight"[%layer] : view<[%qb_a]xi8>
+    %q_w = command.parameter %parameters, "blk.{}.attn_q_b.weight"[%layer] : view<[%qb]xi8>
+    %g = command.parameter %parameters, "blk.{}.attn_q_a_norm.weight"[%layer] : view<[%qa_rank]xf32>
+    %bytes = func.call pure @llm.attention.latent_row_bytes(%rows, %qa_rank) : (index, index) -> (offset)
+    %qa = buffer.alloca<global> align(256) %bytes : buffer
+    %qn = buffer.alloca<global> align(256) %bytes : buffer
+    template.apply<@llm.projection.policy_rows>(%one, %rows, %hidden, %qa_rank, %qt_a, %qb_a, %count, %normalized, %qa_w, %qa) : (index, index, index, index, index, index, buffer, buffer, view<[%qb_a]xi8>, buffer)
+    kernel.launch @llm.decoder.rmsnorm_active[%rows, %qa_rank](%rows, %qa_rank, %epsilon, %count, %qa, %g, %qn) : [index, index](index, index, f32, buffer, buffer, view<[%qa_rank]xf32>, buffer)
+    template.apply<@llm.projection.policy_rows>(%one, %rows, %qa_rank, %raw_width, %qt, %qb, %count, %qn, %q_w, %raw_query) : (index, index, index, index, index, index, buffer, buffer, view<[%qb]xi8>, buffer)
+  } else {
+    %q_w = command.parameter %parameters, "blk.{}.attn_q.weight"[%layer] : view<[%qb]xi8>
+    template.apply<@llm.projection.policy_rows>(%one, %rows, %hidden, %raw_width, %qt, %qb, %count, %normalized, %q_w, %raw_query) : (index, index, index, index, index, index, buffer, buffer, view<[%qb]xi8>, buffer)
+  }
+  %kv_w = command.parameter %parameters, "blk.{}.attn_kv_a_mqa.weight"[%layer] : view<[%kb]xi8>
+  %kv_gamma = command.parameter %parameters, "blk.{}.attn_kv_a_norm.weight"[%layer] : view<[%rank]xf32>
+  %key_b = command.parameter %parameters, "blk.{}.attn_k_b.weight"[%layer] : view<[%kbb]xi8>
+  %value_b = command.parameter %parameters, "blk.{}.attn_v_b.weight"[%layer] : view<[%vbb]xi8>
+  %out_w = command.parameter %parameters, "blk.{}.attn_output.weight"[%layer] : view<[%ob]xi8>
+  %key_bytes = func.call pure @llm.attention.latent_row_bytes(%rows, %width) : (index, index) -> (offset)
+  %query_bytes = func.call pure @llm.attention.latent_row_bytes(%rows, %query_width) : (index, index) -> (offset)
+  %output_bytes = func.call pure @llm.attention.latent_row_bytes(%rows, %output_width) : (index, index) -> (offset)
+  %projected_bytes = func.call pure @llm.attention.latent_row_bytes(%rows, %hidden) : (index, index) -> (offset)
+  %raw_key = buffer.alloca<global> align(256) %key_bytes : buffer
+  %key = buffer.alloca<global> align(256) %key_bytes : buffer
+  %query = buffer.alloca<global> align(256) %query_bytes : buffer
+  %expanded = buffer.alloca<global> align(256) %output_bytes : buffer
+  %projected = buffer.alloca<global> align(256) %projected_bytes : buffer
+  template.apply<@llm.projection.policy_rows>(%one, %rows, %hidden, %width, %kt, %kb, %count, %normalized, %kv_w, %raw_key) : (index, index, index, index, index, index, buffer, buffer, view<[%kb]xi8>, buffer)
+  template.apply<@llm.projection.per_head>(%rows, %heads, %nope, %rank, %raw_head, %width, %kbt, %kbb, %count, %raw_query, %key_b, %query) : (index, index, index, index, index, index, index, index, buffer, buffer, view<[%kbb]xi8>, buffer)
+  kernel.launch @llm.attention.prepare_latent_qk[%rows, %planes](%rows, %heads, %rank, %nope, %rope, %capacity, %control_origin, %epsilon, %step, %factor, %yarn, %adjacent, %low, %high, %amplitude, %epoch, %raw_query, %raw_key, %kv_gamma, %query, %key) : [index, index](index, index, index, index, index, index, offset, f32, f32, f32, i1, i1, f32, f32, f32, buffer, buffer, buffer, view<[%rank]xf32>, buffer, buffer)
+  %unpooled = index.cmp eq, %pool, %zero : index
+  %physical = scf.select %unpooled, %capacity, %pool : index
+  %plane_elements = index.mul %physical, %width : index
+  %plane_bytes = index.scale %plane_elements, %two_bytes : index, offset -> offset
+  %kind, %ordinal = func.call pure @loom_port.config.absorbed_slot(%layer) : (index) -> (index, index)
+  %layer_offset = index.scale %ordinal, %plane_bytes : index, offset -> offset
+  %cache_origin = index.add %cache_base, %layer_offset : offset
+  scf.if %gated {
+    %gt, %gb = func.call pure @loom_port.config.absorbed_gate(%layer) : (index) -> (index, index)
+    %gate_w = command.parameter %parameters, "blk.{}.attn_gate.weight"[%layer] : view<[%gb]xi8>
+    %gate_bytes = func.call pure @llm.attention.latent_row_bytes(%rows, %heads) : (index, index) -> (offset)
+    %logits = buffer.alloca<global> align(256) %gate_bytes : buffer
+    template.apply<@llm.projection.policy_rows>(%one, %rows, %hidden, %heads, %gt, %gb, %count, %normalized, %gate_w, %logits) : (index, index, index, index, index, index, buffer, buffer, view<[%gb]xi8>, buffer)
+    template.apply<@llm.attention.gated_latent_prefix>(%rows, %heads, %width, %rank, %value, %vbt, %vbb, %capacity, %pool, %cache_origin, %control_origin, %map_origin, %scale, %epoch, %map, %query, %key, %cache, %logits, %value_b, %expanded) : (index, index, index, index, index, index, index, index, index, offset, offset, offset, f32, buffer, buffer, buffer, buffer, buffer, buffer, view<[%vbb]xi8>, buffer)
+  } else {
+    %latent_width = index.mul %heads, %rank : index
+    %latent_bytes = func.call pure @llm.attention.latent_row_bytes(%rows, %latent_width) : (index, index) -> (offset)
+    %attended = buffer.alloca<global> align(256) %latent_bytes : buffer
+    template.apply<@llm.attention.latent_prefix>(%rows, %heads, %width, %rank, %capacity, %pool, %cache_origin, %control_origin, %map_origin, %scale, %epoch, %map, %query, %key, %cache, %attended) : (index, index, index, index, index, index, offset, offset, offset, f32, buffer, buffer, buffer, buffer, buffer, buffer)
+    template.apply<@llm.projection.per_head>(%rows, %heads, %rank, %value, %rank, %value, %vbt, %vbb, %count, %attended, %value_b, %expanded) : (index, index, index, index, index, index, index, index, buffer, buffer, view<[%vbb]xi8>, buffer)
+  }
+  template.apply<@llm.projection.policy_rows>(%one, %rows, %output_width, %hidden, %ot, %ob, %count, %expanded, %out_w, %projected) : (index, index, index, index, index, index, buffer, buffer, view<[%ob]xi8>, buffer)
+  kernel.launch @llm.decoder.residual[%rows, %hidden](%hidden, %count, %projected, %residual) : [index, index](index, buffer, buffer, buffer)
+  command.return
+}

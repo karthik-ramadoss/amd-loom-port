@@ -5,9 +5,31 @@ package(default_visibility = ["//visibility:public"])
 exports_files(["hyperconnection.loom"])
 
 filegroup(
+    name = "endpoint_storage_sources",
+    srcs = [
+        "//lib/kernels/embedding:lowbit_values_sources",
+        "//lib/kernels/embedding:q4k_rows.loom",
+        "//lib/kernels/embedding:q5k_rows.loom",
+        "//lib/kernels/embedding:q6k_rows.loom",
+        "//lib/kernels/projection:block32.loom",
+        "//lib/kernels/projection:classic_q4_codec.loom",
+        "//lib/kernels/projection:iq4_nl.loom",
+        "//lib/kernels/projection:iq4_xs.loom",
+        "//lib/kernels/projection:q4k.loom",
+        "//lib/kernels/projection:q5_0_values.loom",
+        "//lib/kernels/projection:q5k_codec.loom",
+        "//lib/kernels/projection:qk_common.loom",
+        "//lib/kernels/quantization:q8_1_x4.loom",
+        "//lib/kernels/qwen:qwen4exp_storage.loom",
+        "//lib/kernels/projection:ultralow_codec.loom",
+    ],
+)
+
+filegroup(
     name = "hyperconnection_sources",
     srcs = [
         "hyperconnection.loom",
+        ":endpoint_storage_sources",
         "//lib/programs/projection:counted_bf16_q8_sources",
         "//lib/kernels/qwen:hyperconnection.loom",
         "//lib/kernels/projection:bf16_q8.loom",
@@ -23,6 +45,8 @@ filegroup(
     name = "ple_sources",
     srcs = [
         "ple.loom",
+        "mixed_projection.loom",
+        ":endpoint_storage_sources",
         "//lib/kernels/qwen:ple_hash.loom",
         "//lib/kernels/qwen:ple_lookup.loom",
         "//lib/kernels/qwen:ple_residual.loom",
@@ -42,6 +66,7 @@ filegroup(
     name = "model_io_sources",
     srcs = [
         "model_io.loom",
+        ":endpoint_storage_sources",
         "//lib/kernels/qwen:bf16_model_io.loom",
         "//lib/kernels/qwen:bf16_coefficients.loom",
         "//lib/kernels/qwen:hyperconnection.loom",
@@ -59,6 +84,8 @@ filegroup(
     name = "sparse_attention_sources",
     srcs = [
         "sparse_attention.loom",
+        "mixed_projection.loom",
+        ":endpoint_storage_sources",
         "//lib/kernels/attention/qsa:sources",
         "//lib/programs/projection:counted_bf16_q8_sources",
         "//lib/architectures/qwen4exp:recurrent_packet.loom",

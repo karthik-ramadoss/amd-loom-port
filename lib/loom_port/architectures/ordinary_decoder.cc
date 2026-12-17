@@ -75,6 +75,8 @@ void EmitDecoderRootFacts(Producer &p, const model::ModelDescriptor &m,
                           const OrdinaryEmbeddingFacts &embedding) {
   EmitModelRootFacts(p, m, s, m.vocabulary_size,
                      spec.layout.norm.epsilon.value_or(m.rms_epsilon));
+  if (spec.layout.norm.grouped_rms)
+    p.Index("loom_port.model.rms_norm_groups", m.rms_norm_groups);
   p.Index("loom_port.model.embedding_tag", embedding.storage_tag);
   p.Index("loom_port.model.embedding_weight_bytes", embedding.weight_bytes);
   const auto &head = *Role(m.globals, "output");
@@ -119,8 +121,10 @@ void EmitDecoderModelFacts(Producer &p, const model::ModelDescriptor &m,
   EmitDecoderRootFacts(p, m, s, spec, embedding);
   EmitDecoderAttentionFacts(p, m, spec, Q, KV);
   const auto H = m.key_head_width;
+  const bool absorbed =
+      spec.attention.geometry == model::AttentionGeometry::kAbsorbedLowRank;
   p.Real("loom_port.model.rope_log_step",
-         float(-2 * std::log(m.rope.base) / m.rope.width));
+         m.rope.width ? float(-2 * std::log(m.rope.base) / m.rope.width) : 0);
   const bool adjacent = spec.rotary == model::DecoderRotary::kAdjacent;
   uint64_t stationary_pairs = 0;
   if (m.family == "qwen3vlmoe" && m.vision_language) {
@@ -139,18 +143,22 @@ void EmitDecoderModelFacts(Producer &p, const model::ModelDescriptor &m,
   const bool yarn = m.rope.scaling_kind == "yarn";
   p.Index("loom_port.model.rope_yarn", yarn);
   p.Real("loom_port.model.rope_factor",
-         yarn ? float(m.rope.scaling_factor) : 1);
+         yarn || absorbed ? float(m.rope.scaling_factor) : 1);
   p.Real("loom_port.model.rope_correction_low", yarn ? m.rope.yarn_low : 0);
   p.Real("loom_port.model.rope_correction_high", yarn ? m.rope.yarn_high : 0);
-  p.Real("loom_port.model.rope_amplitude", m.rope.scaling_kind == "longrope"
-                                               ? m.rope.longrope_amplitude
-                                           : yarn ? m.rope.yarn_amplitude
-                                                  : 1);
+  p.Real("loom_port.model.rope_amplitude",
+         yarn ? m.rope.yarn_amplitude
+         : (absorbed || m.rope.scaling_kind == "longrope")
+             ? m.rope.longrope_amplitude
+             : 1);
   p.Real("loom_port.model.query_prescale",
          spec.attention.query_prescale ? 1.0f / std::sqrt(float(H)) : 1.0f);
   p.Real("loom_port.model.attention_scale",
          spec.attention.query_prescale ? 1.0f
+         : absorbed                    ? m.low_rank_attention->score_scale
          : m.decoder_scales            ? float(m.decoder_scales->attention)
+         : m.repeated_stack && m.repeated_stack->attention_scale
+             ? float(m.repeated_stack->attention_scale)
          : spec.attention.geometry == model::AttentionGeometry::kLowRank
              ? 1.0f / std::sqrt(float(H))
              : float(1 / std::sqrt(double(H))));
@@ -159,7 +167,8 @@ void EmitDecoderStateFacts(Producer &p, const model::ModelDescriptor &m,
                            const ConfigurationSettings &s,
                            const OrdinaryLayout &layout, uint64_t na,
                            uint64_t KV, uint64_t base, uint64_t historybase,
-                           uint64_t historybytes, uint64_t output_capacity) {
+                           uint64_t historybytes, uint64_t output_capacity,
+                           uint64_t planes_per_layer) {
   const auto E = m.embedding_width, V = m.vocabulary_size;
   p.Index("loom_port.attention.cache_capacity", s.context_capacity);
   p.Index("loom_port.attention.pool_capacity", layout.pool_capacity);
@@ -169,7 +178,7 @@ void EmitDecoderStateFacts(Producer &p, const model::ModelDescriptor &m,
           output_capacity ? output_capacity : V);
   p.OrdinaryPreparation(E, na, KV, layout.history_capacity, s.token_capacity,
                         s.context_capacity, layout.pool_capacity, base, 2048,
-                        historybase, historybytes);
+                        historybase, historybytes, planes_per_layer);
 }
 namespace {
 bool EmitDecoderBaseFacts(Producer &p, const model::ModelDescriptor &m,
@@ -181,8 +190,19 @@ bool EmitDecoderBaseFacts(Producer &p, const model::ModelDescriptor &m,
   EmitDecoderModelFacts(p, m, s, spec, Q, KV, embedding);
   const auto E = m.embedding_width;
   const auto taps = spec.mixer.shortconv_taps;
+  const bool absorbed =
+      spec.attention.geometry == model::AttentionGeometry::kAbsorbedLowRank;
   if (taps)
     p.Index("loom_port.model.attention_layer_count", na);
+  if (spec.mixer.repeated_stack) {
+    if (!m.repeated_stack || !m.repeated_stack->passes || !na ||
+        m.repeated_stack->passes > 512 / na)
+      return Fail(p.error, "invalid repeated decoder stack");
+    p.Index("loom_port.decoder.stack_passes", m.repeated_stack->passes);
+    p.Index("loom_port.decoder.stack_norm_between",
+            m.repeated_stack->normalize_between);
+    na *= m.repeated_stack->passes;
+  }
   if (!decision) {
     OrdinaryLayout layout;
     if (!ComputeOrdinaryLayout(s.token_capacity, s.context_capacity, &layout,
@@ -207,10 +227,28 @@ bool EmitDecoderBaseFacts(Producer &p, const model::ModelDescriptor &m,
       p.Index("loom_port.shortconv.taps", taps);
       p.Index("loom_port.shortconv.history_base", historybase, "offset");
     }
+    if (m.vector_decay) {
+      const auto &kda = *m.vector_decay;
+      const uint64_t channels = m.layers.front().query_heads * kda.width;
+      const uint64_t history = 4 * 3 * channels * (kda.taps - 1);
+      const uint64_t state = 4 * channels * kda.width;
+      const uint64_t stride = (history + state + 255) & ~uint64_t(255);
+      historybase = (base + 255) & ~uint64_t(255);
+      if (!Product(nc, stride, &historybytes) ||
+          !Sum(historybase, historybytes, &base))
+        return Fail(p.error, "vector-decay state extent overflow");
+      p.Index("loom_port.kda.history_origin", historybase, "offset");
+      p.Index("loom_port.kda.history_bytes", history, "offset");
+      p.Index("loom_port.kda.layer_stride", stride, "offset");
+      p.Index("loom_port.kda.width", kda.width);
+      p.Index("loom_port.kda.taps", kda.taps);
+      p.Real("loom_port.kda.lower_bound", kda.lower_bound);
+    }
     EmitDecoderStateFacts(p, m, s, layout, na, KV, base, historybase,
-                          historybytes);
+                          historybytes, 0, absorbed ? 1 : 2);
   }
-  p.Lookup(spec.attention.geometry == model::AttentionGeometry::kLowRank
+  p.Lookup(absorbed ? "loom_port.config.absorbed_attention"
+           : spec.attention.geometry == model::AttentionGeometry::kLowRank
                ? "loom_port.config.minicpm3_attention"
                : "loom_port.config.layer_attention",
            attention);
@@ -250,18 +288,45 @@ bool CheckDecoderRouting(const model::ModelDescriptor &m,
   const bool full_shared = UsesSharedDecoderFfn(spec);
   const bool shared_gate =
       spec.routing.dispatch == model::RoutingDispatch::kGatedShared;
-  const bool full_shared_profile =
-      full_shared && E >= 2048 && E <= 4096 && E % 256 == 0 && F >= 512 &&
-      (F <= 2560 || (E == 4096 && F == 3072 && X == 64 && T == 8)) &&
-      F % 128 == 0 && X >= 32 && X <= 256 && T >= 4 && T <= 8 && T % 2 == 0 &&
-      !yarn;
+  // The shared decoder's routed branch uses the indexed expert fallback
+  // in direct_routed.loom, including widths outside grouped tile schedules.
+  const bool full_shared_profile = full_shared && E >= 2048 && E <= 4096 &&
+                                   E % 256 == 0 && F >= 512 && F <= 16384 &&
+                                   F % 128 == 0 && X >= 32 && X <= 256 &&
+                                   T >= 4 && T <= 8 && T % 2 == 0 && !yarn;
+  const bool absorbed =
+      spec.attention.geometry == model::AttentionGeometry::kAbsorbedLowRank;
+  if (absorbed)
+    return (E >= 512 && E <= 8192 && E % 256 == 0 && F >= 256 && F <= 8192 &&
+            F % 128 == 0 && X >= 32 &&
+            (X <= 256 || (spec.mixer.vector_decay && E >= 2048 && X <= 512)) &&
+            (!spec.mixer.vector_decay || E < 2048 || F >= 512) && X % 32 == 0 &&
+            T >= 4 && T <= 8 && T % 2 == 0 &&
+            e.leading_dense_layers < m.layers.size() && e.shared_expert_count &&
+            e.shared_feed_forward_width &&
+            e.shared_feed_forward_width <= 32768 &&
+            e.shared_feed_forward_width % 128 == 0 &&
+            std::isfinite(e.weight_scale) && e.weight_scale > 0 &&
+            e.expert_groups && e.expert_groups <= X / 2 &&
+            X % e.expert_groups == 0 && e.selected_groups &&
+            e.selected_groups <= e.expert_groups &&
+            T <= e.selected_groups * (X / e.expert_groups) &&
+            (e.scoring_function == 1 || e.scoring_function == 2))
+               ? true
+               : Fail(error,
+                      "unsupported absorbed decoder expert geometry or policy");
   bool supported = false;
   switch (spec.routing.dispatch) {
   case model::RoutingDispatch::kRmsRouted:
+    if (std::string_view(spec.backbone) == "llama") {
+      supported = E >= 2048 && E <= 8192 && E % 256 == 0 && F >= 512 &&
+                  F <= 16384 && F % 128 == 0 && X > 0 && X <= 256 && T > 0 &&
+                  T <= 16 && T <= X && !yarn;
+      break;
+    }
+    [[fallthrough]];
   case model::RoutingDispatch::kEncoded:
-    supported = full_shared_profile ||
-                (selected_profile &&
-                 (!spec.routing.use_full_softmax_probabilities || X == 64));
+    supported = full_shared_profile || selected_profile;
     break;
   case model::RoutingDispatch::kGatedShared:
     supported = full_shared_profile;
@@ -269,34 +334,60 @@ bool CheckDecoderRouting(const model::ModelDescriptor &m,
   case model::RoutingDispatch::kDirect:
     supported = selected_profile && yarn;
     break;
-  case model::RoutingDispatch::kCorrectedTop8:
-    supported =
-        spec.routing.expert_groups
-            ? full_shared_profile && m.rope.width == 64 && X == 256 && T == 8
-        : spec.attention.geometry == model::AttentionGeometry::kAsymmetric
-            ? full_shared_profile && E == 4096 && F == 2048 && X == 256 &&
-                  T == 8 && e.leading_dense_layers == 1
-            : (full_shared_profile && m.rope.width == 128) ||
-                  (m.rope.width == 64 &&
-                   (factored_partial
-                        ? (E == 4096 && F == 1280 && X == 288 && T == 8 &&
-                           e.shared_expert_count == 1 &&
-                           e.shared_feed_forward_width == F && !yarn)
-                        : (selected_profile &&
-                           (fixed_partial ? !yarn : yarn))));
+  case model::RoutingDispatch::kCorrectedTop8: {
+    const bool corrected_shared =
+        full_shared_profile &&
+        (spec.routing.score == model::RoutingScore::kSoftmax || X % 32 == 0);
+    const bool corrected_profile = E >= 2048 && E <= 4096 && E % 256 == 0 &&
+                                   F >= 512 && F <= 3072 && F % 128 == 0 &&
+                                   X >= 32 && X <= 256 && X % 32 == 0 &&
+                                   T > 0 && T <= 16 && T <= X;
+    if (spec.routing.expert_groups) {
+      // The grouped provider in grouped_sigmoid_routing.loom is selected
+      // only at X=256, T=8. Other sizes would silently use ungrouped routing.
+      supported =
+          full_shared_profile && m.rope.width == 64 && X == 256 && T == 8;
+    } else if (spec.attention.geometry ==
+               model::AttentionGeometry::kAsymmetric) {
+      supported = corrected_shared;
+    } else if (factored_partial) {
+      // routed_selection.loom supplies a general corrected sigmoid bank and
+      // a separate wide bank with an exact X/T contract.
+      const bool bank =
+          (X >= 32 && X <= 256 && X % 32 == 0 && T >= 1 && T <= 16 && T <= X) ||
+          (X == 288 && T == 8);
+      supported = m.rope.width == 64 && E >= 2048 && E <= 4096 &&
+                  E % 256 == 0 && F >= 512 && F <= 16384 && F % 128 == 0 &&
+                  bank && e.shared_expert_count == 1 &&
+                  e.shared_feed_forward_width == F && !yarn;
+    } else {
+      supported = (m.rope.width == 128 &&
+                   (corrected_shared || (corrected_profile && !yarn))) ||
+                  (m.rope.width == 64 && corrected_profile &&
+                   (fixed_partial ? !yarn : yarn));
+    }
     break;
+  }
   case model::RoutingDispatch::kCorrectedTop4:
-    // The shortconv3 provider retains a fixed hidden width.
-    supported = selected_profile && E == 2048;
+    // The selected router accepts whole waves of experts; expert byte
+    // extents and the shortconv width are checked separately.
+    supported = E >= 512 && E <= 8192 && E % 256 == 0 && F >= 256 &&
+                F <= 8192 && F % 256 == 0 && X >= 32 && X <= 256 &&
+                X % 32 == 0 && T >= 4 && T <= 8 && T % 2 == 0;
     break;
   case model::RoutingDispatch::kMxfp4:
+    // gpt-oss/ffn.loom and the grouped MXFP4 providers use fixed views for
+    // both phases, even though the singleton MXFP4 leaf is more general.
     supported = E == 2880 && F == 2880 && X == 32 && T == 4;
     break;
   case model::RoutingDispatch::kPreweightedTop1:
+    // The top-1 router has 256 lanes. Its grouped expert consumer accepts
+    // the 16-expert bank and banks of 32 through 256.
     supported =
         E >= 512 && E <= 5120 && E % 256 == 0 && F >= 256 && F <= 8192 &&
-        F % 256 == 0 && X == 16 && T == 1 && e.shared_expert_count == 1 &&
-        e.shared_feed_forward_width == F && !e.leading_dense_layers && !yarn;
+        F % 256 == 0 && (X == 16 || (X >= 32 && X <= 256)) && T == 1 &&
+        e.shared_expert_count == 1 && e.shared_feed_forward_width == F &&
+        !e.leading_dense_layers && !yarn;
     break;
   default:
     break;
@@ -390,6 +481,8 @@ bool BindDecoderExpertLayer(Producer &p, const model::LayerDescriptor &l,
                 l.index, 2))
     return false;
   if (spec.expert_correction_role &&
+      (spec.attention.geometry != model::AttentionGeometry::kAbsorbedLowRank ||
+       Role(l.tensors, spec.expert_correction_role)) &&
       !p.Tensor(l.tensors, spec.expert_correction_role, X, 1, {0}, l.index))
     return false;
   const auto &formats = spec.routing.ExpertFormats();
@@ -403,6 +496,14 @@ bool BindDecoderExpertLayer(Producer &p, const model::LayerDescriptor &l,
     if (!p.TensorShape(l.tensors, "expert_down", {E, F, X}, formats.expert_down,
                        l.index))
       return false;
+    const auto &gate = *Role(l.tensors, "expert_gate");
+    const auto &up = *Role(l.tensors, "expert_up");
+    const auto &down = *Role(l.tensors, "expert_down");
+    if (gate.storage_type != up.storage_type ||
+        gate.storage_type != down.storage_type)
+      return Fail(p.error, "biased expert matrices must share a storage codec");
+    experts.push_back(
+        {gate.storage_type, gate.byte_size, up.byte_size, down.byte_size});
     for (const auto *role : {"expert_gate_bias", "expert_up_bias"})
       if (!p.TensorShape(l.tensors, role, {F, X}, {0}, l.index))
         return false;
@@ -439,9 +540,17 @@ bool BindDecoderExpertLayer(Producer &p, const model::LayerDescriptor &l,
 }
 } // namespace
 namespace {
-bool IsCompactLlama(const model::ModelDescriptor &model) {
-  return model.family == "llama" && model.embedding_width == 288 &&
-         model.key_head_width == 48;
+bool UsesCompactLlamaGeometry(const model::ModelDescriptor &model,
+                              const model::DecoderGeometry &geometry) {
+  const auto H = model.key_head_width;
+  // Q8_0 needs full 32-element blocks, while the compact H64 provider
+  // accepts smaller even heads for paired rotary and F16 cache storage.
+  return model.family == "llama" && !model.routed_experts && H >= 32 &&
+         H <= 64 && H % 2 == 0 &&
+         (model.embedding_width < geometry.hidden_min ||
+          model.embedding_width % geometry.hidden_multiple ||
+          (geometry.head_width_multiple &&
+           H % geometry.head_width_multiple != 0));
 }
 
 bool BindDecoderGlobals(Producer &p, const model::ModelDescriptor &m,
@@ -479,16 +588,27 @@ bool ValidateAndBindGlobals(Producer &p, const model::ModelDescriptor &m,
     global_roles.insert("output_norm_bias");
   if (spec.layout.vocabulary_bias)
     global_roles.insert("vocabulary_bias");
+  if (spec.layout.learned_positions) {
+    if (!m.training_context || s.context_capacity > m.training_context ||
+        m.training_context > 262144)
+      return Fail(p.error,
+                  "context capacity exceeds the learned position table");
+    global_roles.insert("position_embedding");
+    if (!p.Tensor(m.globals, "position_embedding", m.embedding_width,
+                  m.training_context, {0}, {}, 2))
+      return false;
+    p.Index("loom_port.model.learned_position_rows", m.training_context);
+  }
   if (optional_frequencies || spec.mixer.required_frequencies)
     global_roles.insert("rope_frequencies");
-  if (longrope || low_rank)
+  if ((longrope && m.rope.scaling_kind == "longrope") || low_rank)
     global_roles.insert({"rope_factors_short", "rope_factors_long"});
   for (const auto &binding : m.globals) {
     if (!global_roles.count(binding.role))
       return Fail(p.error,
                   "unexpected decoder global tensor role: " + binding.role);
-    if (IsCompactLlama(m) && binding.tensor.rank == 2 &&
-        binding.tensor.storage_type != 8)
+    if (UsesCompactLlamaGeometry(m, spec.geometry) &&
+        binding.tensor.rank == 2 && binding.tensor.storage_type != 8)
       return Fail(p.error, "compact Llama requires Q8_0 weights");
   }
   if (spec.layout.norm.affine_layer_norm &&
@@ -521,9 +641,10 @@ bool ValidateAndBindGlobals(Producer &p, const model::ModelDescriptor &m,
       !p.Tensor(m.globals, "rope_frequencies", H / 2, 1, {0}))
     return false;
   globals.has_rope_frequencies = frequency_count != 0;
+  const bool factored = longrope && m.rope.scaling_kind == "longrope";
   globals.long_rope_factors =
-      longrope && s.context_capacity > m.rope.original_context;
-  if (longrope && !p.Tensor(m.globals,
+      factored && s.context_capacity > m.rope.original_context;
+  if (factored && !p.Tensor(m.globals,
                             globals.long_rope_factors ? "rope_factors_long"
                                                       : "rope_factors_short",
                             m.rope.width / 2, 1, {0}))
@@ -535,6 +656,8 @@ std::set<std::string> DecoderLayerRoles(const model::ArchitectureSpec &spec) {
   const bool hybrid = spec.mixer.shortconv_taps != 0;
   const bool low_rank =
       spec.attention.geometry == model::AttentionGeometry::kLowRank;
+  const bool absorbed =
+      spec.attention.geometry == model::AttentionGeometry::kAbsorbedLowRank;
   const bool biased = spec.attention.qkv_bias;
   const bool head_norm = spec.attention.head_norm;
   const bool routed = spec.ffn == model::FeedForward::kRouted;
@@ -547,11 +670,18 @@ std::set<std::string> DecoderLayerRoles(const model::ArchitectureSpec &spec) {
     roles.insert({"convolution", "convolution_input", "convolution_output"});
   if (layout.qkv_role)
     roles.insert(layout.qkv_role);
+  else if (absorbed)
+    roles.insert({"query", "query_a", "query_a_norm", "query_b", "kv_a",
+                  "kv_a_norm", "key_b", "value_b"});
   else if (low_rank)
     roles.insert(
         {"query_a", "query_a_norm", "query_b", "kv_a", "kv_a_norm", "kv_b"});
   else
     roles.insert({"query", "key", "value"});
+  if (spec.mixer.vector_decay)
+    roles.insert({"key", "value", "kda_conv_q", "kda_conv_k", "kda_conv_v",
+                  "kda_decay", "kda_beta", "kda_gate", "kda_scale", "kda_bias",
+                  "kda_norm", "kda_decay_legacy", "kda_gate_legacy"});
   if (layout.fused_ffn)
     roles.insert("gate_up");
   else if (layout.ffn_activation == model::FfnActivation::kSwiGlu)
@@ -645,9 +775,81 @@ bool BindLowRankAttention(Producer &p, const model::ModelDescriptor &m,
        v[3].weight_bytes, v[4].weight_bytes},
       attention);
 }
+bool BindAbsorbedAttention(Producer &p, const model::ModelDescriptor &m,
+                           const model::LayerDescriptor &l,
+                           ConfigRows &attention) {
+  const auto &r = *m.low_rank_attention;
+  const auto E = m.embedding_width, H = l.query_heads;
+  CanonicalProjectionFacts qa{}, q{}, kv{}, out{};
+  const auto per_head = [&](const char *role, uint64_t input, uint64_t output) {
+    return p.TensorShape(l.tensors, role, {input, output, H},
+                         {0, 1, 2, 3, 6, 7, 8, 12, 13, 14, 20, 30}, l.index);
+  };
+  if ((r.query_rank &&
+       (!p.CanonicalProjection(l.tensors, "query_a", E, r.query_rank, l.index,
+                               &qa) ||
+        !p.Tensor(l.tensors, "query_a_norm", r.query_rank, 1, {0}, l.index))) ||
+      !p.CanonicalProjection(l.tensors, r.query_rank ? "query_b" : "query",
+                             r.query_rank ? r.query_rank : E,
+                             H * r.query_head_width, l.index, &q) ||
+      !p.CanonicalProjection(l.tensors, "kv_a", E, m.key_head_width, l.index,
+                             &kv) ||
+      !p.Tensor(l.tensors, "kv_a_norm", r.kv_rank, 1, {0}, l.index) ||
+      !per_head("key_b", r.query_head_width - m.rope.width, r.kv_rank) ||
+      !per_head("value_b", r.kv_rank, r.projected_value_width) ||
+      !p.CanonicalProjection(l.tensors, "attention_output",
+                             H * r.projected_value_width, E, l.index, &out))
+    return false;
+  const auto &kb = *Role(l.tensors, "key_b");
+  const auto &vb = *Role(l.tensors, "value_b");
+  attention.push_back({qa.storage_tag, qa.weight_bytes, q.storage_tag,
+                       q.weight_bytes, kv.storage_tag, kv.weight_bytes,
+                       kb.storage_type, kb.byte_size, vb.storage_type,
+                       vb.byte_size, out.storage_tag, out.weight_bytes});
+  return true;
+}
+bool BindVectorDecay(Producer &p, const model::ModelDescriptor &m,
+                     const model::LayerDescriptor &l, ConfigRows &facts) {
+  const auto &kda = *m.vector_decay;
+  const auto E = m.embedding_width, heads = l.query_heads;
+  const auto channels = heads * kda.width;
+  std::vector<uint64_t> row;
+  for (auto role : {"query", "key", "value", "kda_decay", "kda_beta",
+                    "kda_gate", "attention_output"}) {
+    const std::string_view key(role);
+    const bool output = key == "attention_output";
+    const bool aliased = key == "kda_decay" || key == "kda_gate";
+    const auto legacy = std::string(role) + "_legacy";
+    const bool old = aliased && Role(l.tensors, legacy);
+    if (old && Role(l.tensors, role))
+      return Fail(p.error,
+                  "ambiguous vector-decay projection: " + std::string(role));
+    CanonicalProjectionFacts projection{};
+    if (!p.CanonicalProjection(l.tensors, old ? legacy : role,
+                               output ? channels : E,
+                               output              ? E
+                               : key == "kda_beta" ? heads
+                                                   : channels,
+                               l.index, &projection))
+      return false;
+    row.push_back(projection.storage_tag);
+    row.push_back(projection.weight_bytes);
+    if (aliased)
+      row.push_back(old);
+  }
+  for (const char *role : {"kda_conv_q", "kda_conv_k", "kda_conv_v"})
+    if (!p.TensorShape(l.tensors, role, {kda.taps, 1, channels}, {0}, l.index))
+      return false;
+  if (!p.TensorShape(l.tensors, "kda_scale", {1, heads}, {0}, l.index) ||
+      !p.TensorShape(l.tensors, "kda_bias", {channels}, {0}, l.index) ||
+      !p.TensorShape(l.tensors, "kda_norm", {kda.width}, {0}, l.index))
+    return false;
+  facts.push_back(std::move(row));
+  return true;
+}
 struct DecoderLayerFacts {
   ConfigRows attention, ffn, gates, windows, experts, shared, routers, info,
-      conv, swiglu_limits, asymmetric;
+      conv, swiglu_limits, asymmetric, correction, vector_decay, absorbed_slot;
   std::vector<LayerRotaryFacts> rotary;
   double local_rope_base = 0;
   uint64_t attention_count = 0, convolution_count = 0;
@@ -662,6 +864,8 @@ void EmitDecoderLookupsAndScalars(Producer &p, const model::ModelDescriptor &m,
       spec.attention.geometry == model::AttentionGeometry::kAsymmetric;
   const bool low_rank =
       spec.attention.geometry == model::AttentionGeometry::kLowRank;
+  const bool absorbed =
+      spec.attention.geometry == model::AttentionGeometry::kAbsorbedLowRank;
   const bool routed = spec.ffn == model::FeedForward::kRouted;
   const bool hybrid = spec.mixer.shortconv_taps != 0;
   const bool partial = spec.rope_schedule.VariableQueryHeads();
@@ -682,13 +886,16 @@ void EmitDecoderLookupsAndScalars(Producer &p, const model::ModelDescriptor &m,
       spec.routing.dispatch == model::RoutingDispatch::kPreweightedTop1;
   if (spec.checkpoint_scales || spec.attention.projection_norm ||
       UsesSharedDecoderFfn(spec) || spec.mixer.layer_adjacent_rope ||
-      spec.mixer.optional_neox_frequencies ||
+      spec.mixer.optional_neox_frequencies || layout.learned_positions ||
       (spec.attention.qkv_bias && !routed) ||
       layout.norm.centered_shared_input || scout || backbone == "qwen2" ||
       backbone == "qwen3" || backbone == "mistral3" || fixed_partial ||
       backbone == "smollm3" || backbone == "qwen3moe") {
     // Shared command policy: legacy, fused bias, fused norm, or temperature.
-    const uint64_t mode = asymmetric                                  ? 11
+    const bool sectioned =
+        spec.mixer.sequential_text_mrope && m.rope.sections[0];
+    const uint64_t mode = sectioned    ? (spec.attention.qkv_bias ? 1 : 12)
+                          : asymmetric ? 11
                           : spec.mixer.optional_neox_frequencies      ? 0
                           : fixed_partial && spec.attention.head_norm ? 7
                           : scout                                     ? 5
@@ -702,7 +909,7 @@ void EmitDecoderLookupsAndScalars(Producer &p, const model::ModelDescriptor &m,
                                                             : 0;
     p.Index("loom_port.model.qk_prep_mode", mode);
     p.Index("loom_port.model.rope_adjacent", adjacent);
-    if (spec.mixer.optional_neox_frequencies)
+    if (spec.mixer.optional_neox_frequencies || layout.learned_positions)
       p.Index("loom_port.model.factored_qk_normalize",
               spec.attention.head_norm);
     if (spec.attention.projection_norm)
@@ -716,6 +923,34 @@ void EmitDecoderLookupsAndScalars(Producer &p, const model::ModelDescriptor &m,
     p.Index("loom_port.model.value_head_size", m.value_head_width);
     p.Real("llm.decoder.layer_residual_scale",
            1.4f / std::sqrt(float(m.layers.size())));
+  }
+  if (absorbed) {
+    const auto &mla = *m.low_rank_attention;
+    const auto &e = *m.routed_experts;
+    p.Index("loom_port.model.q_lora_rank", mla.query_rank);
+    p.Index("loom_port.model.kv_lora_rank", mla.kv_rank);
+    p.Index("loom_port.model.qk_rope_head_dim", m.rope.width);
+    p.Index("loom_port.model.qk_nope_head_dim",
+            mla.query_head_width - m.rope.width);
+    p.Index("loom_port.model.value_head_size", mla.projected_value_width);
+    p.Index("loom_port.model.expert_groups",
+            e.expert_groups > 1 ? e.expert_groups : 0);
+    p.Index("loom_port.model.selected_expert_groups", e.selected_groups);
+    p.Index("loom_port.model.expert_scoring_function", e.scoring_function);
+    p.Index("loom_port.model.normalize_expert_weights", e.normalize_weights);
+    p.Lookup("loom_port.config.layer_expert_correction", layers.correction);
+    p.Lookup("loom_port.config.absorbed_slot", layers.absorbed_slot);
+    p.Index("loom_port.model.absorbed_gate", spec.mixer.vector_decay);
+    p.Index("loom_port.model.latent_grouped_products",
+            !spec.mixer.vector_decay);
+    p.Index("loom_port.model.absorbed_adjacent_rope",
+            spec.mixer.vector_decay && !m.rope.sections[0] &&
+                !m.rope.sections[1] && !m.rope.sections[2]);
+    if (spec.mixer.vector_decay) {
+      p.Lookup("loom_port.config.kda_projections", layers.vector_decay);
+    }
+    p.Lookup("loom_port.config.absorbed_gate",
+             layers.gates.empty() ? ConfigRows{{0, 0}} : layers.gates);
   }
   if (layout.qkv_role)
     p.Index("loom_port.model.fused_qkv_bias", layout.fused_qkv_bias);
@@ -738,9 +973,16 @@ void EmitDecoderLookupsAndScalars(Producer &p, const model::ModelDescriptor &m,
     p.Lookup("loom_port.config.layer_info", layers.info);
   if (hybrid)
     p.Lookup("loom_port.config.layer_conv", layers.conv);
-  if (!routed)
+  if (!routed) {
     p.Lookup("loom_port.config.layer_ffn", layers.ffn);
-  else {
+    // Both adjacent FFN lookups resolve before the configured route folds.
+    if (std::string_view(spec.backbone) == "llama") {
+      p.Lookup("loom_port.config.layer_experts", {std::vector<uint64_t>(6, 0)});
+      p.Index("loom_port.model.expert_count", 0);
+      p.Index("loom_port.model.expert_width", 0);
+      p.Index("loom_port.model.experts_per_token", 0);
+    }
+  } else {
     if (!layers.experts.empty())
       p.Lookup("loom_port.config.layer_experts", layers.experts);
     if (!layers.ffn.empty())
@@ -749,6 +991,10 @@ void EmitDecoderLookupsAndScalars(Producer &p, const model::ModelDescriptor &m,
                    ? "loom_port.config.layer_ffn"
                    : "loom_port.config.layer_dense_ffn",
                layers.ffn);
+    if (m.vector_decay)
+      p.Lookup("loom_port.config.layer_ffn",
+               layers.ffn.empty() ? ConfigRows{std::vector<uint64_t>(7, 0)}
+                                  : layers.ffn);
     if (layers.ffn.empty() && UsesSharedDecoderFfn(spec))
       p.Lookup("loom_port.config.layer_dense_ffn",
                {std::vector<uint64_t>(7, 0)});
@@ -757,14 +1003,18 @@ void EmitDecoderLookupsAndScalars(Producer &p, const model::ModelDescriptor &m,
     if (!layers.routers.empty())
       p.Lookup("loom_port.config.layer_router", layers.routers);
     const auto &e = *m.routed_experts;
+    if (std::string_view(spec.backbone) == "llama") {
+      p.Lookup("loom_port.config.layer_ffn", {std::vector<uint64_t>(7, 0)});
+    }
     p.Index("loom_port.model.leading_dense_layers", e.leading_dense_layers);
-    if (UsesSharedDecoderFfn(spec)) {
+    // The shared decoder operation also owns the no-shared-expert branch.
+    if (spec.shared_experts || UsesSharedDecoderFfn(spec)) {
       p.Index("loom_port.model.shared_expert_gate",
               spec.routing.dispatch == model::RoutingDispatch::kGatedShared);
       p.Index("loom_port.model.corrected_shared_router",
               spec.routing.dispatch == model::RoutingDispatch::kCorrectedTop8);
       p.Real("loom_port.model.shared_router_scale",
-             spec.routing.corrected_scale);
+             absorbed ? e.weight_scale : spec.routing.corrected_scale);
     }
     if (spec.routing.expert_groups) {
       p.Index("loom_port.model.expert_groups", spec.routing.expert_groups);
@@ -811,7 +1061,8 @@ void EmitDecoderLookupsAndScalars(Producer &p, const model::ModelDescriptor &m,
              float(m.rope.scaling_factor));
     }
   }
-  if (adjacent || spec.mixer.optional_neox_frequencies)
+  if (adjacent || spec.mixer.optional_neox_frequencies ||
+      layout.learned_positions)
     p.Index("loom_port.model.has_rope_frequencies",
             globals.has_rope_frequencies);
   if (adjacent)
@@ -819,17 +1070,24 @@ void EmitDecoderLookupsAndScalars(Producer &p, const model::ModelDescriptor &m,
            float(std::pow(m.rope.base, -2.0 / double(m.rope.width))));
   if (!layers.rotary.empty())
     p.LayerRotaryLookup(layers.rotary);
-  if (!layers.gates.empty())
+  if (!layers.gates.empty() && !spec.mixer.vector_decay)
     p.Lookup(layout.gate == model::AttentionGate::kPerHead
                  ? "loom_port.config.layer_attention_gate"
                  : "loom_port.config.layer_gate",
              layers.gates);
-  if (!layers.swiglu_limits.empty())
+  if (!layers.swiglu_limits.empty()) {
     p.Lookup("loom_port.config.layer_swiglu_limits", layers.swiglu_limits);
+    p.Real("loom_port.model.limited_expert_scale",
+           m.vector_decay ? m.routed_experts->weight_scale
+                          : spec.routing.corrected_scale);
+  }
   if (!layers.windows.empty())
     p.Lookup("loom_port.config.layer_window", layers.windows);
   if (longrope) {
     p.Index("loom_port.model.long_rope", globals.long_rope_factors);
+    p.Index("loom_port.model.factored_rotary_width", m.rope.width);
+    p.Index("loom_port.model.has_rope_factors",
+            m.rope.scaling_kind == "longrope");
   }
   if (spec.output.cap) {
     p.Real("loom_port.model.post_epsilon", float(spec.output.post_epsilon));
@@ -859,6 +1117,8 @@ bool ValidateDecoderGeometryAndRope(const model::ModelDescriptor &m,
   const bool hybrid = taps != 0;
   const bool low_rank =
       spec.attention.geometry == model::AttentionGeometry::kLowRank;
+  const bool absorbed =
+      spec.attention.geometry == model::AttentionGeometry::kAbsorbedLowRank;
   const bool biased = spec.attention.qkv_bias;
   const bool temperature = spec.rotary == model::DecoderRotary::kTemperature;
   const bool longrope = spec.rotary == model::DecoderRotary::kLongRope;
@@ -878,39 +1138,50 @@ bool ValidateDecoderGeometryAndRope(const model::ModelDescriptor &m,
   const bool direct_softmax =
       spec.routing.dispatch == model::RoutingDispatch::kDirect;
   const bool yarn = m.rope.scaling_kind == "yarn";
-  const bool compact_llama = IsCompactLlama(m);
+  const bool compact_llama = UsesCompactLlamaGeometry(m, spec.geometry);
+  const bool admitted_head_width =
+      geometry.head_width_multiple
+          ? H >= geometry.alternate_head_width && H <= geometry.head_width &&
+                H % geometry.head_width_multiple == 0
+          : H == geometry.head_width || H == geometry.alternate_head_width;
   if (m.layers.empty() || m.layers.size() > geometry.layer_limit ||
       (!adjacent && !direct_softmax && !partial && !hybrid &&
        !m.training_context) ||
-      (!compact_llama && (E < geometry.hidden_min || E > geometry.hidden_max ||
-                          E % geometry.hidden_multiple)) ||
-      !V || V > geometry.vocabulary_limit ||
-      (low_rank
-           ? (!H || H > 128)
-           : (H != geometry.head_width && H != geometry.alternate_head_width &&
-              !(biased && H == 64) && !compact_llama)) ||
-      (!low_rank && !asymmetric && m.value_head_width != H) || m.ssm ||
+      E < (compact_llama ? 128 : geometry.hidden_min) ||
+      E > geometry.hidden_max ||
+      E % (compact_llama ? 32 : geometry.hidden_multiple) || !V ||
+      V > geometry.vocabulary_limit ||
+      (low_rank ? (!H || H > 128)
+                : (!absorbed && !admitted_head_width && !(biased && H == 64) &&
+                   !longrope && !compact_llama)) ||
+      (!low_rank && !absorbed && !asymmetric && m.value_head_width != H) ||
+      m.ssm || bool(m.vector_decay) != spec.mixer.vector_decay ||
       bool(m.decision) != decision ||
       (hybrid ? (!m.short_convolution || m.short_convolution->width != E ||
                  m.short_convolution->kernel != taps ||
                  m.short_convolution->history_rows != taps - 1)
               : bool(m.short_convolution)) ||
-      (spec.tied_output_required && !m.output_tied_to_embedding) ||
+      (spec.tied_output_required && !m.output_tied_to_embedding &&
+       !(longrope && m.rope.scaling_kind == "none")) ||
       (spec.untied_output_required && m.output_tied_to_embedding) ||
       (routed != bool(m.routed_experts)) ||
-      (bool(m.low_rank_attention) != low_rank) ||
-      (!longrope && (!m.rope.width || m.rope.width > H || m.rope.width % 2 ||
-                     (!variable_rope && !partial && !fixed_partial &&
-                      !low_rank && m.rope.width != H))) ||
+      (bool(m.low_rank_attention) != (low_rank || absorbed)) ||
+      (spec.layout.learned_positions && m.rope.width) ||
+      (!spec.layout.learned_positions && !longrope &&
+       (!m.rope.width || m.rope.width > H || m.rope.width % 2 ||
+        (!variable_rope && !partial && !fixed_partial && !low_rank &&
+         !absorbed && m.rope.width != H))) ||
       (fixed_partial &&
        (H != geometry.head_width ||
         m.rope.width != spec.rope_schedule.fixed_width || yarn)) ||
       (asymmetric && (H != 192 || m.value_head_width != 128 ||
                       !std::isfinite(float(m.attention_output_scale)))) ||
-      (!yarn && !longrope && !periodic_rope && m.rope.scaling_factor != 1) ||
+      (!yarn && !longrope && !absorbed && !periodic_rope &&
+       m.rope.scaling_factor != 1) ||
       (!longrope && m.rope.scaling_kind != "none" &&
        m.rope.scaling_kind != "linear" && !yarn) ||
-      (yarn && (spec.rotary == model::DecoderRotary::kPlain || adjacent)) ||
+      (yarn && (spec.rotary == model::DecoderRotary::kPlain || adjacent ||
+                (H == 64 && spec.attention.head_norm))) ||
       !PositiveF32(m.rms_epsilon) || !PositiveF32(m.rope.base) ||
       m.rope.base < 1)
     return Fail(error, "unsupported decoder geometry or rotary policy");
@@ -926,15 +1197,41 @@ bool ValidateDecoderGeometryAndRope(const model::ModelDescriptor &m,
        m.training_context != 32768))
     return Fail(error,
                 "unsupported expanded low-rank scalar or operand geometry");
+  if (absorbed) {
+    const auto &r = *m.low_rank_attention;
+    const auto heads = m.layers.front().query_heads;
+    uint64_t q, v;
+    if ((m.vector_decay &&
+         (!m.vector_decay->width || m.vector_decay->width > 128 ||
+          m.vector_decay->taps < 2 || m.vector_decay->taps > 16 ||
+          !std::isfinite(m.vector_decay->lower_bound) ||
+          m.vector_decay->lower_bound >= 0 ||
+          (m.vector_decay->width * heads) % 32 || r.kv_rank % 4 ||
+          m.rope.scaling_kind == "yarn")) ||
+        !r.kv_rank || m.value_head_width != r.kv_rank ||
+        H != r.kv_rank + m.rope.width || H > 1024 || H % 32 ||
+        m.rope.width > 256 || r.query_head_width <= m.rope.width ||
+        r.query_rank > 32768 ||
+        (r.query_rank && (r.query_rank < 128 || r.query_rank % 32)) ||
+        !Product(heads, r.query_head_width, &q) || q > 32768 ||
+        !Product(heads, r.projected_value_width, &v) || v < 128 || v % 32 ||
+        v > 36864 || !PositiveF32(r.score_scale) ||
+        !PositiveF32(m.rope.scaling_factor))
+      return Fail(error, "unsupported absorbed latent attention geometry");
+  }
   if (periodic_rope &&
       (!PositiveF32(m.rope.scaling_factor) ||
        (m.rope.scaling_kind == "none" && m.rope.scaling_factor != 1)))
     return Fail(error, "invalid local/global rotary factor");
   if (routed && !CheckDecoderRouting(m, spec, error))
     return false;
-  if (longrope && (H != 128 || m.rope.width != 96 || !m.rope.original_context ||
-                   m.rope.scaling_kind != "longrope" || m.rope.base <= 1 ||
-                   !PositiveF32(m.rope.longrope_amplitude)))
+  if (longrope &&
+      (H < 64 || H > 128 || H % 16 || !m.rope.width || m.rope.width % 2 ||
+       m.rope.width > H || !m.rope.original_context || m.rope.base <= 1 ||
+       !PositiveF32(m.rope.longrope_amplitude) ||
+       (m.rope.scaling_kind != "longrope" &&
+        (m.rope.scaling_kind != "none" || m.rope.width != H ||
+         m.rope.longrope_amplitude != 1))))
     return Fail(error, "unsupported LongRoPE factor geometry");
   if (yarn &&
       (!PositiveF32(m.rope.scaling_factor) || m.rope.base <= 1 ||
@@ -999,11 +1296,11 @@ bool ValidateDecoderGeometryAndRope(const model::ModelDescriptor &m,
   if (!QH || QH > geometry.query_heads_limit || !KH || KH > QH || QH % KH ||
       (spec.routing.dispatch == model::RoutingDispatch::kPreweightedTop1 &&
        (H != 128 || QH != 5 * KH)) ||
-      (low_rank && QH != KH) || (compact_llama && (QH != 6 || KH != 6)) ||
+      (low_rank && QH != KH) || (absorbed && KH != 1) ||
       !ComputeAttentionSizes(QH, KH, low_rank ? 128 : H,
                              low_rank ? 128 : m.value_head_width, &sizes,
                              nullptr) ||
-      sizes.query_width > 32768 ||
+      (!absorbed && sizes.query_width > 32768) ||
       (layout.qkv_role && !layout.norm.affine_layer_norm &&
        (sizes.query_width < 256 || sizes.query_width % 256 ||
         sizes.key_width < 256 || sizes.key_width % 256)))
@@ -1023,6 +1320,8 @@ bool BindDecoderLayer(Producer &p, const model::ModelDescriptor &m,
   const bool hybrid = taps != 0;
   const bool low_rank =
       spec.attention.geometry == model::AttentionGeometry::kLowRank;
+  const bool absorbed =
+      spec.attention.geometry == model::AttentionGeometry::kAbsorbedLowRank;
   const bool biased = spec.attention.qkv_bias;
   const bool asymmetric =
       spec.attention.geometry == model::AttentionGeometry::kAsymmetric;
@@ -1092,17 +1391,24 @@ bool BindDecoderLayer(Producer &p, const model::ModelDescriptor &m,
   const auto maximum_ffn_width = std::string_view(spec.backbone) == "gemma"
                                      ? kWideKQuantProjectionWidth
                                      : 32768;
-  const auto alignment = layout.fused_ffn && layout.norm.sandwich ? 32 : 256;
-  if (l.index != i || (!direct_softmax && l.recurrent_ordinal) ||
-      ((hybrid || !routed) && (!F || F > maximum_ffn_width || F % alignment)) ||
-      (IsCompactLlama(m) && F != 768))
+  // The independent FFN accepts full Q8 activation packets. Projection
+  // binding below enforces the stricter wire alignment for K-quant down.
+  auto alignment = 256;
+  if (layout.fused_ffn && layout.norm.sandwich)
+    alignment = 32;
+  else if (!layout.fused_ffn &&
+           layout.ffn_activation == model::FfnActivation::kSwiGlu)
+    alignment = 128;
+  if (l.index != i ||
+      (!direct_softmax && !m.vector_decay && l.recurrent_ordinal) ||
+      ((hybrid || !routed) && (!F || F > maximum_ffn_width || F % alignment)))
     return Fail(error, "unsupported decoder layer identity or FFN geometry");
   for (const auto &binding : l.tensors) {
     if (!roles.count(binding.role))
       return Fail(error,
                   "unexpected decoder layer tensor role: " + binding.role);
-    if (IsCompactLlama(m) && binding.tensor.rank == 2 &&
-        binding.tensor.storage_type != 8)
+    if (UsesCompactLlamaGeometry(m, spec.geometry) &&
+        binding.tensor.rank == 2 && binding.tensor.storage_type != 8)
       return Fail(error, "compact Llama requires Q8_0 weights");
   }
   if (!layout.norm.post_only &&
@@ -1134,7 +1440,9 @@ bool BindDecoderLayer(Producer &p, const model::ModelDescriptor &m,
                                 gu.weight_bytes, down.weight_bytes},
                                layers.ffn))
         return false;
-      if (!matrix_output_fits(gu.storage_tag, 2 * F))
+      if (!matrix_output_fits(
+              gu.storage_tag,
+              spec.rotary == model::DecoderRotary::kLongRope ? F : 2 * F))
         return Fail(error, "unsupported fused FFN matrix output geometry");
     } else if (layout.ffn_activation != model::FfnActivation::kSwiGlu) {
       CanonicalProjectionFacts up, down;
@@ -1150,6 +1458,20 @@ bool BindDecoderLayer(Producer &p, const model::ModelDescriptor &m,
       return false;
     return true;
   };
+  if (m.vector_decay && l.kind == model::LayerKind::kVectorDecay) {
+    if (l.query_heads != QH || l.kv_heads || l.attention_ordinal ||
+        l.attention_window || !l.recurrent_ordinal ||
+        *l.recurrent_ordinal != nc)
+      return Fail(error, "invalid vector-decay layer");
+    if (!BindVectorDecay(p, m, l, layers.vector_decay) || !bind_ffn())
+      return false;
+    layers.absorbed_slot.push_back({1, nc++});
+    layers.attention.push_back(std::vector<uint64_t>(12, 0));
+    layers.correction.push_back(
+        {uint64_t(Role(l.tensors, "expert_correction_bias") != nullptr)});
+    layers.gates.push_back({0, 0});
+    return true;
+  }
   if (hybrid && !bind_ffn())
     return false;
   if (hybrid && l.kind == model::LayerKind::kShortConvolution) {
@@ -1180,12 +1502,14 @@ bool BindDecoderLayer(Producer &p, const model::ModelDescriptor &m,
   // Adjacent rotary uses the model base, not per-layer NeoX overrides.
   const auto base = adjacent ? m.rope.base : l.rope_base;
   const bool enabled =
-      (independent || coupled) ? l.rope_enabled : spec.rope_schedule.Enabled(i);
+      !layout.learned_positions &&
+      ((independent || coupled) ? l.rope_enabled
+                                : spec.rope_schedule.Enabled(i));
   const auto rw = (variable_rope || partial)
                       ? (l.rope_width ? l.rope_width : m.rope.width)
                       : m.rope.width;
   if (l.index != i || l.kind != model::LayerKind::kAttention ||
-      (!direct_softmax && !partial && !hybrid &&
+      (!direct_softmax && !partial && !hybrid && !m.vector_decay &&
        ((!adjacent && !l.attention_ordinal) ||
         (l.attention_ordinal && *l.attention_ordinal != i))) ||
       (!direct_softmax && (l.recurrent_ordinal || l.convolution_ordinal)) ||
@@ -1195,7 +1519,7 @@ bool BindDecoderLayer(Producer &p, const model::ModelDescriptor &m,
       !PositiveF32(base) || base < 1 ||
       ((direct_softmax || partial) && base <= 1) ||
       (!variable_rope && !local_bases && !asymmetric && base != m.rope.base) ||
-      !rw || rw > H || rw % 2 ||
+      (!layout.learned_positions && !rw) || rw > H || rw % 2 ||
       (spec.rope_schedule.disabled_every
            ? l.rope_width != (enabled ? H : 0)
            : (!variable_rope && !spec.mixer.required_frequencies &&
@@ -1248,6 +1572,26 @@ bool BindDecoderLayer(Producer &p, const model::ModelDescriptor &m,
     layers.rotary.push_back(
         {l.attention_window, rw, float(-2 * std::log(l.rope_base) / rw)});
     ++na;
+    return true;
+  }
+  if (absorbed) {
+    if (l.attention_window || l.rope_width != m.rope.width)
+      return Fail(error,
+                  "unsupported absorbed latent window or rotary schedule");
+    layers.correction.push_back(
+        {uint64_t(Role(l.tensors, "expert_correction_bias") != nullptr)});
+    if (!BindAbsorbedAttention(p, m, l, layers.attention) || !bind_ffn())
+      return false;
+    if (!l.attention_ordinal || *l.attention_ordinal != na)
+      return Fail(error, "invalid absorbed attention ordinal");
+    layers.absorbed_slot.push_back({0, na++});
+    if (m.vector_decay) {
+      CanonicalProjectionFacts gate{};
+      if (!p.CanonicalProjection(l.tensors, "attention_gate", E, QH, i, &gate))
+        return false;
+      layers.gates.push_back({gate.storage_tag, gate.weight_bytes});
+      layers.vector_decay.push_back(std::vector<uint64_t>(16, 0));
+    }
     return true;
   }
   if (low_rank) {
@@ -1349,7 +1693,8 @@ bool BindDecoderLayer(Producer &p, const model::ModelDescriptor &m,
       spec.checkpoint_scales || layout.norm.centered_shared_input ||
       (layout.norm.affine_layer_norm && fixed_partial) ||
       UsesSharedDecoderFfn(spec) || spec.mixer.layer_adjacent_rope ||
-      spec.mixer.optional_neox_frequencies || coupled)
+      spec.mixer.optional_neox_frequencies || layout.learned_positions ||
+      coupled)
     layers.rotary.push_back(
         {l.attention_window, enabled ? rw : 0,
          enabled ? float(-2 * std::log(l.rope_base) / rw) : 0});
@@ -1379,19 +1724,35 @@ bool EmitDecoder(const model::ModelDescriptor &m, const std::string &asset,
     return FinishDecoderFacts(p, out, error);
   }
   if (spec->attention.geometry == model::AttentionGeometry::kMixedWidth ||
-      spec->mixer.gated_delta) {
+      spec->mixer.gated_delta || spec->mixer.mamba2) {
     OrdinaryLayout state;
     if (!BindDecoderGlobals(p, m, false, &embedding, &output) ||
         !ComputeOrdinaryLayout(s.token_capacity, s.context_capacity, &state,
                                error))
       return false;
     const bool ok =
-        spec->mixer.gated_delta
+        spec->mixer.mamba2
+            ? EmitNemotronHFacts(p, m, s, *spec, state, embedding)
+        : spec->mixer.gated_delta
             ? EmitGatedDeltaFacts(p, m, s, *spec, state, embedding)
             : EmitPaddedDecoderFacts(p, m, s, *spec, state, embedding, output);
     if (!ok)
       return false;
     return FinishDecoderFacts(p, out, error);
+  }
+  auto resolved_spec = *spec;
+  if (spec->mixer.sequential_text_mrope && m.rope.sections[0]) {
+    const auto &parts = m.rope.sections;
+    const auto pairs = m.rope.width / 2;
+    if (!parts[1] || parts[3] || m.rope.width % 2 ||
+        m.rope.width != m.key_head_width || parts[0] > pairs ||
+        parts[1] > pairs - parts[0] || parts[2] != pairs - parts[0] - parts[1])
+      return Fail(error, "unsupported text MRoPE geometry");
+    resolved_spec.rotary = model::DecoderRotary::kPlain;
+    resolved_spec.rope_schedule.fixed_width = spec->geometry.head_width;
+    resolved_spec.attention.qkv_bias =
+        !m.layers.empty() && Role(m.layers.front().tensors, "query_bias");
+    spec = &resolved_spec;
   }
   if (spec->checkpoint_scales) {
     if (!m.decoder_scales || !PositiveF32(m.decoder_scales->embedding) ||
@@ -1413,7 +1774,7 @@ bool EmitDecoder(const model::ModelDescriptor &m, const std::string &asset,
     if (!BindDecoderLayer(p, m, s, *spec, attention_geometry, roles, i, layers,
                           error))
       return false;
-  if (spec->mixer.shortconv_taps &&
+  if ((spec->mixer.shortconv_taps || m.vector_decay) &&
       (!layers.attention_count || !layers.convolution_count))
     return Fail(error,
                 "hybrid decoder requires attention and convolution layers");
@@ -1436,7 +1797,9 @@ bool EmitArchitecture(const model::ModelDescriptor &m, const std::string &asset,
   const auto *spec = model::FindArchitectureSpec(m.family);
   if (!spec)
     return Fail(error, "configuration requires a decoder spec");
-  const auto layer_spec = model::DecoderSpecForLayers(*spec, m.layers.size());
+  const auto layer_spec = model::DecoderSpecForLayers(
+      model::DecoderSpecForExperts(*spec, m.routed_experts.has_value()),
+      m.layers.size());
   spec = &layer_spec;
   const bool decision =
       spec && spec->mixer.decision_policy &&

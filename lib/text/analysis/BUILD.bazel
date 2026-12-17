@@ -2,14 +2,26 @@
 # SPDX-License-Identifier: MIT
 load("@hrx_system//build_tools/bazel:cc.bzl", "iree_cc_library")
 load("@hrx_system//build_tools/bazel:cc_test.bzl", "cc_test")
+load("//build_tools:cc_options.bzl", "CXX17_OPTS")
 
 package(default_visibility = ["//visibility:public"])
 
 iree_cc_library(
     name = "format_analysis",
-    srcs = ["format_analysis.cc"],
+    srcs = [
+        "format_analysis.cc",
+        "format_analysis_ast.cc",
+        "format_analysis_framing.cc",
+        "format_analysis_history.cc",
+        "format_analysis_macros.cc",
+        "format_analysis_routes.cc",
+        "format_analysis_tools.cc",
+        "format_analysis_values.cc",
+        "format_analysis_walk.cc",
+        "format_analysis_internal.h",
+    ],
     hdrs = ["format_analysis.h"],
-    cxxopts = ["-std=c++17"],
+    cxxopts = CXX17_OPTS,
     deps = [
         "//lib/jinja:compiler",
         "//lib/jinja:ast_tools",
@@ -21,7 +33,7 @@ iree_cc_library(
     name = "selector",
     srcs = ["selector.cc"],
     hdrs = ["selector.h"],
-    cxxopts = ["-std=c++17"],
+    cxxopts = CXX17_OPTS,
     deps = [
         "//lib/jinja:compiler",
         ":format_analysis",

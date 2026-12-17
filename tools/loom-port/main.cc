@@ -29,11 +29,11 @@ IREE_FLAG(bool, version, false,
 
 IREE_FLAG(
     string, platform, "auto",
-    "Generation recipe: auto (default), amdgpu:gfx11-generic, or amdgpu:gfx1151.");
+    "Generation recipe (default: auto). Run --help for supported AMDGPU selectors.");
 IREE_FLAG_NAMED(string, library_root, "library-root", nullptr,
                 "Use a developer directory of unpacked Loom products.");
-IREE_FLAG(string, gguf, nullptr,
-          "Input GGUF checkpoint (weights remain external).");
+IREE_FLAG_LIST(string, gguf,
+               "Alternate spelling for the single positional GGUF checkpoint.");
 IREE_FLAG_LIST_NAMED(
     string, gguf_part, "gguf-part",
     "Explicit additional split member, repeated in split.no order.");
@@ -53,6 +53,10 @@ IREE_FLAG_NAMED(string, chat_template, "chat-template", nullptr,
                 "Named GGUF chat template for text control.");
 IREE_FLAG_NAMED(string, chat_template_file, "chat-template-file", nullptr,
                 "Explicit local Jinja template for text control.");
+IREE_FLAG_NAMED(
+    string, chat_template_fallback, "chat-template-fallback", nullptr,
+    "Explicit local Jinja fallback file for unsupported stock templates. "
+    "Prints a warning when the fallback is used.");
 IREE_FLAG(string, tokenizer, nullptr,
           "Matching external tokenizer.json override for package data.");
 IREE_FLAG_NAMED(
@@ -72,6 +76,7 @@ IREE_FLAG_NAMED(
 
 namespace {
 namespace fs = std::filesystem;
+bool temporary_chat_template_fallback = false;
 using namespace hrx::loom_port;
 template <typename T, void (*Release)(T *)>
 using Owner = std::unique_ptr<T, decltype(Release)>;
@@ -151,13 +156,14 @@ bool ReadableInput(const std::string &path) {
   return fs::is_regular_file(path, error) &&
          std::ifstream(path, std::ios::binary).good();
 }
-bool CheckControl(const GgufBuildOptions &build, std::string *error) {
-  std::unique_ptr<FILE, decltype(&std::fclose)> file(
-      std::fopen(FLAG_gguf, "rb"), std::fclose);
+bool CheckControl(const char *gguf, const GgufBuildOptions &build,
+                  std::string *error) {
+  std::unique_ptr<FILE, decltype(&std::fclose)> file(std::fopen(gguf, "rb"),
+                                                     std::fclose);
   outcome = "input_unavailable";
   if (!file || std::setvbuf(file.get(), nullptr, _IONBF, 0)) {
     *error = "cannot open unbuffered GGUF for text check: '" +
-             std::string(FLAG_gguf) + "'";
+             std::string(gguf) + "'";
     return false;
   }
   hrx::model::GgufCatalog catalog;
@@ -212,9 +218,24 @@ bool CheckControl(const GgufBuildOptions &build, std::string *error) {
   outcome = "compilation_failed";
   // No model descriptor or architecture selection: text support can pass for a
   // model whose compute is not supported. Package cross-binding is separate.
+  const auto fallback_file =
+      FLAG_chat_template_fallback
+          ? std::optional<std::string>(FLAG_chat_template_fallback)
+          : std::nullopt;
   if (!PrepareGeneratedText(selected, file.get(), metadata, std::nullopt,
-                            tokenizer_json, options, &text, error))
+                            tokenizer_json, options, &text, error, {},
+                            fallback_file))
     return false;
+  if (!text.fallback_warning.empty()) {
+    std::fprintf(stderr, "%s\n", text.fallback_warning.c_str());
+    diagnostic = text.fallback_warning;
+  }
+  if (!text.fallback_source.empty()) {
+    temporary_chat_template_fallback = true;
+    effective_template =
+        "{\"name\":\"local.chat_template_fallback\",\"sha256\":" +
+        Json(Digest(text.fallback_source)) + "}";
+  }
   outcome = "internal_error";
   loomc_context_t *context = nullptr;
   if (!Check(
@@ -300,19 +321,22 @@ bool SameDestination(const char *a, const char *b, std::string *error) {
 } // namespace
 
 int Run(int argc, char **argv) {
-  iree_flags_set_usage(
-      "loom-port",
+  const std::string usage =
       "Generate a supported complete model from GGUF using maintained Loom products.\n"
       "Platform recipe: --platform=auto (default) detects a live AMD GPU.\n"
-      "For offline export, specify amdgpu:gfx11-generic or amdgpu:gfx1151.\n"
-      "  --gguf=MODEL --output=NEW_FILE [--format=bc|loom]\n"
-      "  --gguf=MODEL --output-dir=NEW_DIRECTORY [--tokenizer=JSON]\n"
-      "  --gguf=MODEL --configuration-output=NEW_DIRECTORY [--tokenizer=JSON]\n"
-      "  --gguf=MODEL --tokenizer=JSON --check-control\n"
+      "Offline platforms: " +
+      MaintainedPlatforms() +
+      ".\n"
+      "  loom-port MODEL.gguf --output=NEW_FILE [--format=bc|loom]\n"
+      "  loom-port MODEL.gguf --output-dir=NEW_DIRECTORY [--tokenizer=JSON]\n"
+      "  loom-port MODEL.gguf --configuration-output=NEW_DIRECTORY [--tokenizer=JSON]\n"
+      "  loom-port MODEL.gguf --tokenizer=JSON --check-control\n"
+      "Use --gguf=MODEL instead of the positional path if needed. Additional split members use --gguf-part=PATH.\n"
       "Configuration inspection may accompany either export; numerical export rejects tokenizer/template flags.\n"
       "Numerical-only inspection needs no Loom products. Text-inclusive inspection compiles and validates text on CPU.\n"
       "Successful inspection is retained\n"
-      "if a later native export fails. Existing output paths are never replaced.\n");
+      "if a later native export fails. Existing output paths are never replaced.\n";
+  iree_flags_set_usage("loom-port", usage.c_str());
   iree_flags_parse_checked(IREE_FLAGS_PARSE_MODE_DEFAULT, &argc, &argv);
   if (FLAG_version) {
     std::printf("loom-port %s\n", kLoomPortVersion);
@@ -322,12 +346,24 @@ int Run(int argc, char **argv) {
              package = FLAG_output_dir != nullptr;
   const bool inspect = FLAG_configuration_output != nullptr,
              tokenizer = FLAG_tokenizer != nullptr;
-  if (argc != 1 || !FLAG_gguf || !*FLAG_gguf)
-    return Error("--gguf=PATH is required");
+  const auto gguf_flags = FLAG_gguf_list();
+  if (argc > 2)
+    return Error(
+        "expected one positional GGUF checkpoint; use --gguf-part=PATH for additional split members");
+  if (gguf_flags.count > 1 || (argc == 2 && gguf_flags.count))
+    return Error(
+        "specify the GGUF checkpoint once, as a positional path or --gguf=PATH");
+  std::string primary = argc == 2 ? argv[1] : "";
+  if (gguf_flags.count && gguf_flags.values[0].size)
+    primary.assign(gguf_flags.values[0].data, gguf_flags.values[0].size);
+  if (primary.empty())
+    return Error(
+        "a GGUF checkpoint is required; pass MODEL.gguf or --gguf=PATH");
+  const char *gguf = primary.c_str();
   for (const auto *path :
        {FLAG_output, FLAG_output_dir, FLAG_configuration_output, FLAG_tokenizer,
-        FLAG_chat_template, FLAG_chat_template_file, FLAG_dflash,
-        FLAG_library_root})
+        FLAG_chat_template, FLAG_chat_template_file,
+        FLAG_chat_template_fallback, FLAG_dflash, FLAG_library_root})
     if (path && !*path)
       return Error("explicit paths/template names must not be empty");
   if (FLAG_chat_template && FLAG_chat_template_file)
@@ -338,8 +374,7 @@ int Run(int argc, char **argv) {
   if (FLAG_check_control) {
     if (!tokenizer || module || package || inspect || FLAG_dflash)
       return Error("--check-control requires tokenizer and no output options");
-    for (const auto *path :
-         {FLAG_gguf, FLAG_tokenizer, FLAG_chat_template_file})
+    for (const auto *path : {gguf, FLAG_tokenizer, FLAG_chat_template_file})
       if (path && !ReadableInput(path)) {
         outcome = "input_unavailable";
         return Error("cannot read input file '" + std::string(path) + "'");
@@ -350,14 +385,16 @@ int Run(int argc, char **argv) {
       resources_unavailable = true;
       return Error(error);
     }
-    return CheckControl(build, &error) ? 0 : Error(error);
+    return CheckControl(gguf, build, &error) ? 0 : Error(error);
   }
   if (FLAG_check_result && (!module || package || inspect))
     return Error("--check-result requires numerical export or --check-control");
   if ((!module && !package && !inspect) || (module && package))
     return Error(
         "select --output, --output-dir, or --configuration-output; module and package outputs conflict");
-  const bool template_selected = FLAG_chat_template || FLAG_chat_template_file;
+  const bool template_selected = FLAG_chat_template ||
+                                 FLAG_chat_template_file ||
+                                 FLAG_chat_template_fallback;
   const bool text_configuration = package || tokenizer;
   if ((module && (tokenizer || template_selected)) ||
       (template_selected && !text_configuration) ||
@@ -376,13 +413,13 @@ int Run(int argc, char **argv) {
     return Error(error);
 
   for (const auto *path :
-       {FLAG_gguf, FLAG_tokenizer, FLAG_chat_template_file, FLAG_dflash})
+       {gguf, FLAG_tokenizer, FLAG_chat_template_file, FLAG_dflash})
     if (path && !ReadableInput(path)) {
       outcome = "input_unavailable";
       return Error("cannot read input file '" + std::string(path) + "'");
     }
   std::unique_ptr<GgufModelBuilder> builder;
-  std::vector<std::string> members{FLAG_gguf};
+  std::vector<std::string> members{gguf};
   const auto parts = FLAG_gguf_part_list();
   for (iree_host_size_t i = 0; i < parts.count; ++i)
     members.emplace_back(parts.values[i].data, parts.values[i].size);
@@ -393,7 +430,7 @@ int Run(int argc, char **argv) {
     }
   outcome = "compilation_failed";
   if (!(members.size() == 1
-            ? GgufModelBuilder::Open(FLAG_gguf, &builder, &error)
+            ? GgufModelBuilder::Open(gguf, &builder, &error)
             : GgufModelBuilder::OpenSplit(members, &builder, &error)))
     return Error(error);
   const auto platform = DetectPlatform(FLAG_platform ? FLAG_platform : "");
@@ -426,6 +463,12 @@ int Run(int argc, char **argv) {
     options.template_name = FLAG_chat_template;
   if (FLAG_chat_template_file)
     options.template_file = FLAG_chat_template_file;
+  if (FLAG_chat_template_fallback)
+    options.template_fallback_file = FLAG_chat_template_fallback;
+  options.template_warning = [](std::string_view warning) {
+    std::fprintf(stderr, "%.*s\n", static_cast<int>(warning.size()),
+                 warning.data());
+  };
   options.format = std::strcmp(FLAG_format, "bc") == 0
                        ? LOOMC_SOURCE_FORMAT_BYTECODE
                        : LOOMC_SOURCE_FORMAT_TEXT;
@@ -530,6 +573,8 @@ int main(int argc, char **argv) {
       ",\"diagnostic\":" + Json(diagnostic) +
       ",\"diagnostic_truncated\":" + (diagnostic_truncated ? "true" : "false") +
       ",\"effective_template\":" + effective_template +
+      ",\"temporary_chat_template_fallback\":" +
+      (temporary_chat_template_fallback ? "true" : "false") +
       ",\"prefill_audit\":" + prefill_audit + "}\n";
   bool ok = WriteText(file, contents);
   if (ok) {

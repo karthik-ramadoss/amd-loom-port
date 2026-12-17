@@ -31,8 +31,7 @@ func.def inline @ggml_q1_0_codes32(%weight: buffer, %origin: offset, %quarter0: 
   func.return %signs, %weight_scale : vector<32xi8>, f32
 }
 
-func.def inline @ggml_q1_0_q8_codes_dot32(%signs: vector<32xi8>, %weight_scale: f32, %input: buffer, %row: offset, %group: index) -> (f32) {
-  %zero = scalar.constant 0 : i32
+func.def inline @ggml_q1_0_q8_codes32(%input: buffer, %row: offset, %group: index) -> (vector<32xi8>, f32) {
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index
@@ -56,12 +55,23 @@ func.def inline @ggml_q1_0_q8_codes_dot32(%signs: vector<32xi8>, %weight_scale: 
   %lo = vector.concat<0> %x01, %x23 : vector<8xi8>, vector<8xi8> -> vector<16xi8>
   %hi = vector.concat<0> %x45, %x67 : vector<8xi8>, vector<8xi8> -> vector<16xi8>
   %codes = vector.concat<0> %lo, %hi : vector<16xi8>, vector<16xi8> -> vector<32xi8>
+  func.return %codes, %scale : vector<32xi8>, f32
+}
+
+func.def inline @ggml_q1_0_q8_loaded_dot32(%signs: vector<32xi8>, %weight_scale: f32, %codes: vector<32xi8>, %scale: f32) -> (f32) {
+  %zero = scalar.constant 0 : i32
   %initial = vector.splati 0 : vector<8xi32>
   %dots = vector.dot4i<s8s8> %signs, %codes, %initial : vector<32xi8>, vector<32xi8>, vector<8xi32>
   %sum = vector.reduce<addi> %dots, %zero : vector<8xi32>, i32
   %sum_f32 = scalar.sitofp %sum : i32 to f32
   %combined_scale = scalar.mulf %weight_scale, %scale : f32
   %result = scalar.mulf %sum_f32, %combined_scale : f32
+  func.return %result : f32
+}
+
+func.def inline @ggml_q1_0_q8_codes_dot32(%signs: vector<32xi8>, %weight_scale: f32, %input: buffer, %row: offset, %group: index) -> (f32) {
+  %codes, %scale = func.call @ggml_q1_0_q8_codes32(%input, %row, %group) : (buffer, offset, index) -> (vector<32xi8>, f32)
+  %result = func.call @ggml_q1_0_q8_loaded_dot32(%signs, %weight_scale, %codes, %scale) : (vector<32xi8>, f32, vector<32xi8>, f32) -> (f32)
   func.return %result : f32
 }
 
@@ -81,16 +91,17 @@ func.def inline @ggml_q1_0_sign_word(%code: i8, %bit_base: index) -> (vector<4xi
   %nibble_mask = scalar.constant 15 : i32
   %spread_multiplier = scalar.constant 2113665 : i32
   %byte_lsb_mask = scalar.constant 16843009 : i32
-  %byte_ones = scalar.constant 255 : i32
+  %byte_delta = scalar.constant 254 : i32
+  %negative_ones = scalar.constant -1 : i32
   %code_i32 = scalar.extui %code : i8 to i32
   %base_i32 = index.cast %bit_base : index to i32
   %shifted = scalar.shrui %code_i32, %base_i32 : i32
   %nibble = scalar.andi %shifted, %nibble_mask : i32
   %spread0 = scalar.muli %nibble, %spread_multiplier : i32
   %spread = scalar.andi %spread0, %byte_lsb_mask : i32
-  %zero_lsb = scalar.xori %spread, %byte_lsb_mask : i32
-  %negative_bytes = scalar.muli %zero_lsb, %byte_ones : i32
-  %signed_i32 = scalar.ori %negative_bytes, %spread : i32
+  // Independent byte lanes are 0 or 254, so complement yields -1 or +1.
+  %deltas = scalar.muli %spread, %byte_delta : i32
+  %signed_i32 = scalar.xori %deltas, %negative_ones : i32
   %signed_word = vector.from_elements %signed_i32 : vector<1xi32>
   %signed = vector.bitcast %signed_word : vector<1xi32> to vector<4xi8>
   func.return %signed : vector<4xi8>
@@ -98,7 +109,7 @@ func.def inline @ggml_q1_0_sign_word(%code: i8, %bit_base: index) -> (vector<4xi
 
 // A single wave owns two adjacent output rows so every Q8 input word serves
 // both dot products. This is the T=1 donor schedule from ggml-HRX.
-func.def inline @ggml_q1_0_q8_1_x4_rows2_lane(%width: index, %weight: buffer, %row0_base: offset, %row1_base: offset, %input: buffer, %lane0: index) -> (f32, f32) {
+func.def inline @ggml_q1_0_q8_1_x4_rows2_lane(%width: index, %weight0: buffer, %weight1: buffer, %row0_base: offset, %row1_base: offset, %input: buffer, %lane0: index) -> (f32, f32) {
   %lane = index.assume %lane0 [range(%lane0, 0, 31)] : index
   %zero = index.constant 0 : index
   %one = index.constant 1 : index
@@ -117,10 +128,10 @@ func.def inline @ggml_q1_0_q8_1_x4_rows2_lane(%width: index, %weight: buffer, %r
     %row1_block = index.add %row1_base, %block_add : offset
     %row0_code_base = index.add %row0_block, %code_add : offset
     %row1_code_base = index.add %row1_block, %code_add : offset
-    %row0_d_view = buffer.view %weight[%row0_block] : buffer -> view<1xf16>
-    %row1_d_view = buffer.view %weight[%row1_block] : buffer -> view<1xf16>
-    %row0_code_view = buffer.view %weight[%row0_code_base] : buffer -> view<16xi8>
-    %row1_code_view = buffer.view %weight[%row1_code_base] : buffer -> view<16xi8>
+    %row0_d_view = buffer.view %weight0[%row0_block] : buffer -> view<1xf16>
+    %row1_d_view = buffer.view %weight1[%row1_block] : buffer -> view<1xf16>
+    %row0_code_view = buffer.view %weight0[%row0_code_base] : buffer -> view<16xi8>
+    %row1_code_view = buffer.view %weight1[%row1_code_base] : buffer -> view<16xi8>
     %row0_d16 = view.load %row0_d_view[0] : view<1xf16> -> f16
     %row1_d16 = view.load %row1_d_view[0] : view<1xf16> -> f16
     %row0_d = scalar.extf %row0_d16 : f16 to f32
@@ -171,10 +182,10 @@ func.def inline @ggml_q1_0_project_row_pair(%width: index, %columns: index, %row
   %partial0, %partial1 = scf.if %has_row1 -> (f32, f32) {
     %bounded_row1 = index.assume %row1 [lt(%row1, %columns)] : index
     %row1_base = index.scale %bounded_row1, %row_bytes : index, offset -> offset
-    %p0, %p1 = func.call @ggml_q1_0_q8_1_x4_rows2_lane(%width, %weight, %row0_base, %row1_base, %input, %lane) : (index, buffer, offset, offset, buffer, index) -> (f32, f32)
+    %p0, %p1 = func.call @ggml_q1_0_q8_1_x4_rows2_lane(%width, %weight, %weight, %row0_base, %row1_base, %input, %lane) : (index, buffer, buffer, offset, offset, buffer, index) -> (f32, f32)
     scf.yield %p0, %p1 : f32, f32
   } else {
-    %p0, %unused = func.call @ggml_q1_0_q8_1_x4_rows2_lane(%width, %weight, %row0_base, %row0_base, %input, %lane) : (index, buffer, offset, offset, buffer, index) -> (f32, f32)
+    %p0, %unused = func.call @ggml_q1_0_q8_1_x4_rows2_lane(%width, %weight, %weight, %row0_base, %row0_base, %input, %lane) : (index, buffer, buffer, offset, offset, buffer, index) -> (f32, f32)
     scf.yield %p0, %zero_f32 : f32, f32
   }
   %sum0 = kernel.subgroup.reduce<addf> %partial0 : f32
@@ -211,25 +222,16 @@ kernel.def target(@llm.platform.target.wave32) @llm.projection.q1_0_rows2(%input
   kernel.return
 }
 
-// Pack eight independent output pairs into one workgroup. A final partial
-// group can contain inactive waves as well as an odd final output row.
-kernel.def target(@llm.platform.target.wave32) @llm.projection.q1_0_rows2_wave_tile(%input_size: index, %output_size: index) {
-  %one = index.constant 1 : index
-  %columns_per_group = index.constant 16 : index
-  %tail = index.constant 15 : index
-  %threads = index.constant 256 : index
-  %rounded = index.add %output_size, %tail : index
-  %groups = index.div %rounded, %columns_per_group : index
-  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%threads, %one, %one) : index
-} launch(%input_size0: index, %output_size0: index, %input: buffer, %weight: buffer, %output: buffer) {
+// Pack independent output pairs into one workgroup. A final group can
+// contain inactive waves and an odd final output row.
+func.def inline @ggml_q1_0_project_wave_tile(%input_size0: index, %output_size0: index, %tile: index, %input: buffer, %weight: buffer, %output: buffer) {
   %input_noalias, %weight_noalias, %output_noalias = buffer.assume.noalias %input, %weight, %output : buffer, buffer, buffer
   %width = index.assume %input_size0 [range(%input_size0, 128, 32768), multiple_of(%input_size0, 128)] : index
   %columns = index.assume %output_size0 [range(%output_size0, 1, 262144)] : index
   %group = kernel.workgroup.id<x> : index
   %wave = kernel.subgroup.id : index
   %two = index.constant 2 : index
-  %columns_per_group = index.constant 16 : index
-  %group_base = index.mul %group, %columns_per_group : index
+  %group_base = index.mul %group, %tile : index
   %pair_offset = index.mul %wave, %two : index
   %first = index.add %group_base, %pair_offset : index
   %active = index.cmp ult, %first, %columns : index
@@ -237,6 +239,238 @@ kernel.def target(@llm.platform.target.wave32) @llm.projection.q1_0_rows2_wave_t
     %row0 = index.assume %first [lt(%first, %columns)] : index
     func.call @ggml_q1_0_project_row_pair(%width, %columns, %row0, %input_noalias, %weight_noalias, %output_noalias) : (index, index, index, buffer, buffer, buffer)
   }
+  func.return
+}
+
+kernel.def target(@llm.platform.target.wave32) @llm.projection.q1_0_rows2_wave_tile(%input_size: index, %output_size: index) {
+  %one = index.constant 1 : index
+  %columns = index.constant 8 : index
+  %tail = index.constant 7 : index
+  %threads = index.constant 128 : index
+  %rounded = index.add %output_size, %tail : index
+  %groups = index.div %rounded, %columns : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%input_size0: index, %output_size0: index, %input: buffer, %weight: buffer, %output: buffer) {
+  %columns = index.constant 8 : index
+  func.call @ggml_q1_0_project_wave_tile(%input_size0, %output_size0, %columns, %input, %weight, %output) : (index, index, index, buffer, buffer, buffer)
+  kernel.return
+}
+
+func.def inline @ggml_q1_0_qkv_store(%partial: f32, %columns: index, %channel: index, %output: buffer) {
+  %value = kernel.subgroup.reduce<addf> %partial : f32
+  %lane = kernel.subgroup.lane.id : index
+  %zero = index.constant 0 : index
+  %first = index.cmp eq, %lane, %zero : index
+  scf.if %first {
+    %bounded = index.assume %channel [lt(%channel, %columns)] : index
+    %origin = index.constant 0 : offset
+    %out = buffer.view %output[%origin] : buffer -> view<[%columns]xf32>
+    view.store %value, %out[%bounded] : f32, view<[%columns]xf32>
+  }
+  func.return
+}
+
+// Keep the incumbent narrow matvec's integer 32-code dot and floating
+// reduction order. A second weight may consume the same loaded group.
+template.decl @ggml.q1_0.grouped_rows(%pair: i1, %groups: index, %weight0: buffer, %weight1: buffer, %row: offset, %input: buffer) -> (f32, f32)
+
+template.def<@ggml.q1_0.grouped_rows> device @ggml_q1_0_grouped_rows(%pair: i1, %groups: index, %weight0: buffer, %weight1: buffer, %row: offset, %input: buffer) -> (f32, f32) {
+  %zero = index.constant 0 : index
+  %four = index.constant 4 : index
+  %stride = index.constant 32 : index
+  %origin = index.constant 0 : offset
+  %block_bytes = index.constant 18 : offset
+  %lane = kernel.subgroup.lane.id : index
+  %zero_f32 = scalar.constant 0.0 : f32
+  %first, %second = scf.for %base = [%zero to %groups step %stride](%acc0 = %zero_f32 : f32, %acc1 = %zero_f32 : f32) -> (f32, f32) {
+    %group0 = index.add %base, %lane : index
+    %live = index.cmp ult, %group0, %groups : index
+    %dot0, %dot1 = scf.if %live -> (f32, f32) {
+      %group = index.assume %group0 [range(%group0, 0, 1023), lt(%group0, %groups)] : index
+      %block = index.div %group, %four : index
+      %quarter = index.rem %group, %four : index
+      %block_add = index.scale %block, %block_bytes : index, offset -> offset
+      %base_offset = index.add %row, %block_add : offset
+      %codes, %activation_scale = func.call @ggml_q1_0_q8_codes32(%input, %origin, %group) : (buffer, offset, index) -> (vector<32xi8>, f32)
+      %signs0, %scale0 = func.call @ggml_q1_0_codes32(%weight0, %base_offset, %quarter) : (buffer, offset, index) -> (vector<32xi8>, f32)
+      %value0 = func.call @ggml_q1_0_q8_loaded_dot32(%signs0, %scale0, %codes, %activation_scale) : (vector<32xi8>, f32, vector<32xi8>, f32) -> (f32)
+      %value1 = scf.if %pair -> (f32) {
+        %signs1, %scale1 = func.call @ggml_q1_0_codes32(%weight1, %base_offset, %quarter) : (buffer, offset, index) -> (vector<32xi8>, f32)
+        %second = func.call @ggml_q1_0_q8_loaded_dot32(%signs1, %scale1, %codes, %activation_scale) : (vector<32xi8>, f32, vector<32xi8>, f32) -> (f32)
+        scf.yield %second : f32
+      } else {
+        scf.yield %zero_f32 : f32
+      }
+      scf.yield %value0, %value1 : f32, f32
+    } else {
+      scf.yield %zero_f32, %zero_f32 : f32, f32
+    }
+    %sum0 = scalar.addf %acc0, %dot0 : f32
+    %sum1 = scalar.addf %acc1, %dot1 : f32
+    scf.yield %sum0, %sum1 : f32, f32
+  }
+  template.return %first, %second : f32, f32
+}
+
+func.def pure inline @ggml_q1_0_qkv_schedule(%query_width: index, %kv_width: index) -> (i1, i1, index, index) {
+  %threshold = index.constant 1024 : index
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %wide_q = index.cmp ugt, %query_width, %threshold : index
+  %wide_kv = index.cmp ugt, %kv_width, %threshold : index
+  %padded_q = index.add %query_width, %one : index
+  %q_pairs = index.div %padded_q, %two : index
+  %q_waves = scf.select %wide_q, %q_pairs, %query_width : index
+  %q_larger = index.cmp ugt, %q_waves, %kv_width : index
+  %overlap = scf.select %q_larger, %kv_width, %q_waves : index
+  %total = index.add %q_waves, %kv_width : index
+  func.return %wide_q, %wide_kv, %overlap, %total : i1, i1, index, index
+}
+
+// Each workgroup stages one canonical activation packet row. Interleaving
+// query and KV waves lets them reuse it while retaining each matvec schedule.
+kernel.def target(@llm.platform.target.wave32) @llm.projection.q1_0_qkv_decode(%width: index, %query_width: index, %kv_width: index) {
+  %one = index.constant 1 : index
+  %waves_per_group = index.constant 8 : index
+  %tail = index.constant 7 : index
+  %threads = index.constant 256 : index
+  %wide_q, %wide_kv, %overlap, %waves = func.call pure @ggml_q1_0_qkv_schedule(%query_width, %kv_width) : (index, index) -> (i1, i1, index, index)
+  %rounded = index.add %waves, %tail : index
+  %groups = index.div %rounded, %waves_per_group : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%width0: index, %query_width0: index, %kv_width0: index, %input: buffer, %qw: buffer, %kw: buffer, %vw: buffer, %query: buffer, %key: buffer, %value: buffer) {
+  %width = index.assume %width0 [range(%width0, 128, 32768), multiple_of(%width0, 128)] : index
+  %query_width = index.assume %query_width0 [range(%query_width0, 1, 262144)] : index
+  %kv_width = index.assume %kv_width0 [range(%kv_width0, 1, 262144)] : index
+  %wide_q, %wide_kv, %overlap, %waves = func.call pure @ggml_q1_0_qkv_schedule(%query_width, %kv_width) : (index, index) -> (i1, i1, index, index)
+  %zero = index.constant 0 : index
+  %two = index.constant 2 : index
+  %four = index.constant 4 : index
+  %waves_per_group = index.constant 8 : index
+  %threads = index.constant 256 : index
+  %block_width = index.constant 128 : index
+  %vector_bytes = index.constant 16 : offset
+  %origin = index.constant 0 : offset
+  %blocks = index.div %width, %block_width : index
+  %vectors_per_packet = index.constant 9 : index
+  %vectors = index.mul %blocks, %vectors_per_packet : index
+  %thread = kernel.workitem.id<x> : index
+  %bytes = index.scale %vectors, %vector_bytes : index, offset -> offset
+  %storage = buffer.alloca<workgroup> align(16) %bytes : buffer
+  %source = buffer.view %input[%origin] : buffer -> view<[%vectors]x4xi32>
+  %staged = buffer.view %storage[%origin] : buffer -> view<[%vectors]x4xi32>
+  scf.for %i = [%thread to %vectors step %threads] {
+    %loaded = vector.load %source[%i, %zero] : view<[%vectors]x4xi32> -> vector<4xi32>
+    vector.store %loaded, %staged[%i, %zero] : vector<4xi32>, view<[%vectors]x4xi32>
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %group = kernel.workgroup.id<x> : index
+  %wave = kernel.subgroup.id : index
+  %start = index.mul %group, %waves_per_group : index
+  %ordinal = index.add %start, %wave : index
+  %valid = index.cmp ult, %ordinal, %waves : index
+  scf.if %valid {
+    %overlap_waves = index.mul %overlap, %two : index
+    %interleaved = index.cmp ult, %ordinal, %overlap_waves : index
+    %query_wave, %channel = scf.if %interleaved -> (i1, index) {
+      %parity = index.rem %ordinal, %two : index
+      %is_query = index.cmp eq, %parity, %zero : index
+      %channel = index.div %ordinal, %two : index
+      scf.yield %is_query, %channel : i1, index
+    } else {
+      %is_query = index.cmp eq, %overlap, %kv_width : index
+      %channel = index.sub %ordinal, %overlap : index
+      scf.yield %is_query, %channel : i1, index
+    }
+    %block_bytes = index.constant 18 : offset
+    %row_bytes = index.scale %blocks, %block_bytes : index, offset -> offset
+    %row = index.scale %channel, %row_bytes : index, offset -> offset
+    %groups = index.mul %blocks, %four : index
+    scf.if %query_wave {
+      scf.if %wide_q {
+        %first = index.mul %channel, %two : index
+        %bounded = index.assume %first [lt(%first, %query_width)] : index
+        func.call @ggml_q1_0_project_row_pair(%width, %query_width, %bounded, %storage, %qw, %query) : (index, index, index, buffer, buffer, buffer)
+      } else {
+        %single = scalar.constant false : i1
+        %part, %unused = template.apply<@ggml.q1_0.grouped_rows>(%single, %groups, %qw, %qw, %row, %storage) : (i1, index, buffer, buffer, offset, buffer) -> (f32, f32)
+        func.call @ggml_q1_0_qkv_store(%part, %query_width, %channel, %query) : (f32, index, index, buffer)
+      }
+    } else {
+      %k, %v = scf.if %wide_kv -> (f32, f32) {
+        %lane = kernel.subgroup.lane.id : index
+        %key, %value = func.call @ggml_q1_0_q8_1_x4_rows2_lane(%width, %kw, %vw, %row, %row, %storage, %lane) : (index, buffer, buffer, offset, offset, buffer, index) -> (f32, f32)
+        scf.yield %key, %value : f32, f32
+      } else {
+        %pair = scalar.constant true : i1
+        %key, %value = template.apply<@ggml.q1_0.grouped_rows>(%pair, %groups, %kw, %vw, %row, %storage) : (i1, index, buffer, buffer, offset, buffer) -> (f32, f32)
+        scf.yield %key, %value : f32, f32
+      }
+      func.call @ggml_q1_0_qkv_store(%k, %kv_width, %channel, %key) : (f32, index, index, buffer)
+      func.call @ggml_q1_0_qkv_store(%v, %kv_width, %channel, %value) : (f32, index, index, buffer)
+    }
+  }
+  kernel.return
+}
+
+// A wave contracts the same activation with both weights for one channel.
+kernel.def target(@llm.platform.target.wave32) @llm.projection.q1_0_swiglu_decode(%width: index, %columns: index) {
+  %one = index.constant 1 : index
+  %four = index.constant 4 : index
+  %threads = index.constant 128 : index
+  %groups = index.div %columns, %four : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%width0: index, %columns0: index, %count: buffer, %input: buffer, %gate: buffer, %up: buffer, %output: buffer) {
+  %width = index.assume %width0 [range(%width0, 512, 32768), multiple_of(%width0, 512)] : index
+  %columns = index.assume %columns0 [range(%columns0, 32, 32768), multiple_of(%columns0, 32)] : index
+  %origin = index.constant 0 : offset
+  %zero = index.constant 0 : index
+  %four = index.constant 4 : index
+  %block_width = index.constant 128 : index
+  %block_bytes = index.constant 18 : offset
+  %group = kernel.workgroup.id<x> : index
+  %wave = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %base = index.mul %group, %four : index
+  %column0 = index.add %base, %wave : index
+  %column = index.assume %column0 [lt(%column0, %columns)] : index
+  %control = buffer.view %count[%origin] : buffer -> view<3xi32>
+  %active_count = view.load %control[0] : view<3xi32> -> i32
+  %zero_i32 = scalar.constant 0 : i32
+  %live = scalar.cmpi ne, %active_count, %zero_i32 : i32
+  %result = scf.if %live -> (f32) {
+    %blocks = index.div %width, %block_width : index
+    %row_bytes = index.scale %blocks, %block_bytes : index, offset -> offset
+    %row = index.scale %column, %row_bytes : index, offset -> offset
+    %gate_partial, %up_partial = func.call @ggml_q1_0_q8_1_x4_rows2_lane(%width, %gate, %up, %row, %row, %input, %lane) : (index, buffer, buffer, offset, offset, buffer, index) -> (f32, f32)
+    %gate_result = kernel.subgroup.reduce<addf> %gate_partial : f32
+    %up_result = kernel.subgroup.reduce<addf> %up_partial : f32
+    %activated = scalar.siluf<afn> %gate_result : f32
+    %swiglu = scalar.mulf<nnan|ninf|nsz> %activated, %up_result : f32
+    scf.yield %swiglu : f32
+  } else {
+    %inactive = scalar.constant 0.0 : f32
+    scf.yield %inactive : f32
+  }
+  %leader = index.cmp eq, %lane, %zero : index
+  scf.if %leader {
+    %out = buffer.view %output[%origin] : buffer -> view<[%columns]xf32>
+    view.store %result, %out[%column] : f32, view<[%columns]xf32>
+  }
+  kernel.return
+}
+
+kernel.def target(@llm.platform.target.wave32) @llm.projection.q1_0_rows2_wave_tile_wide(%input_size: index, %output_size: index) {
+  %one = index.constant 1 : index
+  %columns = index.constant 16 : index
+  %tail = index.constant 15 : index
+  %threads = index.constant 256 : index
+  %rounded = index.add %output_size, %tail : index
+  %groups = index.div %rounded, %columns : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%input_size0: index, %output_size0: index, %input: buffer, %weight: buffer, %output: buffer) {
+  %columns = index.constant 16 : index
+  func.call @ggml_q1_0_project_wave_tile(%input_size0, %output_size0, %columns, %input, %weight, %output) : (index, index, index, buffer, buffer, buffer)
   kernel.return
 }
 

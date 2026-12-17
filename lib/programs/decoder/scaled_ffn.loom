@@ -7,11 +7,9 @@ template.decl @llm.projection.matrix(%rows: index, %input_width: index, %output_
 
 template.decl @llm.projection.gated_matrix(%rows: index, %input_width: index, %output_width: index, %gt: index, %ut: index, %gb: index, %ub: index, %count: buffer, %input: buffer, %gate: view<[%gb]xi8>, %up: view<[%ub]xi8>, %output: buffer)
 
-kernel.decl @llm.decoder.residual(%rows: index, %width$24: index) launch(%width$25: index, %count: buffer, %source: buffer, %residual: buffer)
+template.decl @llm.projection.matrix_scaled_residual(%rows: index, %k: index, %n: index, %tag: index, %weight_bytes: index, %factor: f32, %count: buffer, %input: buffer, %weight: view<[%weight_bytes]xi8>, %residual: buffer)
 
 kernel.decl @llm.decoder.rmsnorm_active(%rows$29: index, %width$30: index) launch(%rows$31: index, %width$32: index, %epsilon: f32, %count: buffer, %input: buffer, %gamma: buffer, %output: buffer)
-
-kernel.decl @llm.decoder.scale_rows(%rows: index) launch(%width: index, %count_capacity: index, %factor: f32, %count: buffer, %input: buffer, %output: buffer)
 
 config.decl @loom_port.model.hidden_size : index
 
@@ -38,14 +36,9 @@ command.def @loom_port.decoder.ffn(%layer: index, %phase: index, %rows: index) l
   %gated_elements = index.mul %physical_rows, %ffn : index
   %gated_bytes = index.scale %gated_elements, %word : index, offset -> offset
   %gated = buffer.alloca<global> align(256) %gated_bytes : buffer
-  %projected_elements = index.mul %physical_rows, %hidden : index
-  %projected_bytes = index.scale %projected_elements, %word : index, offset -> offset
-  %projected = buffer.alloca<global> align(256) %projected_bytes : buffer
   kernel.launch @llm.decoder.rmsnorm_active[%rows, %hidden](%rows, %hidden, %epsilon, %count, %residual, %gamma, %normalized) : [index, index](index, index, f32, buffer, buffer, view<[%hidden]xf32>, buffer)
   template.apply<@llm.projection.gated_matrix>(%rows, %hidden, %ffn, %gt, %ut, %gb, %ub, %count, %normalized, %gate, %up, %gated) : (index, index, index, index, index, index, index, buffer, buffer, view<[%gb]xi8>, view<[%ub]xi8>, buffer)
-  template.apply<@llm.projection.matrix>(%rows, %ffn, %hidden, %dt, %db, %count, %gated, %down, %projected) : (index, index, index, index, index, buffer, buffer, view<[%db]xi8>, buffer)
   %scale = config.get @llm.decoder.layer_residual_scale : f32
-  kernel.launch @llm.decoder.scale_rows[%rows](%hidden, %rows, %scale, %count, %projected, %projected) : [index](index, index, f32, buffer, buffer, buffer)
-  kernel.launch @llm.decoder.residual[%rows, %hidden](%hidden, %count, %projected, %residual) : [index, index](index, buffer, buffer, buffer)
+  template.apply<@llm.projection.matrix_scaled_residual>(%rows, %ffn, %hidden, %dt, %db, %scale, %count, %gated, %down, %residual) : (index, index, index, index, index, f32, buffer, buffer, view<[%db]xi8>, buffer)
   command.return
 }

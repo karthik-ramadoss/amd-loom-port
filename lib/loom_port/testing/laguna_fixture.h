@@ -12,7 +12,8 @@ inline model::GgufCatalog
 Catalog(uint32_t layers = 5, uint32_t global_heads = 48,
         uint32_t local_heads = 64, uint32_t window = 512,
         bool alternate_formats = false, uint32_t leading = 1,
-        uint32_t dense_width = 8192, uint32_t shared_width = 512) {
+        uint32_t dense_width = 8192, uint32_t shared_width = 512,
+        uint32_t fanout = 8) {
   model::GgufCatalog c;
   c.architecture = "laguna";
   c.name = "Laguna header fixture";
@@ -25,7 +26,7 @@ Catalog(uint32_t layers = 5, uint32_t global_heads = 48,
            {"attention.key_length", 128},
            {"attention.value_length", 128},
            {"expert_count", 256},
-           {"expert_used_count", 8},
+           {"expert_used_count", fanout},
            {"expert_feed_forward_length", 512},
            {"expert_shared_feed_forward_length", shared_width},
            {"expert_gating_func", 2},

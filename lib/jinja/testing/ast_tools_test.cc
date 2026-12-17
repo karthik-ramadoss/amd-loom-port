@@ -3,7 +3,12 @@
 #include "lib/jinja/analysis.h"
 #include "lib/jinja/ast_tools.h"
 #include "lib/jinja/parser.h"
+#include "lib/jinja/source_template.h"
+#include "lib/jinja/compiler.h"
 #include "gtest/gtest.h"
+#include <fstream>
+#include <iterator>
+#include <memory>
 #include <set>
 #include <string>
 #include <string_view>
@@ -11,6 +16,186 @@
 
 namespace hrx::jinja::testing {
 namespace {
+TEST(JinjaCompilerTest, StockHy4LowersLiteralFormatCalls) {
+  constexpr char path[] = "lib/jinja/testing/fixtures/hy4-flash-c50d4dd3.jinja";
+  std::ifstream file(path, std::ios::binary);
+  ASSERT_TRUE(file);
+  const std::string source{std::istreambuf_iterator<char>(file), {}};
+  Diagnostic diagnostic;
+  GeneratedTemplate generated;
+  ASSERT_TRUE(CompileTemplate(source, path, &generated, &diagnostic))
+      << FormatDiagnostic(diagnostic);
+  EXPECT_FALSE(generated.source.empty());
+}
+
+TEST(JinjaCompilerTest, CompilesGuardedHistoryAndIterableFixtures) {
+  for (const std::string_view name :
+       {"guarded_head_slice", "guarded_iterable_codec",
+        "guarded_positive_length"}) {
+    SCOPED_TRACE(name);
+    const std::string path =
+        "lib/jinja/testing/fixtures/" + std::string(name) + ".jinja";
+    std::ifstream file(path, std::ios::binary);
+    ASSERT_TRUE(file);
+    const std::string source{std::istreambuf_iterator<char>(file), {}};
+    Diagnostic diagnostic;
+    GeneratedTemplate generated;
+    ASSERT_TRUE(CompileTemplate(source, path, &generated, &diagnostic))
+        << FormatDiagnostic(diagnostic);
+    EXPECT_FALSE(generated.source.empty());
+  }
+}
+
+TEST(JinjaCompilerTest, CompilesWave6cBoundedExpressionsAndNamespaceDemotion) {
+  for (const char *path :
+       {"lib/jinja/testing/fixtures/wave6c_large_literal.jinja",
+        "lib/jinja/testing/fixtures/wave6c_namespace_demotion.jinja"}) {
+    SCOPED_TRACE(path);
+    std::ifstream file(path, std::ios::binary);
+    ASSERT_TRUE(file);
+    const std::string source{std::istreambuf_iterator<char>(file), {}};
+    Diagnostic diagnostic;
+    GeneratedTemplate generated;
+    ASSERT_TRUE(CompileTemplate(source, path, &generated, &diagnostic))
+        << FormatDiagnostic(diagnostic);
+    EXPECT_FALSE(generated.source.empty());
+  }
+}
+
+TEST(JinjaCompilerTest, RejectsUnboundedFormatAndUnownedLoopExit) {
+  for (std::string_view source :
+       {"{{ pattern.format(value) }}", "{{ '{0:10}'.format(value) }}",
+        "{{ '{} {0}'.format(value) }}", "{{ '{}'.format() }}",
+        "{{ value is sameas 1 }}", "{% break %}",
+        "{% for x in rows if x %}{% break %}{% endfor %}"}) {
+    SCOPED_TRACE(source);
+    Diagnostic diagnostic;
+    GeneratedTemplate generated;
+    EXPECT_FALSE(
+        CompileTemplate(source, "bounded.jinja", &generated, &diagnostic));
+    EXPECT_FALSE(diagnostic.message.empty());
+  }
+}
+
+TEST(JinjaCompilerTest, ReportsIndependentMissingFeaturesAfterPrimaryFailure) {
+  const std::string source =
+      "{{ name | wordwrap(20) }}\n"
+      "{{ 'string | ignored' }}{# {{ name | ignored }} #}\n"
+      "{% include 'roles.jinja' %}\n"
+      "{% if number is not unimplemented(1) %}yes{% endif %}\n"
+      "{{ again | wordwrap(40) }}";
+  Diagnostic diagnostic;
+  GeneratedTemplate generated;
+  ASSERT_FALSE(CompileTemplate(source, "chat.jinja", &generated, &diagnostic));
+  EXPECT_TRUE(diagnostic.unsupported);
+  EXPECT_EQ(diagnostic.line, 3u);
+  EXPECT_EQ(diagnostic.message,
+            "unsupported or misplaced template statement: include");
+  ASSERT_EQ(diagnostic.missing_features.size(), 3u);
+  EXPECT_EQ(diagnostic.missing_features[0].tag, "filter.wordwrap");
+  EXPECT_EQ(diagnostic.missing_features[0].line, 1u);
+  EXPECT_EQ(diagnostic.missing_features[0].column, 11u);
+  EXPECT_EQ(diagnostic.missing_features[0].snippet,
+            "{{ name | wordwrap(20) }}");
+  EXPECT_EQ(diagnostic.missing_features[1].tag, "statement.include");
+  EXPECT_EQ(diagnostic.missing_features[2].tag, "test.unimplemented");
+  EXPECT_NE(FormatDiagnostic(diagnostic).find("Missing Jinja features (3)"),
+            std::string::npos);
+
+  ASSERT_FALSE(
+      CompileTemplate("{{ value | wordwrap(40) }}\n{{ value | batch(2) }}",
+                      "chat.jinja", &generated, &diagnostic));
+  EXPECT_EQ(diagnostic.line, 1u);
+  ASSERT_EQ(diagnostic.missing_features.size(), 2u);
+  EXPECT_EQ(diagnostic.missing_features[1].tag, "filter.batch");
+}
+
+TEST(JinjaCompilerTest, LimitsMissingFeatureWitnesses) {
+  std::string source;
+  for (int i = 0; i < 40; ++i)
+    source += "{{ value | custom_" + std::to_string(i) + " }}\n";
+  Diagnostic diagnostic;
+  GeneratedTemplate generated;
+  ASSERT_FALSE(CompileTemplate(source, "chat.jinja", &generated, &diagnostic));
+  EXPECT_EQ(diagnostic.missing_features.size(), 24u);
+  EXPECT_TRUE(diagnostic.missing_features_limited);
+  EXPECT_NE(FormatDiagnostic(diagnostic).find("diagnostic limit reached"),
+            std::string::npos);
+}
+
+TEST(JinjaCompilerTest, NamespaceRebindingAllowsIndependentMacros) {
+  constexpr auto source =
+      "{% macro label(value) %}{{ value }}{% endmacro %}"
+      "{% set ns = namespace(value='first') %}{{ label(ns.value) }}"
+      "{% set ns = namespace(value='second') %}{{ label(ns.value) }}";
+  Diagnostic diagnostic;
+  GeneratedTemplate generated;
+  EXPECT_TRUE(CompileTemplate(source, "rebound.jinja", &generated, &diagnostic))
+      << diagnostic.message;
+}
+
+TEST(JinjaCompilerTest, MacroCaptureRejectsReboundNamespaceAliases) {
+  constexpr auto source =
+      "{% set ns = namespace(value='first') %}{% set ref = ns %}"
+      "{% macro label() %}{{ ref.value }}{% endmacro %}{{ label() }}"
+      "{% set ns = namespace(value='second') %}{% set ref = ns %}"
+      "{{ label() }}";
+  Diagnostic diagnostic;
+  GeneratedTemplate generated;
+  EXPECT_FALSE(
+      CompileTemplate(source, "rebound.jinja", &generated, &diagnostic));
+  EXPECT_NE(diagnostic.message.find("multiple module namespace identities"),
+            std::string::npos);
+}
+
+TEST(JinjaSourceTest, CollapsesConsecutiveGuardedLiteralRemovals) {
+  const std::string source =
+      "{% set text = payload | trim %}"
+      "{% if 'ab' in text %}{% set text = text.split('ab') | join('') | trim "
+      "%}{% endif %}"
+      "{% if 'cd' in text %}{% set text = text.split('cd') | join('') | trim "
+      "%}{% endif %}";
+  std::unique_ptr<SourceTemplate> parsed;
+  Diagnostic diagnostic;
+  ASSERT_TRUE(
+      SourceTemplate::Parse(source, "strip.jinja", &parsed, &diagnostic))
+      << FormatDiagnostic(diagnostic);
+  ASSERT_EQ(parsed->ast().body.size(), 3u);
+  for (size_t i = 1; i < parsed->ast().body.size(); ++i) {
+    const auto &statement = parsed->ast().body[i];
+    ASSERT_EQ(statement.kind, Node::Kind::Set);
+    const auto &replace = statement.expression.args.at(0);
+    EXPECT_EQ(replace.kind, Expr::Kind::Filter);
+    EXPECT_EQ(replace.text, "replace");
+    ASSERT_EQ(replace.args.size(), 3u);
+    EXPECT_EQ(replace.args[0].text, "text");
+    EXPECT_EQ(replace.args[1].text, i == 1 ? "ab" : "cd");
+    EXPECT_TRUE(replace.args[2].text.empty());
+  }
+}
+
+TEST(JinjaSourceTest, PreservesUnprovedGuardedTransforms) {
+  for (const auto *source : {
+           "{% set text = payload %}{% if 'x' in text %}"
+           "{% set text = text.split('x') | join('') | trim %}{% endif %}",
+           "{% set text = payload | trim %}{% if 'x' in text %}"
+           "{% set text = text.split('x') | join('-') | trim %}{% endif %}",
+           "{% set text = payload | trim %}{% if 'x' in text %}"
+           "{% set text = text.split('y') | join('') | trim %}{% endif %}",
+           "{% set text = payload | trim %}{% if '' in text %}"
+           "{% set text = text.split('') | join('') | trim %}{% endif %}",
+       }) {
+    SCOPED_TRACE(source);
+    std::unique_ptr<SourceTemplate> parsed;
+    Diagnostic diagnostic;
+    ASSERT_TRUE(
+        SourceTemplate::Parse(source, "strip.jinja", &parsed, &diagnostic))
+        << FormatDiagnostic(diagnostic);
+    ASSERT_EQ(parsed->ast().body.size(), 2u);
+    EXPECT_EQ(parsed->ast().body.back().kind, Node::Kind::If);
+  }
+}
+
 TEST(JinjaParserTest, PreservesPinnedJinjaOperatorPrecedence) {
   Template ast;
   Diagnostic diagnostic;

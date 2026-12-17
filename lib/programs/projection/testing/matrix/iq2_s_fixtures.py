@@ -80,6 +80,7 @@ if __name__ == "__main__":
         weight_tag=22,
         weight_factory=weights,
         cases_override=cases,
+        scaled_f16=lambda rows, width, columns: rows > 16,
         atol=0.0001,
         rtol=0.0005,
     )

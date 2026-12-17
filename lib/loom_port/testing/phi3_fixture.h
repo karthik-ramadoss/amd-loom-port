@@ -3,20 +3,20 @@
 #ifndef LOOM_PORT_LIB_LOOM_PORT_TESTING_PHI3_FIXTURE_H_
 #define LOOM_PORT_LIB_LOOM_PORT_TESTING_PHI3_FIXTURE_H_
 #include "tools/model/model_descriptor.h"
+#include <algorithm>
 #include <map>
 namespace hrx::loom_port::testing {
-inline model::ModelDescriptor Phi3ModelFacts(size_t layers = 2,
-                                             uint64_t hidden = 3072,
-                                             uint64_t ffn = 8192,
-                                             uint64_t qh = 24, uint64_t kh = 8,
-                                             uint64_t vocabulary = 200064) {
+inline model::ModelDescriptor
+Phi3ModelFacts(size_t layers = 2, uint64_t hidden = 3072, uint64_t ffn = 8192,
+               uint64_t qh = 24, uint64_t kh = 8, uint64_t vocabulary = 200064,
+               uint64_t head = 128) {
   model::ModelDescriptor m;
   m.family = "phi3";
   m.name = "Phi3 short-factor fixture";
   m.embedding_width = hidden;
   m.vocabulary_size = vocabulary;
   m.training_context = 131072;
-  m.key_head_width = m.value_head_width = 128;
+  m.key_head_width = m.value_head_width = head;
   m.rms_epsilon = 1e-5;
   m.rope.width = 96;
   m.rope.base = 10000;
@@ -66,8 +66,8 @@ inline model::ModelDescriptor Phi3ModelFacts(size_t layers = 2,
         tensor("input_norm", prefix + "attn_norm.weight", 0, hidden),
         tensor("post_norm", prefix + "ffn_norm.weight", 0, hidden),
         tensor("qkv", prefix + "attn_qkv.weight", 13, hidden,
-               (qh + 2 * kh) * 128),
-        tensor("attention_output", prefix + "attn_output.weight", 12, qh * 128,
+               (qh + 2 * kh) * head),
+        tensor("attention_output", prefix + "attn_output.weight", 12, qh * head,
                hidden),
         tensor("gate_up", prefix + "ffn_up.weight", 12, hidden, 2 * ffn),
         tensor("ffn_down", prefix + "ffn_down.weight", i % 2 ? 12 : 14, ffn,
@@ -106,6 +106,26 @@ inline model::GgufCatalog Phi3Catalog(uint64_t original_context = 4096) {
       unique.emplace(binding.tensor.name, binding.tensor);
   for (const auto &[name, tensor] : unique)
     c.tensors.push_back(tensor);
+  return c;
+}
+inline model::GgufCatalog Phi3CatalogWithoutAmplitude(bool full_width = false) {
+  auto c = Phi3Catalog();
+  c.metadata.erase(std::remove_if(c.metadata.begin(), c.metadata.end(),
+                                  [](const auto &kv) {
+                                    return kv.key ==
+                                           "phi3.rope.scaling.attn_factor";
+                                  }),
+                   c.metadata.end());
+  if (full_width) {
+    for (auto &field : c.metadata)
+      if (field.key == "phi3.rope.dimension_count")
+        field.scalar = uint64_t(128);
+    c.tensors.erase(std::remove_if(c.tensors.begin(), c.tensors.end(),
+                                   [](const auto &t) {
+                                     return t.name.find("rope_factors_") == 0;
+                                   }),
+                    c.tensors.end());
+  }
   return c;
 }
 } // namespace hrx::loom_port::testing

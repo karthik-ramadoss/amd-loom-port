@@ -108,6 +108,46 @@ TEST(GptOssConfiguration, CompleteLayerRolesAndDerivedFacts) {
   EXPECT_EQ(Binding(m, "expert_gate").tensor.byte_size, 141004800u);
   EXPECT_EQ(Binding(m, "expert_gate_bias").tensor.rank, 2u);
 }
+TEST(GptOssConfiguration, BiasedExpertBankAcceptsQ8AndRequiresOneCodec) {
+  for (bool mixed : {false, true}) {
+    SCOPED_TRACE(mixed);
+    auto catalog = testing::gptoss::Catalog();
+    uint64_t offset = 4096;
+    for (auto &tensor : catalog.tensors) {
+      if (tensor.name.find("_exps.weight") != std::string::npos &&
+          (!mixed ||
+           tensor.name.find("ffn_gate_exps.weight") != std::string::npos))
+        tensor.storage_type = 8;
+      ASSERT_TRUE(model::EncodedTensorByteSize(
+          tensor.storage_type, tensor.normalized_extents[0],
+          uint64_t(tensor.normalized_extents[1]) * tensor.normalized_extents[2],
+          &tensor.byte_size));
+      tensor.absolute_offset = offset;
+      offset += (tensor.byte_size + 31) / 32 * 32;
+    }
+    catalog.file_size = offset;
+    model::ModelDescriptor descriptor;
+    std::string error;
+    ASSERT_TRUE(model::LoadModelDescriptor(catalog, &descriptor, &error))
+        << error;
+    ConfigurationFacts facts;
+    if (mixed) {
+      EXPECT_FALSE(DeriveConfiguration(descriptor, "fixture", {17, 513}, &facts,
+                                       &error));
+      EXPECT_NE(error.find("biased expert matrices must share a storage codec"),
+                std::string::npos);
+    } else {
+      ASSERT_TRUE(
+          DeriveConfiguration(descriptor, "fixture", {17, 513}, &facts, &error))
+          << error;
+      Preserved(catalog, facts);
+      EXPECT_NE(facts.source.find("@loom_port.config.layer_experts"),
+                std::string::npos);
+      testing::CheckPlatformMaterialization(descriptor);
+    }
+  }
+}
+
 TEST(GptOssReader, RejectsMissingRolesRanksAndGeometry) {
   for (const auto *name :
        {"attn_q.bias", "attn_k.bias", "attn_v.bias", "attn_output.bias",
@@ -138,6 +178,21 @@ TEST(GptOssReader, RejectsMissingRolesRanksAndGeometry) {
     EXPECT_FALSE(model::LoadModelDescriptor(c, &m, &error)) << field.key;
   }
 }
+TEST(GptOssConfiguration, RejectsWidthsOutsideTheBiasedExpertProduct) {
+  model::ModelDescriptor m;
+  std::string error;
+  ASSERT_TRUE(
+      model::LoadModelDescriptor(testing::gptoss::Catalog(), &m, &error))
+      << error;
+  m.routed_experts->feed_forward_width = 2912;
+  ConfigurationFacts facts;
+  facts.source = "prior";
+  EXPECT_FALSE(DeriveConfiguration(m, "fixture", {17, 2048}, &facts, &error));
+  EXPECT_NE(error.find("routing operation geometry"), std::string::npos)
+      << error;
+  EXPECT_EQ(facts.source, "prior");
+}
+
 TEST(GptOssReader, RequiredWindowCannotDefaultToGlobalAttention) {
   auto catalog = testing::gptoss::Catalog();
   catalog.metadata.erase(

@@ -7,16 +7,21 @@ package(default_visibility = ["//visibility:public"])
 exports_files([
     "asymmetric_window.loom",
     "affine_layer.loom",
+    "kda.loom",
     "project_fused_qkv.loom",
     "model.loom",
+    "repeated_stack.loom",
     "layer.loom",
     "ffn.loom",
     "scaled_ffn.loom",
     "postnorm_layer.loom",
     "centered_parallel_layer.loom",
+    "grouped_norm.loom",
     "plain_swiglu.loom",
     "routed_ffn.loom",
+    "routed_ffn_command.loom",
     "shared_routed_ffn.loom",
+    "limited_routed_ffn.loom",
     "dense_ffn.loom",
     "attention_workspace.loom",
     "windowed_h128.loom",
@@ -24,6 +29,7 @@ exports_files([
     "prepare_qkv.loom",
     "prepare_qkv_rotary.loom",
     "prepare_qkv_factored.loom",
+    "position_embedding.loom",
     "attention_gqa2.loom",
     "attention_prefill.loom",
     "attention_split.loom",
@@ -97,6 +103,7 @@ filegroup(
 
 exports_files([
     "adjacent_ffn.loom",
+    "adjacent_routed_ffn.loom",
     "adjacent_layer.loom",
 ])
 
@@ -113,6 +120,7 @@ filegroup(
         "//lib/programs/projection:prepared_rows_sources",
         "//lib/programs/ffn:gate_up_sources",
         "//lib/kernels/normalization:active_rmsnorm.loom",
+        "//lib/kernels/normalization:pack_q8.loom",
         "//lib/kernels/normalization:rmsnorm_row.loom",
         "//lib/kernels/elementwise:residual_row.loom",
         "//lib/kernels/epoch:active_rows.loom",
@@ -129,3 +137,9 @@ filegroup(
         "//lib/kernels/embedding:epoch_f32_sources",
     ],
 )
+
+exports_files([
+    "absorbed_mla.loom",
+    "absorbed_mla_command.loom",
+    "vector_decay_mla.loom",
+])

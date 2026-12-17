@@ -55,7 +55,13 @@ command.decl @loom_port.qwen.ffn_add_continuation(%token_count: index, %schedule
 
 func.decl pure @loom_port.config.attention_projections(%ordinal: index) -> (index, index, index, index, index, index, index, index)
 
-command.def public @qwen38_attention_layer_prefill(%token_count: index, %schedule_token_count: index, %layer: index, %attention_ordinal: index, %verification_depth: index, %span_capacity: index) launch(%parameters: buffer, %residual: buffer, %attention_cache: buffer, %control: buffer, %attention_output: buffer, %rows: buffer) where [range(%token_count, 1, 512), range(%schedule_token_count, 1, 512), range(%layer, 0, 63), range(%attention_ordinal, 0, 15), range(%verification_depth, 0, 8), range(%span_capacity, 1, 64)] {
+func.decl pure @llm.projection.decode_qkv_eligible(%rows: index, %width: index, %query: index, %kv: index, %qt: index, %kt: index, %vt: index, %qb: index, %kb: index, %vb: index) -> (i1)
+
+kernel.decl @llm.rmsnorm.pack_canonical_q8_1_x4_singleton(%width: index) launch(%width_arg: index, %epsilon: f32, %count: buffer, %input: buffer, %gamma: buffer, %output: buffer)
+
+kernel.decl @llm.projection.decode_qkv(%query: index, %kv: index) launch(%width_arg: index, %query_arg: index, %kv_arg: index, %qt: index, %kt: index, %vt: index, %packed: buffer, %qw: buffer, %kw: buffer, %vw: buffer, %qo: buffer, %ko: buffer, %vo: buffer)
+
+command.def public @qwen38_attention_layer_prefill(%token_count: index, %schedule_token_count: index, %layer: index, %attention_ordinal: index, %verification_depth: index, %span_capacity: index) launch(%parameters: buffer, %residual: buffer, %attention_cache: buffer, %control: buffer, %attention_output: buffer, %rows: buffer) where [range(%token_count, 1, 512), range(%schedule_token_count, 1, 512), range(%layer, 0, 127), range(%attention_ordinal, 0, 127), range(%verification_depth, 0, 8), range(%span_capacity, 1, 64)] {
   %canonical = index.constant 1 : index
   %zero = index.constant 0 : index
   %origin = index.constant 0 : offset
@@ -83,30 +89,41 @@ command.def public @qwen38_attention_layer_prefill(%token_count: index, %schedul
   %kv_allocation = index.cast %kv_capacity : index to offset
   %attention_allocation = index.cast %attention_capacity : index to offset
   %capacity = index.constant 512 : index
-  %normalized = buffer.alloca<global> align(256) %hidden_allocation : buffer
   %query_gate_projection = buffer.alloca<global> align(256) %query_gate_allocation : buffer
   %key_projection = buffer.alloca<global> align(256) %kv_allocation : buffer
   %value_projection = buffer.alloca<global> align(256) %kv_allocation : buffer
-  kernel.launch @qwen38_rmsnorm_f32_prefill[%token_count](%capacity, %epsilon, %residual, %input_norm_weight, %normalized) : [index](index, f32, buffer, view<[%hidden_size]xf32>, buffer)
-  %q_regular = func.call pure @llm.projection.regular_eligible(%token_count, %hidden_size, %query_gate_size, %query_tag) : (index, index, index, index) -> (i1)
-  %k_regular = func.call pure @llm.projection.regular_eligible(%token_count, %hidden_size, %kv_size, %key_tag) : (index, index, index, index) -> (i1)
-  %v_regular = func.call pure @llm.projection.regular_eligible(%token_count, %hidden_size, %kv_size, %value_tag) : (index, index, index, index) -> (i1)
-  %qk_regular = scalar.ori %q_regular, %k_regular : i1
-  %any_regular = scalar.ori %qk_regular, %v_regular : i1
-  scf.if %any_regular {
-    // Q is the actual packed Q+gate width; K/V keep their independent width.
-    // These fixed512 banks cover P(C)<=512. The common operation owns shared
-    // preparation and per-operand eligibility, not span count or resident rows.
-    template.apply<@llm.projection.matrix_qkv>(%token_count, %hidden_size, %query_gate_size, %kv_size, %query_tag, %key_tag, %value_tag, %query_bytes, %key_bytes, %value_bytes, %control, %normalized, %query_weight, %key_weight, %value_weight, %query_gate_projection, %key_projection, %value_projection) : (index, index, index, index, index, index, index, index, index, index, buffer, buffer, view<[%query_bytes]xi8>, view<[%key_bytes]xi8>, view<[%value_bytes]xi8>, buffer, buffer, buffer)
+  %decode = func.call pure @llm.projection.decode_qkv_eligible(%token_count, %hidden_size, %query_gate_size, %kv_size, %query_tag, %key_tag, %value_tag, %query_bytes, %key_bytes, %value_bytes) : (index, index, index, index, index, index, index, index, index, index) -> (i1)
+  scf.if %decode {
+    %group = index.constant 128 : index
+    %packet = index.constant 144 : offset
+    %groups = index.div %hidden_size, %group : index
+    %bytes = index.scale %groups, %packet : index, offset -> offset
+    %packed = buffer.alloca<global> align(256) %bytes : buffer
+    kernel.launch @llm.rmsnorm.pack_canonical_q8_1_x4_singleton[%hidden_size](%hidden_size, %epsilon, %control, %residual, %input_norm_weight, %packed) : [index](index, f32, buffer, buffer, view<[%hidden_size]xf32>, buffer)
+    kernel.launch @llm.projection.decode_qkv[%query_gate_size, %kv_size](%hidden_size, %query_gate_size, %kv_size, %query_tag, %key_tag, %value_tag, %packed, %query_weight, %key_weight, %value_weight, %query_gate_projection, %key_projection, %value_projection) : [index, index](index, index, index, index, index, index, buffer, view<[%query_bytes]xi8>, view<[%key_bytes]xi8>, view<[%value_bytes]xi8>, buffer, buffer, buffer)
   } else {
-    // Retain exact small/all-ineligible caller admission and canonical packet.
-    %hidden_q8_capacity = config.get @qwen.model.hidden_q8_capacity_bytes : index
-    %hidden_q8_allocation = index.cast %hidden_q8_capacity : index to offset
-    %normalized_q8 = buffer.alloca<global> align(256) %hidden_q8_allocation : buffer
-    template.apply<@llm.projection.pack_input>(%canonical, %token_count, %capacity, %hidden_size, %zero, %fixed_count, %origin, %control, %normalized, %normalized_q8) : (index, index, index, index, index, i32, offset, buffer, buffer, buffer)
-    template.apply<@llm.projection.project_packed>(%canonical, %query_tag, %token_count, %capacity, %hidden_size, %query_gate_size, %query_bytes, %zero, %fixed_count, %origin, %control, %normalized_q8, %query_weight, %query_gate_projection) : (index, index, index, index, index, index, index, index, i32, offset, buffer, buffer, view<[%query_bytes]xi8>, buffer)
-    template.apply<@llm.projection.project_packed>(%canonical, %key_tag, %token_count, %capacity, %hidden_size, %kv_size, %key_bytes, %zero, %fixed_count, %origin, %control, %normalized_q8, %key_weight, %key_projection) : (index, index, index, index, index, index, index, index, i32, offset, buffer, buffer, view<[%key_bytes]xi8>, buffer)
-    template.apply<@llm.projection.project_packed>(%canonical, %value_tag, %token_count, %capacity, %hidden_size, %kv_size, %value_bytes, %zero, %fixed_count, %origin, %control, %normalized_q8, %value_weight, %value_projection) : (index, index, index, index, index, index, index, index, i32, offset, buffer, buffer, view<[%value_bytes]xi8>, buffer)
+    %normalized = buffer.alloca<global> align(256) %hidden_allocation : buffer
+    kernel.launch @qwen38_rmsnorm_f32_prefill[%token_count](%capacity, %epsilon, %residual, %input_norm_weight, %normalized) : [index](index, f32, buffer, view<[%hidden_size]xf32>, buffer)
+    %q_regular = func.call pure @llm.projection.regular_eligible(%token_count, %hidden_size, %query_gate_size, %query_tag) : (index, index, index, index) -> (i1)
+    %k_regular = func.call pure @llm.projection.regular_eligible(%token_count, %hidden_size, %kv_size, %key_tag) : (index, index, index, index) -> (i1)
+    %v_regular = func.call pure @llm.projection.regular_eligible(%token_count, %hidden_size, %kv_size, %value_tag) : (index, index, index, index) -> (i1)
+    %qk_regular = scalar.ori %q_regular, %k_regular : i1
+    %any_regular = scalar.ori %qk_regular, %v_regular : i1
+    scf.if %any_regular {
+      // Q is the actual packed Q+gate width; K/V keep their independent width.
+      // These fixed512 banks cover P(C)<=512. The common operation owns shared
+      // preparation and per-operand eligibility, not span count or resident rows.
+      template.apply<@llm.projection.matrix_qkv>(%token_count, %hidden_size, %query_gate_size, %kv_size, %query_tag, %key_tag, %value_tag, %query_bytes, %key_bytes, %value_bytes, %control, %normalized, %query_weight, %key_weight, %value_weight, %query_gate_projection, %key_projection, %value_projection) : (index, index, index, index, index, index, index, index, index, index, buffer, buffer, view<[%query_bytes]xi8>, view<[%key_bytes]xi8>, view<[%value_bytes]xi8>, buffer, buffer, buffer)
+    } else {
+      // Retain exact small/all-ineligible caller admission and canonical packet.
+      %hidden_q8_capacity = config.get @qwen.model.hidden_q8_capacity_bytes : index
+      %hidden_q8_allocation = index.cast %hidden_q8_capacity : index to offset
+      %normalized_q8 = buffer.alloca<global> align(256) %hidden_q8_allocation : buffer
+      template.apply<@llm.projection.pack_input>(%canonical, %token_count, %capacity, %hidden_size, %zero, %fixed_count, %origin, %control, %normalized, %normalized_q8) : (index, index, index, index, index, i32, offset, buffer, buffer, buffer)
+      template.apply<@llm.projection.project_packed>(%canonical, %query_tag, %token_count, %capacity, %hidden_size, %query_gate_size, %query_bytes, %zero, %fixed_count, %origin, %control, %normalized_q8, %query_weight, %query_gate_projection) : (index, index, index, index, index, index, index, index, i32, offset, buffer, buffer, view<[%query_bytes]xi8>, buffer)
+      template.apply<@llm.projection.project_packed>(%canonical, %key_tag, %token_count, %capacity, %hidden_size, %kv_size, %key_bytes, %zero, %fixed_count, %origin, %control, %normalized_q8, %key_weight, %key_projection) : (index, index, index, index, index, index, index, index, i32, offset, buffer, buffer, view<[%key_bytes]xi8>, buffer)
+      template.apply<@llm.projection.project_packed>(%canonical, %value_tag, %token_count, %capacity, %hidden_size, %kv_size, %value_bytes, %zero, %fixed_count, %origin, %control, %normalized_q8, %value_weight, %value_projection) : (index, index, index, index, index, index, index, index, i32, offset, buffer, buffer, view<[%value_bytes]xi8>, buffer)
+    }
   }
   %query = buffer.alloca<global> align(256) %attention_allocation : buffer
   %gate = buffer.alloca<global> align(256) %attention_allocation : buffer

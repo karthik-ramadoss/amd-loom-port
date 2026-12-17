@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 load("@hrx_system//build_tools/bazel:cc.bzl", "iree_cc_library")
 load("@hrx_system//build_tools/bazel:cc_test.bzl", "cc_test")
+load("//build_tools:cc_options.bzl", "CXX17_OPTS")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -37,7 +38,7 @@ iree_cc_library(
         ":bundled_helper_digests",
     ],
     hdrs = ["template_runner.h"],
-    cxxopts = ["-std=c++17"],
+    cxxopts = CXX17_OPTS,
     deps = [
         "//lib/loom:file_snapshot",
         "//lib/loom:asset_bundle",
@@ -60,6 +61,7 @@ cc_test(
     srcs = ["testing/template_runner_test.cc"],
     copts = ["-std=c++17"],
     data = [
+        "//lib/text/testing/fixtures:chat_templates",
         "//lib/text/common:jinja.loom",
         "//lib/text/common:unicode_case_data.loom",
         "//lib/text/common:unicode_case.loom",

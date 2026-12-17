@@ -1,0 +1,398 @@
+diff --git a/runtime/src/iree/tokenizer/format/huggingface/model_json.c b/runtime/src/iree/tokenizer/format/huggingface/model_json.c
+--- a/runtime/src/iree/tokenizer/format/huggingface/model_json.c
++++ b/runtime/src/iree/tokenizer/format/huggingface/model_json.c
+@@ -28,16 +28,18 @@
+ 
+ // Reference: tokenizers/src/models/bpe/model.rs (BPE struct fields)
+ static const iree_string_view_t kBPEAllowedKeys[] = {
+-    IREE_SVL("type"),                       // "BPE"
+-    IREE_SVL("vocab"),                      // {token: id, ...}
+-    IREE_SVL("merges"),                     // ["a b", ...] or [["a","b"], ...]
+-    IREE_SVL("dropout"),                    // float|null (training only)
+-    IREE_SVL("unk_token"),                  // string|null
+-    IREE_SVL("continuing_subword_prefix"),  // string|null
+-    IREE_SVL("end_of_word_suffix"),         // string|null (CLIP uses "</w>")
+-    IREE_SVL("fuse_unk"),                   // bool (default false)
+-    IREE_SVL("byte_fallback"),              // bool (default false)
+-    IREE_SVL("ignore_merges"),              // bool (default false)
++    IREE_SVL("type"),                      // "BPE"
++    IREE_SVL("vocab"),                     // {token: id, ...}
++    IREE_SVL("merges"),                    // ["a b", ...] or [["a","b"], ...]
++    IREE_SVL("dropout"),                   // float|null (training only)
++    IREE_SVL("unk_token"),                 // string|null
++    IREE_SVL("continuing_subword_prefix"), // string|null
++    IREE_SVL("end_of_word_suffix"),        // string|null (CLIP uses "</w>")
++    IREE_SVL("fuse_unk"),                  // bool (default false)
++    IREE_SVL("byte_fallback"),             // bool (default false)
++    IREE_SVL("ignore_merges"),             // bool (default false)
++    IREE_SVL("gguf_newline_runs"),          // bool (default false)
++    IREE_SVL("gguf_hybrid_dna"),           // bool (default false)
+ };
+ 
+ // Reference: tokenizers/src/models/wordpiece/serialization.rs
+@@ -347,6 +349,15 @@
+   IREE_RETURN_AND_END_ZONE_IF_ERROR(
+       z0, iree_json_try_lookup_bool(model_json, IREE_SV("ignore_merges"), false,
+                                     &ignore_merges));
++
++  bool newline_runs = false;
++  IREE_RETURN_AND_END_ZONE_IF_ERROR(
++      z0, iree_json_try_lookup_bool(model_json, IREE_SV("gguf_newline_runs"),
++                                    false, &newline_runs));
++  bool hybrid_dna = false;
++  IREE_RETURN_AND_END_ZONE_IF_ERROR(
++      z0, iree_json_try_lookup_bool(model_json, IREE_SV("gguf_hybrid_dna"),
++                                    false, &hybrid_dna));
+ 
+   // Reject features that affect merge/word computation which we do not
+   // implement. continuing_subword_prefix prepends a prefix (e.g. "##") to all
+@@ -471,6 +482,20 @@
+     flags |= IREE_TOKENIZER_BPE_FLAG_IGNORE_MERGES;
+   }
+ 
++  if (newline_runs) {
++    flags |= IREE_TOKENIZER_BPE_FLAG_GGUF_NEWLINE_RUNS;
++  }
++  if (hybrid_dna && iree_status_is_ok(status)) {
++    flags |= IREE_TOKENIZER_BPE_FLAG_GGUF_HYBRID_DNA;
++    if (!iree_all_bits_set(flags, IREE_TOKENIZER_BPE_FLAG_BYTE_LEVEL_INPUT) ||
++        iree_tokenizer_vocab_lookup(vocab, IREE_SV("<dna>")) < 0 ||
++        iree_tokenizer_vocab_lookup(vocab, IREE_SV("</dna>")) < 0 ||
++        iree_tokenizer_vocab_lookup(vocab, IREE_SV("<oov>")) < 0) {
++      status = iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
++                                "invalid GGUF hybrid DNA BPE vocabulary");
++    }
++  }
++
+   // Create BPE model.
+   if (iree_status_is_ok(status)) {
+     status = iree_tokenizer_bpe_model_allocate(vocab, flags, allocator, &model);
+diff --git a/runtime/src/iree/tokenizer/model/bpe.h b/runtime/src/iree/tokenizer/model/bpe.h
+--- a/runtime/src/iree/tokenizer/model/bpe.h
++++ b/runtime/src/iree/tokenizer/model/bpe.h
+@@ -74,6 +74,10 @@
+   // word-level segments (Split, ByteLevel+regex, Metaspace+split=true).
+   // Long unsplit segments generally exceed the cache's key size.
+   IREE_TOKENIZER_BPE_FLAG_ENABLE_WORD_CACHE = 1 << 4,
++  // Split raw fragments with the GGUF HybridDNA and Qwen2 rules.
++  IREE_TOKENIZER_BPE_FLAG_GGUF_HYBRID_DNA = 1 << 5,
++  // Try whole-fragment lookup for an isolated, all-newline raw BPE segment.
++  IREE_TOKENIZER_BPE_FLAG_GGUF_NEWLINE_RUNS = 1 << 6,
+ } iree_tokenizer_bpe_flag_bits_t;
+ typedef uint32_t iree_tokenizer_bpe_flags_t;
+ 
+diff --git a/runtime/src/iree/tokenizer/model/bpe_state.h b/runtime/src/iree/tokenizer/model/bpe_state.h
+--- a/runtime/src/iree/tokenizer/model/bpe_state.h
++++ b/runtime/src/iree/tokenizer/model/bpe_state.h
+@@ -217,6 +217,12 @@
+ 
+   // Current encoding phase (see iree_tokenizer_bpe_phase_t).
+   iree_tokenizer_bpe_phase_t phase;
++
++  // Hybrid fragment offsets retained while the caller drains model output.
++  uint32_t hybrid_offset;
++  uint32_t hybrid_piece_end;
++  uint32_t hybrid_text_end;
++  uint32_t tagged_offset;
+ 
+   // Origin used when finalizing computed output.
+   iree_tokenizer_bpe_segment_context_t segment;
+diff --git a/runtime/src/iree/tokenizer/model/bpe.c b/runtime/src/iree/tokenizer/model/bpe.c
+--- a/runtime/src/iree/tokenizer/model/bpe.c
++++ b/runtime/src/iree/tokenizer/model/bpe.c
+@@ -245,6 +245,10 @@
+     iree_tokenizer_model_state_t* state) {
+   iree_tokenizer_bpe_state_t* bpe_state = (iree_tokenizer_bpe_state_t*)state;
+   bpe_state->phase = IREE_TOKENIZER_BPE_PHASE_SEGMENT_START;
++  bpe_state->hybrid_offset = 0;
++  bpe_state->hybrid_piece_end = 0;
++  bpe_state->hybrid_text_end = 0;
++  bpe_state->tagged_offset = 0;
+ }
+ 
+ //===----------------------------------------------------------------------===//
+diff --git a/runtime/src/iree/tokenizer/model/bpe_encode.c b/runtime/src/iree/tokenizer/model/bpe_encode.c
+--- a/runtime/src/iree/tokenizer/model/bpe_encode.c
++++ b/runtime/src/iree/tokenizer/model/bpe_encode.c
+@@ -9,6 +9,8 @@
+ // tokens.
+ 
+ #include "iree/tokenizer/model/bpe_state.h"
++
++#include "iree/base/internal/unicode.h"
+ 
+ static bool iree_tokenizer_bpe_emit_results(
+     iree_tokenizer_bpe_state_t* state, const iree_tokenizer_bpe_model_t* model,
+@@ -40,6 +42,51 @@
+   return true;
+ }
+ 
++// Encode a tagged region isolated by the hybrid fragment walker. Keep only
++// the input cursor across calls when output capacity runs out.
++static bool iree_tokenizer_bpe_encode_tagged_segment(
++    const iree_tokenizer_bpe_model_t *model, iree_tokenizer_bpe_state_t *state,
++    iree_string_view_t segment, iree_tokenizer_bpe_output_cursor_t *cursor,
++    iree_host_size_t capacity) {
++  static const iree_string_view_t open_tag = IREE_SVL("<dna>");
++  static const iree_string_view_t close_tag = IREE_SVL("</dna>");
++  const bool closed = iree_string_view_ends_with(segment, close_tag);
++  const uint32_t end = (uint32_t)segment.size;
++  const uint32_t content_end = closed ? end - (uint32_t)close_tag.size : end;
++  uint32_t offset = state->tagged_offset;
++  if (!offset) {
++    iree_tokenizer_bpe_emit(cursor,
++                            iree_tokenizer_vocab_lookup(model->vocab, open_tag),
++                            0, (uint32_t)open_tag.size);
++    offset = (uint32_t)open_tag.size;
++    --capacity;
++  }
++  while (capacity && offset < content_end) {
++    const uint32_t length = iree_min(6u, content_end - offset);
++    char piece[] = "AAAAAA\xEE\x80\x80";
++    for (uint32_t i = 0; i < length; ++i) {
++      const char ch = segment.data[offset + i];
++      piece[i] = ch >= 'a' && ch <= 'z' ? ch - ('a' - 'A') : ch;
++    }
++    iree_tokenizer_token_id_t id = iree_tokenizer_vocab_lookup(
++        model->vocab, iree_make_string_view(piece, sizeof(piece) - 1));
++    if (id < 0) {
++      id = iree_tokenizer_vocab_lookup(model->vocab, IREE_SV("<oov>"));
++    }
++    iree_tokenizer_bpe_emit(cursor, id, offset, offset + length);
++    offset += length;
++    --capacity;
++  }
++  if (capacity && closed && offset == content_end) {
++    iree_tokenizer_bpe_emit(
++        cursor, iree_tokenizer_vocab_lookup(model->vocab, close_tag), offset,
++        end);
++    offset = end;
++  }
++  state->tagged_offset = offset == end ? 0 : offset;
++  return !state->tagged_offset;
++}
++
+ static iree_status_t iree_tokenizer_bpe_encode_segment(
+     const iree_tokenizer_bpe_model_t* model, iree_tokenizer_bpe_state_t* state,
+     iree_string_view_t segment, iree_host_size_t max_tokens,
+@@ -60,15 +107,22 @@
+       *out_segment_complete = true;
+       return iree_ok_status();
+     }
+-    const bool ignore_merges =
++    bool direct_lookup =
+         iree_any_bit_set(model->flags, IREE_TOKENIZER_BPE_FLAG_IGNORE_MERGES);
+-    if (!model->end_of_word_suffix_length || ignore_merges) {
++    if (!direct_lookup && segment.data[0] == '\n' &&
++        iree_any_bit_set(model->flags,
++                         IREE_TOKENIZER_BPE_FLAG_GGUF_NEWLINE_RUNS)) {
++      iree_host_size_t i = 1;
++      while (i < segment.size && segment.data[i] == '\n') ++i;
++      direct_lookup = i == segment.size;
++    }
++    if (!model->end_of_word_suffix_length || direct_lookup) {
+       int32_t token = -1;
+       iree_host_size_t length = 0;
+       iree_tokenizer_bpe_trie_longest_match_byte_level(model, segment, &token,
+                                                        &length);
+       if (token >= 0 && length == segment.size &&
+-          (ignore_merges || iree_tokenizer_bpe_is_first_token_reachable(
++          (direct_lookup || iree_tokenizer_bpe_is_first_token_reachable(
+                                 model, (uint32_t)token))) {
+         // The caller only enters with output credit.
+         iree_tokenizer_bpe_emit(&cursor, token, 0, (uint32_t)segment.size);
+@@ -99,6 +153,159 @@
+   return iree_ok_status();
+ }
+ 
++// Ordered alternatives of the reference Qwen2 pre-tokenizer. Holding back
++// the last whitespace codepoint before a nonspace matches its negative
++// lookahead even when the next character spans multiple UTF-8 bytes.
++static iree_host_size_t
++iree_tokenizer_bpe_qwen2_piece(iree_string_view_t text) {
++  iree_host_size_t first_end = 0;
++  uint32_t first = iree_unicode_utf8_decode(text, &first_end);
++  iree_host_size_t next_end = first_end;
++  uint32_t next = first_end < text.size
++                      ? iree_unicode_utf8_decode(text, &next_end)
++                      : UINT32_MAX;
++  if (first == '\'' && next < 128) {
++    const char second = (char)(next | 0x20);
++    if (second == 's' || second == 't' || second == 'm' || second == 'd') {
++      return next_end;
++    }
++    if (next_end < text.size) {
++      const char third = text.data[next_end] | 0x20;
++      if (((second == 'r' || second == 'v') && third == 'e') ||
++          (second == 'l' && third == 'l')) {
++        return next_end + 1;
++      }
++    }
++  }
++
++  if (iree_unicode_is_number(first))
++    return first_end;
++  if (first != '\r' && first != '\n' &&
++      (iree_unicode_is_letter(first) ||
++       (next != UINT32_MAX && iree_unicode_is_letter(next)))) {
++    iree_host_size_t end = first_end;
++    while (end < text.size) {
++      iree_host_size_t after = end;
++      if (!iree_unicode_is_letter(iree_unicode_utf8_decode(text, &after))) {
++        break;
++      }
++      end = after;
++    }
++    return end;
++  }
++
++  iree_host_size_t end = first == ' ' ? first_end : 0;
++  iree_host_size_t punctuation_start = end;
++  while (end < text.size) {
++    iree_host_size_t after = end;
++    uint32_t cp = iree_unicode_utf8_decode(text, &after);
++    if (iree_unicode_is_whitespace(cp) || iree_unicode_is_letter(cp) ||
++        iree_unicode_is_number(cp)) {
++      break;
++    }
++    end = after;
++  }
++  if (end != punctuation_start) {
++    while (end < text.size &&
++           (text.data[end] == '\r' || text.data[end] == '\n')) {
++      ++end;
++    }
++    return end;
++  }
++
++  end = 0;
++  iree_host_size_t before_last = 0;
++  iree_host_size_t last_newline = 0;
++  while (end < text.size) {
++    iree_host_size_t after = end;
++    uint32_t cp = iree_unicode_utf8_decode(text, &after);
++    if (!iree_unicode_is_whitespace(cp))
++      break;
++    before_last = end;
++    end = after;
++    if (cp == '\r' || cp == '\n')
++      last_newline = end;
++  }
++  if (last_newline)
++    return last_newline;
++  if (before_last && end < text.size)
++    return before_last;
++  return end ? end : first_end;
++}
++
++static iree_status_t iree_tokenizer_bpe_encode_hybrid_fragment(
++    const iree_tokenizer_bpe_model_t *model, iree_tokenizer_bpe_state_t *state,
++    iree_string_view_t text, iree_host_size_t base, iree_host_size_t capacity,
++    iree_tokenizer_token_id_t *ids, iree_tokenizer_offset_t *offsets,
++    iree_host_size_t *out_count, bool *complete) {
++  *out_count = 0;
++  *complete = false;
++  if (text.size > UINT32_MAX) {
++    return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
++                            "GGUF hybrid BPE fragment exceeds 32-bit offsets");
++  }
++  static const iree_string_view_t open_tag = IREE_SVL("<dna>");
++  static const iree_string_view_t close_tag = IREE_SVL("</dna>");
++  while (state->hybrid_offset < text.size && *out_count < capacity) {
++    const uint32_t from = state->hybrid_offset;
++    const iree_string_view_t rest =
++        iree_string_view_substr(text, from, text.size - from);
++    const bool tagged = iree_string_view_starts_with(rest, open_tag);
++    if (!state->hybrid_piece_end) {
++      if (tagged) {
++        const iree_host_size_t close =
++            iree_string_view_find(rest, close_tag, open_tag.size);
++        const iree_host_size_t length =
++            close == IREE_STRING_VIEW_NPOS ? rest.size : close + close_tag.size;
++        state->hybrid_piece_end = from + (uint32_t)length;
++      } else {
++        if (state->hybrid_text_end <= from) {
++          const iree_host_size_t open =
++              iree_string_view_find(rest, open_tag, 0);
++          state->hybrid_text_end = open == IREE_STRING_VIEW_NPOS
++                                       ? (uint32_t)text.size
++                                       : from + (uint32_t)open;
++        }
++        const iree_string_view_t ordinary =
++            iree_string_view_substr(rest, 0, state->hybrid_text_end - from);
++        state->hybrid_piece_end =
++            from + (uint32_t)iree_tokenizer_bpe_qwen2_piece(ordinary);
++      }
++    }
++    const iree_string_view_t piece =
++        iree_string_view_substr(rest, 0, state->hybrid_piece_end - from);
++    iree_tokenizer_token_id_t *piece_ids = ids + *out_count;
++    iree_tokenizer_offset_t *piece_offsets =
++        offsets ? offsets + *out_count : NULL;
++    const iree_host_size_t room = capacity - *out_count;
++    iree_host_size_t count = 0;
++    bool piece_complete = false;
++    if (tagged) {
++      iree_tokenizer_bpe_output_cursor_t cursor =
++          iree_tokenizer_bpe_output_cursor_make(piece_ids, piece_offsets,
++                                                base + from, room);
++      piece_complete = iree_tokenizer_bpe_encode_tagged_segment(
++          model, state, piece, &cursor, room);
++      count = iree_tokenizer_bpe_output_cursor_count(&cursor, piece_ids);
++    } else {
++      IREE_RETURN_IF_ERROR(iree_tokenizer_bpe_encode_segment(
++          model, state, piece, room, base + from, false, piece_ids,
++          piece_offsets, &count, &piece_complete));
++    }
++    *out_count += count;
++    if (!piece_complete)
++      return iree_ok_status();
++    state->hybrid_offset = state->hybrid_piece_end;
++    state->hybrid_piece_end = 0;
++  }
++  *complete = state->hybrid_offset == text.size;
++  if (*complete) {
++    state->hybrid_offset = 0;
++    state->hybrid_text_end = 0;
++  }
++  return iree_ok_status();
++}
++
+ //===----------------------------------------------------------------------===//
+ // BPE State Encode
+ //===----------------------------------------------------------------------===//
+@@ -164,7 +371,9 @@
+     // Guards: state machine must be ready for a new segment, the segment
+     // must be complete (not partial), and no offset tracking (cache doesn't
+     // store per-token byte positions).
+-    if (!is_partial &&
++    const bool hybrid =
++        iree_any_bit_set(model->flags, IREE_TOKENIZER_BPE_FLAG_GGUF_HYBRID_DNA);
++    if (!hybrid && !is_partial &&
+         bpe_state->phase == IREE_TOKENIZER_BPE_PHASE_SEGMENT_START &&
+         !current_offset_output && segment_text.size > 0) {
+       iree_tokenizer_bpe_output_cursor_t cache_cursor =
+@@ -184,10 +393,19 @@
+ 
+     iree_host_size_t tokens_for_segment = 0;
+     bool segment_complete = false;
+-    status = iree_tokenizer_bpe_encode_segment(
+-        model, bpe_state, segment_text, remaining_capacity, segment->start,
+-        is_partial, current_token_output, current_offset_output,
+-        &tokens_for_segment, &segment_complete);
++    if (hybrid) {
++      if (is_partial)
++        break;
++      status = iree_tokenizer_bpe_encode_hybrid_fragment(
++          model, bpe_state, segment_text, segment->start, remaining_capacity,
++          current_token_output, current_offset_output, &tokens_for_segment,
++          &segment_complete);
++    } else {
++      status = iree_tokenizer_bpe_encode_segment(
++          model, bpe_state, segment_text, remaining_capacity, segment->start,
++          is_partial, current_token_output, current_offset_output,
++          &tokens_for_segment, &segment_complete);
++    }
+ 
+     total_tokens_written += tokens_for_segment;
+     remaining_capacity -= tokens_for_segment;

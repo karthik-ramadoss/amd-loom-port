@@ -13,6 +13,7 @@ filegroup(
     name = "sources",
     srcs = [
         "compressed_mma.loom",
+        "//lib/kernels/projection:ultralow_codec.loom",
         "//lib/platforms/amdgpu/gfx11/matrix:sources",
     ],
 )

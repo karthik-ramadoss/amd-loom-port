@@ -89,6 +89,14 @@ template.def<@llm.ffn.swiglu_limited_products> @llm_ffn_swiglu_limited_products(
 
 template.decl @llm.ffn.selected_experts_limited(%C: index, %D: index, %F: index, %X: index, %T: index, %gt: index, %ut: index, %dt: index, %gb: index, %ub: index, %db: index, %count: buffer, %input: buffer, %ids: buffer, %weights: buffer, %gate: view<[%gb]xi8>, %up: view<[%ub]xi8>, %down: view<[%db]xi8>, %output: buffer, %activation_limit: f32)
 
+template.decl @llm.routing.corrected_layer(%layer: index, %rows: index, %hidden: index, %experts: index, %top: index, %scale: f32, %parameters: buffer, %count_view: view<3xi32>, %input_view: view<[%rows]x[%hidden]xf32>, %router: view<[%experts]x[%hidden]xf32>, %ids_view: view<[%rows]x[%top]xi32>, %weight_view: view<[%rows]x[%top]xf32>)
+
+template.def<@llm.routing.corrected_layer> @llm_routing_corrected_layer(%layer: index, %rows: index, %hidden: index, %experts: index, %top: index, %scale: f32, %parameters: buffer, %count_view: view<3xi32>, %input_view: view<[%rows]x[%hidden]xf32>, %router: view<[%experts]x[%hidden]xf32>, %ids_view: view<[%rows]x[%top]xi32>, %weight_view: view<[%rows]x[%top]xf32>) {
+  %bias = command.parameter %parameters, "blk.{}.exp_probs_b.bias"[%layer] : view<[%experts]xf32>
+  template.apply<@llm.routing.corrected_top8>(%rows, %hidden, %experts, %top, %scale, %count_view, %input_view, %router, %bias, %ids_view, %weight_view) : (index, index, index, index, f32, view<3xi32>, view<[%rows]x[%hidden]xf32>, view<[%experts]x[%hidden]xf32>, view<[%experts]xf32>, view<[%rows]x[%top]xi32>, view<[%rows]x[%top]xf32>)
+  template.return
+}
+
 template.decl @llm.ffn.corrected_routed_limited(%layer: index, %rows: index, %scale: f32, %hidden: index, %parameters: buffer, %count: buffer, %normal: buffer, %result: buffer, %activation_limit: f32)
 
 template.def<@llm.ffn.corrected_routed_limited> @llm_ffn_corrected_routed_limited(%layer: index, %rows: index, %scale: f32, %hidden: index, %parameters: buffer, %count: buffer, %normal: buffer, %result: buffer, %activation_limit: f32) {
@@ -106,8 +114,7 @@ template.def<@llm.ffn.corrected_routed_limited> @llm_ffn_corrected_routed_limite
   %ids_view = buffer.view %ids[%origin] : buffer -> view<[%rows]x[%top]xi32>
   %weight_view = buffer.view %weights[%origin] : buffer -> view<[%rows]x[%top]xf32>
   %router = command.parameter %parameters, "blk.{}.ffn_gate_inp.weight"[%layer] : view<[%experts]x[%hidden]xf32>
-  %bias = command.parameter %parameters, "blk.{}.exp_probs_b.bias"[%layer] : view<[%experts]xf32>
-  template.apply<@llm.routing.corrected_top8>(%rows, %hidden, %experts, %top, %scale, %count_view, %input_view, %router, %bias, %ids_view, %weight_view) : (index, index, index, index, f32, view<3xi32>, view<[%rows]x[%hidden]xf32>, view<[%experts]x[%hidden]xf32>, view<[%experts]xf32>, view<[%rows]x[%top]xi32>, view<[%rows]x[%top]xf32>)
+  template.apply<@llm.routing.corrected_layer>(%layer, %rows, %hidden, %experts, %top, %scale, %parameters, %count_view, %input_view, %router, %ids_view, %weight_view) : (index, index, index, index, index, f32, buffer, view<3xi32>, view<[%rows]x[%hidden]xf32>, view<[%experts]x[%hidden]xf32>, view<[%rows]x[%top]xi32>, view<[%rows]x[%top]xf32>)
   %gt, %ut, %dt, %gb, %ub, %db = func.call pure @loom_port.config.layer_experts(%layer) : (index) -> (index, index, index, index, index, index)
   %gate = command.parameter %parameters, "blk.{}.ffn_gate_exps.weight"[%layer] : view<[%gb]xi8>
   %up = command.parameter %parameters, "blk.{}.ffn_up_exps.weight"[%layer] : view<[%ub]xi8>

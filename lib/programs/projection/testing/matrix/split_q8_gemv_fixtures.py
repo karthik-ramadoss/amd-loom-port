@@ -9,7 +9,7 @@ import struct
 import sys
 
 import codec_tile_fixtures
-from canonical_fixtures import fixture_config
+from canonical_fixtures import f16, f32, fixture_config
 from preparation_subjects_fixtures import scenario
 
 TAGS = (2, 6, 8, 12, 13, 14, 20, 23, 39)
@@ -196,6 +196,65 @@ def fixture(tag, width, columns, workers, tile, accumulate, active=1, raw=False)
     )
 
 
+def scaled_residual(tag, width, columns, active):
+    _, x = activation(width)
+    wire, rows = mixed_k_weights(tag, width, columns)
+    old = [f32((i % 17 - 8) / 32 - 0.125) for i in range(columns)]
+    scale = f32(1.4 / math.sqrt(62))
+    dots = [math.fsum(a * b for a, b in zip(row, x, strict=True)) for row in rows]
+    if tag == 12:
+        # Canonical Q8 rounds the scaled sum to F16 for the Q4 affine term.
+        # Every generated Q4 group includes code zero, so its minimum is the
+        # decoded additive offset.
+        group_starts = range(0, width, 32)
+        sums = [math.fsum(x[start : start + 32]) for start in group_starts]
+        rounding = [f16(value) - value for value in sums]
+        dots = [
+            dot
+            + math.fsum(
+                min(row[start : start + 32]) * delta
+                for start, delta in zip(group_starts, rounding, strict=True)
+            )
+            for row, dot in zip(rows, dots, strict=True)
+        ]
+    expected = (
+        [
+            f32(value + f32(scale * f32(dot)))
+            for dot, value in zip(dots, old, strict=True)
+        ]
+        if active
+        else old
+    )
+    return scenario(
+        f"canonical_scaled_residual_{tag}_k{width}_n{columns}_a{active}",
+        [
+            ("count", "i32", 3, -57),
+            ("input", "f32", width, -91.0),
+            ("weight", "i8", len(wire), -47),
+            ("output", "f32", columns, -991.0),
+        ],
+        {
+            "count": struct.pack("<3i", active, 0, 0),
+            "input": struct.pack(f"<{width}f", *x),
+            "weight": wire,
+            "output": struct.pack(f"<{columns}f", *old),
+        },
+        {"output": struct.pack(f"<{columns}f", *expected)},
+        f"""  %rows = index.constant 1 : index
+  %k = index.constant {width} : index
+  %n = index.constant {columns} : index
+  %tag = index.constant {tag} : index
+  %bytes = index.constant {len(wire)} : index
+  %scale = scalar.constant {scale} : f32
+  %origin = index.constant 0 : offset
+  %operand = buffer.view %weight[%origin] : buffer -> view<{len(wire)}xi8>
+  template.apply<@llm.projection.matrix_scaled_residual>(%rows, %k, %n, %tag, %bytes, %scale, %count, %input, %operand, %output) : (index, index, index, index, index, f32, buffer, buffer, view<{len(wire)}xi8>, buffer)
+""",
+        approximate=("output",) if active else (),
+        tolerances={"output": (0.0001, 0.00001)},
+    )
+
+
 def emit(destination):
     with destination.open("w") as stream:
         stream.write(
@@ -204,7 +263,13 @@ def emit(destination):
         stream.write(
             "template.decl @llm.platform.projection.split_q8_project(%tag: index, %k: index, %n: index, %weight_bytes: index, %accumulate: i32, %fixed_count: i32, %strict: i1, %count: buffer, %input: buffer, %weight: view<[%weight_bytes]xi8>, %output: buffer)\n"
         )
+        stream.write(
+            "template.decl @llm.projection.matrix_scaled_residual(%rows: index, %k: index, %n: index, %tag: index, %bytes: index, %factor: f32, %count: buffer, %input: buffer, %weight: view<[%bytes]xi8>, %output: buffer)\n"
+        )
         stream.write(fixture_config(tokens=1))
+        for tag in (12, 14):
+            for active in (0, 1):
+                stream.write(scaled_residual(tag, 512, 36, active))
         for tag in TAGS:
             stream.write(fixture(tag, 256, 8, 64, 1, 0))
             stream.write(fixture(tag, 256, 8, 128, 2, 1))

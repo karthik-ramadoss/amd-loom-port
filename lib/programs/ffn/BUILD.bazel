@@ -47,6 +47,9 @@ filegroup(
     name = "matrix_swiglu_sources",
     srcs = [
         "matrix_swiglu.loom",
+        "//lib/kernels/normalization:pack_q8.loom",
+        "//lib/kernels/epoch:active_rows.loom",
+        "//lib/kernels/normalization:rmsnorm_row.loom",
         "//lib/kernels/normalization:post_add_f32_singleton.loom",
         "//lib/kernels/normalization:post_add_q8.loom",
         "//lib/kernels/projection:rmsnorm_scaled_f16.loom",
@@ -139,6 +142,7 @@ filegroup(
         "//lib/kernels/experts:common.loom",
         "//lib/kernels/experts:mxfp4.loom",
         "//lib/kernels/experts:mxfp4_biased.loom",
+        "//lib/kernels/projection:q8_values.loom",
     ],
 )
 
@@ -164,6 +168,10 @@ filegroup(
         "//lib/kernels/experts:nvfp4.loom",
         "//lib/kernels/experts:situ.loom",
         "//lib/kernels/experts:situ_rows.loom",
+        "//lib/kernels/projection:f16_staging.loom",
+        "//lib/kernels/projection:qk_common.loom",
+        "//lib/kernels/projection:q5_0_f16_staging.loom",
+        "//lib/kernels/projection:q5_0_values.loom",
         "//lib/kernels/projection:q8_f16_staging.loom",
         "//lib/kernels/projection:q8_values.loom",
         "//lib/kernels/projection:scaled_f16_policy.loom",
@@ -237,6 +245,7 @@ filegroup(
         ":mxfp4_biased_experts_sources",
         "//lib/kernels/experts:gemma4_routed.loom",
         "//lib/kernels/experts:formats.loom",
+        "//lib/kernels/projection:lowbit256_codec.loom",
     ],
 )
 
@@ -281,3 +290,8 @@ filegroup(
         "//lib/kernels/routing:softmax_top10.loom",
     ],
 )
+
+exports_files([
+    "latent_expert_routing.loom",
+    "latent_selected_experts.loom",
+])

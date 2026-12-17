@@ -72,10 +72,20 @@ func.def pure inline @llm.projection.raw_singleton_eligible(%rows: index, %capac
   %min_n = scf.select %f16, %one, %minimum_default : index
   %nm = index.cmp uge, %N, %min_n : index
   %nx = index.cmp ule, %N, %max_n : index
+  %bf16_tag = index.constant 30 : index
+  %wide_min_n = index.constant 65536 : index
+  %wide_max_k = index.constant 8192 : index
+  %is_bf16 = index.cmp eq, %tag, %bf16_tag : index
+  %wide_n = index.cmp uge, %N, %wide_min_n : index
+  %wide_k = index.cmp ule, %K, %wide_max_k : index
+  %wide_shape = scalar.andi %wide_n, %wide_k : i1
+  %wide_bf16 = scalar.andi %wide_shape, %is_bf16 : i1
   %k_extent = scalar.andi %km, %kx : i1
   %k_ok = scalar.andi %aligned, %k_extent : i1
   %n_ok = scalar.andi %nm, %nx : i1
-  %kn = scalar.andi %k_ok, %n_ok : i1
+  %small_kn = scalar.andi %k_ok, %n_ok : i1
+  %wide_kn = scalar.andi %wide_bf16, %aligned : i1
+  %kn = scalar.ori %small_kn, %wide_kn : i1
   %shape = scalar.andi %row_shape, %kn : i1
   %selected = scalar.andi %on, %shape : i1
   func.return %selected : i1
@@ -142,6 +152,18 @@ template.def<@llm.projection.project_prepared> @llm_projection_rows_bf16(%policy
 }
 
 template.def<@llm.projection.project_prepared> @llm_projection_rows_q1_0(%policy: index, %rows: index, %capacity: index, %input_width: index, %output_width: index, %tag: index, %weight_bytes: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %input: buffer, %packed: buffer, %weight: view<[%weight_bytes]xi8>, %output: buffer) where [eq(%policy, 1), eq(%tag, 41), range(%rows, 1, 512), range(%capacity, 1, 512), le(%rows, %capacity)] {
+  %zero = index.constant 0 : index
+  template.apply<@llm.projection.project_packed>(%policy, %tag, %rows, %capacity, %input_width, %output_width, %weight_bytes, %zero, %fixed_count, %count_origin, %count, %packed, %weight, %output) : (index, index, index, index, index, index, index, index, i32, offset, buffer, buffer, view<[%weight_bytes]xi8>, buffer)
+  template.return
+}
+
+template.def<@llm.projection.project_prepared> @llm_projection_rows_iq1_m(%policy: index, %rows: index, %capacity: index, %input_width: index, %output_width: index, %tag: index, %weight_bytes: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %input: buffer, %packed: buffer, %weight: view<[%weight_bytes]xi8>, %output: buffer) where [eq(%policy, 1), eq(%tag, 29), range(%rows, 1, 512), range(%capacity, 1, 512), le(%rows, %capacity)] {
+  %zero = index.constant 0 : index
+  template.apply<@llm.projection.project_packed>(%policy, %tag, %rows, %capacity, %input_width, %output_width, %weight_bytes, %zero, %fixed_count, %count_origin, %count, %packed, %weight, %output) : (index, index, index, index, index, index, index, index, i32, offset, buffer, buffer, view<[%weight_bytes]xi8>, buffer)
+  template.return
+}
+
+template.def<@llm.projection.project_prepared> @llm_projection_rows_q2_0(%policy: index, %rows: index, %capacity: index, %input_width: index, %output_width: index, %tag: index, %weight_bytes: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %input: buffer, %packed: buffer, %weight: view<[%weight_bytes]xi8>, %output: buffer) where [eq(%policy, 1), eq(%tag, 42), range(%rows, 1, 512), range(%capacity, 1, 512), le(%rows, %capacity)] {
   %zero = index.constant 0 : index
   template.apply<@llm.projection.project_packed>(%policy, %tag, %rows, %capacity, %input_width, %output_width, %weight_bytes, %zero, %fixed_count, %count_origin, %count, %packed, %weight, %output) : (index, index, index, index, index, index, index, index, i32, offset, buffer, buffer, view<[%weight_bytes]xi8>, buffer)
   template.return

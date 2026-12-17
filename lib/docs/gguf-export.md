@@ -3,9 +3,9 @@
 `loom-port` constructs supported [model architectures](coverage.md) by deriving data-only configuration and parameter bindings from the
 GGUF descriptor, selecting a config-free numerical provider closure, and linking
 maintained Loom programs. It writes the model document and source providers
-consumed by existing Loom Serve. GGUF weights remain external; matching tokenizer
-JSON is external unless the package needs a derived standard JSON for token repairs. C++ handles admission, linking and packaging; the numerical sequence
-is authored in Loom.
+consumed by existing Loom Serve. GGUF weights remain external. A Serve package
+includes the validated tokenizer JSON. C++ handles admission, linking and
+packaging, and the numerical sequence is authored in Loom.
 
 Build the converter with the repository's Bazel version, then export to a new
 directory:
@@ -13,12 +13,17 @@ directory:
 ```sh
 bazel build //tools/loom-port:loom-port
 bazel-bin/tools/loom-port/loom-port \
-  --gguf=/path/to/Llama-3.2-3B-Instruct-Q4_K_M.gguf \
+  /path/to/Llama-3.2-3B-Instruct-Q4_K_M.gguf \
   --tokenizer=/path/to/tokenizer.json --output-dir=/path/to/exported-llama \
   --context-capacity=512 --prefill-capacity=128 --format=bc
 loom-serve --device=amdgpu --pool_backing=fixed --model=/path/to/exported-llama/model.json \
   --listen=127.0.0.1:18081
 ```
+
+Supply one primary checkpoint as a positional path or as `--gguf=PATH`.
+For supported tensor roles and encodings in Qwen4Exp, Qwen3.5, Inkling2 and
+Gemma4, see the [component index](coverage.md#numerical-coverage-extensions)
+and the [Gemma4 profiles](coverage.md#routed-gemma4-compute-checkpoint).
 
 `--format=loom` writes textual numerical source instead of bytecode. Both formats
 serialize the same configuration-linked module. The package contains `model.json`, `model.loombc` (or
@@ -27,9 +32,9 @@ references are relative, so this directory can move; external asset references
 are absolute and still need their original files. The GGUF reference retains the
 supplied path's format suffix, including a `.gguf` alias to an extensionless blob;
 publication checks that alias still resolves to the source opened for inspection.
-The converter never copies checkpoint bytes. It preserves the input tokenizer
-and may publish a derived standard Hugging Face JSON file for compatibility repairs. It refuses an existing output
-directory and publishes `model.json` only after provider serialization succeeds.
+The converter never copies checkpoint bytes. It bundles the selected tokenizer
+as `tokenizer.json`, including any compatibility repairs. It refuses an existing
+output directory and publishes `model.json` after provider serialization succeeds.
 
 Numerical-only `--output` exports also run a CPU audit of materialized prefill
 routes. The default prints a summary and leaves admission unchanged;
@@ -38,6 +43,8 @@ the version1 compilation result. Add `--strict-prefill-audit` to reject classifi
 packed/scalar fallback launches with static rows at least17, or an incomplete
 audit, before creating the numerical output. Strict mode is unsupported for
 package, inspection and control-only modes and rejects those combinations.
+Use [the `loom-bench` workflow](benchmarking.md) to check and measure
+production operation fixtures separately from GGUF export.
 
 The report covers maintained classified kernel ABIs, nested/transitive calls,
 and constant branch conditions. It distinguishes root capacity, launch geometry
@@ -55,7 +62,7 @@ For a split checkpoint, supply the complete ordered set explicitly. Keep every
 input alias suffixed `.gguf`, even when it resolves to an extensionless cache blob:
 
 ```sh
-loom-port --gguf=/models/model-00001-of-00003.gguf \
+loom-port /models/model-00001-of-00003.gguf \
   --gguf-part=/models/model-00002-of-00003.gguf \
   --gguf-part=/models/model-00003-of-00003.gguf \
   --tokenizer=/models/tokenizer.json --output-dir=/models/exported
@@ -83,7 +90,9 @@ text behavior or serving lifecycle.
 
 Text controls target the HRX revision pinned in `MODULE.bazel`. The original
 Jinja renders each complete request. Output scanning uses the source-selected
-state; tool parsing and formatting use the existing native callback inputs.
+state. This includes supported complementary reasoning guards and
+bounded history-carried flags for first and subsequent tool-call frames.
+Tool parsing and formatting use the existing native callback inputs.
 Compiler support alone does not imply serving support: export reports a source
 diagnostic when a callback would require request or call context the runtime
 does not supply. Equivalent output routes share a parser; model names and
@@ -164,9 +173,9 @@ configuration without loading maintained Loom products or creating a compiler co
 
 ```sh
 bazel-bin/tools/loom-port/loom-port \
-  --gguf=/path/to/model.gguf --output=/path/to/model.loombc
+  /path/to/model.gguf --output=/path/to/model.loombc
 bazel-bin/tools/loom-port/loom-port \
-  --gguf=/path/to/model.gguf --configuration-output=/path/to/new-inspection
+  /path/to/model.gguf --configuration-output=/path/to/new-inspection
 ```
 
 Inspection writes `numeric.loom`: the exact numerical configuration, including
@@ -233,12 +242,15 @@ CLI target and flags. Its finite host mappers live in `lib/loom_port/architectur
 model command order remains authored in Loom, while `tools/model` stays the shared
 fact-reader library also used by the inspector.
 
-The CLI selects its conventional runfiles-root string for native exports, and
-loads only the selected BUILD-declared products after successful optional inspection. It
-does not search the checkout or current directory. The library accepts an explicit
-resource root without performing discovery. Private generated resource paths and
-runfiles share one BUILD inventory. Native normalization uses the maintained embedded
-`lib/loom_port/materialize.loom` asset through the existing native pass API.
+For native exports the CLI locates the indexed Loom asset bundle beside the
+converter, with a Bazel runfiles location for development builds. The wheel
+ships one `loom-port.assets` bundle for the converter. Products are deduplicated
+in bounded Zstandard frames, and the loader reads the frames containing the
+required products. The developer `--library-root=DIR` override supplies an
+unpacked product tree. The builder uses the declared BUILD inventory and
+performs no product discovery for numerical-only configuration inspection.
+Native normalization uses the maintained embedded
+`lib/loom_port/materialize.loom` asset through the native pass API.
 
 `//lib/loom_port:package_test` is the explicit real-asset source/bytecode,
 relocation, missing-provider and safe-publication gate. It requires
@@ -256,7 +268,7 @@ It selects the architecture from the owned GGUF descriptor, not the filename:
 
 ```sh
 bazel-bin/tools/loom-port/loom-port \
-  --gguf=/path/to/Qwen3.5-0.8B-UD-Q5_K_XL.gguf \
+  /path/to/Qwen3.5-0.8B-UD-Q5_K_XL.gguf \
   --tokenizer=/path/to/qwen/tokenizer.json --output-dir=/path/to/exported-qwen \
   --context-capacity=512 --prefill-capacity=128 --format=bc
 loom-serve --device=amdgpu --pool_backing=fixed --model=/path/to/exported-qwen/model.json \
@@ -268,7 +280,7 @@ Qwen numerical orchestration is maintained privately in
 Complete GDN/attention layer bundles retain their internal FFNs and qualified
 numerical policies; the exporter selects and links the maintained product.
 
-The generated Qwen model name is `loom-port-qwen35`. It uses ordinary greedy text,
+The generated Qwen3.5 package uses ordinary greedy text,
 one active row/span, no MTP/vision or retained/prefix caches, T in1..512 and C from
 T through262144. Its `generated.qwen_epoch` entry invokes the private model's
 embedding, all configured hybrid layer bundles and selected-row normalized
@@ -313,6 +325,18 @@ separately. Missing providers, unresolved requested definitions, incompatible ho
 signatures or mismatched tokenizers fail before publication. Numerical-only `BuildModule`
 remains independent of those package checks.
 
+## Chat-template selection
+
+The default uses the checkpoint's stock Jinja template. `--chat-template=NAME`
+selects a named source, and `--chat-template-file=FILE` explicitly replaces it
+with a local Jinja file. These primary-source choices are mutually exclusive.
+Use `--chat-template-fallback=FILE` to try the selected source first and use a
+local alternative only when the primary fails with an unsupported-template
+diagnostic. A used fallback prints a warning and records
+`temporary_chat_template_fallback`; a passing fallback does not establish
+stock-template compatibility. The diagnostic accumulator reports unsupported
+features and source locations in the primary template.
+
 `GgufPackageOptions::template_name` / `--chat-template=NAME` selects an explicitly named
 template from the GGUF when needed. Supported literal and structural changes use the
 same analysis/emission path as the original sources; unsupported constructs fail with
@@ -327,8 +351,7 @@ The development qualifier retains the full differential source/selector/assistan
 checks separately; missing synthetic coverage is not an export admission rule.
 The model manifest stays unchanged. Runtime guard activation, a compatible published
 runtime/pin and live Serve acceptance remain separate from this development
-export path. Qwen packages use the honest family
-name `loom-port-qwen35`; control `model_name` is emitted from that same value.
+export path. The Qwen3.5 control `model_name` matches the package model name.
 Llama retains its explicitly selected greedy text baseline. Qwen float tool arguments
 remain functional through the existing JSON representation; exact Hugging Face float
 spelling is deferred, while other declared rendering/token/output checks remain.
@@ -360,11 +383,21 @@ numerical fidelity or qualify every admitted context size.
 
 ## Generation platform
 
-`--platform=amdgpu:gfx11-generic` selects the maintained generation recipe and is
-also the default. The C++ equivalent is `GgufBuildOptions::platform`; prepared
-configurations and built modules expose `platform()`. Configuration inspection
-records the selection without loading numerical products. Unknown recipes fail
-before native generation or output publication.
+The CLI defaults to `--platform=auto`. It selects the gfx1151 recipe for a
+visible gfx1151 device, uses the generic recipe for other supported gfx11
+devices, and falls back to the generic recipe when no AMD GPU is accessible.
+If visible devices report different targets, choose an explicit recipe.
+All three explicit recipes work offline.
+
+| Generation selector | Use |
+| --- | --- |
+| `amdgpu:gfx11-generic` | Generic gfx11 generation and offline fallback |
+| `amdgpu:gfx1100` | Explicit offline export for gfx1100 |
+| `amdgpu:gfx1151` | Explicit Strix Halo generation |
+
+The C++ selection is `GgufBuildOptions::platform`; prepared configurations
+and built modules expose `platform()`. Inspection records the selection
+without loading numerical products. Unknown recipes fail before publication.
 
 The chosen BUILD-produced target resource is a mandatory numerical LINK input.
 Exported SOURCE and bytecode retain the concrete wave32/wave64 requirements; a
@@ -379,6 +412,26 @@ architecture. Other hardware-family recipes require implemented, qualified
 providers; changing a target name alone does not supply them. GGUF extraction,
 model configuration, text selection and numerical policy remain shared.
 
+
+## Paired DFlash export
+
+Pass a compatible immutable draft checkpoint alongside the target.
+
+```sh
+loom-port target.gguf --dflash=draft.gguf --platform=amdgpu:gfx1151 \
+  --prefill-capacity=128 --context-capacity=512 --output-dir=paired-package
+```
+
+The converter validates the sidecar against the target. The maintained
+profiles cover the Qwen3.5 GDN geometry with state width 128, 16 key heads,
+48 value heads and a four-tap convolution, plus supported Qwen4Exp targets.
+The draft must satisfy the head, proposal, context and tensor-layout checks
+in the builder. In particular, the maximum proposal width is eight rows;
+prefill capacity must fit that width and be at most 256 for the Qwen3.5
+profile or 128 for Qwen4Exp. Context is capped by both the draft and 8192
+tokens. The optional rank-256/top-16 DFlash2 selector has additional codec
+constraints. Export preserves external weight references for both files.
+Use a compatible Loom Serve runtime for speculative execution.
 
 ## Adaptive sparse table placement
 
@@ -425,8 +478,14 @@ Every package includes `token-conventions.json` with applied rule IDs, source
 roles/classifications, effective stops, exclusions, canonical terminal and repairs.
 Serve export first uses an explicit `--tokenizer` file, then an embedded
 `tokenizer.huggingface.json` string in the primary GGUF, then reconstruction from
-qualified `tokenizer.ggml.*` metadata. Reconstruction supports the `gpt2` BPE
-model with `qwen2`, `qwen35`, `lfm2`, `laguna`, or `mellum2` pre-tokenization.
+qualified `tokenizer.ggml.*` metadata.
+
+| `tokenizer.ggml.model` | Accepted `tokenizer.ggml.pre` |
+| --- | --- |
+| `gpt2` | Missing, `gpt-2`, `qwen2`, `deepseek-r1-qwen`, `qwen35`, `qwen4`, `lfm2`, `laguna`, `mellum2`, `llama-bpe`, `smaug-bpe`, `tekken`, `llama4`, `gpt-4o`, `granite-docling`, `minicpm5` |
+| `gemma4` | Missing |
+| `hybriddna` | `qwen2` |
+
 Each selected tokenizer goes through the same native validation and compatibility repairs. Every package contains the
 resulting `tokenizer.json`, referenced by a relative path in `model.json`.
 Supply `--tokenizer` if metadata is missing, malformed, or unsupported.

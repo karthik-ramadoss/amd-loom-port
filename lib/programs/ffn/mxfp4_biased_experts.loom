@@ -37,3 +37,39 @@ template.def<@llm.ffn.mxfp4_biased_experts_paired> @llm_ffn_mxfp4_biased_experts
   kernel.launch @llm.experts.mxfp4_down_cohort[%C, %width, %assignments](%C, %width, %assignments, %count, %ids, %activation, %down, %down_bias, %output, %pairs, %stats) : [index, index, index](index, index, index, view<3xi32>, view<[%C]x4xi32>, buffer, view<141004800xi8>, view<32x2880xf32>, view<[%C]x4x2880xf32>, buffer, buffer)
   template.return
 }
+
+kernel.decl @llm.experts.mxfp4_gate_up_decode(%F: index, %assignments: index, %control: view<3xi32>) launch(%D_arg: index, %F_arg: index, %X_arg: index, %assignments_arg: index, %count: buffer, %ids: buffer, %input: buffer, %gate: buffer, %up: buffer, %bg: buffer, %bu: buffer, %activated: buffer)
+
+kernel.decl @llm.experts.mxfp4_down_residual(%C: index, %D: index, %control: view<3xi32>) launch(%C_arg: index, %D_arg: index, %F_arg: index, %X_arg: index, %count: buffer, %ids: buffer, %activated: buffer, %down: buffer, %bias: buffer, %weights: buffer, %residual: buffer)
+
+template.decl @llm.ffn.mxfp4_extent(%actual: index, %expected: index)
+
+template.def<@llm.ffn.mxfp4_extent> @llm_ffn_mxfp4_extent(%actual: index, %expected: index) where [eq(%actual, %expected)] {
+  template.return
+}
+
+template.decl @llm.ffn.mxfp4_decode_residual(%C: index, %D: index, %F: index, %X: index, %GU: index, %DB: index, %count: view<3xi32>, %ids: view<[%C]x4xi32>, %weights: view<[%C]x4xf32>, %input: view<[%C]x[%D]xf32>, %gate: view<[%GU]xi8>, %up: view<[%GU]xi8>, %down: view<[%DB]xi8>, %bg: view<[%X]x[%F]xf32>, %bu: view<[%X]x[%F]xf32>, %bd: view<[%X]x[%D]xf32>, %residual: view<[%C]x[%D]xf32>)
+
+template.def<@llm.ffn.mxfp4_decode_residual> @llm_ffn_mxfp4_decode_residual(%C: index, %D: index, %F: index, %X: index, %GU: index, %DB: index, %count: view<3xi32>, %ids: view<[%C]x4xi32>, %weights: view<[%C]x4xf32>, %input: view<[%C]x[%D]xf32>, %gate: view<[%GU]xi8>, %up: view<[%GU]xi8>, %down: view<[%DB]xi8>, %bg: view<[%X]x[%F]xf32>, %bu: view<[%X]x[%F]xf32>, %bd: view<[%X]x[%D]xf32>, %residual: view<[%C]x[%D]xf32>) where [range(%C, 1, 1), range(%D, 32, 3072), multiple_of(%D, 32), range(%F, 32, 3072), multiple_of(%F, 32), range(%X, 1, 256)] {
+  %block = index.constant 32 : index
+  %wire = index.constant 17 : index
+  %d_blocks = index.div %D, %block : index
+  %f_blocks = index.div %F, %block : index
+  %gate_rows = index.mul %X, %F : index
+  %down_rows = index.mul %X, %D : index
+  %gate_blocks = index.mul %gate_rows, %d_blocks : index
+  %down_blocks = index.mul %down_rows, %f_blocks : index
+  %gate_extent = index.mul %gate_blocks, %wire : index
+  %down_extent = index.mul %down_blocks, %wire : index
+  template.apply<@llm.ffn.mxfp4_extent>(%GU, %gate_extent) : (index, index)
+  template.apply<@llm.ffn.mxfp4_extent>(%DB, %down_extent) : (index, index)
+  %slots = index.constant 4 : index
+  %assignments = index.mul %C, %slots : index
+  %elements = index.mul %assignments, %F : index
+  %word = index.constant 4 : offset
+  %bytes = index.scale %elements, %word : index, offset -> offset
+  %activated = buffer.alloca<global> align(256) %bytes : buffer
+  kernel.launch @llm.experts.mxfp4_gate_up_decode[%F, %assignments, %count](%D, %F, %X, %assignments, %count, %ids, %input, %gate, %up, %bg, %bu, %activated) : [index, index, view<3xi32>](index, index, index, index, view<3xi32>, view<[%C]x4xi32>, view<[%C]x[%D]xf32>, view<[%GU]xi8>, view<[%GU]xi8>, view<[%X]x[%F]xf32>, view<[%X]x[%F]xf32>, buffer)
+  kernel.launch @llm.experts.mxfp4_down_residual[%C, %D, %count](%C, %D, %F, %X, %count, %ids, %activated, %down, %bd, %weights, %residual) : [index, index, view<3xi32>](index, index, index, index, view<3xi32>, view<[%C]x4xi32>, buffer, view<[%DB]xi8>, view<[%X]x[%D]xf32>, view<[%C]x4xf32>, view<[%C]x[%D]xf32>)
+  template.return
+}

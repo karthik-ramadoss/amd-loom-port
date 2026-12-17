@@ -100,6 +100,9 @@ CASES = [
     ("adaptive_c512_excess_count", 512, 512, 127, 2, 8, False),
     ("adaptive_c512_invalid_base", 512, 512, 512, 1, 8, False),
     ("adaptive_c512_dirty", 512, 1024, 126, 1, 8, True),
+    ("adaptive_one", 128, 0, 0, 1, 4, False),
+    ("adaptive_63", 128, 256, 62, 1, 4, False),
+    ("adaptive_aligned_2048", 4096, 4096, 2047, 1, 8, False),
     ("adaptive_short32", 4096, 4096, 31, 1, 8, False),
     ("adaptive_control256", 4096, 4096, 255, 1, 8, False),
     ("adaptive_parts9", 4096, 4096, 256, 1, 8, False),
@@ -526,9 +529,13 @@ template.decl @loom_port.llama.attend_rows(%layer:index,%phase:index,%rows:index
             3
         ] += """template.decl @llm.decoder.attend_h64(%rows:index,%qh:index,%kh:index,%layer:index,%layers:index,%capacity:index,%pool:index,%scale:f32,%cb:offset,%co:offset,%mo:offset,%epoch:buffer,%map:buffer,%query:buffer,%cache:buffer,%output:buffer)
 """
+    late_layer = llama_adapters == "deep_h128"
     if llama_adapters:
         h, kh, gqa = {
+            "h32": (32, 8, 4),
             "h64": (64, 8, 4),
+            "h96": (96, 4, 8),
+            "deep_h128": (128, 1, 8),
             "h128": (128, 4, 4),
             "h128_gqa4_32": (128, 8, 4),
         }[llama_adapters]
@@ -561,14 +568,38 @@ template.decl @loom_port.llama.attend_rows(%layer:index,%phase:index,%rows:index
                     ("negative_count", 511, -1, False),
                 )
             ]
+        context = 4096
+        if llama_adapters in ("h32", "h96", "deep_h128"):
+            context = 2048 if late_layer else 128
+            cases = [
+                (
+                    f"adapter_llama_{position}",
+                    context,
+                    context,
+                    position,
+                    1,
+                    kh,
+                    False,
+                    gqa,
+                    h,
+                    0,
+                    0,
+                )
+                for position in (31, context - 1)
+            ]
         lines[1] = f"""config.def @loom_port.model.query_heads = {kh*gqa} : index
 config.def @loom_port.model.kv_heads = {kh} : index
 config.def @loom_port.model.head_size = {h} : index
 config.def @loom_port.model.kv_size = {kh*h} : index
-config.def @loom_port.model.layer_count = 2 : index
+config.def @loom_port.model.layer_count = {80 if late_layer else 2} : index
 config.def @loom_port.model.attention_scale = {f32(1/math.sqrt(h))!r} : f32
-config.def @loom_port.attention.cache_capacity = 4096 : index
-config.def @loom_port.attention.pool_capacity = 4096 : index
+config.def @loom_port.attention.cache_capacity = {context} : index
+config.def @loom_port.attention.pool_capacity = {context} : index
+"""
+    if llama_adapters == "h32":
+        lines[
+            1
+        ] += """config.decl @llm.platform.attention.compact_h64 : %enabled: index where [range(%enabled, 0, 1)]
 """
     if projection:
         cases = [
@@ -650,6 +681,11 @@ kernel.decl @llm.platform.attention.combine_decode_state(%heads:index) launch(%H
                 ("long", 8192, 8192, 8191, 1, False),
                 ("dirty", 128, 256, 63, 1, True),
             ]
+        ]
+        cases += [
+            (f"packed_kv{length}", 4096, 4096, length - 1, 1, 4, False, ratio, h, 0, 0)
+            for h in (64, 128)
+            for length, ratio in ((1, 2), (63, 3), (512, 4), (2048, 7))
         ]
         # Names distinguish H64 and H128 banks even for the retained cases.
         if partitions:
@@ -862,10 +898,14 @@ template.decl @llm.decoder.attend_h128(%rows:index,%qh:index,%kh:index,%layer:in
         kvwidth = kh * head_size
         physical = P or C
         mo = 2048
-        cb = 1284
-        cache_layer = 0 if gate_callers and not window else 1
+        cb = 1288 if tag.startswith(("packed_", "adaptive_aligned_")) else 1284
+        cache_layer = 79 if late_layer else (0 if gate_callers and not window else 1)
         row_halves = kvwidth + (8 if generalized and not region else 0)
-        cachehalves = cb // 2 + 4 * physical * row_halves + 8
+        cachehalves = (
+            cb // 2
+            + 2 * (cache_layer + 1 if late_layer else 2) * physical * row_halves
+            + 8
+        )
         maps = mo // 4 + (C + 63) // 64 + 4
         scratch = qh * maximum_parts * (head_size + 2) + (5 if decode_state else 0)
         stages = (
@@ -929,6 +969,10 @@ template.decl @llm.decoder.attend_h128(%rows:index,%qh:index,%kh:index,%layer:in
                 sink_mode,
                 sink_values=sink_values,
             )
+            if llama_adapters == "h32":
+                # Compact split-KV accumulates F32 probabilities and values.
+                # Its oracle keeps the same tolerance as the legacy half-P arm.
+                lines.append(bank(n + ".compact_output", out))
             if (
                 adapters
                 and not shared_native
@@ -1241,6 +1285,7 @@ kernel.def @{n}.snapshot() {{
                     head_size=head_size,
                     row_padding=row_halves - kvwidth,
                     cache_layer=cache_layer,
+                    cache_prefix=cb // 2,
                     epoch_size=(7 if adapters or projection else 12),
                     advanced=generalized,
                     dirty=dirty,
@@ -1284,8 +1329,8 @@ kernel.def @{n}.snapshot() {{
   %KH = index.constant {kh} : index
   %C = index.constant {C} : index
   %P = index.constant {P} : index
-  %layer = index.constant {0 if gate_callers and not window else 1} : index
-  %layers = index.constant 2 : index
+  %layer = index.constant {cache_layer} : index
+  %layers = index.constant {80 if late_layer else 2} : index
   %cb = index.constant {cb} : offset
   %co = index.constant 12 : offset
   %mo = index.constant {mo} : offset
@@ -1516,6 +1561,20 @@ kernel.def @{n}.snapshot() {{
                 lines.append(f"""  %sentinel = scalar.constant {poison} : i32
   buffer.fill %sentinel,%out[%origin],%output_bytes : i32
 """)
+            elif llama_adapters == "h32" and arm == "grouped":
+                lines.append(
+                    f"""  %mode = config.get @llm.platform.attention.compact_h64 : index
+  %zero = index.constant 0 : index
+  %compact = index.cmp ne,%mode,%zero : index
+  scf.if %compact {{
+    %compact_bank = global.load @{n}.compact_output : buffer
+    buffer.copy %compact_bank[%origin],%out[%origin],%output_bytes
+  }} else {{
+    %legacy_bank = global.load @{n}.output : buffer
+    buffer.copy %legacy_bank[%origin],%out[%origin],%output_bytes
+  }}
+"""
+                )
             else:
                 lines.append(f"""  %obank = global.load @{n}.output : buffer
   buffer.copy %obank[%origin],%out[%origin],%output_bytes

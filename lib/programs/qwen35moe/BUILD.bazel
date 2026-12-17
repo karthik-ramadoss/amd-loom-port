@@ -5,6 +5,7 @@ package(default_visibility = ["//visibility:public"])
 exports_files([
     "ffn.loom",
     "combine.loom",
+    "shared_router.loom",
 ])
 
 filegroup(
@@ -12,6 +13,7 @@ filegroup(
     srcs = [
         "ffn.loom",
         "combine.loom",
+        "shared_router.loom",
         "//lib/programs/ffn:direct_routed_sources",
         "//lib/programs/ffn:matrix_products_sources",
     ],

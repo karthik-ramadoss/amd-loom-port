@@ -9,6 +9,7 @@ Fixed IDs/weights exclude routing; preparation and ordered mix remain explicit.
 """
 
 import importlib.util
+from types import SimpleNamespace
 import math
 from pathlib import Path
 import struct
@@ -212,6 +213,27 @@ def wire_row(h, family, tag, expert, channel, width, operand):
             data.extend(codes[i] | codes[i + 16] << 4 for i in range(16))
             values.extend(table[q] * 2.0 ** (exponent - 128) for q in codes)
         return bytes(data), values
+    if 21 <= tag <= 23:
+        from iq2_s_fixtures import weights as iq2_weights
+        from iq3_s_fixtures import weights as iq3_weights
+        from iq4_xs_fixtures import weights as iq4_weights
+
+        fixture = {21: iq3_weights, 22: iq2_weights, 23: iq4_weights}[tag]
+        f16 = lambda x: struct.unpack("<e", struct.pack("<e", x))[0]
+        offset = (expert + channel + operand) % 5
+        wire, logical = fixture(SimpleNamespace(f32=h.F, f16=f16), width, offset + 1)
+        return bytes(wire[len(wire) // (offset + 1) * offset :]), logical[-1]
+    if tag == 2:
+        wire, logical = bytearray(), []
+        for block in range(width // 32):
+            scale = 2 ** (-11 if operand < 2 else -13)
+            codes = [
+                (j * 3 + expert + channel * 5 + block + operand) % 16 for j in range(32)
+            ]
+            wire.extend(struct.pack("<e", scale))
+            wire.extend(codes[j] | codes[j + 16] << 4 for j in range(16))
+            logical.extend((code - 8) * scale for code in codes)
+        return bytes(wire), logical
     bv, bb = h.BLOCKS[tag]
     data = bytearray()
     values = []
@@ -247,33 +269,51 @@ def dot(h, values, weights, quantized, allow_half_scale_zero=False):
     return h.F(math.fsum(x * w for x, w in zip(values, weights)))
 
 
-def generate(h, raw, destination, family, capacity, down_tag=8):
+def generate(h, raw, destination, family, capacity, down_tag=8, lowbit=None):
     indexed = family == "indexed"
+    gemma = family in ("gemma4", "gemma4_q8_gate")
     mxfp4 = family == "mxfp4"
+    biased = mxfp4 or family == "biased_q8"
     D, F, X, T = (
         (2048, 768, 128, 8)
         if indexed
-        else (2880, 2880, 32, 4) if mxfp4 else (2816, 704, 128, 8)
+        else (2880, 2880, 32, 4) if biased else (2816, 704, 128, 8)
     )
+    if lowbit:
+        D, F, X, T = 2048, 512, 64, 8
+    gate_tag = (
+        down_tag if indexed or biased or lowbit or down_tag in (2, 21, 22, 23) else 12
+    )
+    if family == "gemma4_q8_gate":
+        gate_tag = 8
     C, A = capacity, capacity * T
-    load_prefix = f"load.c{C}."
+    suffix = f".q{down_tag}" if lowbit else ""
+    load_prefix = f"load.c{C}{suffix}."
+    copy_kernel = f"fixture.copy_rows.c{C}{suffix}"
     out = h.Emit(hidden=F, experts=X, model_width=D, fanout=T)
     ids = [h.selected_ids(C, X, T)[r][s] for r in range(C) for s in range(T)]
     selected = sorted(set(ids))
     wires, decoded, sizes, setups = [], [], [], []
     for operand, (K, N) in enumerate(((D, F), (D, F), (F, D))):
-        tag = 12 if operand < 2 else down_tag
-        row_bytes = (
-            K
-            // (32 if mxfp4 else h.BLOCKS[tag][0])
-            * (17 if mxfp4 else h.BLOCKS[tag][1])
-        )
-        stride = row_bytes * N * (2 if family == "gemma4" and operand < 2 else 1)
+        tag = gate_tag if operand < 2 else down_tag
+        block_values, block_bytes = {
+            2: (32, 18),
+            21: (256, 110),
+            22: (256, 82),
+            23: (256, 136),
+            **(lowbit.BLOCKS if lowbit else h.BLOCKS),
+        }[tag]
+        if mxfp4:
+            block_values, block_bytes = 32, 17
+        row_bytes = K // block_values * block_bytes
+        stride = row_bytes * N * (2 if gemma and operand < 2 else 1)
         rows, values = {}, {}
         for expert in selected:
             for channel in range(4):
-                rows[expert, channel], values[expert, channel] = wire_row(
-                    h, family, tag, expert, channel, K, operand
+                rows[expert, channel], values[expert, channel] = (
+                    lowbit.wire_row(tag, expert, channel, K, operand)
+                    if lowbit
+                    else wire_row(h, family, tag, expert, channel, K, operand)
                 )
         name = ("gate", "up", "down")[operand]
         setup = rows_initializer(
@@ -282,10 +322,10 @@ def generate(h, raw, destination, family, capacity, down_tag=8):
             rows,
             N,
             stride,
-            row_bytes * N if family == "gemma4" and operand == 1 else 0,
-            destination="gate" if family == "gemma4" and name == "up" else name,
+            row_bytes * N if gemma and operand == 1 else 0,
+            destination="gate" if gemma and name == "up" else name,
             extent=stride * X,
-            kernel=f"fixture.copy_rows.c{C}",
+            kernel=copy_kernel,
         )
         setups.append(setup)
         wires.append(rows)
@@ -319,7 +359,7 @@ def generate(h, raw, destination, family, capacity, down_tag=8):
             ]
             for op in range(3)
         ]
-        if mxfp4
+        if biased
         else []
     )
     hidden, products = [], []
@@ -333,7 +373,7 @@ def generate(h, raw, destination, family, capacity, down_tag=8):
             for ch in range(4):
                 g = dot(h, inputs[token], decoded[0][expert, ch], indexed)
                 u = dot(h, inputs[token], decoded[1][expert, ch], indexed)
-                if mxfp4:
+                if biased:
                     g = h.F(g + biases[0][expert * F + ch])
                     u = h.F(u + biases[1][expert * F + ch])
                     g, u = min(g, 7), min(7, max(-7, u))
@@ -366,7 +406,7 @@ def generate(h, raw, destination, family, capacity, down_tag=8):
             down_cache[key] = [
                 h.F(
                     dot(h, hidden_cache[key], decoded[2][expert, ch], indexed)
-                    + (biases[2][expert * D + ch] if mxfp4 else 0)
+                    + (biases[2][expert * D + ch] if biased else 0)
                 )
                 for ch in range(4)
             ]
@@ -374,10 +414,10 @@ def generate(h, raw, destination, family, capacity, down_tag=8):
         products.append([down_cache[key][ch % 4] for ch in range(D)])
     args = (
         ["count", "ids", "input", "gate"]
-        + ([] if family == "gemma4" else ["up"])
+        + ([] if gemma else ["up"])
         + ["down", "weights"]
-        + (["gate_bias", "up_bias", "down_bias"] if mxfp4 else [])
-        + (["scales"] if family == "gemma4" else [])
+        + (["gate_bias", "up_bias", "down_bias"] if biased else [])
+        + (["scales"] if gemma else [])
         + (["packed_input", "packed_hidden"] if indexed else [])
         + ["hidden", "products", "output"]
     )
@@ -386,7 +426,7 @@ def generate(h, raw, destination, family, capacity, down_tag=8):
         + [
             (name, size, "i8", 0)
             for name, size in zip(("gate", "up", "down"), sizes)
-            if name != "up" or family != "gemma4"
+            if name != "up" or not gemma
         ]
         + [("weights", A, "f32", 0.0)]
         + (
@@ -394,10 +434,10 @@ def generate(h, raw, destination, family, capacity, down_tag=8):
                 (name, X * (F if op < 2 else D), "f32", 0.0)
                 for op, name in enumerate(("gate_bias", "up_bias", "down_bias"))
             ]
-            if mxfp4
+            if biased
             else []
         )
-        + ([("scales", X, "f32", 0.0)] if family == "gemma4" else [])
+        + ([("scales", X, "f32", 0.0)] if gemma else [])
         + [
             ("hidden", A * F, "f32", 99.0),
             ("products", A * D, "f32", 99.0),
@@ -426,7 +466,7 @@ def generate(h, raw, destination, family, capacity, down_tag=8):
     raw.blob_initializer(out, load_prefix + "weights", [(0, floats(weights))])
     for name, values in zip(("gate_bias", "up_bias", "down_bias"), biases):
         raw.blob_initializer(out, load_prefix + name, [(0, floats(values))])
-    if family == "gemma4":
+    if gemma:
         raw.blob_initializer(out, load_prefix + "scales", [(0, floats(scales))])
     for setup in setups:
         for key, kind, size, fill in setup.buffers:
@@ -438,12 +478,12 @@ def generate(h, raw, destination, family, capacity, down_tag=8):
     format_suffix = "" if mxfp4 else f"_q{down_tag}"
     # Actual commands are thin calls to maintained providers, shared with the
     # model operation. No fixture defines a target arithmetic kernel.
-    declarations, cuts = commands(h, family, C, D, F, X, T, sizes, down_tag)
+    declarations, cuts = commands(h, family, C, D, F, X, T, sizes, down_tag, gate_tag)
     out.add(declarations)
     for active in sorted(set((0, 1, max(0, C - 1), C))):
         valid = active
         scaled = [
-            h.F(weights[a] * scales[e]) if family == "gemma4" else weights[a]
+            h.F(weights[a] * scales[e]) if gemma else weights[a]
             for a, e in enumerate(ids)
         ]
         expected_hidden = [
@@ -482,13 +522,18 @@ def generate(h, raw, destination, family, capacity, down_tag=8):
             h.count_init(out, active)
             for key in (
                 ["ids", "input", "weights"]
-                + (["gate_bias", "up_bias", "down_bias"] if mxfp4 else [])
-                + (["scales"] if family == "gemma4" else [])
+                + (["gate_bias", "up_bias", "down_bias"] if biased else [])
+                + (["scales"] if gemma else [])
                 + (["packed_input", "packed_hidden"] if indexed else [])
                 + [key for setup in setups for key in setup.inputs]
             ):
-                target = "gate" if family == "gemma4" and key == "up" else key
+                target = "gate" if gemma and key == "up" else key
                 out.add(f"  func.call @{load_prefix}{key}(%{target}) : (buffer)")
+            if biased:
+                # The encoded rows are immutable inputs to the selected operation.
+                # Expand them once in check.generate before device timing.
+                for setup in setups:
+                    out.add(setup.expected)
             # Prepared cut measures down contraction with immutable independently
             # prepared hidden rows; no activation cost is silently claimed.
             if cut.startswith("down_"):
@@ -497,11 +542,12 @@ def generate(h, raw, destination, family, capacity, down_tag=8):
             out.command(
                 name + ".actual",
                 args,
-                "".join(setup.command for setup in setups) + body,
+                body if biased else "".join(setup.command for setup in setups) + body,
             )
             out.func(name + ".expected", args)
-            for setup in setups:
-                out.add(setup.expected)
+            if not biased:
+                for setup in setups:
+                    out.add(setup.expected)
             for key in outputs:
                 out.add(f"  func.call @{name}.gold.{key}(%{key}) : (buffer)")
             out.end()
@@ -515,7 +561,7 @@ def generate(h, raw, destination, family, capacity, down_tag=8):
                         if key == "output"
                         else (
                             (5e-4, 2e-3)
-                            if key == "hidden" and family != "gemma4"
+                            if key == "hidden" and not gemma
                             else (1e-4, 5e-4)
                         )
                     )
@@ -527,11 +573,11 @@ def generate(h, raw, destination, family, capacity, down_tag=8):
                     f"check.benchmark<@{name}> @bench_{family}{format_suffix}_{cut}_c{C}"
                 )
     Path(destination).write_text(
-        rows_kernel(f"fixture.copy_rows.c{C}") + "".join(out.lines)
+        ("" if biased else rows_kernel(copy_kernel)) + "".join(out.lines)
     )
 
 
-def commands(h, family, C, D, F, X, T, sizes, tag):
+def commands(h, family, C, D, F, X, T, sizes, tag, gate_tag=12):
     A = C * T
     constants = f"  %C = index.constant {C} : index\n  %D = index.constant {D} : index\n  %F = index.constant {F} : index\n  %A = index.constant {A} : index\n  %T = index.constant {T} : index\n"
     mixdecl = "kernel.decl @llm.routing.weighted_topk(%C:index,%D:index,%T:index) launch(%C0:index,%D0:index,%T0:index,%count:buffer,%products:buffer,%weights:buffer,%out:buffer)\n"
@@ -559,7 +605,7 @@ def commands(h, family, C, D, F, X, T, sizes, tag):
         )
         gatebody = (
             f"  %N = index.constant {F} : index\n  %R = index.constant {A} : index\n"
-            + h.leaf_launch(gu, ["gate", "up"], "hidden", codecs=(12, 12))
+            + h.leaf_launch(gu, ["gate", "up"], "hidden", codecs=(gate_tag, gate_tag))
             + "\n"
         )
         # Avoid duplicate SSA names between gate and down launches.
@@ -575,10 +621,14 @@ def commands(h, family, C, D, F, X, T, sizes, tag):
                 "selected": constants + packx + gatebody + packh + downbody,
             },
         )
-    if family == "mxfp4":
+    if family in ("mxfp4", "biased_q8"):
         decl = "kernel.decl @llm.experts.mxfp4_gate_up(%N:index,%A:index) launch(%N0:index,%A0:index,%count:buffer,%ids:buffer,%input:buffer,%gate:buffer,%up:buffer,%gb:buffer,%ub:buffer,%out:buffer)\nkernel.decl @llm.experts.mxfp4_down(%N:index,%A:index) launch(%N0:index,%A0:index,%count:buffer,%ids:buffer,%input:buffer,%down:buffer,%bias:buffer,%out:buffer)\n"
         gate = "  kernel.launch @llm.experts.mxfp4_gate_up[%F,%A](%F,%A,%count,%ids,%input,%gate,%up,%gate_bias,%up_bias,%hidden):[index,index](index,index,buffer,buffer,buffer,buffer,buffer,buffer,buffer,buffer)\n"
         down = "  kernel.launch @llm.experts.mxfp4_down[%D,%A](%D,%A,%count,%ids,%hidden,%down,%down_bias,%products):[index,index](index,index,buffer,buffer,buffer,buffer,buffer,buffer)\n"
+        if family == "biased_q8":
+            decl = decl.replace("mxfp4_", "biased_q8_")
+            gate = gate.replace("mxfp4_", "biased_q8_")
+            down = down.replace("mxfp4_", "biased_q8_")
         return decl + mixdecl, {
             "gate_up_prepared": constants + gate,
             "down_prepared_mix": constants + down + mix,
@@ -588,6 +638,13 @@ def commands(h, family, C, D, F, X, T, sizes, tag):
         "q8_0" if tag == 8 else "q5_0"
     )
     decl = f"kernel.decl @{gu}(%N:index,%A:index) launch(%N0:index,%A0:index,%count:buffer,%ids:buffer,%input:buffer,%gate:buffer,%up:buffer,%out:buffer)\nkernel.decl @{dn}(%N:index,%A:index) launch(%N0:index,%A0:index,%count:buffer,%ids:buffer,%input:buffer,%down:buffer,%out:buffer)\nkernel.decl @gemma4_moe_wscale(%C:index) launch(%C0:index,%count:buffer,%ids:buffer,%weights:buffer,%scales:buffer)\n"
+    if tag == 2 or family == "gemma4_q8_gate":
+        decl = (
+            "kernel.decl @gemma4_expert_geglu_small(%tag:index,%N:index,%A:index,%minimum:index,%control:view<3xi32>) launch(%t:index,%N0:index,%A0:index,%count:buffer,%ids:buffer,%input:buffer,%gate:buffer,%up:buffer,%out:buffer)\n"
+            "kernel.decl @gemma4_expert_down_q5_small(%tag:index,%N:index,%A:index,%minimum:index,%control:view<3xi32>) launch(%t:index,%N0:index,%A0:index,%count:buffer,%ids:buffer,%input:buffer,%down:buffer,%out:buffer)\n"
+            "kernel.decl @gemma4_expert_down_q8_0(%N:index,%A:index) launch(%N0:index,%A0:index,%count:buffer,%ids:buffer,%input:buffer,%down:buffer,%out:buffer)\n"
+            "kernel.decl @gemma4_moe_wscale(%C:index) launch(%C0:index,%count:buffer,%ids:buffer,%weights:buffer,%scales:buffer)\n"
+        )
     decl += f"""target.decl @llm.platform.target.wave32
 kernel.def target(@llm.platform.target.wave32) @expert_subject.copy_weights_c{C}() {{
   %one = index.constant 1 : index
@@ -611,6 +668,18 @@ kernel.def target(@llm.platform.target.wave32) @expert_subject.copy_weights_c{C}
     scale = f"  %wb = index.constant {A * 4} : offset\n  %scaled = buffer.alloca<global> align(256) %wb : buffer\n  kernel.launch @expert_subject.copy_weights_c{C}(%weights,%scaled):(buffer,buffer)\n  kernel.launch @gemma4_moe_wscale[%C](%C,%count,%ids,%scaled,%scales):[index](index,buffer,buffer,buffer,buffer)\n"
     gate = f"  kernel.launch @{gu}[%F,%A](%F,%A,%count,%ids,%input,%gate,%gate,%hidden):[index,index](index,index,buffer,buffer,buffer,buffer,buffer,buffer)\n"
     down = f"  kernel.launch @{dn}[%D,%A](%D,%A,%count,%ids,%hidden,%down,%products):[index,index](index,index,buffer,buffer,buffer,buffer,buffer)\n"
+    if tag == 2 or family == "gemma4_q8_gate":
+        gate_tag = 2 if tag == 2 else 8
+        constants += f"""  %tag = index.constant {gate_tag} : index
+  %zero = index.constant 0 : index
+  %origin = index.constant 0 : offset
+  %control = buffer.view %count[%origin] : buffer -> view<3xi32>
+"""
+        gate = "  kernel.launch @gemma4_expert_geglu_small[%tag,%F,%A,%zero,%control](%tag,%F,%A,%count,%ids,%input,%gate,%gate,%hidden):[index,index,index,index,view<3xi32>](index,index,index,buffer,buffer,buffer,buffer,buffer,buffer)\n"
+        if tag == 2:
+            down = "  kernel.launch @gemma4_expert_down_q5_small[%tag,%D,%A,%zero,%control](%tag,%D,%A,%count,%ids,%hidden,%down,%products):[index,index,index,index,view<3xi32>](index,index,index,buffer,buffer,buffer,buffer,buffer)\n"
+        else:
+            down = down.replace("gemma4_expert_down_q5_0", "gemma4_expert_down_q8_0")
     mix = mix.replace("%weights", "%scaled")
     # Both read-only gate/up operands intentionally alias the fused tensor.
     return decl + mixdecl, {
@@ -621,12 +690,13 @@ kernel.def target(@llm.platform.target.wave32) @expert_subject.copy_weights_c{C}
 
 
 if __name__ == "__main__":
-    helper, raw_helper, destination, family, capacity, *tag = sys.argv[1:]
+    helper, raw_helper, destination, family, capacity, *extra = sys.argv[1:]
     generate(
         load(helper, "expert_baseline_math"),
         load(raw_helper, "expert_baseline_rodata"),
         destination,
         family,
         int(capacity),
-        int(tag[0]) if tag else 8,
+        int(extra[0]) if extra else 8,
+        load(extra[1], "expert_lowbit_wire") if len(extra) > 1 else None,
     )

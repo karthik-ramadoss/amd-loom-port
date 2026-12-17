@@ -107,8 +107,8 @@ indexed = replace_once(
 )
 indexed = replace_once(
     indexed,
-    "%w2: buffer, %y: buffer, %rows_per: index, %activation_limit: f32) {",
-    "%w2: buffer, %y: buffer, %rows_per: index, %activation_limit: f32, %gate_out: buffer, %up_out: buffer) {",
+    "%w2: buffer, %y: buffer, %rows_per: index, %cohorts: index, %packed_output: i1, %activation_limit: f32) {",
+    "%w2: buffer, %y: buffer, %rows_per: index, %cohorts: index, %packed_output: i1, %activation_limit: f32, %gate_out: buffer, %up_out: buffer) {",
 )
 needle = "    func.call @llm.experts.store_row(%y, %tokens, %n, %a, %out_row, %value, %c0_i32) : (buffer, index, index, index, index, f32, i32)"
 indexed = replace_once(
@@ -162,8 +162,10 @@ for gate in blocks:
       %UR = func.call pure @llm.experts.row_bytes(%UT,%W) : (index,index) -> (offset)
       %UE = index.scale %N0, %UR : index, offset -> offset
       %rows_per = index.constant 2 : index
+      %cohorts = index.constant 1 : index
+      %packed_output = scalar.constant false : i1
       %limit = scalar.constant 0.0 : f32
-      func.call @routed.observe_gate_up_body(%N0,%R0,%W,%X0,%T0,%GT,%UT,%GR,%GE,%UR,%UE,%count,%ids,%packed,%gate,%up,%hidden,%rows_per,%limit,%gate_out,%up_out) : (index,index,index,index,index,index,index,offset,offset,offset,offset,buffer,buffer,buffer,buffer,buffer ,buffer,index,f32,buffer,buffer)
+      func.call @routed.observe_gate_up_body(%N0,%R0,%W,%X0,%T0,%GT,%UT,%GR,%GE,%UR,%UE,%count,%ids,%packed,%gate,%up,%hidden,%rows_per,%cohorts,%packed_output,%limit,%gate_out,%up_out) : (index,index,index,index,index,index,index,offset,offset,offset,offset,buffer,buffer,buffer,buffer,buffer ,buffer,index,index,i1,f32,buffer,buffer)
       kernel.return
     }}
     """

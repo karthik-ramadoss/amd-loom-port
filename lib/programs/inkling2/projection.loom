@@ -1,0 +1,39 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+template.decl @llm.projection.matrix(%T: index, %K: index, %N: index, %tag: index, %B: index, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer)
+
+template.decl @llm.projection.policy_rows(%profile: index, %rows: index, %input_width: index, %output_width: index, %tag: index, %weight_bytes: index, %count: buffer, %input: buffer, %weight: view<[%weight_bytes]xi8>, %output: buffer)
+
+template.decl @inkling2.narrow_projection(%T: index, %K: index, %N: index, %tag: index, %B: index, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer)
+
+template.def<@inkling2.narrow_projection> @inkling2_narrow_projection(%T: index, %K: index, %N: index, %tag: index, %B: index, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer) {
+  // A K-block weight with fewer than 64 outputs needs the row provider.
+  %q4k = index.constant 12 : index
+  %q8 = index.constant 8 : index
+  %is_q4 = index.cmp eq, %tag, %q4k : index
+  %is_q8 = index.cmp eq, %tag, %q8 : index
+  %quantized = scalar.ori %is_q4, %is_q8 : i1
+  scf.if %quantized {
+    %canonical = index.constant 1 : index
+    template.apply<@llm.projection.policy_rows>(%canonical, %T, %K, %N, %tag, %B, %count, %input, %weight, %output) : (index, index, index, index, index, index, buffer, buffer, view<[%B]xi8>, buffer)
+  } else {
+    template.apply<@llm.projection.matrix>(%T, %K, %N, %tag, %B, %count, %input, %weight, %output) : (index, index, index, index, index, buffer, buffer, view<[%B]xi8>, buffer)
+  }
+  template.return
+}
+
+kernel.decl @llm.inkling2.depth_mix(%T$43: index, %candidates$44: index, %queries$45: index) launch(%T$46: index, %candidates$47: index, %queries$48: index, %count: buffer, %bank: buffer, %query: buffer, %output: buffer)
+
+// The legacy directory keeps q/FFN and k/v message queries in distinct
+// global matrices. Each physical core layer owns two consecutive rows.
+command.def public @loom_port.inkling2.legacy_messages(%T: index, %query_rows: index, %query_row: index, %two_rows: offset) launch(%count: buffer, %previous: buffer, %queries: view<[%query_rows]x2304xf32>, %kv_queries: view<[%query_rows]x2304xf32>, %messages: buffer) {
+  %two = index.constant 2 : index
+  %origin = index.constant 0 : offset
+  %main = view.subview %queries[%query_row, 0] : view<[%query_rows]x2304xf32> -> view<2x2304xf32>
+  %kv = view.subview %kv_queries[%query_row, 0] : view<[%query_rows]x2304xf32> -> view<2x2304xf32>
+  %main_messages = buffer.view %messages[%origin] : buffer -> view<2x[%T]x2304xf32>
+  %kv_messages = buffer.view %messages[%two_rows] : buffer -> view<2x[%T]x2304xf32>
+  kernel.launch @llm.inkling2.depth_mix[%T, %two, %two](%T, %two, %two, %count, %previous, %main, %main_messages) : [index, index, index](index, index, index, buffer, buffer, view<2x2304xf32>, view<2x[%T]x2304xf32>)
+  kernel.launch @llm.inkling2.depth_mix[%T, %two, %two](%T, %two, %two, %count, %previous, %kv, %kv_messages) : [index, index, index](index, index, index, buffer, buffer, view<2x2304xf32>, view<2x[%T]x2304xf32>)
+  command.return
+}

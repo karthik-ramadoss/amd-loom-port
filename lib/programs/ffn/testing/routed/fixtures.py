@@ -23,9 +23,19 @@ libm = ctypes.CDLL("libm.so.6")
 libm.fmaf.argtypes = (ctypes.c_float, ctypes.c_float, ctypes.c_float)
 libm.fmaf.restype = ctypes.c_float
 fmadd = lambda a, b, c: float(libm.fmaf(a, b, c))
-GATE_TAGS = (12, 13, 14, 8)
-DOWN_TAGS = GATE_TAGS + (6,)
-BLOCKS = {12: (256, 144), 13: (256, 176), 14: (256, 210), 8: (32, 34), 6: (32, 22)}
+GATE_TAGS = (12, 13, 14, 8, 6, 7, 16, 17)
+DOWN_TAGS = GATE_TAGS
+IQ2_ORACLE = None
+BLOCKS = {
+    16: (256, 66),
+    17: (256, 74),
+    12: (256, 144),
+    13: (256, 176),
+    14: (256, 210),
+    8: (32, 34),
+    6: (32, 22),
+    7: (32, 24),
+}
 
 
 def weight_bytes(tag, hidden=768, experts=128, model_width=2048):
@@ -60,6 +70,11 @@ def quantize(values, enforce_fixture_domain=True, allow_half_scale_zero=False):
 
 
 def packet(tag, expert, channel, block, up=False, down=False, amplitude=1):
+    if tag in (16, 17):
+        assert IQ2_ORACLE is not None
+        phase = (expert + channel + block + (2 if up else 0)) % 5
+        scale = (1 + (expert % 2) / 2) * (1 / 64 if down or up else 1 / 32)
+        return IQ2_ORACLE.block(tag, phase, scale)
     if tag == 12:
         data = bytearray(144)
         # Exactly representable positive scales, independent gate and up storage.
@@ -86,28 +101,46 @@ def packet(tag, expert, channel, block, up=False, down=False, amplitude=1):
         data[16:48] = bytes([0x55]) * 32
         nibble = 5 + (expert + channel + block + (2 if up else 0)) % 5
         data[48:] = bytes([nibble * 17]) * 128
-    elif tag in (8, 6):
+    elif tag in (8, 6, 7):
         data = bytearray(BLOCKS[tag][1])
         d = (1 / 64 if down or up else 1 / 32) * (1 + (expert % 2) / 2)
         struct.pack_into("<e", data, 0, d)
-        code = 5 + (expert + channel + block + (2 if up else 0)) % 5
-        codes = [code] * 32
-        codes[1], codes[31] = -code, code - 1
+        if tag == 7:
+            minimum = (-3 + (expert + channel + block) % 5) / 128
+            struct.pack_into("<e", data, 2, minimum)
+            code = 5 + (expert + channel + block + (2 if up else 0)) % 12
+            codes = [code] * 32
+            codes[1], codes[31] = 31 - code, code + 1
+        else:
+            code = 5 + (expert + channel + block + (2 if up else 0)) % 5
+            codes = [code] * 32
+            codes[1], codes[31] = -code, code - 1
         if tag == 8:
             data[2:] = bytes(q % 256 for q in codes)
         else:
             values = [q + 16 for q in codes]
-            high = sum((v >> 4) << i for i, v in enumerate(values))
-            struct.pack_into("<I", data, 2, high)
-            data[6:] = bytes(
-                (values[i] & 15) | ((values[i + 16] & 15) << 4) for i in range(16)
-            )
+            if tag == 7:
+                values = codes
+                high = sum((v >> 4) << i for i, v in enumerate(values))
+                struct.pack_into("<I", data, 4, high)
+                data[8:] = bytes(
+                    (values[i] & 15) | ((values[i + 16] & 15) << 4) for i in range(16)
+                )
+            else:
+                high = sum((v >> 4) << i for i, v in enumerate(values))
+                struct.pack_into("<I", data, 2, high)
+                data[6:] = bytes(
+                    (values[i] & 15) | ((values[i + 16] & 15) << 4) for i in range(16)
+                )
     else:
         raise ValueError(tag)
     return bytes(data)
 
 
 def decode(data, tag, k):
+    if tag in (16, 17):
+        assert IQ2_ORACLE is not None
+        return IQ2_ORACLE.decode(data, tag, k)
     if tag in (12, 13):
         d, m = struct.unpack_from("<ee", data)
         sc = data[4:16]
@@ -121,16 +154,19 @@ def decode(data, tag, k):
         if tag == 13:
             q |= ((data[16 + k % 32] >> g) & 1) << 4
         return q, F(d * scale), F(m * minimum)
-    if tag in (8, 6):
+    if tag in (8, 6, 7):
         d = struct.unpack_from("<e", data)[0]
         if tag == 8:
             code = struct.unpack_from("<b", data, 2 + k)[0]
         else:
-            high = struct.unpack_from("<I", data, 2)[0]
-            code = (data[6 + k % 16] >> (4 * (k // 16))) & 15
+            high_offset, payload = (4, 8) if tag == 7 else (2, 6)
+            high = struct.unpack_from("<I", data, high_offset)[0]
+            code = (data[payload + k % 16] >> (4 * (k // 16))) & 15
             code += ((high >> k) & 1) << 4
-            code -= 16
-        return code, F(d), 0.0
+            if tag == 6:
+                code -= 16
+        minimum = -struct.unpack_from("<e", data, 2)[0] if tag == 7 else 0.0
+        return code, F(d), F(minimum)
     assert tag == 14
     half, rem = divmod(k, 128)
     quarter, lane = divmod(rem, 32)
@@ -1717,15 +1753,18 @@ def emit_formats_composition(
     experts=128,
     selected=False,
     seeded=False,
+    residual=False,
 ):
     model_width = out.model_width
     fanout = out.fanout
     assert selected or fanout == 8
-    assert not seeded or selected
+    assert not (seeded and residual)
+    assert not (seeded or residual) or selected
     suffix = "_seeded" if seeded else ""
     seed_formal = ",%seed:buffer" if seeded else ""
     seed_operand = ",%seed" if seeded else ""
     seed_type = ",buffer" if seeded else ""
+    destination_fill = 0.25 if residual else 99.0
     packets = selected_ids(c, experts, fanout)
     slot_weights = [
         F(v) for v in (0.5, -0.25, 0.0, 0.375, 0.125, -0.125, 0.0625, 0.25)[:fanout]
@@ -1765,8 +1804,14 @@ def emit_formats_composition(
         experts=experts,
         middle=selected,
     )
+    definition = f"template.decl @llm.ffn.selected_experts{suffix}(%C:index,%D:index,%F:index,%X:index,%T:index,%GT:index,%UT:index,%DT:index,%GB:index,%UB:index,%DB:index,%count:buffer,%x:buffer,%ids:buffer,%weights:buffer,%gate:view<[%GB]xi8>,%up:view<[%UB]xi8>,%down:view<[%DB]xi8>,%out:buffer{seed_formal})"
+    if residual:
+        definition = definition.replace(
+            "selected_experts(", "selected_experts_body("
+        ).removesuffix(")")
+        definition += ",%seeded:i1,%post_add:i1,%seed:buffer)"
     out.add(
-        f"template.decl @llm.ffn.selected_experts{suffix}(%C:index,%D:index,%F:index,%X:index,%T:index,%GT:index,%UT:index,%DT:index,%GB:index,%UB:index,%DB:index,%count:buffer,%x:buffer,%ids:buffer,%weights:buffer,%gate:view<[%GB]xi8>,%up:view<[%UB]xi8>,%down:view<[%DB]xi8>,%out:buffer{seed_formal})"
+        definition
         if selected
         else "template.decl @llm.ffn.direct_routed(%C:index,%D:index,%F:index,%X:index,%T:index,%GT:index,%UT:index,%DT:index,%GB:index,%UB:index,%DB:index,%count:buffer,%x:buffer,%router:view<[%X]x[%D]xf32>,%gate:view<[%GB]xi8>,%up:view<[%UB]xi8>,%down:view<[%DB]xi8>,%out:buffer)"
     )
@@ -1839,13 +1884,20 @@ def emit_formats_composition(
   %uv = buffer.view %up[%origin] : buffer -> view<[%UB]xi8>
   %dv = buffer.view %down[%origin] : buffer -> view<[%DB]xi8>
 """
-        if selected:
+        if residual:
+            body += """  %seeded = scalar.constant false : i1
+  %post_add = scalar.constant true : i1
+  template.apply<@llm.ffn.selected_experts_body>(%C,%profile_D,%profile_F,%profile_X,%profile_T,%GT,%UT,%DT,%GB,%UB,%DB,%count,%x,%ids,%weights,%gv,%uv,%dv,%out,%seeded,%post_add,%out) : (index,index,index,index,index,index,index,index,index,index,index,buffer,buffer,buffer,buffer,view<[%GB]xi8>,view<[%UB]xi8>,view<[%DB]xi8>,buffer,i1,i1,buffer)"""
+        elif selected:
             body += f"  template.apply<@llm.ffn.selected_experts{suffix}>(%C,%profile_D,%profile_F,%profile_X,%profile_T,%GT,%UT,%DT,%GB,%UB,%DB,%count,%x,%ids,%weights,%gv,%uv,%dv,%out{seed_operand}) : (index,index,index,index,index,index,index,index,index,index,index,buffer,buffer,buffer,buffer,view<[%GB]xi8>,view<[%UB]xi8>,view<[%DB]xi8>,buffer{seed_type})"
         else:
             body += f"  %rv = buffer.view %router[%origin] : buffer -> view<{experts}x{model_width}xf32>\n  template.apply<@llm.ffn.direct_routed>(%C,%profile_D,%profile_F,%profile_X,%profile_T,%GT,%UT,%DT,%GB,%UB,%DB,%count,%x,%rv,%gv,%uv,%dv,%out) : (index,index,index,index,index,index,index,index,index,index,index,buffer,buffer,view<{experts}x{model_width}xf32>,view<[%GB]xi8>,view<[%UB]xi8>,view<[%DB]xi8>,buffer)"
         out.command(name + ".actual", args, body)
         out.func(name + ".expected", args)
-        out.zero("out", c * model_width)
+        if residual:
+            out.view("out", c * model_width)
+        else:
+            out.zero("out", c * model_width)
         for t in range(a if 0 <= a <= c else 0):
             if selected:
                 ids, weights = packets[t], [
@@ -1894,6 +1946,8 @@ def emit_formats_composition(
                     value = down_cache[key]
                     assert abs(value) <= 16, value
                     result = fmadd(weights[k], value, result)
+                if residual:
+                    result = F(F(destination_fill) + result)
                 out.put("out", t * model_width + ch, result, c * model_width)
         out.end()
         out.scenario(
@@ -1912,7 +1966,7 @@ def emit_formats_composition(
                 ("up", ub, "i8", 0),
                 ("down", db, "i8", 0),
                 ("count", 3, "i32", 99),
-                ("out", c * model_width, "f32", "99.0"),
+                ("out", c * model_width, "f32", str(destination_fill)),
                 *([("seed", c * model_width, "f32", "99.0")] if seeded else []),
             ],
             ["out"],

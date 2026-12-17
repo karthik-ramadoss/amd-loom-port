@@ -28,6 +28,18 @@ TILES = ((64, 64), (128, 128), (256, 128))
 
 
 def weights(tag, width, columns):
+    if tag in (10, 18):
+        from lowbit256_fixtures import weights as lowbit_weights
+
+        return lowbit_weights(tag, h, width, columns)
+    if tag in (16, 17):
+        from iq2_fixtures import weight_rows
+
+        return weight_rows(tag, width, columns)
+    if tag in (19, 29, 42):
+        from ultralow_fixtures import weights as ultralow_weights
+
+        return ultralow_weights(tag, width, columns)
     if tag in (6, 8, 12, 13, 14):
         return h.encoded_weight(tag, width, columns)
     if tag in (2, 3):

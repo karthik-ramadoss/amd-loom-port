@@ -52,7 +52,7 @@ jobs:
         run: |
           bash build_tools/pre-commit.sh
           bazel test -c opt --features=-thin_lto \
-            --test_tag_filters=-gpu,-amdgpu,-manual //...
+            --build_tests_only --test_tag_filters=-gpu,-amdgpu,-manual //...
       - name: Build and check host wheel
         env:
           LOOM_PORT_BAZEL: bazel
@@ -75,7 +75,7 @@ jobs:
             //lib/loom_port:reflect_parameters \
             @hrx_system//loom/src/loom/tools/loom-link \
             @hrx_system//loom/src/loom/tools/loom-compile
-          output() { bazel cquery -c opt --features=-thin_lto --output=files "$1"; }
+          output() { bazel cquery -c opt --features=-thin_lto --output=files "config($1, target)"; }
           reflector="$GITHUB_WORKSPACE/$(output //lib/loom_port:reflect_parameters)"
           linker="$GITHUB_WORKSPACE/$(output @hrx_system//loom/src/loom/tools/loom-link)"
           compiler="$GITHUB_WORKSPACE/$(output @hrx_system//loom/src/loom/tools/loom-compile)"

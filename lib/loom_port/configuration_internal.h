@@ -4,6 +4,7 @@
 #define LOOM_PORT_LIB_LOOM_PORT_CONFIGURATION_INTERNAL_H_
 #include "lib/loom_port/configuration.h"
 #include "lib/loom_port/architectures/geometry.h"
+#include "tools/model/dflash_descriptor.h"
 #include "tools/model/tensor_names.h"
 #include <algorithm>
 #include <cmath>
@@ -79,8 +80,14 @@ inline bool CheckCanonicalProjection(const model::TensorRecord &tensor,
     block = 1;
     maximum = 32768;
     break;
+  case 10:
   case 11:
   case 13:
+  case 16:
+  case 17:
+  case 18:
+  case 19:
+  case 29:
   case 21:
   case 22:
   case 23:
@@ -96,6 +103,7 @@ inline bool CheckCanonicalProjection(const model::TensorRecord &tensor,
   case 3:
   case 20:
   case 41:
+  case 42:
     block = 128;
     maximum = 32768;
     break;
@@ -132,9 +140,11 @@ inline bool CheckOrdinaryEmbedding(const model::TensorRecord &tensor,
                                    std::string *error) {
   const uint64_t block =
       (tensor.storage_type == 1 || tensor.storage_type == 30) ? 1
-      : (tensor.storage_type == 6 || tensor.storage_type == 7 ||
-         tensor.storage_type == 8)
+      : (tensor.storage_type == 2 || tensor.storage_type == 6 ||
+         tensor.storage_type == 7 || tensor.storage_type == 8 ||
+         tensor.storage_type == 20 || tensor.storage_type == 39)
           ? 32
+      : tensor.storage_type == 42 ? 64
       : tensor.storage_type == 41 ? 128
                                   : 256;
   const uint64_t vocabulary_limit = tensor.storage_type == 8 ||
@@ -143,11 +153,15 @@ inline bool CheckOrdinaryEmbedding(const model::TensorRecord &tensor,
                                         ? 262208
                                         : 262144;
   if (!facts ||
-      (tensor.storage_type != 1 && tensor.storage_type != 6 &&
-       tensor.storage_type != 7 && tensor.storage_type != 8 &&
+      (tensor.storage_type != 1 && tensor.storage_type != 2 &&
+       tensor.storage_type != 6 && tensor.storage_type != 7 &&
+       tensor.storage_type != 8 && tensor.storage_type != 11 &&
        tensor.storage_type != 12 && tensor.storage_type != 13 &&
-       tensor.storage_type != 14 && tensor.storage_type != 30 &&
-       tensor.storage_type != 41) ||
+       tensor.storage_type != 14 && tensor.storage_type != 20 &&
+       tensor.storage_type != 21 && tensor.storage_type != 22 &&
+       tensor.storage_type != 23 && tensor.storage_type != 30 &&
+       tensor.storage_type != 39 && tensor.storage_type != 41 &&
+       tensor.storage_type != 42) ||
       (tensor.storage_type == 30 && hidden % 32) ||
       hidden < (tensor.storage_type == 1 || tensor.storage_type == 30
                     ? 32
@@ -169,11 +183,12 @@ struct Producer {
   Producer() = default;
   explicit Producer(const ConfigurationSettings &s)
       : runtime_pool_keys(s.runtime_pool_keys),
-        resolved_model_(s.resolved_model_) {}
+        resolved_model_(s.resolved_model_), dflash_(s.dflash) {}
   std::vector<std::string> runtime_pool_keys;
 
 private:
   const model::ModelDescriptor *resolved_model_ = nullptr;
+  const model::DFlashDescriptor *dflash_ = nullptr;
 
 public:
   ConfigurationFacts facts;
@@ -193,6 +208,19 @@ public:
     packed_input_width = std::max(packed_input_width, input);
   }
   void ProjectionCapacities() {
+    if (dflash_) {
+      const auto add_matrices = [&](const auto &bindings) {
+        for (const auto &binding : bindings) {
+          const auto &tensor = binding.tensor;
+          if (tensor.rank == 2)
+            Projection(tensor, tensor.normalized_extents[0],
+                       tensor.normalized_extents[1]);
+        }
+      };
+      add_matrices(dflash_->globals);
+      for (const auto &layer : dflash_->layers)
+        add_matrices(layer.tensors);
+    }
     for (const auto &entry : std::vector<std::pair<uint32_t, const char *>>{
              {2, "ggml.linear_q4_0_q8_1_x4."},
              {3, "ggml.linear_q4_1_q8_1_x4."},
@@ -241,15 +269,16 @@ public:
                            uint64_t history, uint64_t tokens, uint64_t context,
                            uint64_t pool, uint64_t cache_base,
                            uint64_t map_origin, uint64_t recurrent_origin = 256,
-                           uint64_t recurrent_bytes = 4) {
+                           uint64_t recurrent_bytes = 4,
+                           uint64_t planes_per_layer = 2) {
     // The serving pool guard admits at most 2^22 tokens. Prove all repeated
     // plane strides and arena additions fit signed native offsets at that
     // bound.
     uint64_t planes, stride, arena, end;
     facts.pool_geometry_valid =
-        Product(layers, 2, &planes) && Product(4194304, kv, &stride) &&
-        Product(stride, 2, &stride) && Product(planes, stride, &arena) &&
-        Sum(cache_base, arena, &end);
+        Product(layers, planes_per_layer, &planes) &&
+        Product(4194304, kv, &stride) && Product(stride, 2, &stride) &&
+        Product(planes, stride, &arena) && Sum(cache_base, arena, &end);
     facts.specialized_decode = tokens > 1;
     Index("loom_port.serving.hidden_size", hidden);
     Index("loom_port.serving.layer_count", layers);

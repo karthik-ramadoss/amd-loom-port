@@ -8,6 +8,8 @@ config.def @qwen4exp.model.ple_width = 160 : index
 
 config.def @qwen4exp.model.ple_embedding_tag = 20 : index
 
+config.def @qwen4exp.model.ple_block_bytes = 18 : index
+
 kernel.decl @qwen4exp_ple_lookup_file() launch(%map_origin: offset, %cached_rows: index, %epoch: buffer, %map: buffer, %weights: buffer, %output: buffer)
 
 kernel.def @ple_iq4_clear_first_row() {

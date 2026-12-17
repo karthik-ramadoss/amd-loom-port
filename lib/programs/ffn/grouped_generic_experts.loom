@@ -63,6 +63,10 @@ template.def<@llm.ffn.grouped_generic.row_domain> @llm_grouped_generic_block256(
   template.return
 }
 
+template.def<@llm.ffn.grouped_generic.row_domain> @llm_grouped_generic_block64(%block: index, %width: index) where [eq(%block, 64), range(%width, 256, 8192), multiple_of(%width, 64)] {
+  template.return
+}
+
 template.decl @llm.ffn.grouped_generic.row_bytes(%tag: index, %width: index) -> (offset)
 
 template.def<@llm.ffn.grouped_generic.row_bytes> @llm_grouped_generic_row_bytes(%tag: index, %width: index) -> (offset) {

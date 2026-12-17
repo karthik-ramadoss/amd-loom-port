@@ -13,6 +13,17 @@ loom_merge(
     ],
 )
 
+loom_merge(
+    name = "implementation_text",
+    testonly = True,
+    srcs = [
+        "//lib/architectures/qwen35moe:implementation_sources",
+        "//lib/programs/ffn:wide_raw_routing_sources",
+        "//lib/programs/qwen35:grouped_gdn_projection_sources",
+    ],
+    output_format = "text",
+)
+
 alias(
     name = "prepare_library",
     actual = "//lib/architectures/qwen35moe:prepare_library",

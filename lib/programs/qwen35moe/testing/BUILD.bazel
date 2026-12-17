@@ -133,3 +133,31 @@ filegroup(
     1,
     17,
 ]]
+
+genrule(
+    name = "shared_bf16_fixtures",
+    testonly = True,
+    srcs = [
+        "shared_bf16_fixtures.py",
+        "//lib/programs/ffn/testing/routed:fixtures.py",
+    ],
+    outs = ["shared_bf16_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location shared_bf16_fixtures.py) $(location //lib/programs/ffn/testing/routed:fixtures.py) $@",
+)
+
+loom_provider_checks(
+    name = "shared_bf16",
+    checks = [":shared_bf16_fixtures"],
+    execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    provider_name = "shared_bf16_provider",
+    provider_srcs = [
+        "//lib/kernels/experts:bf16_sources",
+        "//lib/programs/projection:packed_sources",
+        "//lib/platforms/amdgpu/gfx11:targets.loom",
+        "//lib/platforms/amdgpu/gfx11:wmma_abi.loom",
+        "//lib/platforms/amdgpu/gfx11/projection/testing/raw_bulk:finite_fragment.loom",
+        "//lib/platforms/amdgpu/gfx11/projection:sources",
+        "//lib/programs/ffn:matrix_products_sources",
+        "//lib/programs/projection/testing:fixture_config.loom",
+    ],
+)

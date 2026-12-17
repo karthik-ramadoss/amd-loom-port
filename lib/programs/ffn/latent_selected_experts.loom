@@ -1,0 +1,52 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+config.decl @loom_port.model.latent_grouped_products : index
+
+template.decl @llm.ffn.selected_experts(%C: index, %D: index, %F: index, %X: index, %T: index, %gt: index, %ut: index, %dt: index, %gb: index, %ub: index, %db: index, %count: buffer, %input: buffer, %ids: buffer, %weights: buffer, %gate: view<[%gb]xi8>, %up: view<[%ub]xi8>, %down: view<[%db]xi8>, %output: buffer)
+
+template.decl @llm.ffn.selected_experts_limited(%C: index, %D: index, %F: index, %X: index, %T: index, %gt: index, %ut: index, %dt: index, %gb: index, %ub: index, %db: index, %count: buffer, %input: buffer, %ids: buffer, %weights: buffer, %gate: view<[%gb]xi8>, %up: view<[%ub]xi8>, %down: view<[%db]xi8>, %output: buffer, %limit: f32)
+
+template.decl @llm.ffn.latent_grouped_selected(%C: index, %D: index, %F: index, %X: index, %T: index, %gt: index, %ut: index, %dt: index, %gb: index, %ub: index, %db: index, %count: buffer, %input: buffer, %ids: buffer, %weights: buffer, %gate: view<[%gb]xi8>, %up: view<[%ub]xi8>, %down: view<[%db]xi8>, %output: buffer, %limit: f32)
+
+template.def<@llm.ffn.latent_grouped_selected> @llm_ffn_latent_grouped_selected(%C: index, %D: index, %F: index, %X: index, %T: index, %gt: index, %ut: index, %dt: index, %gb: index, %ub: index, %db: index, %count: buffer, %input: buffer, %ids: buffer, %weights: buffer, %gate: view<[%gb]xi8>, %up: view<[%ub]xi8>, %down: view<[%db]xi8>, %output: buffer, %limit: f32) where [range(%C, 1, 512)] {
+  %origin = index.constant 0 : offset
+  %word = index.constant 4 : offset
+  %assignments = index.mul %C, %T : index
+  %elements = index.mul %assignments, %D : index
+  %bytes = index.scale %elements, %word : index, offset -> offset
+  %products = buffer.alloca<global> align(256) %bytes : buffer
+  %view = buffer.view %products[%origin] : buffer -> view<[%C]x[%T]x[%D]xf32>
+  %controls = buffer.view %count[%origin] : buffer -> view<3xi32>
+  %input_view = buffer.view %input[%origin] : buffer -> view<[%C]x[%D]xf32>
+  %selected = buffer.view %ids[%origin] : buffer -> view<[%C]x[%T]xi32>
+  %minimum = index.constant 0 : index
+  template.apply<@llm.ffn.grouped_generic.swiglu_body>(%C, %D, %F, %X, %T, %gt, %ut, %dt, %gb, %ub, %db, %minimum, %controls, %selected, %input_view, %gate, %up, %down, %view, %limit) : (index, index, index, index, index, index, index, index, index, index, index, index, view<3xi32>, view<[%C]x[%T]xi32>, view<[%C]x[%D]xf32>, view<[%gb]xi8>, view<[%ub]xi8>, view<[%db]xi8>, view<[%C]x[%T]x[%D]xf32>, f32)
+  kernel.launch @llm.routing.weighted_topk[%C, %D, %T](%C, %D, %T, %count, %products, %weights, %output) : [index, index, index](index, index, index, buffer, buffer, buffer, buffer)
+  template.return
+}
+
+template.def<@llm.ffn.selected_experts> priority(10) @llm_ffn_latent_selected_experts(%C: index, %D: index, %F: index, %X: index, %T: index, %gt: index, %ut: index, %dt: index, %gb: index, %ub: index, %db: index, %count: buffer, %input: buffer, %ids: buffer, %weights: buffer, %gate: view<[%gb]xi8>, %up: view<[%ub]xi8>, %down: view<[%db]xi8>, %output: buffer) where [range(%C, 1, 512)] {
+  %zero = index.constant 0 : index
+  %indexed_min = index.constant 2048 : index
+  %small = index.cmp ult, %D, %indexed_min : index
+  %policy = config.get @loom_port.model.latent_grouped_products : index
+  %force_grouped = index.cmp ne, %policy, %zero : index
+  %grouped = scalar.ori %small, %force_grouped : i1
+  %no_limit = scalar.constant 0.0 : f32
+  scf.if %grouped {
+    template.apply<@llm.ffn.latent_grouped_selected>(%C, %D, %F, %X, %T, %gt, %ut, %dt, %gb, %ub, %db, %count, %input, %ids, %weights, %gate, %up, %down, %output, %no_limit) : (index, index, index, index, index, index, index, index, index, index, index, buffer, buffer, buffer, buffer, view<[%gb]xi8>, view<[%ub]xi8>, view<[%db]xi8>, buffer, f32)
+  } else {
+    template.apply<@llm.ffn.selected_experts_limited>(%C, %D, %F, %X, %T, %gt, %ut, %dt, %gb, %ub, %db, %count, %input, %ids, %weights, %gate, %up, %down, %output, %no_limit) : (index, index, index, index, index, index, index, index, index, index, index, buffer, buffer, buffer, buffer, view<[%gb]xi8>, view<[%ub]xi8>, view<[%db]xi8>, buffer, f32)
+  }
+  template.return
+}
+
+template.def<@llm.ffn.selected_experts_limited> priority(10) @llm_ffn_small_latent_selected_limited(%C: index, %D: index, %F: index, %X: index, %T: index, %gt: index, %ut: index, %dt: index, %gb: index, %ub: index, %db: index, %count: buffer, %input: buffer, %ids: buffer, %weights: buffer, %gate: view<[%gb]xi8>, %up: view<[%ub]xi8>, %down: view<[%db]xi8>, %output: buffer, %limit: f32) where [range(%C, 1, 512), range(%D, 512, 2047)] {
+  template.apply<@llm.ffn.latent_grouped_selected>(%C, %D, %F, %X, %T, %gt, %ut, %dt, %gb, %ub, %db, %count, %input, %ids, %weights, %gate, %up, %down, %output, %limit) : (index, index, index, index, index, index, index, index, index, index, index, buffer, buffer, buffer, buffer, view<[%gb]xi8>, view<[%ub]xi8>, view<[%db]xi8>, buffer, f32)
+  template.return
+}
+
+template.decl @llm.ffn.grouped_generic.swiglu_body(%C: index, %D: index, %F: index, %X: index, %T: index, %gt: index, %ut: index, %dt: index, %gb: index, %ub: index, %db: index, %minimum: index, %controls: view<3xi32>, %ids: view<[%C]x[%T]xi32>, %input: view<[%C]x[%D]xf32>, %gate: view<[%gb]xi8>, %up: view<[%ub]xi8>, %down: view<[%db]xi8>, %output: view<[%C]x[%T]x[%D]xf32>, %limit: f32)
+
+kernel.decl @llm.routing.weighted_topk(%tokens: index, %width: index, %top: index) launch(%tokens_arg: index, %width_arg: index, %top_arg: index, %count: buffer, %ys: buffer, %wts: buffer, %y: buffer)

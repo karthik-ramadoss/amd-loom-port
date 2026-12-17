@@ -1,0 +1,17 @@
+{#- Copyright 2026 AMD ROCm™ Software
+    SPDX-License-Identifier: MIT -#}
+{%- if messages[0].role == 'system' -%}
+  {{- '[system]' ~ messages[0].content ~ '[/system]' -}}
+  {%- set start = 1 -%}
+{%- else -%}
+  {%- set start = 0 -%}
+{%- endif -%}
+{%- if tools -%}
+  {{- '[tools]' -}}
+{%- endif -%}
+{%- for entry in messages[start:] -%}
+  {{- '[' ~ entry.role ~ ']' ~ entry.content ~ '[/' ~ entry.role ~ ']' -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+  {{- '[assistant]' -}}
+{%- endif -%}

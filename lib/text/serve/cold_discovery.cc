@@ -142,6 +142,7 @@ struct EffortGuard {
   size_t offset = 0;
   bool numeric_profile = false;
   bool nullable = false;
+  bool mode_switch = false;
   std::string numeric_default;
 };
 
@@ -333,8 +334,27 @@ std::optional<EffortGuard> NumericEffortGuard(const SourceTemplate &unit) {
   return selected;
 }
 
+// Literal if branches share their parent's assignment scope. Track only the
+// reachable statements so a dead rewrite cannot invalidate an effort alias.
+std::vector<const Node *> LiteralReachable(const std::vector<Node> &nodes) {
+  std::vector<const Node *> reachable;
+  const auto visit = [&](auto &&self, const std::vector<Node> &body) -> void {
+    for (const auto &node : body) {
+      if (node.kind == Node::Kind::If &&
+          node.expression.kind == Expr::Kind::Boolean) {
+        self(self, node.expression.text == "true" ? node.body : node.otherwise);
+      } else {
+        reachable.push_back(&node);
+      }
+    }
+  };
+  visit(visit, nodes);
+  return reachable;
+}
+
 void ForgetAssigned(const std::vector<Node> &nodes, EffortAliases *aliases) {
-  for (const auto &node : nodes) {
+  for (const auto *statement : LiteralReachable(nodes)) {
+    const auto &node = *statement;
     if (node.kind == Node::Kind::Set)
       aliases->erase(node.text);
     if (node.kind != Node::Kind::Macro) {
@@ -431,8 +451,11 @@ std::vector<EffortGuard> FindEffortGuards(const std::vector<Node> &nodes,
         }
       }
       if (!EffortRewrite(node, &aliases)) {
-        ForgetAssigned(node.body, &aliases);
-        ForgetAssigned(node.otherwise, &aliases);
+        const bool literal = condition.kind == Expr::Kind::Boolean;
+        if (!literal || condition.text == "true")
+          ForgetAssigned(node.body, &aliases);
+        if (!literal || condition.text != "true")
+          ForgetAssigned(node.otherwise, &aliases);
       }
     } else if (node.kind == Node::Kind::For) {
       // A finite discovery guard inside a history loop needs a scope-specific
@@ -443,6 +466,116 @@ std::vector<EffortGuard> FindEffortGuards(const std::vector<Node> &nodes,
     auto retained = EffortSetup({node});
     setup.insert(setup.end(), retained.begin(), retained.end());
   }
+  return result;
+}
+
+// A source can use effort only as a switch between literal initial modes,
+// without rejecting inputs. Qualify the native enum in that case, while
+// leaving arbitrary effort values and history-dependent normalization to the
+// normal unsupported-feature path.
+std::optional<EffortGuard> FindEffortModeSwitch(const Template &source) {
+  constexpr std::string_view effort = "reasoning_effort";
+  const auto reads_effort = [&](const Expr &value) {
+    return value.kind == Expr::Kind::Name && value.text == effort;
+  };
+  const auto mentions = [&](const Expr &expr) {
+    bool found = false;
+    VisitSyntax(expr, [&](const Expr &value) { found |= reads_effort(value); });
+    return found;
+  };
+  const auto literal = [](const Expr &expr) {
+    return expr.kind == Expr::Kind::Boolean || expr.kind == Expr::Kind::String;
+  };
+  size_t budget = 64;
+  const auto condition = [&](auto &&self, const Expr &expr) -> bool {
+    if (budget == 0)
+      return false;
+    --budget;
+    if (!mentions(expr)) {
+      bool calls = false;
+      VisitSyntax(expr, [&](const Expr &value) {
+        calls |= value.kind == Expr::Kind::Call;
+      });
+      return !calls;
+    }
+    if (expr.kind == Expr::Kind::Unary && expr.text == "not" &&
+        expr.args.size() == 1)
+      return self(self, expr.args[0]);
+    if (expr.kind == Expr::Kind::Test && expr.args.size() == 1)
+      return reads_effort(expr.args[0]) &&
+             (expr.text == "defined" || expr.text == "none");
+    if (expr.kind != Expr::Kind::Binary || expr.args.size() != 2)
+      return false;
+    const auto &left = expr.args[0], &right = expr.args[1];
+    if (expr.text == "and" || expr.text == "or")
+      return self(self, left) && self(self, right);
+    if (!reads_effort(left))
+      return false;
+    const auto string = [](const Expr &value) {
+      return value.kind == Expr::Kind::String;
+    };
+    if (expr.text == "==" || expr.text == "!=")
+      return string(right);
+    return (expr.text == "in" || expr.text == "not in") &&
+           (right.kind == Expr::Kind::List ||
+            right.kind == Expr::Kind::Tuple) &&
+           right.args.size() <= EffortVocabulary().size() &&
+           std::all_of(right.args.begin(), right.args.end(), string);
+  };
+  const auto setup = [&](auto &&self, const Node &node) -> bool {
+    if (budget == 0)
+      return false;
+    --budget;
+    if (node.kind == Node::Kind::Text)
+      return node.text.find_first_not_of(" \t\r\n") == std::string::npos;
+    if (node.kind == Node::Kind::Set)
+      return node.text != effort && node.text.find('.') == std::string::npos &&
+             (literal(node.expression) ||
+              (mentions(node.expression) &&
+               condition(condition, node.expression)));
+    const auto supported = [&](const Node &child) { return self(self, child); };
+    return node.kind == Node::Kind::If &&
+           condition(condition, node.expression) &&
+           std::all_of(node.body.begin(), node.body.end(), supported) &&
+           std::all_of(node.otherwise.begin(), node.otherwise.end(), supported);
+  };
+
+  const Node *owner = nullptr;
+  bool history = false;
+  for (const auto &node : source.body) {
+    bool uses = false, binds = false;
+    const auto binding = [&](const Node &entry) {
+      VisitBindingTargets(
+          entry, [&](std::string_view name) { binds |= name == effort; });
+    };
+    const auto expression = [&](const Expr &expr) {
+      uses |= reads_effort(expr);
+    };
+    binding(node);
+    VisitSyntax(node.expression, expression);
+    if (node.predicate)
+      VisitSyntax(*node.predicate, expression);
+    for (const auto &value : node.defaults)
+      VisitSyntax(value, expression);
+    VisitSyntax(node.body, binding, expression);
+    VisitSyntax(node.otherwise, binding, expression);
+    if (binds)
+      return std::nullopt;
+    if (uses) {
+      if (history || owner || node.kind != Node::Kind::If ||
+          !setup(setup, node))
+        return std::nullopt;
+      owner = &node;
+    }
+    history |= node.kind == Node::Kind::For;
+  }
+  if (!owner)
+    return std::nullopt;
+  EffortGuard result;
+  result.offset = owner->offset;
+  result.mode_switch = true;
+  result.domain.insert(EffortVocabulary().begin(), EffortVocabulary().end());
+  result.selector.push_back(EffortSelection(0));
   return result;
 }
 
@@ -478,6 +611,44 @@ std::optional<std::string> NullableEffortDefault(const Template &source) {
   return defaults.begin()->second;
 }
 
+// A request effort rewritten from a field mutated in a prior loop cannot
+// use a single cold domain probe to represent every history.
+std::optional<size_t> HistoryEffortRewrite(const std::vector<Node> &nodes) {
+  std::set<std::string> loop_fields;
+  for (const auto *statement : LiteralReachable(nodes)) {
+    const auto &node = *statement;
+    if (node.kind == Node::Kind::For) {
+      jinja::VisitSyntax(
+          node.body,
+          [&](const Node &child) {
+            if (child.kind == Node::Kind::Set &&
+                child.text.find('.') != std::string::npos)
+              loop_fields.insert(child.text);
+          },
+          [](const Expr &) {});
+      continue;
+    }
+    std::optional<size_t> offset;
+    const auto inspect = [&](const Node &child) {
+      const auto &value = child.expression;
+      if (child.kind == Node::Kind::Set && child.text == "reasoning_effort" &&
+          value.kind == Expr::Kind::GetAttr && value.args.size() == 1 &&
+          value.args[0].kind == Expr::Kind::Name &&
+          loop_fields.count(value.args[0].text + "." + value.text))
+        offset = child.offset;
+    };
+    if (node.kind == Node::Kind::If) {
+      jinja::VisitSyntax(node.body, inspect, [](const Expr &) {});
+      jinja::VisitSyntax(node.otherwise, inspect, [](const Expr &) {});
+    } else {
+      inspect(node);
+    }
+    if (offset)
+      return offset;
+  }
+  return std::nullopt;
+}
+
 bool QualifyColdReasoning(const SourceTemplate &unit,
                           const GeneratedTemplate &input,
                           const TextFormatAnalysis &format,
@@ -501,11 +672,26 @@ bool QualifyColdReasoning(const SourceTemplate &unit,
   if (guards.empty())
     if (const auto numeric = NumericEffortGuard(unit))
       guards.push_back(*numeric);
-  if (guards.size() != 1)
-    return Fail(source, source_name, 0,
-                "cold reasoning requires one source-qualified finite literal "
-                "effort error guard before history iteration",
-                diagnostic);
+  if (guards.empty())
+    if (const auto mode = FindEffortModeSwitch(original))
+      guards.push_back(*mode);
+  if (guards.size() != 1) {
+    const auto rewrite = HistoryEffortRewrite(original.body);
+    const auto offset = rewrite.value_or(0);
+    const auto message =
+        rewrite
+            ? "cold reasoning effort is rewritten from history loop state; a "
+              "single request admission domain cannot be proved"
+            : "cold reasoning requires one source-qualified finite literal "
+              "effort error guard before history iteration";
+    Fail(source, source_name, offset, message, diagnostic);
+    if (diagnostic) {
+      diagnostic->unsupported = true;
+      AddMissingFeature(source, offset, "analysis.reasoning-effort-domain",
+                        message, *diagnostic);
+    }
+    return false;
+  }
   const auto &guard = guards.front();
   std::string fallback;
   if (guard.numeric_profile)
@@ -517,7 +703,8 @@ bool QualifyColdReasoning(const SourceTemplate &unit,
                   "nullable reasoning requires a finite effort default",
                   diagnostic);
     fallback = *default_effort;
-  } else if (!hrx::jinja::internal::ReadTemplateStringDefault(
+  } else if (!guard.mode_switch &&
+             !hrx::jinja::internal::ReadTemplateStringDefault(
                  unit, "reasoning_effort", &fallback, diagnostic))
     return false;
   const auto &vocabulary = EffortVocabulary();
@@ -537,13 +724,15 @@ bool QualifyColdReasoning(const SourceTemplate &unit,
   }
   const auto default_value =
       std::find(vocabulary.begin(), vocabulary.end(), fallback);
-  if (!guard.domain.count(fallback) || default_value == vocabulary.end() ||
+  if ((!guard.mode_switch &&
+       (!guard.domain.count(fallback) || default_value == vocabulary.end())) ||
       (result.effort_mask & ~int64_t{1}) == 0)
     return Fail(source, source_name, guard.offset,
                 "source reasoning effort default/domain cannot be advertised "
                 "by native discovery",
                 diagnostic);
-  result.default_effort = default_value - vocabulary.begin();
+  if (!guard.mode_switch)
+    result.default_effort = default_value - vocabulary.begin();
   Template selector_ast;
   selector_ast.body = guard.selector;
   GeneratedTemplate effort;
@@ -620,7 +809,30 @@ bool QualifyColdReasoning(const SourceTemplate &unit,
                   source, source_name, guard.offset,
                   "source effort default is rejected in active context",
                   diagnostic);
-            if (guard.nullable) {
+            if (guard.mode_switch) {
+              std::string implicit;
+              if (!renderer->Render(Json(context), &implicit, &error))
+                return ColdFailure(source, source_name, guard.offset, error,
+                                   diagnostic);
+              for (const auto *value : {"high", "medium", "low", "minimal",
+                                        "none", "xhigh", "max"}) {
+                context["reasoning_effort"] = Quote(value);
+                std::string explicit_mode;
+                if (renderer->Render(Json(context), &explicit_mode, &error) &&
+                    explicit_mode == implicit) {
+                  fallback = value;
+                  break;
+                }
+              }
+              if (fallback.empty())
+                return ColdFailure(
+                    source, source_name, guard.offset,
+                    "no native effort preserves the source default",
+                    diagnostic);
+              result.default_effort =
+                  std::find(vocabulary.begin(), vocabulary.end(), fallback) -
+                  vocabulary.begin();
+            } else if (guard.nullable) {
               std::string implicit;
               context.erase("reasoning_effort");
               if (!renderer->Render(Json(context), &implicit, &error))
@@ -640,15 +852,18 @@ bool QualifyColdReasoning(const SourceTemplate &unit,
               values.emplace_back(Quote(value), guard.domain.count(value));
             if (guard.nullable && guard.domain.count("off"))
               values.emplace_back(Quote("off"), true);
-            values.emplace_back("null",
-                                guard.numeric_profile || guard.nullable);
-            values.emplace_back("false", guard.numeric_profile);
+            if (!guard.mode_switch) {
+              values.emplace_back("null",
+                                  guard.numeric_profile || guard.nullable);
+              values.emplace_back("false", guard.numeric_profile);
+            }
             if (guard.numeric_profile) {
               values.emplace_back("0.7", true);
               values.emplace_back("true", false);
               values.emplace_back("1.0", false);
             }
-            values.emplace_back(Quote("PROBE_UNKNOWN_EFFORT"), false);
+            if (!guard.mode_switch)
+              values.emplace_back(Quote("PROBE_UNKNOWN_EFFORT"), false);
             for (const auto &[value, expected] : values) {
               context["reasoning_effort"] = value;
               const auto json = Json(context);

@@ -1,0 +1,38 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+// Decode one 32-value group from a stored row without intermediate rounding.
+template.decl @ggml.iq256.values(%tag: index, %weight: buffer, %origin: offset, %group: index) -> (vector<32xf32>)
+
+func.decl @llm.experts.mxfp4_values(%weight: buffer, %origin: offset) -> (vector<32xf32>)
+
+func.decl @ggml_ultralow_row_values(%tag: index, %weight: buffer, %row_origin: offset, %group32: index) -> (vector<32xf32>)
+
+template.decl @llm.embedding.lowbit_values32(%tag: index, %weight: buffer, %row_origin: offset, %group: index) -> (vector<32xf32>)
+
+template.def<@llm.embedding.lowbit_values32> device @llm_embedding_iq_s_values32(%tag: index, %weight: buffer, %row_origin: offset, %group: index) -> (vector<32xf32>) where [range(%tag, 21, 22)] {
+  %eight = index.constant 8 : index
+  %iq3_tag = index.constant 21 : index
+  %iq3 = index.cmp eq, %tag, %iq3_tag : index
+  %iq3_bytes = index.constant 110 : offset
+  %iq2_bytes = index.constant 82 : offset
+  %bytes = scf.select %iq3, %iq3_bytes, %iq2_bytes : offset
+  %block = index.div %group, %eight : index
+  %within = index.rem %group, %eight : index
+  %delta = index.scale %block, %bytes : index, offset -> offset
+  %origin = index.add %row_origin, %delta : offset
+  %values = template.apply<@ggml.iq256.values>(%tag, %weight, %origin, %within) : (index, buffer, offset, index) -> (vector<32xf32>)
+  template.return %values : vector<32xf32>
+}
+
+template.def<@llm.embedding.lowbit_values32> device @llm_embedding_mxfp4_values32(%tag: index, %weight: buffer, %row_origin: offset, %group: index) -> (vector<32xf32>) where [eq(%tag, 39)] {
+  %stride = index.constant 17 : offset
+  %delta = index.scale %group, %stride : index, offset -> offset
+  %origin = index.add %row_origin, %delta : offset
+  %values = func.call @llm.experts.mxfp4_values(%weight, %origin) : (buffer, offset) -> (vector<32xf32>)
+  template.return %values : vector<32xf32>
+}
+
+template.def<@llm.embedding.lowbit_values32> device @llm_embedding_q2_0_values32(%tag: index, %weight: buffer, %row_origin: offset, %group: index) -> (vector<32xf32>) where [eq(%tag, 42)] {
+  %values = func.call @ggml_ultralow_row_values(%tag, %weight, %row_origin, %group) : (index, buffer, offset, index) -> (vector<32xf32>)
+  template.return %values : vector<32xf32>
+}

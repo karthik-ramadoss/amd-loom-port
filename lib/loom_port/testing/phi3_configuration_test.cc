@@ -97,7 +97,7 @@ TEST(Phi3Configuration,
     if (mutation == 0)
       s.context_capacity = 131073;
     if (mutation == 1)
-      m.rope.width = 128;
+      m.rope.width = 130;
     if (mutation == 2)
       m.rope.original_context = 0;
     if (mutation == 3)
@@ -117,7 +117,7 @@ TEST(Phi3Configuration,
     if (mutation == 10)
       m.layers[0].attention_window = 2048;
     if (mutation == 11)
-      m.output_tied_to_embedding = false;
+      m.value_head_width = 80;
     ConfigurationFacts f;
     f.source = "prior";
     std::string error;
@@ -214,6 +214,22 @@ TEST(Phi3Configuration, SelectsFactorsAtAlternateSourceContext) {
   EXPECT_FALSE(
       model::LoadModelDescriptor(testing::Phi3Catalog(0), &rejected, &error));
   EXPECT_EQ(rejected.family, "prior");
+}
+TEST(Phi3Descriptor, MissingAmplitudeDefaultsToOne) {
+  for (bool full_width : {false, true}) {
+    model::ModelDescriptor m;
+    std::string error;
+    ASSERT_TRUE(model::LoadModelDescriptor(
+        testing::Phi3CatalogWithoutAmplitude(full_width), &m, &error))
+        << error;
+    EXPECT_FLOAT_EQ(m.rope.longrope_amplitude, 1.0f);
+    EXPECT_EQ(m.rope.width, full_width ? 128u : 96u);
+    ConfigurationFacts facts;
+    ASSERT_TRUE(DeriveConfiguration(m, "fixture", {17, 32768}, &facts, &error))
+        << error;
+    EXPECT_NE(facts.source.find("@loom_port.model.rope_amplitude = 1"),
+              std::string::npos);
+  }
 }
 TEST(Phi3Descriptor, BindsOriginalFusedStorageAndBothSourceFactorVectors) {
   auto c = testing::Phi3Catalog();

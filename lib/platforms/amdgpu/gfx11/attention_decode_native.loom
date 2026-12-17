@@ -9,6 +9,8 @@ func.decl readonly @llm.attention.decode_interval(%capacity: index, %window: ind
 
 template.decl @llm.attention.scan_f32(%begin: index, %end: index, %logical_capacity: index, %pool_capacity: index, %physical_capacity: index, %pooled: i1, %map: buffer, %map_origin: offset, %cache_width: index, %row_stride: offset, %key_head_base: index, %lane: index, %key_cache: buffer, %key_origin: offset, %value_cache: buffer, %value_origin: offset, %query_value: f32, %attention_scale: f32, %initial_max: f32, %initial_sum: f32, %initial_acc: f32) -> (f32, f32, f32)
 
+func.decl @llm_attention_online_softmax_scales(%m: f32, %score: f32) -> (f32, f32, f32)
+
 func.decl @llm_attention_online_softmax_update(%m: f32, %l: f32, %n: f32, %score: f32, %value: f32) -> (f32, f32, f32)
 
 func.decl @qwen38_kv_position(%logical_capacity: index, %map: buffer, %map_origin: offset, %position: index, %pool_capacity: index) -> (index)
@@ -96,15 +98,25 @@ template.def<@llm.platform.attention.native_packed_wave> device @llm_attention_n
   %mask = scalar.constant 7 : i64
   %zero64 = scalar.constant 0 : i64
   %tail = scalar.andi %row_bits, %mask : i64
-  %packed = scalar.cmpi eq, %tail, %zero64 : i64
+  %aligned_cache = scalar.cmpi eq, %tail, %zero64 : i64
+  %remainder = index.rem %h, %four : index
+  %full_packets = index.cmp eq, %remainder, %zero : index
+  %packed = scalar.andi %aligned_cache, %full_packets : i1
   %m, %l, %acc = scf.if %needed -> (f32, f32, vector<4xf32>) {
     %live_query = scf.if %lane_live -> (vector<4xf32>) {
       %q = buffer.view %query[%qo] : buffer -> view<[%qwidth]xf32>
       %query4 = scf.for %j = [%zero to %four step %one](%previous = %empty : vector<4xf32>) -> (vector<4xf32>) unroll {
         %column = index.add %lane_base, %j : index
-        %element0 = index.add %qbase, %column : index
-        %element = index.assume %element0 [range(%element0, 0, 16383), lt(%element0, %qwidth)] : index
-        %value = view.load %q[%element] : view<[%qwidth]xf32> -> f32
+        %inside = index.cmp ult, %column, %h : index
+        %read = scalar.ori %full_packets, %inside : i1
+        %value = scf.if %read -> (f32) {
+          %element0 = index.add %qbase, %column : index
+          %element = index.assume %element0 [range(%element0, 0, 16383), lt(%element0, %qwidth)] : index
+          %loaded = view.load %q[%element] : view<[%qwidth]xf32> -> f32
+          scf.yield %loaded : f32
+        } else {
+          scf.yield %zero_f : f32
+        }
         %next = vector.insert %value into %previous[%j] : f32, vector<4xf32>
         scf.yield %next : vector<4xf32>
       }
@@ -120,17 +132,17 @@ template.def<@llm.platform.attention.native_packed_wave> device @llm_attention_n
       %key_row = index.add %ko, %bytes : offset
       %value_row = index.add %vo, %bytes : offset
       %live_keys, %live_values = scf.if %lane_live -> (vector<4xf16>, vector<4xf16>) {
-        %kv_last = index.sub %width, %four : index
-        %kv_col0 = index.add %kvbase, %lane_base : index
-        %kv_col = index.assume %kv_col0 [range(%kv_col0, 0, 16380), le(%kv_col0, %kv_last), multiple_of(%kv_col0, 4)] : index
+        %kv_col = index.add %kvbase, %lane_base : index
         %key = buffer.view %cache[%key_row] : buffer -> view<[%width]xf16>
         %value = buffer.view %cache[%value_row] : buffer -> view<[%width]xf16>
         %key4, %value4 = scf.if %packed -> (vector<4xf16>, vector<4xf16>) {
+          %kv_last = index.sub %width, %four : index
+          %aligned_col = index.assume %kv_col [range(%kv_col, 0, 16380), le(%kv_col, %kv_last), multiple_of(%kv_col, 4)] : index
           %key_full = index.cmp eq, %key_columns, %h : index
           %key_live = index.cmp ult, %lane_base, %key_columns : index
           %read_key = scalar.ori %key_full, %key_live : i1
           %keys = scf.if %read_key -> (vector<4xf16>) {
-            %read = vector.load %key[%kv_col] : view<[%width]xf16> -> vector<4xf16>
+            %read = vector.load %key[%aligned_col] : view<[%width]xf16> -> vector<4xf16>
             scf.yield %read : vector<4xf16>
           } else {
             scf.yield %empty_half : vector<4xf16>
@@ -139,7 +151,7 @@ template.def<@llm.platform.attention.native_packed_wave> device @llm_attention_n
           %value_live = index.cmp ult, %lane_base, %value_columns : index
           %read_value = scalar.ori %value_full, %value_live : i1
           %values = scf.if %read_value -> (vector<4xf16>) {
-            %read = vector.load %value[%kv_col] : view<[%width]xf16> -> vector<4xf16>
+            %read = vector.load %value[%aligned_col] : view<[%width]xf16> -> vector<4xf16>
             scf.yield %read : vector<4xf16>
           } else {
             scf.yield %empty_half : vector<4xf16>
@@ -148,10 +160,25 @@ template.def<@llm.platform.attention.native_packed_wave> device @llm_attention_n
         } else {
           // Descriptor callers may have an even stride that is not 8-byte aligned.
           %keys, %values = scf.for %j = [%zero to %four step %one](%ks = %empty_half : vector<4xf16>, %vs = %empty_half : vector<4xf16>) -> (vector<4xf16>, vector<4xf16>) unroll {
-            %index0 = index.add %kv_col, %j : index
-            %index = index.assume %index0 [range(%index0, 0, 16383), lt(%index0, %width)] : index
-            %k = view.load %key[%index] : view<[%width]xf16> -> f16
-            %v = view.load %value[%index] : view<[%width]xf16> -> f16
+            %column = index.add %lane_base, %j : index
+            %read_key = index.cmp ult, %column, %key_columns : index
+            %read_value = index.cmp ult, %column, %value_columns : index
+            %element0 = index.add %kvbase, %column : index
+            %half_zero = scalar.constant 0.0 : f16
+            %k = scf.if %read_key -> (f16) {
+              %element = index.assume %element0 [range(%element0, 0, 16383), lt(%element0, %width)] : index
+              %loaded = view.load %key[%element] : view<[%width]xf16> -> f16
+              scf.yield %loaded : f16
+            } else {
+              scf.yield %half_zero : f16
+            }
+            %v = scf.if %read_value -> (f16) {
+              %element = index.assume %element0 [range(%element0, 0, 16383), lt(%element0, %width)] : index
+              %loaded = view.load %value[%element] : view<[%width]xf16> -> f16
+              scf.yield %loaded : f16
+            } else {
+              scf.yield %half_zero : f16
+            }
             %next_k = vector.insert %k into %ks[%j] : f16, vector<4xf16>
             %next_v = vector.insert %v into %vs[%j] : f16, vector<4xf16>
             scf.yield %next_k, %next_v : vector<4xf16>, vector<4xf16>
@@ -174,13 +201,15 @@ template.def<@llm.platform.attention.native_packed_wave> device @llm_attention_n
       %right = scalar.addf %s2, %s3 : f32
       %local = scalar.addf %left, %right : f32
       %score = kernel.subgroup.reduce<addf> %local : f32
-      %nm, %nl, %nn = scf.for %j = [%zero to %four step %one](%prev_m = %old_m : f32, %prev_l = %old_l : f32, %prev_acc = %empty : vector<4xf32>) -> (f32, f32, vector<4xf32>) unroll {
-        %n = vector.extract %old_acc[%j] : vector<4xf32> -> f32
-        %v = vector.extract %values[%j] : vector<4xf32> -> f32
-        %new_m, %new_l, %new_n = func.call @llm_attention_online_softmax_update(%old_m, %old_l, %n, %score, %v) : (f32, f32, f32, f32, f32) -> (f32, f32, f32)
-        %next = vector.insert %new_n into %prev_acc[%j] : f32, vector<4xf32>
-        scf.yield %new_m, %new_l, %next : f32, f32, vector<4xf32>
-      }
+      // All four channels share the same running maximum and denominator.
+      %nm, %old_scale, %new_scale = func.call @llm_attention_online_softmax_scales(%old_m, %score) : (f32, f32) -> (f32, f32, f32)
+      %sum = scalar.mulf<reassoc|nnan|ninf|nsz> %old_l, %old_scale : f32
+      %nl = scalar.addf<reassoc|nnan|ninf|nsz> %sum, %new_scale : f32
+      %old4 = vector.splat %old_scale : vector<4xf32>
+      %new4 = vector.splat %new_scale : vector<4xf32>
+      %numerator = vector.mulf<reassoc|nnan|ninf|nsz> %old_acc, %old4 : vector<4xf32>
+      %weighted = vector.mulf<reassoc|nnan|ninf|nsz> %values, %new4 : vector<4xf32>
+      %nn = vector.addf<reassoc|nnan|ninf|nsz> %numerator, %weighted : vector<4xf32>
       scf.yield %nm, %nl, %nn : f32, f32, vector<4xf32>
     }
     scf.yield %fm, %fl, %fn : f32, f32, vector<4xf32>
@@ -200,20 +229,24 @@ template.def<@llm.platform.attention.native_packed_wave> device @llm_attention_n
   scf.if %lane_live {
     scf.for %i = [%zero to %four step %one] unroll {
       %column = index.add %lane_base, %i : index
-      %field = index.add %column, %two : index
-      %n = vector.extract %acc[%i] : vector<4xf32> -> f32
-      view.store %n, %partials[%head, %part, %field] : f32, view<[%QH]x[%slots]x[%record]xf32>
-      scf.if %publish {
-        %value = scf.if %needed -> (f32) {
-          %normalized = scalar.divf<nnan|ninf|nsz|arcp> %n, %l : f32
-          scf.yield %normalized : f32
-        } else {
-          scf.yield %zero_f : f32
+      %inside = index.cmp ult, %column, %h : index
+      %write = scalar.ori %full_packets, %inside : i1
+      scf.if %write {
+        %field = index.add %column, %two : index
+        %n = vector.extract %acc[%i] : vector<4xf32> -> f32
+        view.store %n, %partials[%head, %part, %field] : f32, view<[%QH]x[%slots]x[%record]xf32>
+        scf.if %publish {
+          %value = scf.if %needed -> (f32) {
+            %normalized = scalar.divf<nnan|ninf|nsz|arcp> %n, %l : f32
+            scf.yield %normalized : f32
+          } else {
+            scf.yield %zero_f : f32
+          }
+          %out = buffer.view %output[%oo] : buffer -> view<[%qwidth]xf32>
+          %element0 = index.add %qbase, %column : index
+          %element = index.assume %element0 [range(%element0, 0, 16383), lt(%element0, %qwidth)] : index
+          view.store %value, %out[%element] : f32, view<[%qwidth]xf32>
         }
-        %out = buffer.view %output[%oo] : buffer -> view<[%qwidth]xf32>
-        %element0 = index.add %qbase, %column : index
-        %element = index.assume %element0 [range(%element0, 0, 16383), lt(%element0, %qwidth)] : index
-        view.store %value, %out[%element] : f32, view<[%qwidth]xf32>
       }
     }
   }
@@ -244,6 +277,19 @@ kernel.def target(@llm.platform.target.wave32) @llm.platform.attention.native_pa
   kernel.launch.config workgroups(%QH, %parts, %one) workgroup_size(%wave, %one, %one) : index
 } launch(%KH0: index, %capacity0: index, %pool0: index, %slots0: index, %scale: f32, %stride0: offset, %ko: offset, %vo: offset, %co: offset, %mo: offset, %qo: offset, %so: offset, %oo: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %state: buffer, %output: buffer) {
   %H = index.constant 64 : index
+  %window = index.constant 0 : index
+  %defer = scalar.constant false : i1
+  template.apply<@llm.platform.attention.native_packed_wave>(%H, %H, %H, %KH0, %window, %defer, %capacity0, %pool0, %slots0, %scale, %stride0, %ko, %vo, %co, %mo, %qo, %so, %oo, %control, %map, %query, %cache, %state, %output) : (index, index, index, index, index, i1, index, index, index, f32, offset, offset, offset, offset, offset, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+kernel.def target(@llm.platform.target.wave32) @llm.platform.attention.native_partition_compact_h64(%QH0: index, %parts0: index) {
+  %QH = index.assume %QH0 [range(%QH0, 1, 128)] : index
+  %parts = index.assume %parts0 [range(%parts0, 0, 64)] : index
+  %one = index.constant 1 : index
+  %wave = index.constant 32 : index
+  kernel.launch.config workgroups(%QH, %parts, %one) workgroup_size(%wave, %one, %one) : index
+} launch(%H: index, %KH0: index, %capacity0: index, %pool0: index, %slots0: index, %scale: f32, %stride0: offset, %ko: offset, %vo: offset, %co: offset, %mo: offset, %qo: offset, %so: offset, %oo: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %state: buffer, %output: buffer) {
   %window = index.constant 0 : index
   %defer = scalar.constant false : i1
   template.apply<@llm.platform.attention.native_packed_wave>(%H, %H, %H, %KH0, %window, %defer, %capacity0, %pool0, %slots0, %scale, %stride0, %ko, %vo, %co, %mo, %qo, %so, %oo, %control, %map, %query, %cache, %state, %output) : (index, index, index, index, index, i1, index, index, index, f32, offset, offset, offset, offset, offset, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer)

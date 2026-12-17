@@ -108,7 +108,7 @@ jobs:
             //lib/loom_port:reflect_parameters \
             @hrx_system//loom/src/loom/tools/loom-link \
             @hrx_system//loom/src/loom/tools/loom-compile
-          output() { "$RUNNER_TEMP/bazel" cquery -c opt --features=-thin_lto --output=files "$1"; }
+          output() { "$RUNNER_TEMP/bazel" cquery -c opt --features=-thin_lto --output=files "config($1, target)"; }
           reflector="$GITHUB_WORKSPACE/$(output //lib/loom_port:reflect_parameters)"
           linker="$GITHUB_WORKSPACE/$(output @hrx_system//loom/src/loom/tools/loom-link)"
           compiler="$GITHUB_WORKSPACE/$(output @hrx_system//loom/src/loom/tools/loom-compile)"

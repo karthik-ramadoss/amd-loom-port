@@ -4,11 +4,16 @@ Loom Port reads supported GGUF model facts and links maintained Loom architectur
 and numerical modules. C++ owns configuration, native linking and export; Loom
 owns model sequencing, temporary storage and preparation records.
 
-- [GGUF export](gguf-export.md): the public module/package builder, CLI and supported profiles.
-- [Benchmarking](benchmarking.md): the agent workflow for authored workloads, independent oracles, measurement and upstream profiling/compile reports.
-- [GPU implementation contracts](hardware-support.md): shared code, linked backend requirements, and the existing-tool path for qualifying another device.
-- [Component coverage](coverage.md): available numerical programs, kernels, text/token policies and generation pieces, their limits and test entrypoints. Start here for model onboarding; update affected entries with coverage changes in the same source change.
-- [Examples](examples.md): actual Loomcxx imports and the independent F32 embedding example.
+- [GGUF export](gguf-export.md) covers the public module and package builder,
+  tokenizer and template selection, offline targets, and paired draft export.
+- [Benchmarking](benchmarking.md) describes the operation runner, exact
+  GGUF-header workloads, paired timings, and profiling.
+- [GPU implementation contracts](hardware-support.md) explain backend
+  requirements and how to qualify another device.
+- [Component coverage](coverage.md) lists registered GGUF families, codecs,
+  tokenizer profiles, numerical components, and qualification limits.
+- [Examples](examples.md) shows Loomcxx imports and the independent F32
+  embedding fixture.
 
 `lib/architectures/{llama,qwen35,gemma3}` contains maintained model, preparation and
 execution programs. `lib/jinja` owns the reusable parser, AST tools and compiler;

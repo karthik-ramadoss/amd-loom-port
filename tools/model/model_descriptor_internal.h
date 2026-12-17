@@ -162,23 +162,28 @@ void ReadDecoderDimensions(const Loader &, ModelDescriptor &,
                            bool allow_zero_kv = false,
                            bool allow_auxiliary_tail = false,
                            DecoderCausality = DecoderCausality::kCausal,
-                           bool allow_unequal_head_widths = false);
+                           bool allow_unequal_head_widths = false,
+                           bool allow_attention_scale = false);
 void ReadDecoderGeometry(const Loader &, ModelDescriptor &,
                          bool allow_zero_kv = false,
                          bool allow_auxiliary_tail = false,
                          const char *ffn_key = "feed_forward_length",
                          bool allow_unequal_head_widths = false,
                          DecoderCausality = DecoderCausality::kCausal,
-                         bool allow_attention_scale = false);
-void ReadRope(const Loader &, ModelDescriptor &, double base);
+                         bool allow_attention_scale = false,
+                         bool allow_zero_ffn = false);
+void ReadRope(const Loader &, ModelDescriptor &, double base,
+              bool xdrope = false);
 void ReadModelDimensions(const Loader &, ModelDescriptor &);
 void ReadDecoderShape(const Loader &, ModelDescriptor &,
                       bool allow_zero_kv = false, uint64_t auxiliary = 0,
                       const char *ffn_key = "feed_forward_length",
-                      bool allow_unequal_head_widths = false);
+                      bool allow_unequal_head_widths = false,
+                      bool allow_zero_ffn = false);
 void ReadDecisionFacts(const Loader &, ModelDescriptor &);
 void ReadLoopFacts(const Loader &, ModelDescriptor &);
-const char *LoopTensorSuffix(std::string_view, bool);
+void ReadLegacyInklingLoop(const Loader &, ModelDescriptor &);
+const char *LoopTensorSuffix(std::string_view, bool, bool legacy = false);
 void BindGlobals(const Loader &, ModelDescriptor &,
                  uint64_t physical_vocab = 0);
 void BindFeedForward(const Loader &, const ModelDescriptor &,
@@ -188,8 +193,10 @@ void BindRoutedExpertWeights(const Loader &, const ModelDescriptor &,
                              const RoutedExpertsDescriptor &,
                              LayerDescriptor &);
 void BindAttention(const Loader &, const ModelDescriptor &, LayerDescriptor &,
-                   uint64_t query_width, bool alias_value = false);
-void BindHeadNorms(const Loader &, const ModelDescriptor &, LayerDescriptor &);
+                   uint64_t query_width, bool alias_value = false,
+                   bool optional_kv = false, bool optional_value = false);
+void BindHeadNorms(const Loader &, const ModelDescriptor &, LayerDescriptor &,
+                   bool optional_key = false);
 void RejectHeadNorms(const Loader &, std::string_view architecture);
 const char *HeadNormTensorSuffix(std::string_view role);
 const char *OrdinaryTensorSuffix(std::string_view role, bool is_layer);
@@ -202,11 +209,14 @@ void BindDecoderAttentionLayers(const Loader &, ModelDescriptor &,
 void ReadArchitecture(const Loader &, ModelDescriptor &,
                       const ArchitectureSpec &,
                       DecoderCausality = DecoderCausality::kCausal);
+void ReadDecoderExpertsForArchitecture(const Loader &, ModelDescriptor &,
+                                       const ArchitectureSpec &);
 
 void ReadVisionLanguageTextFacts(const Loader &, ModelDescriptor &,
                                  bool interleaved);
 const char *PaddedTensorSuffix(std::string_view, bool);
 const char *GatedDeltaTensorSuffix(std::string_view, bool);
+const char *Mamba2TensorSuffix(std::string_view, bool);
 void ReadPaddedDecoderFacts(const Loader &, ModelDescriptor &);
 void BindPaddedDecoderGlobals(const Loader &, ModelDescriptor &);
 void BindPaddedDecoderLayer(const Loader &, const ModelDescriptor &,
@@ -214,5 +224,6 @@ void BindPaddedDecoderLayer(const Loader &, const ModelDescriptor &,
 void ReadGatedDeltaFacts(const Loader &, ModelDescriptor &, bool);
 void BindGatedDeltaLayer(const Loader &, const ModelDescriptor &,
                          LayerDescriptor &, bool);
+void ReadNemotronH(const Loader &, ModelDescriptor &, const ArchitectureSpec &);
 } // namespace hrx::model::internal
 #endif

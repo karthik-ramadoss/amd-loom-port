@@ -8,13 +8,23 @@
 #include <string_view>
 
 namespace hrx::loom::asset_format {
-// Little endian. Header: magic, u32 count, u32 index size, u32 dict size.
-// Then index, Zstandard dictionary, and frames. Each index record is
-// u16 name size, u8 format, u8 reserved, u64 frame offset (relative to
-// frames), u32 compressed size, u32 raw size, and name bytes.
-inline constexpr std::string_view kMagic = "LOOMAS01";
+// Both little-endian versions have a magic, entry count, index byte size
+// and a fourth u32 field. Each index record holds u16 name size, u8 format,
+// u8 reserved, u64 offset, two u32 fields, and the name bytes.
+//
+// LOOMAS01 uses dictionary byte size in the header, then index, dictionary
+// and per-entry frames. The offset is relative to the frames and the two
+// u32 fields are compressed size and raw size.
+//
+// LOOMAS02 uses frame count in the header, then index and an ordered table
+// of (u32 compressed size, u32 raw size) for contiguous Zstandard frames.
+// Each entry points to a slice of one frame with the raw offset, frame
+// index, and raw size. Several names may point at the same slice.
+inline constexpr std::string_view kLegacyMagic = "LOOMAS01";
+inline constexpr std::string_view kMagic = "LOOMAS02";
 inline constexpr size_t kHeaderSize = 20;
 inline constexpr size_t kEntrySize = 20;
+inline constexpr size_t kFrameRecordSize = 8;
 inline constexpr uint32_t kMaxEntries = 16384;
 inline constexpr uint32_t kMaxAssetSize = 128u << 20;
 inline constexpr uint32_t kMaxArchiveSize = 512u << 20;

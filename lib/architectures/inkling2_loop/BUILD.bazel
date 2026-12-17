@@ -1,6 +1,7 @@
 # Copyright 2026 AMD ROCm™ Software
 # SPDX-License-Identifier: MIT
 load("@hrx_system//build_tools/bazel:cc_test.bzl", "cc_test")
+load("//build_tools:loom_testing.bzl", "AMD_GPU_HARDWARE_PROFILE", "loom_provider_checks")
 load("//build_tools:model_assembly.bzl", "ordinary_products")
 load("//lib/architectures:assemblies.bzl", "assembly")
 
@@ -8,7 +9,10 @@ package(default_visibility = ["//visibility:public"])
 
 ordinary_products(assembly("inkling2_loop"))
 
-exports_files(["model.loom"])
+exports_files([
+    "model.loom",
+    "stack.loom",
+])
 
 cc_test(
     name = "prepare_test",
@@ -26,5 +30,19 @@ cc_test(
         "//tools/model/testing:inkling2_fixture",
         "@googletest//:gtest",
         "@googletest//:gtest_main",
+    ],
+)
+
+loom_provider_checks(
+    name = "variable_stack",
+    args = ["--sanitizer=access"],
+    checks = ["testing/stack_checks.loom"],
+    execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    parity = True,
+    provider_name = "variable_stack_provider",
+    provider_srcs = [
+        "stack.loom",
+        "//lib/kernels/experts:common.loom",
+        "//lib/kernels/inkling2:rows.loom",
     ],
 )

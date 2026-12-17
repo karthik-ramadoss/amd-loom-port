@@ -53,10 +53,13 @@ _COMPOSITION_COMMON = [
     "//lib/platforms/amdgpu/gfx11:attention_decode_implementation",
     "//lib/kernels/decoder:implementation_sources",
     "//lib/kernels/epoch:count.loom",
+    "//lib/kernels/normalization:pack_q8.loom",
     "//lib/programs/projection:matrix_sources",
     "//lib/programs/projection:packed_sources",
     "//lib/programs/projection:prepared_rows_sources",
     "//lib/platforms/amdgpu/gfx11:targets.loom",
+    "//lib/platforms/amdgpu/gfx11:wmma_abi",
+    "//lib/serving:model_config.loom",
     "//lib/platforms/amdgpu/gfx11/projection:sources",
 ]
 

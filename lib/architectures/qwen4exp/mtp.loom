@@ -82,12 +82,6 @@ func.decl pure @qwen4exp.config.expert_down(%layer: index) -> (index, index)
 
 kernel.decl @qwen4exp_mtp_embedding() launch(%epoch: buffer, %ids: buffer, %weight: buffer, %output: buffer)
 
-kernel.decl @qwen4exp_hc_normalize(%enabled: i1, %rows: index) launch(%capacity: index, %count: buffer, %residual: buffer, %gamma: buffer, %normalized: buffer)
-
-kernel.decl @qwen4exp_hc_down(%rows: index) launch(%capacity: index, %count: buffer, %input: buffer, %weight: buffer, %lowrank: buffer)
-
-kernel.decl @qwen4exp_hc_up_mix(%enabled: i1, %rows: index) launch(%capacity: index, %count: buffer, %normalized: buffer, %lowrank: buffer, %weight: buffer, %mixed: buffer)
-
 command.decl @qwen4exp_hc_attn(%layer: index, %prefill: i1) launch(%parameters: buffer, %epoch: buffer, %residual: buffer, %injection: buffer, %mixed: buffer)
 
 command.decl @qwen4exp_qsa(%layer: index, %origin: offset, %prefill: i1) launch(%parameters: buffer, %epoch: buffer, %mapping: buffer, %rows: buffer, %state: buffer, %input: buffer, %output: buffer)
@@ -98,7 +92,11 @@ command.decl @qwen4exp_feed_forward(%layer: index, %prefill: i1) launch(%paramet
 
 command.decl @qwen4exp_hyperconnection_combine() launch(%count: buffer, %residual: buffer, %projected: buffer, %injection: buffer, %output: buffer)
 
-command.decl @qwen4exp_head() launch(%epoch: buffer, %residual: buffer, %gamma: buffer, %down: buffer, %up: buffer, %weight: buffer, %ids: buffer)
+func.decl pure @qwen4exp.storage_row_bytes(%width: index, %tag: index) -> (offset)
+
+template.decl @qwen4exp.weight_bf16_partial(%tag: index, %width: index, %input_origin: offset, %weight_origin: offset, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (f32)
+
+command.decl @qwen4exp_head_typed(%down_tag: index, %up_tag: index) launch(%epoch: buffer, %residual: buffer, %gamma: buffer, %down: buffer, %up: buffer, %weight: buffer, %ids: buffer)
 
 // Declare the proposal parameter subset in the same order in target roots.
 // One byte from each tensor is folded into private scratch so the compiler
@@ -165,7 +163,7 @@ kernel.def @qwen4exp_mtp_normalize() {
 
 // Each Q8 row is [embedding E | one hidden stream E]. The embedding and
 // hidden dots round independently to BF16 before their BF16 sum.
-kernel.def target(@llm.platform.target.wave32) @qwen4exp_mtp_fuse() {
+kernel.def target(@llm.platform.target.wave32) @qwen4exp_mtp_fuse(%tag: index) {
   %T = config.get @loom_port.model.token_capacity : index
   %E = config.get @loom_port.model.hidden_size : index
   %four = index.constant 4 : index
@@ -173,7 +171,7 @@ kernel.def target(@llm.platform.target.wave32) @qwen4exp_mtp_fuse() {
   %threads = index.constant 128 : index
   %one = index.constant 1 : index
   kernel.launch.config workgroups(%groups, %T, %one) workgroup_size(%threads, %one, %one) : index
-} launch(%epoch: buffer, %embedding: buffer, %hidden: buffer, %weight: buffer, %output: buffer) {
+} launch(%tag: index, %epoch: buffer, %embedding: buffer, %hidden: buffer, %weight: buffer, %output: buffer) {
   %T = config.get @loom_port.model.token_capacity : index
   %end = func.call @llm.epoch.recurrent_token_count(%epoch, %T) : (buffer, index) -> (index)
   %token = kernel.workgroup.id<y> : index
@@ -188,16 +186,14 @@ kernel.def target(@llm.platform.target.wave32) @qwen4exp_mtp_fuse() {
   scf.if %live {
     %lane = kernel.subgroup.lane.id : index
     %block = index.constant 32 : index
-    %blocks = index.div %E, %block : index
-    %block_bytes = index.constant 34 : offset
-    %half_bytes = index.scale %blocks, %block_bytes : index, offset -> offset
+    %half_bytes = func.call pure @qwen4exp.storage_row_bytes(%E, %tag) : (index, index) -> (offset)
     %row_bytes = index.add %half_bytes, %half_bytes : offset
     %row_origin = index.scale %row, %row_bytes : index, offset -> offset
     %hidden_origin = index.add %row_origin, %half_bytes : offset
     %two_bytes = index.constant 2 : offset
     %input_bytes = index.scale %E, %two_bytes : index, offset -> offset
     %embedding_origin = index.scale %token, %input_bytes : index, offset -> offset
-    %embedding_part = func.call @ggml.q8_0.bf16_partial(%E, %embedding_origin, %row_origin, %lane, %block, %embedding, %weight) : (index, offset, offset, index, index, buffer, buffer) -> (f32)
+    %embedding_part = template.apply<@qwen4exp.weight_bf16_partial>(%tag, %E, %embedding_origin, %row_origin, %lane, %block, %embedding, %weight) : (index, index, offset, offset, index, index, buffer, buffer) -> (f32)
     %embedding_sum = kernel.subgroup.reduce<addf> %embedding_part : f32
     %embedding_bf = scalar.fptrunc %embedding_sum : f32 to bf16
     %embedding_value = scalar.extf %embedding_bf : bf16 to f32
@@ -209,7 +205,7 @@ kernel.def target(@llm.platform.target.wave32) @qwen4exp_mtp_fuse() {
     scf.for %stream = [%zero to %four step %one] unroll {
       %hidden_row = index.madd %token, %four, %stream : index
       %hidden_input = index.scale %hidden_row, %input_bytes : index, offset -> offset
-      %hidden_part = func.call @ggml.q8_0.bf16_partial(%E, %hidden_input, %hidden_origin, %lane, %block, %hidden, %weight) : (index, offset, offset, index, index, buffer, buffer) -> (f32)
+      %hidden_part = template.apply<@qwen4exp.weight_bf16_partial>(%tag, %E, %hidden_input, %hidden_origin, %lane, %block, %hidden, %weight) : (index, index, offset, offset, index, index, buffer, buffer) -> (f32)
       %hidden_sum = kernel.subgroup.reduce<addf> %hidden_part : f32
       %hidden_bf = scalar.fptrunc %hidden_sum : f32 to bf16
       %hidden_value = scalar.extf %hidden_bf : bf16 to f32
@@ -253,7 +249,7 @@ command.def public @qwen4exp_mtp_input() launch(%embedding_parameters: buffer, %
   kernel.launch @qwen4exp_mtp_embedding(%epoch, %ids, %embedding_weight_base, %embedding) : (buffer, buffer, buffer, buffer)
   kernel.launch @qwen4exp_mtp_normalize(%E, %epoch, %embedding, %en_base, %normalized_embedding) : (index, buffer, buffer, buffer, buffer)
   kernel.launch @qwen4exp_mtp_normalize(%R, %epoch, %hidden, %hn_base, %normalized_hidden) : (index, buffer, buffer, buffer, buffer)
-  kernel.launch @qwen4exp_mtp_fuse(%epoch, %normalized_embedding, %normalized_hidden, %projection_base, %residual) : (buffer, buffer, buffer, buffer, buffer)
+  kernel.launch @qwen4exp_mtp_fuse[%projection_tag](%projection_tag, %epoch, %normalized_embedding, %normalized_hidden, %projection_base, %residual) : [index](index, buffer, buffer, buffer, buffer, buffer)
   command.return
 }
 
@@ -366,6 +362,6 @@ command.def public @qwen4exp_mtp_head() launch(%predictor_parameters: buffer, %o
   %output_bytes = config.get @qwen4exp.model.output_weight_bytes : index
   %output = command.parameter %output_parameters, "output.weight" : view<[%output_bytes]xi8>
   %output_base = command.parameter.base %output : view<[%output_bytes]xi8> -> buffer
-  command.launch @qwen4exp_head(%epoch, %residual, %norm_base, %down_base, %up_base, %output_base, %ids) : (buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.launch @qwen4exp_head_typed[%down_tag, %up_tag](%epoch, %residual, %norm_base, %down_base, %up_base, %output_base, %ids) : [index, index](buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   command.return
 }

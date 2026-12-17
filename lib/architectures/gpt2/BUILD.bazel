@@ -1,0 +1,49 @@
+# Copyright 2026 AMD ROCm™ Software
+# SPDX-License-Identifier: MIT
+load("@hrx_system//loom/build_tools/bazel:defs.bzl", "loom_test")
+load("//build_tools:loom_merge.bzl", "loom_merge")
+load("//build_tools:loom_testing.bzl", "AMD_GPU_HARDWARE_PROFILE")
+load("//build_tools:model_assembly.bzl", "ordinary_products")
+load("//lib/architectures:assemblies.bzl", "assembly")
+
+package(default_visibility = ["//visibility:public"])
+
+ordinary_products(assembly("gpt2"))
+
+genrule(
+    name = "position_layer_checks",
+    testonly = True,
+    srcs = [
+        "position_layer_fixtures.py",
+        "//lib/programs/projection/testing/matrix:benchmark_fixture_helpers",
+    ],
+    outs = ["position_layer_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location position_layer_fixtures.py) $@",
+)
+
+[loom_merge(
+    name = "position_layer_checks_" + form,
+    testonly = True,
+    srcs = [
+        ":position_layer_checks",
+        "//lib/kernels/decoder:implementation_sources",
+        "//lib/kernels/decoder:plain_ffn.loom",
+        "//lib/kernels/normalization:layernorm_row.loom",
+        "//lib/programs/decoder:position_embedding.loom",
+    ],
+    output_format = form,
+) for form in [
+    "text",
+    "bc",
+]]
+
+[loom_test(
+    name = "position_layer_" + form + "_test",
+    srcs = [":position_layer_checks_" + form],
+    benchmark_smoke = False,
+    execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    tags = ["manual"] if form == "text" else [],
+) for form in [
+    "text",
+    "bc",
+]]

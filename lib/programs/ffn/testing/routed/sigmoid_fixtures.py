@@ -15,6 +15,7 @@ from pathlib import Path
 
 PROFILES = {
     "lfm": (64, 4, True, 1.0),
+    "lfm32": (32, 4, True, 1.0),
     "flint": (256, 6, False, 1.0),
     "laguna": (256, 8, True, 2.5),
 }
@@ -109,6 +110,7 @@ def emit(h, raw, destination, policy, mode, capacity, actual=None, encoded_bf16=
     )
     entry = {
         "lfm": "sigmoid_bias_top4",
+        "lfm32": "sigmoid_bias_top4",
         "flint": "sigmoid_top6",
         "laguna": "sigmoid_bias_top8",
     }[policy]
@@ -293,6 +295,7 @@ def emit(h, raw, destination, policy, mode, capacity, actual=None, encoded_bf16=
             else:
                 entry = {
                     "lfm": "sigmoid_bias_top4",
+                    "lfm32": "sigmoid_bias_top4",
                     "flint": "sigmoid_top6",
                     "laguna": "sigmoid_bias_top8",
                 }[policy]

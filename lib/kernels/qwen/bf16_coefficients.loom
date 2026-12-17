@@ -13,15 +13,20 @@ func.decl @llm.epoch.recurrent_token_count(%epoch: buffer, %capacity: index) -> 
 
 func.decl @ggml.q8_0.bf16_partial(%width: index, %input_origin: offset, %weight_origin: offset, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (f32)
 
-kernel.def target(@llm.platform.target.wave32) @qwen4exp_gdn_coefficients(%active_rows: index) {
+func.decl pure @qwen4exp.storage_row_bytes(%width: index, %tag: index) -> (offset)
+
+template.decl @qwen4exp.weight_bf16_partial(%tag: index, %width: index, %input_origin: offset, %weight_origin: offset, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (f32)
+
+kernel.def target(@llm.platform.target.wave32) @qwen4exp_gdn_coefficients(%active_rows: index, %tag: index) {
   %heads = config.get @qwen4exp.model.ssm_value_heads : index
   %four = index.constant 4 : index
   %rows = index.div %heads, %four : index
   %c1 = index.constant 1 : index
   %threads = index.constant 128 : index
   kernel.launch.config workgroups(%rows, %active_rows, %c1) workgroup_size(%threads, %c1, %c1) : index
-} launch(%packed_weights: i1, %span_arg: buffer, %input_arg: buffer, %alpha_weight_arg: buffer, %beta_weight_arg: buffer, %alpha_arg: buffer, %beta_arg: buffer) {
-  %span, %input, %alpha_weight, %beta_weight, %alpha, %beta = buffer.assume.noalias %span_arg, %input_arg, %alpha_weight_arg, %beta_weight_arg, %alpha_arg, %beta_arg : buffer, buffer, buffer, buffer, buffer, buffer
+} launch(%tag: index, %packed_weights: i1, %span_arg: buffer, %input_arg: buffer, %alpha_weight_arg: buffer, %beta_weight_arg: buffer, %alpha_arg: buffer, %beta_arg: buffer) {
+  // The packed route has a single read-only bank for both projections.
+  %span, %input, %alpha, %beta = buffer.assume.noalias %span_arg, %input_arg, %alpha_arg, %beta_arg : buffer, buffer, buffer, buffer
   %tokens = config.get @loom_port.model.token_capacity : index
   %end = func.call @llm.epoch.recurrent_token_count(%span, %tokens) : (buffer, index) -> (index)
   %token = kernel.workgroup.id<y> : index
@@ -41,30 +46,34 @@ kernel.def target(@llm.platform.target.wave32) @qwen4exp_gdn_coefficients(%activ
     %origin = index.constant 0 : offset
     %alpha_view = buffer.view %alpha[%origin] : buffer -> view<[%tokens]x[%heads]xf32>
     %beta_view = buffer.view %beta[%origin] : buffer -> view<[%tokens]x[%heads]xf32>
-    %alpha_lane, %beta_lane = scf.if %packed_weights -> (f32, f32) {
+    %quantized = index.cmp ne, %tag, %c0_index : index
+    %packed_quantized = scalar.andi %packed_weights, %quantized : i1
+    %alpha_lane, %beta_lane = scf.if %packed_quantized -> (f32, f32) {
       %block = index.constant 32 : index
-      %blocks = index.div %width, %block : index
-      %packed_bytes = index.constant 34 : offset
-      %weight_bytes = index.scale %blocks, %packed_bytes : index, offset -> offset
+      %weight_bytes = func.call pure @qwen4exp.storage_row_bytes(%width, %tag) : (index, index) -> (offset)
       %beta_origin = index.scale %head, %weight_bytes : index, offset -> offset
       %alpha_row = index.add %head, %heads : index
       %alpha_origin = index.scale %alpha_row, %weight_bytes : index, offset -> offset
       %bf16_bytes = index.constant 2 : offset
       %row_bytes = index.scale %width, %bf16_bytes : index, offset -> offset
       %input_origin = index.scale %token, %row_bytes : index, offset -> offset
-      %alpha_dot = func.call @ggml.q8_0.bf16_partial(%width, %input_origin, %alpha_origin, %lane, %block, %input, %alpha_weight) : (index, offset, offset, index, index, buffer, buffer) -> (f32)
-      %beta_dot = func.call @ggml.q8_0.bf16_partial(%width, %input_origin, %beta_origin, %lane, %block, %input, %beta_weight) : (index, offset, offset, index, index, buffer, buffer) -> (f32)
+      %alpha_dot = template.apply<@qwen4exp.weight_bf16_partial>(%tag, %width, %input_origin, %alpha_origin, %lane, %block, %input, %alpha_weight_arg) : (index, index, offset, offset, index, index, buffer, buffer) -> (f32)
+      %beta_dot = template.apply<@qwen4exp.weight_bf16_partial>(%tag, %width, %input_origin, %beta_origin, %lane, %block, %input, %alpha_weight_arg) : (index, index, offset, offset, index, index, buffer, buffer) -> (f32)
       scf.yield %alpha_dot, %beta_dot : f32, f32
     } else {
       %input_view = buffer.view %input[%origin] : buffer -> view<[%tokens]x[%width]xbf16>
-      %alpha_weight_view = buffer.view %alpha_weight[%origin] : buffer -> view<[%heads]x[%width]xf32>
-      %beta_weight_view = buffer.view %beta_weight[%origin] : buffer -> view<[%heads]x[%width]xf32>
+      %packed_heads = index.add %heads, %heads : index
+      %alpha_rows = scf.select %packed_weights, %packed_heads, %heads : index
+      %alpha_shift = scf.select %packed_weights, %heads, %c0_index : index
+      %alpha_head = index.add %head, %alpha_shift : index
+      %alpha_weight_view = buffer.view %alpha_weight_arg[%origin] : buffer -> view<[%alpha_rows]x[%width]xf32>
+      %beta_weight_view = buffer.view %beta_weight_arg[%origin] : buffer -> view<[%heads]x[%width]xf32>
       %c0 = scalar.constant 0.0 : f32
       %c0v = vector.splatf 0.0 : vector<8xf32>
       %alpha_partial, %beta_partial = scf.for %channel = [%first to %width step %stride](%alpha_acc = %c0v : vector<8xf32>, %beta_acc = %c0v : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>) {
         %packed = vector.load %input_view[%token, %channel] : view<[%tokens]x[%width]xbf16> -> vector<8xbf16>
         %values = vector.extf %packed : vector<8xbf16> to vector<8xf32>
-        %alpha_values = vector.load %alpha_weight_view[%head, %channel] : view<[%heads]x[%width]xf32> -> vector<8xf32>
+        %alpha_values = vector.load %alpha_weight_view[%alpha_head, %channel] : view<[%alpha_rows]x[%width]xf32> -> vector<8xf32>
         %beta_values = vector.load %beta_weight_view[%head, %channel] : view<[%heads]x[%width]xf32> -> vector<8xf32>
         %next_alpha = vector.fmaf %values, %alpha_values, %alpha_acc : vector<8xf32>
         %next_beta = vector.fmaf %values, %beta_values, %beta_acc : vector<8xf32>

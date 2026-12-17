@@ -7,104 +7,9 @@
 // Q8_1_x4 packet accessor and subgroup-per-output schedule. The shared input
 // accessor is owned by iq4_xs.loom; no IQ4 weight decoding is used here.
 
-func.decl @ggml_iq4_q8_values32(%input: buffer, %row: offset, %block: index) -> (vector<32xf32>)
+func.decl @ggml.q8_1_x4.scaled_dot16x2(%weight: vector<32xi8>, %s0: f32, %s1: f32, %input: buffer, %row: offset, %block: index) -> (f32)
 
-func.def inline @ggml_q3_k_scale(%w: buffer, %origin: offset, %s_value: index) -> (f32) {
-  %s = index.assume %s_value [range(%s_value, 0, 15)] : index
-  %c4 = index.constant 4 : index
-  %c8 = index.constant 8 : index
-  %c2 = index.constant 2 : index
-  %sc_base = index.constant 96 : index
-  %lo_idx = index.rem %s, %c8 : index
-  %nib = index.div %s, %c8 : index
-  %hi_idx0 = index.rem %s, %c4 : index
-  %hi_idx = index.add %hi_idx0, %c8 : index
-  %hi_sh = index.div %s, %c4 : index
-  %lo_pos = index.add %sc_base, %lo_idx : index
-  %hi_pos = index.add %sc_base, %hi_idx : index
-  %lo_off = index.cast %lo_pos : index to offset
-  %hi_off = index.cast %hi_pos : index to offset
-  %lo_o = index.add %origin, %lo_off : offset
-  %hi_o = index.add %origin, %hi_off : offset
-  %lo_view = buffer.view %w[%lo_o] : buffer -> view<1xi8>
-  %hi_view = buffer.view %w[%hi_o] : buffer -> view<1xi8>
-  %lo_b = view.load %lo_view[0] : view<1xi8> -> i8
-  %hi_b = view.load %hi_view[0] : view<1xi8> -> i8
-  %lo32 = scalar.extui %lo_b : i8 to i32
-  %hi32 = scalar.extui %hi_b : i8 to i32
-  %nib32 = index.cast %nib : index to i32
-  %hsh32 = index.cast %hi_sh : index to i32
-  %c4_i32 = scalar.constant 4 : i32
-  %c2_i32 = scalar.constant 2 : i32
-  %c15 = scalar.constant 15 : i32
-  %c3 = scalar.constant 3 : i32
-  %c32 = scalar.constant 32 : i32
-  %lsh = scalar.muli %nib32, %c4_i32 : i32
-  %hsh = scalar.muli %hsh32, %c2_i32 : i32
-  %lo_s = scalar.shrui %lo32, %lsh : i32
-  %lo = scalar.andi %lo_s, %c15 : i32
-  %hi_s = scalar.shrui %hi32, %hsh : i32
-  %hi_m = scalar.andi %hi_s, %c3 : i32
-  %hi = scalar.shli %hi_m, %c4_i32 : i32
-  %sc = scalar.ori %lo, %hi : i32
-  %centered = scalar.subi %sc, %c32 : i32
-  %scf = scalar.sitofp %centered : i32 to f32
-  %d_bytes = index.constant 108 : offset
-  %d_o = index.add %origin, %d_bytes : offset
-  %d_view = buffer.view %w[%d_o] : buffer -> view<1xf16>
-  %d_half = view.load %d_view[0] : view<1xf16> -> f16
-  %d = scalar.extf %d_half : f16 to f32
-  %dl = scalar.mulf %d, %scf : f32
-  func.return %dl : f32
-}
-
-// Group g (32 values) of a Q3_K superblock: half n = g/4, shift j = g%4;
-// q = ((qs[32 n + l] >> 2j) & 3) - (hmask[l] bit g ? 0 : 4); scales 2g (l < 16) and 2g+1.
-func.def inline @ggml_q3_k_values(%w: buffer, %origin: offset, %group: index) -> (vector<32xf32>) {
-  %g = index.assume %group [range(%group, 0, 7)] : index
-  %c2 = index.constant 2 : index
-  %c4 = index.constant 4 : index
-  %c32 = index.constant 32 : index
-  %c1 = index.constant 1 : index
-  %n = index.div %g, %c4 : index
-  %j = index.rem %g, %c4 : index
-  %n32 = index.mul %n, %c32 : index
-  %qs_pos = index.add %c32, %n32 : index
-  %qs_off = index.cast %qs_pos : index to offset
-  %qs_origin = index.add %origin, %qs_off : offset
-  %hm_view = buffer.view %w[%origin] : buffer -> view<32xi8>
-  %qs_view = buffer.view %w[%qs_origin] : buffer -> view<32xi8>
-  %hm = vector.load %hm_view[0] : view<32xi8> -> vector<32xi8>
-  %qs = vector.load %qs_view[0] : view<32xi8> -> vector<32xi8>
-  %jq = index.mul %j, %c2 : index
-  %jq32 = index.cast %jq : index to i32
-  %jq8 = scalar.trunci %jq32 : i32 to i8
-  %shift_q = vector.splat %jq8 : vector<32xi8>
-  %g32 = index.cast %g : index to i32
-  %g8 = scalar.trunci %g32 : i32 to i8
-  %shift_h = vector.splat %g8 : vector<32xi8>
-  %three = vector.splati 3 : vector<32xi8>
-  %one = vector.splati 1 : vector<32xi8>
-  %two8 = vector.splati 2 : vector<32xi8>
-  %qsh = vector.shrui %qs, %shift_q : vector<32xi8>
-  %low = vector.andi %qsh, %three : vector<32xi8>
-  %hsh = vector.shrui %hm, %shift_h : vector<32xi8>
-  %hbit = vector.andi %hsh, %one : vector<32xi8>
-  %hb2 = vector.shli %hbit, %two8 : vector<32xi8>
-  %code = vector.ori %low, %hb2 : vector<32xi8>
-  %codef = vector.uitofp %code : vector<32xi8> to vector<32xf32>
-  %four_f = vector.splatf 4.0 : vector<32xf32>
-  %centered = vector.subf %codef, %four_f : vector<32xf32>
-  %s0 = index.mul %g, %c2 : index
-  %s1 = index.add %s0, %c1 : index
-  %dl0 = func.call @ggml_q3_k_scale(%w, %origin, %s0) : (buffer, offset, index) -> (f32)
-  %dl1 = func.call @ggml_q3_k_scale(%w, %origin, %s1) : (buffer, offset, index) -> (f32)
-  %v0 = vector.splat %dl0 : vector<16xf32>
-  %v1 = vector.splat %dl1 : vector<16xf32>
-  %scale_v = vector.concat<0> %v0, %v1 : vector<16xf32>, vector<16xf32> -> vector<32xf32>
-  %values = vector.mulf %centered, %scale_v : vector<32xf32>
-  func.return %values : vector<32xf32>
-}
+func.decl @ggml_q3_k_codes(%w: buffer, %origin: offset, %group: index) -> (vector<32xi8>, f32, f32)
 
 config.decl @ggml.linear_q3k_q8_1_x4.token_capacity : %value: index where [range(%value, 1, 2048)]
 
@@ -168,9 +73,8 @@ kernel.def target(@llm.platform.target.wave32) export("ggml_linear_q3k_q8_1_x4")
         %within = index.rem %group, %eight : index
         %block_add = index.scale %block, %block_bytes : index, offset -> offset
         %origin = index.add %weight_row, %block_add : offset
-        %w = func.call @ggml_q3_k_values(%weight_noalias, %origin, %within) : (buffer, offset, index) -> (vector<32xf32>)
-        %x = func.call @ggml_iq4_q8_values32(%input_noalias, %input_row, %group) : (buffer, offset, index) -> (vector<32xf32>)
-        %dot = vector.dotf<reassoc|contract> %w, %x, %zero_f32 : vector<32xf32>, vector<32xf32>, f32
+        %w, %s0, %s1 = func.call @ggml_q3_k_codes(%weight_noalias, %origin, %within) : (buffer, offset, index) -> (vector<32xi8>, f32, f32)
+        %dot = func.call @ggml.q8_1_x4.scaled_dot16x2(%w, %s0, %s1, %input_noalias, %input_row, %group) : (vector<32xi8>, f32, f32, buffer, offset, index) -> (f32)
         scf.yield %dot : f32
       } else {
         scf.yield %zero_f32 : f32

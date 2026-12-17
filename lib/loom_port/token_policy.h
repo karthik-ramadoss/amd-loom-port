@@ -3,6 +3,7 @@
 #ifndef LOOM_PORT_LIB_LOOM_PORT_TOKEN_POLICY_H_
 #define LOOM_PORT_LIB_LOOM_PORT_TOKEN_POLICY_H_
 #include "lib/loom_port/publication.h"
+#include "lib/loom_port/tokenizer_materialization.h"
 #include <cstdio>
 #include <cstddef>
 #include <cstdint>
@@ -49,23 +50,25 @@ private:
                                    const model::TextMetadata &,
                                    std::string_view, PreparedTokenBindings *,
                                    std::string *,
-                                   const std::vector<TokenIdentity> &);
+                                   const std::vector<TokenIdentity> &,
+                                   NativeTokenizer);
   friend bool FinalizeTokenPolicy(FILE *, const PreparedTokenBindings &,
                                   const model::TextMetadata &,
                                   const std::optional<PublicationTokenFacts> &,
                                   const std::vector<std::string> &,
                                   const std::vector<std::string> &,
-                                  BoundTokenPolicy *, std::string *);
+                                  BoundTokenPolicy *, std::string *, bool);
 };
 // external_names comes from the existing compiler's lexical binding analysis.
 // Referenced missing roles stay absent, retaining source guards and defaults.
 // Native ID/piece/special mismatches for available consumed roles fail before
 // analysis. Model/pre are retained as facts, without profile admission.
+// A supplied tokenizer must have been validated for these exact JSON bytes.
 bool PrepareTokenBindings(
     const std::vector<std::string> &external_names, const model::TextMetadata &,
     std::string_view tokenizer_json, PreparedTokenBindings *out,
-    std::string *error,
-    const std::vector<TokenIdentity> &visible_controls = {});
+    std::string *error, const std::vector<TokenIdentity> &visible_controls = {},
+    NativeTokenizer tokenizer = {});
 // Resolves a GGUF/native special at the end of each analyzed literal exit,
 // permitting source framing before it and only whitespace after it. Prefer the
 // earliest qualifying occurrence, then the longest piece there. If identities
@@ -76,13 +79,15 @@ bool PrepareTokenBindings(
 // may close a frame without becoming a stop. Its GGUF/native identity must
 // match; runtime EOS still comes from publication or declared EOS and reuse is
 // disabled. Ordinary text delimiters add no atomic obligations; only actual
-// native consumers contribute required_atomic_markers.
+// native consumers contribute required_atomic_markers. Built-in ChatML may
+// keep its literal frame ending when the vocabulary has no matching special.
 bool FinalizeTokenPolicy(
     FILE *gguf, const PreparedTokenBindings &, const model::TextMetadata &,
     const std::optional<PublicationTokenFacts> &,
     const std::vector<std::string> &frame_suffixes,
     const std::vector<std::string> &required_atomic_markers,
-    BoundTokenPolicy *out, std::string *error);
+    BoundTokenPolicy *out, std::string *error,
+    bool allow_literal_frame_suffix = false);
 // Data-only bytes emitter shared by package binding and focused native
 // fixtures.
 std::string EmitTerminalMarkerSource(std::string_view piece);

@@ -1,13 +1,82 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
-// IQ2_S and IQ3_S share the original IQ3 per-lane decoded-32 contraction.
+// Low-bit packed formats share a per-lane decoded-K32 contraction.
 // A device template shares the launch body and keeps subgroup ops in the kernel.
-func.decl @ggml_iq4_q8_values32(%input: buffer, %row: offset, %block: index) -> (vector<32xf32>)
 
-template.decl @ggml.iq256.values(%tag: index, %weight: buffer, %origin: offset, %group: index) -> (vector<32xf32>)
+func.decl @ggml.q2_0.codes32(%weight: buffer, %origin: offset, %group: index) -> (vector<32xi8>, f32)
 
-func.def inline @ggml_iq256_q8_1_x4_row_lane(%tag: index, %block_bytes: offset, %input_size: index, %weight_noalias: buffer, %weight_row: offset, %input_noalias: buffer, %input_row: offset, %lane_value: index) -> (f32) {
-  %width = index.assume %input_size [range(%input_size, 256, 32768), multiple_of(%input_size, 256)] : index
+func.decl @ggml.iq1.codes32(%medium: i1, %weight: buffer, %origin: offset, %group: index) -> (vector<32xi8>, f32, f32)
+
+func.decl @ggml.iq2_s.codes32(%weight: buffer, %origin: offset, %group: index) -> (vector<32xi8>, f32, f32)
+
+func.decl @ggml.iq3_s.codes32(%weight: buffer, %origin: offset, %group: index) -> (vector<32xi8>, f32)
+
+func.decl @ggml.iq3_xxs.codes32(%weight: buffer, %origin: offset, %group: index) -> (vector<32xi8>, f32)
+
+func.decl @ggml.q2_k.q8_dot32(%weight: buffer, %origin: offset, %group: index, %input: buffer, %row: offset, %block: index) -> (f32)
+
+func.decl @ggml.q8_1_x4.scaled_dot32(%weight: vector<32xi8>, %weight_scale: f32, %input: buffer, %row: offset, %block: index) -> (f32)
+
+func.decl @ggml.q8_1_x4.scaled_dot16x2(%weight: vector<32xi8>, %s0: f32, %s1: f32, %input: buffer, %row: offset, %block: index) -> (f32)
+
+func.decl @ggml_iq2_q8_dot32(%tag: index, %weight: buffer, %origin: offset, %group: index, %input: buffer, %input_row: offset, %input_group: index) -> (f32)
+
+template.decl @ggml.iq256.dot32(%tag: index, %weight: buffer, %origin: offset, %within: index, %input: buffer, %row: offset, %group: index) -> (f32)
+
+template.def<@ggml.iq256.dot32> device @ggml_iq256_dot_q2_k(%tag: index, %weight: buffer, %origin: offset, %within: index, %input: buffer, %row: offset, %group: index) -> (f32) where [eq(%tag, 10)] {
+  %dot = func.call @ggml.q2_k.q8_dot32(%weight, %origin, %within, %input, %row, %group) : (buffer, offset, index, buffer, offset, index) -> (f32)
+  template.return %dot : f32
+}
+
+template.def<@ggml.iq256.dot32> device @ggml_iq256_dot_iq2(%tag: index, %weight: buffer, %origin: offset, %within: index, %input: buffer, %row: offset, %group: index) -> (f32) where [range(%tag, 16, 17)] {
+  %dot = func.call @ggml_iq2_q8_dot32(%tag, %weight, %origin, %within, %input, %row, %group) : (index, buffer, offset, index, buffer, offset, index) -> (f32)
+  template.return %dot : f32
+}
+
+template.def<@ggml.iq256.dot32> device @ggml_iq256_dot_iq3_xxs(%tag: index, %weight: buffer, %origin: offset, %within: index, %input: buffer, %row: offset, %group: index) -> (f32) where [eq(%tag, 18)] {
+  %codes, %scale = func.call @ggml.iq3_xxs.codes32(%weight, %origin, %within) : (buffer, offset, index) -> (vector<32xi8>, f32)
+  %dot = func.call @ggml.q8_1_x4.scaled_dot32(%codes, %scale, %input, %row, %group) : (vector<32xi8>, f32, buffer, offset, index) -> (f32)
+  template.return %dot : f32
+}
+
+template.def<@ggml.iq256.dot32> device @ggml_iq256_dot_iq3_s(%tag: index, %weight: buffer, %origin: offset, %within: index, %input: buffer, %row: offset, %group: index) -> (f32) where [eq(%tag, 21)] {
+  %codes, %scale = func.call @ggml.iq3_s.codes32(%weight, %origin, %within) : (buffer, offset, index) -> (vector<32xi8>, f32)
+  %dot = func.call @ggml.q8_1_x4.scaled_dot32(%codes, %scale, %input, %row, %group) : (vector<32xi8>, f32, buffer, offset, index) -> (f32)
+  template.return %dot : f32
+}
+
+template.def<@ggml.iq256.dot32> device @ggml_iq256_dot_iq2_s(%tag: index, %weight: buffer, %origin: offset, %within: index, %input: buffer, %row: offset, %group: index) -> (f32) where [eq(%tag, 22)] {
+  %codes, %s0, %s1 = func.call @ggml.iq2_s.codes32(%weight, %origin, %within) : (buffer, offset, index) -> (vector<32xi8>, f32, f32)
+  %dot = func.call @ggml.q8_1_x4.scaled_dot16x2(%codes, %s0, %s1, %input, %row, %group) : (vector<32xi8>, f32, f32, buffer, offset, index) -> (f32)
+  template.return %dot : f32
+}
+
+func.def inline @ggml_ultralow_q8_dot32(%tag: index, %block_bytes: offset, %weight: buffer, %row: offset, %group: index, %input: buffer, %input_row: offset) -> (f32) {
+  %q2_tag = index.constant 42 : index
+  %m_tag = index.constant 29 : index
+  %q2 = index.cmp eq, %tag, %q2_tag : index
+  %medium = index.cmp eq, %tag, %m_tag : index
+  %two = index.constant 2 : index
+  %eight = index.constant 8 : index
+  %groups = scf.select %q2, %two, %eight : index
+  %block = index.div %group, %groups : index
+  %within = index.rem %group, %groups : index
+  %offset = index.scale %block, %block_bytes : index, offset -> offset
+  %origin = index.add %row, %offset : offset
+  %dot = scf.if %q2 -> (f32) {
+    %codes, %scale = func.call @ggml.q2_0.codes32(%weight, %origin, %within) : (buffer, offset, index) -> (vector<32xi8>, f32)
+    %value = func.call @ggml.q8_1_x4.scaled_dot32(%codes, %scale, %input, %input_row, %group) : (vector<32xi8>, f32, buffer, offset, index) -> (f32)
+    scf.yield %value : f32
+  } else {
+    %codes, %s0, %s1 = func.call @ggml.iq1.codes32(%medium, %weight, %origin, %within) : (i1, buffer, offset, index) -> (vector<32xi8>, f32, f32)
+    %value = func.call @ggml.q8_1_x4.scaled_dot16x2(%codes, %s0, %s1, %input, %input_row, %group) : (vector<32xi8>, f32, f32, buffer, offset, index) -> (f32)
+    scf.yield %value : f32
+  }
+  func.return %dot : f32
+}
+
+func.def inline @ggml_iq256_q8_1_x4_row_lane(%ultralow: i1, %tag: index, %block_bytes: offset, %input_size: index, %weight_noalias: buffer, %weight_row: offset, %input_noalias: buffer, %input_row: offset, %lane_value: index) -> (f32) {
+  %width = index.assume %input_size [range(%input_size, 128, 32768), multiple_of(%input_size, 128)] : index
   %lane = index.assume %lane_value [range(%lane_value, 0, 63)] : index
   %zero = index.constant 0 : index
   %eight = index.constant 8 : index
@@ -20,13 +89,17 @@ func.def inline @ggml_iq256_q8_1_x4_row_lane(%tag: index, %block_bytes: offset, 
     %live = index.cmp ult, %group0, %groups : index
     %contribution = scf.if %live -> (f32) {
       %group = index.assume %group0 [range(%group0, 0, 1023), lt(%group0, %groups)] : index
-      %block = index.div %group, %eight : index
-      %within = index.rem %group, %eight : index
-      %block_add = index.scale %block, %block_bytes : index, offset -> offset
-      %origin = index.add %weight_row, %block_add : offset
-      %w = template.apply<@ggml.iq256.values>(%tag, %weight_noalias, %origin, %within) : (index, buffer, offset, index) -> (vector<32xf32>)
-      %x = func.call @ggml_iq4_q8_values32(%input_noalias, %input_row, %group) : (buffer, offset, index) -> (vector<32xf32>)
-      %dot = vector.dotf<reassoc|contract> %w, %x, %zero_f32 : vector<32xf32>, vector<32xf32>, f32
+      %dot = scf.if %ultralow -> (f32) {
+        %value = func.call @ggml_ultralow_q8_dot32(%tag, %block_bytes, %weight_noalias, %weight_row, %group, %input_noalias, %input_row) : (index, offset, buffer, offset, index, buffer, offset) -> (f32)
+        scf.yield %value : f32
+      } else {
+        %block = index.div %group, %eight : index
+        %within = index.rem %group, %eight : index
+        %offset = index.scale %block, %block_bytes : index, offset -> offset
+        %origin = index.add %weight_row, %offset : offset
+        %value = template.apply<@ggml.iq256.dot32>(%tag, %weight_noalias, %origin, %within, %input_noalias, %input_row, %group) : (index, buffer, offset, index, buffer, offset, index) -> (f32)
+        scf.yield %value : f32
+      }
       scf.yield %dot : f32
     } else {
       scf.yield %zero_f32 : f32
@@ -37,11 +110,11 @@ func.def inline @ggml_iq256_q8_1_x4_row_lane(%tag: index, %block_bytes: offset, 
   func.return %sum : f32
 }
 
-template.decl @ggml.iq256.project(%tag: index, %block_bytes: offset, %token_capacity: index, %output_capacity: index, %token_count: index, %input_size: index, %output_size: index, %input_noalias: buffer, %weight_noalias: buffer, %output_noalias: buffer)
+template.decl @ggml.iq256.project(%ultralow: i1, %tag: index, %block_bytes: offset, %token_capacity: index, %output_capacity: index, %token_count: index, %input_size: index, %output_size: index, %input_noalias: buffer, %weight_noalias: buffer, %output_noalias: buffer)
 
-template.def<@ggml.iq256.project> device @ggml_iq256_project(%tag: index, %block_bytes: offset, %token_capacity: index, %output_capacity: index, %token_count: index, %input_size: index, %output_size: index, %input_noalias: buffer, %weight_noalias: buffer, %output_noalias: buffer) {
+template.def<@ggml.iq256.project> device @ggml_iq256_project(%ultralow: i1, %tag: index, %block_bytes: offset, %token_capacity: index, %output_capacity: index, %token_count: index, %input_size: index, %output_size: index, %input_noalias: buffer, %weight_noalias: buffer, %output_noalias: buffer) {
   %tokens = index.assume %token_count [range(%token_count, 1, 2048), le(%token_count, %token_capacity)] : index
-  %width = index.assume %input_size [range(%input_size, 256, 32768), multiple_of(%input_size, 256)] : index
+  %width = index.assume %input_size [range(%input_size, 128, 32768), multiple_of(%input_size, 128)] : index
   %columns = index.assume %output_size [range(%output_size, 1, 262144), le(%output_size, %output_capacity)] : index
   %token0 = kernel.workgroup.id<y> : index
   %token = index.assume %token0 [lt(%token0, %tokens)] : index
@@ -52,6 +125,10 @@ template.def<@ggml.iq256.project> device @ggml_iq256_project(%tag: index, %block
   %zero = index.constant 0 : index
   %c128 = index.constant 128 : index
   %c256 = index.constant 256 : index
+  %c64 = index.constant 64 : index
+  %q2_tag = index.constant 42 : index
+  %is_q2 = index.cmp eq, %tag, %q2_tag : index
+  %block_width = scf.select %is_q2, %c64, %c256 : index
   %threads = index.constant 256 : index
   %subgroup = target.subgroup.size : index
   %channels_per_group = index.div %threads, %subgroup : index
@@ -59,7 +136,7 @@ template.def<@ggml.iq256.project> device @ggml_iq256_project(%tag: index, %block
   %channel = index.add %tile_base, %wave : index
   %valid = index.cmp ult, %channel, %columns : index
   %packed_bytes = index.constant 144 : offset
-  %superblocks = index.div %width, %c256 : index
+  %superblocks = index.div %width, %block_width : index
   %weight_row_bytes = index.scale %superblocks, %block_bytes : index, offset -> offset
   %weight_row = index.scale %channel, %weight_row_bytes : index, offset -> offset
   %packets = index.div %width, %c128 : index
@@ -67,7 +144,7 @@ template.def<@ggml.iq256.project> device @ggml_iq256_project(%tag: index, %block
   %input_row = index.scale %token, %input_row_bytes : index, offset -> offset
   %zero_f32 = scalar.constant 0.0 : f32
   %partial = scf.if %valid -> (f32) {
-    %sum = func.call @ggml_iq256_q8_1_x4_row_lane(%tag, %block_bytes, %width, %weight_noalias, %weight_row, %input_noalias, %input_row, %lane) : (index, offset, index, buffer, offset, buffer, offset, index) -> (f32)
+    %sum = func.call @ggml_iq256_q8_1_x4_row_lane(%ultralow, %tag, %block_bytes, %width, %weight_noalias, %weight_row, %input_noalias, %input_row, %lane) : (i1, index, offset, index, buffer, offset, buffer, offset, index) -> (f32)
     scf.yield %sum : f32
   } else {
     scf.yield %zero_f32 : f32
@@ -83,4 +160,55 @@ template.def<@ggml.iq256.project> device @ggml_iq256_project(%tag: index, %block
     }
   }
   template.return
+}
+
+// Canonical low-bit formats share one parameterized launch.
+target.decl @llm.platform.target.wave32
+
+kernel.def target(@llm.platform.target.wave32) @ggml_linear_lowbit256_q8_1_x4(%rows: index, %width: index, %columns: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 256 : index
+  %subgroup = target.subgroup.size : index
+  %per_tile = index.div %threads, %subgroup : index
+  %tail = index.sub %per_tile, %one : index
+  %padded = index.add %columns, %tail : index
+  %tiles = index.div %padded, %per_tile : index
+  kernel.launch.config workgroups(%tiles, %rows, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%tag: index, %active: index, %capacity: index, %k: index, %n: index, %input: buffer, %weight: buffer, %output: buffer) {
+  %x, %w, %y = buffer.assume.noalias %input, %weight, %output : buffer, buffer, buffer
+  %legacy = scalar.constant false : i1
+  %q2 = index.constant 10 : index
+  %is_q2 = index.cmp eq, %tag, %q2 : index
+  scf.if %is_q2 {
+    %stride = index.constant 84 : offset
+    template.apply<@ggml.iq256.project>(%legacy, %q2, %stride, %capacity, %n, %active, %k, %n, %x, %w, %y) : (i1, index, offset, index, index, index, index, index, buffer, buffer, buffer)
+  } else {
+    %iq3 = index.constant 18 : index
+    %stride = index.constant 98 : offset
+    template.apply<@ggml.iq256.project>(%legacy, %iq3, %stride, %capacity, %n, %active, %k, %n, %x, %w, %y) : (i1, index, offset, index, index, index, index, index, buffer, buffer, buffer)
+  }
+  kernel.return
+}
+
+func.def pure inline @ggml_ultralow_grid(%token_count: index, %output_size: index, %subgroup: index) -> (index, index, index, index) {
+  %tokens = index.assume %token_count [range(%token_count, 1, 2048)] : index
+  %columns = index.assume %output_size [range(%output_size, 1, 262144)] : index
+  %one = index.constant 1 : index
+  %threads = index.constant 256 : index
+  %channels_per_group = index.div %threads, %subgroup : index
+  %tail = index.sub %channels_per_group, %one : index
+  %padded = index.add %columns, %tail : index
+  %tiles = index.div %padded, %channels_per_group : index
+  func.return %tiles, %tokens, %one, %threads : index, index, index, index
+}
+
+kernel.def target(@llm.platform.target.wave32) @ggml_ultralow_q8_1_x4(%tag: index, %token_count: index, %output_size: index) {
+  %subgroup = target.subgroup.size : index
+  %tiles, %tokens, %one, %threads = func.call pure @ggml_ultralow_grid(%token_count, %output_size, %subgroup) : (index, index, index) -> (index, index, index, index)
+  kernel.launch.config workgroups(%tiles, %tokens, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%tag: index, %token_count: index, %row_capacity: index, %input_size: index, %output_size: index, %block_bytes: offset, %input: buffer, %weight: buffer, %output: buffer) {
+  %input_noalias, %weight_noalias, %output_noalias = buffer.assume.noalias %input, %weight, %output : buffer, buffer, buffer
+  %ultralow = scalar.constant true : i1
+  template.apply<@ggml.iq256.project>(%ultralow, %tag, %block_bytes, %row_capacity, %output_size, %token_count, %input_size, %output_size, %input_noalias, %weight_noalias, %output_noalias) : (i1, index, offset, index, index, index, index, index, buffer, buffer, buffer)
+  kernel.return
 }

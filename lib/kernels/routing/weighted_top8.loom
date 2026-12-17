@@ -11,7 +11,7 @@ target.decl @llm.platform.target.wave32
 
 func.def public inline @llm.routing.weighted_topk_body(%tokens_arg: index, %width_arg: index, %top_arg: index, %count: buffer, %ys: buffer, %wts: buffer, %y: buffer, %seeded: i1, %post_add: i1, %seed: buffer) {
   %tokens = index.assume %tokens_arg [range(%tokens_arg, 1, 512)] : index
-  %top = index.assume %top_arg [range(%top_arg, 4, 10), multiple_of(%top_arg, 2)] : index
+  %top = index.assume %top_arg [range(%top_arg, 1, 16)] : index
   %token_id = kernel.workgroup.id<x> : index
   %token = index.assume %token_id [lt(%token_id, %tokens)] : index
   %thread_id = kernel.workitem.id<x> : index
@@ -41,7 +41,7 @@ func.def public inline @llm.routing.weighted_topk_body(%tokens_arg: index, %widt
         scf.yield %zero_f : f32
       }
       %combined = scf.for %slot = [%c0 to %top step %c1](%acc = %initial : f32) -> (f32) {
-        %selected = index.assume %slot [range(%slot, 0, 9), lt(%slot, %top)] : index
+        %selected = index.assume %slot [range(%slot, 0, 15), lt(%slot, %top)] : index
         %weight = view.load %w_view[%token, %selected] : view<[%tokens]x[%top]xf32> -> f32
         %value = view.load %ys_view[%token, %selected, %ch] : view<[%tokens]x[%top]x[%cH]xf32> -> f32
         %next = scalar.fmaf %weight, %value, %acc : f32
@@ -307,7 +307,7 @@ kernel.def target(@llm.platform.target.wave32) @llm.routing.weighted_next_norm(%
   kernel.launch.config workgroups(%rows, %one, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%rows_arg: index, %top_arg: index, %publish_packet: i1, %epsilon: f32, %count: buffer, %products: buffer, %weights: buffer, %seed: buffer, %residual: buffer, %gamma: buffer, %normalized: buffer, %packet: buffer) {
   %rows = index.assume %rows_arg [range(%rows_arg, 1, 512)] : index
-  %top = index.assume %top_arg [range(%top_arg, 4, 10), multiple_of(%top_arg, 2)] : index
+  %top = index.assume %top_arg [range(%top_arg, 1, 16)] : index
   %row0 = kernel.workgroup.id<x> : index
   %row = index.assume %row0 [lt(%row0, %rows)] : index
   %tid0 = kernel.workitem.id<x> : index

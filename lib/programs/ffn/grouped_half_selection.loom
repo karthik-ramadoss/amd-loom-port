@@ -11,40 +11,63 @@ kernel.decl @llm.experts.mxfp4_gate_up_small(%n: index, %tokens: index, %minimum
 
 kernel.decl @llm.experts.mxfp4_down_small(%n: index, %tokens: index, %minimum: index, %control: view<3xi32>) launch(%n_arg: index, %tokens_arg: index, %count: buffer, %ids: buffer, %x: buffer, %w: buffer, %bd: buffer, %y: buffer)
 
-kernel.decl @gemma4_expert_geglu_small(%n: index, %tokens: index, %minimum: index, %control: view<3xi32>) launch(%n_arg: index, %tokens_arg: index, %count: buffer, %ids: buffer, %x: buffer, %w: buffer, %w2: buffer, %y: buffer)
+kernel.decl @gemma4_expert_geglu_small(%codec: index, %n: index, %tokens: index, %minimum: index, %control: view<3xi32>) launch(%tag: index, %n_arg: index, %tokens_arg: index, %count: buffer, %ids: buffer, %x: buffer, %w: buffer, %w2: buffer, %y: buffer)
 
-kernel.decl @gemma4_expert_down_q5_0_small(%n: index, %tokens: index, %minimum: index, %control: view<3xi32>) launch(%n_arg: index, %tokens_arg: index, %count: buffer, %ids: buffer, %x: buffer, %w: buffer, %y: buffer)
+kernel.decl @gemma4_expert_down_q5_small(%codec: index, %n: index, %tokens: index, %minimum: index, %control: view<3xi32>) launch(%tag: index, %n_arg: index, %tokens_arg: index, %count: buffer, %ids: buffer, %x: buffer, %w: buffer, %y: buffer)
 
 kernel.decl @gemma4_expert_down_q8_0_small(%n: index, %tokens: index, %minimum: index, %control: view<3xi32>) launch(%n_arg: index, %tokens_arg: index, %count: buffer, %ids: buffer, %x: buffer, %w: buffer, %y: buffer)
 
+func.decl pure @llm.experts.encoding_block(%tag: index) -> (index, index)
+
 template.decl @llm.ffn.grouped_half.equal(%actual: index, %expected: index)
 
-template.decl @llm.ffn.grouped_half.q4_selected_body(%M: index, %threshold: index, %q8: i1, %DB: index, %count: view<3xi32>, %ids: view<[%M]x8xi32>, %input: view<[%M]x2816xf32>, %gate: view<285474816xi8>, %down: view<[%DB]xi8>, %output: view<[%M]x8x2816xf32>)
+template.decl @llm.ffn.fused_geglu_experts_selected(%M: index, %gt: index, %tag: index, %GB: index, %DB: index, %count: view<3xi32>, %ids: view<[%M]x8xi32>, %input: view<[%M]x2816xf32>, %gate: view<[%GB]xi8>, %down: view<[%DB]xi8>, %output: view<[%M]x8x2816xf32>)
 
-template.def<@llm.ffn.grouped_half.q4_selected_body> @llm_grouped_q4_selected_body(%M: index, %threshold: index, %q8: i1, %DB: index, %count: view<3xi32>, %ids: view<[%M]x8xi32>, %input: view<[%M]x2816xf32>, %gate: view<285474816xi8>, %down: view<[%DB]xi8>, %output: view<[%M]x8x2816xf32>) where [range(%M, 1, 512)] {
+template.def<@llm.ffn.fused_geglu_experts_selected> @llm_fused_geglu_experts_selected(%M: index, %gt: index, %tag: index, %GB: index, %DB: index, %count: view<3xi32>, %ids: view<[%M]x8xi32>, %input: view<[%M]x2816xf32>, %gate: view<[%GB]xi8>, %down: view<[%DB]xi8>, %output: view<[%M]x8x2816xf32>) where [range(%M, 1, 512)] {
   %zero = index.constant 0 : index
-  %large_capacity = index.cmp uge, %M, %threshold : index
+  %q4_tag = index.constant 12 : index
+  %q4 = index.cmp eq, %gt, %q4_tag : index
+  %block_values, %block_bytes = func.call pure @llm.experts.encoding_block(%gt) : (index) -> (index, index)
+  %width = index.constant 2816 : index
+  %gate_rows = index.constant 180224 : index
+  %blocks_per_row = index.div %width, %block_values : index
+  %bytes_per_row = index.mul %blocks_per_row, %block_bytes : index
+  %gate_extent = index.mul %gate_rows, %bytes_per_row : index
+  template.apply<@llm.ffn.grouped_half.equal>(%GB, %gate_extent) : (index, index)
+  %threshold = index.constant 64 : index
+  %q8_tag = index.constant 8 : index
+  %q8 = index.cmp eq, %tag, %q8_tag : index
+  %q5_0_tag = index.constant 6 : index
+  %q5_0 = index.cmp eq, %tag, %q5_0_tag : index
+  %grouped_down = scalar.ori %q5_0, %q8 : i1
+  %grouped_supported = scalar.andi %q4, %grouped_down : i1
+  %has_capacity = index.cmp uge, %M, %threshold : index
+  %large_capacity = scalar.andi %has_capacity, %grouped_supported : i1
   %minimum = scf.select %large_capacity, %threshold, %zero : index
   scf.if %large_capacity {
-    template.apply<@llm.ffn.grouped_half.q4_experts_body>(%M, %minimum, %q8, %DB, %count, %ids, %input, %gate, %down, %output) : (index, index, i1, index, view<3xi32>, view<[%M]x8xi32>, view<[%M]x2816xf32>, view<285474816xi8>, view<[%DB]xi8>, view<[%M]x8x2816xf32>)
+    %q4_gate = view.subview %gate[%zero] : view<[%GB]xi8> -> view<285474816xi8>
+    template.apply<@llm.ffn.grouped_half.q4_experts_body>(%M, %minimum, %q8, %DB, %count, %ids, %input, %q4_gate, %down, %output) : (index, index, i1, index, view<3xi32>, view<[%M]x8xi32>, view<[%M]x2816xf32>, view<285474816xi8>, view<[%DB]xi8>, view<[%M]x8x2816xf32>)
   }
   %fanout = index.constant 8 : index
   %hidden = index.constant 704 : index
-  %width = index.constant 2816 : index
   %A = index.mul %M, %fanout : index
   %elements = index.mul %A, %hidden : index
   %word = index.constant 4 : offset
   %bytes = index.scale %elements, %word : index, offset -> offset
   %activated = buffer.alloca<global> align(256) %bytes : buffer
-  kernel.launch @gemma4_expert_geglu_small[%hidden, %A, %minimum, %count](%hidden, %A, %count, %ids, %input, %gate, %gate, %activated) : [index, index, index, view<3xi32>](index, index, view<3xi32>, view<[%M]x8xi32>, view<[%M]x2816xf32>, view<285474816xi8>, view<285474816xi8>, buffer)
+  kernel.launch @gemma4_expert_geglu_small[%gt, %hidden, %A, %minimum, %count](%gt, %hidden, %A, %count, %ids, %input, %gate, %gate, %activated) : [index, index, index, index, view<3xi32>](index, index, index, view<3xi32>, view<[%M]x8xi32>, view<[%M]x2816xf32>, view<[%GB]xi8>, view<[%GB]xi8>, buffer)
   scf.if %q8 {
     %expected = index.constant 269615104 : index
     template.apply<@llm.ffn.grouped_half.equal>(%DB, %expected) : (index, index)
     kernel.launch @gemma4_expert_down_q8_0_small[%width, %A, %minimum, %count](%width, %A, %count, %ids, %activated, %down, %output) : [index, index, index, view<3xi32>](index, index, view<3xi32>, view<[%M]x8xi32>, buffer, view<[%DB]xi8>, view<[%M]x8x2816xf32>)
   } else {
-    %expected = index.constant 174456832 : index
+    %down_values, %down_bytes = func.call pure @llm.experts.encoding_block(%tag) : (index) -> (index, index)
+    %down_blocks = index.div %hidden, %down_values : index
+    %down_row_bytes = index.mul %down_blocks, %down_bytes : index
+    %down_rows = index.constant 360448 : index
+    %expected = index.mul %down_rows, %down_row_bytes : index
     template.apply<@llm.ffn.grouped_half.equal>(%DB, %expected) : (index, index)
-    kernel.launch @gemma4_expert_down_q5_0_small[%width, %A, %minimum, %count](%width, %A, %count, %ids, %activated, %down, %output) : [index, index, index, view<3xi32>](index, index, view<3xi32>, view<[%M]x8xi32>, buffer, view<[%DB]xi8>, view<[%M]x8x2816xf32>)
+    kernel.launch @gemma4_expert_down_q5_small[%tag, %width, %A, %minimum, %count](%tag, %width, %A, %count, %ids, %activated, %down, %output) : [index, index, index, index, view<3xi32>](index, index, index, view<3xi32>, view<[%M]x8xi32>, buffer, view<[%DB]xi8>, view<[%M]x8x2816xf32>)
   }
   template.return
 }
@@ -76,18 +99,89 @@ kernel.def @llm.experts.mxfp4_short_grouping_count() {
   kernel.return
 }
 
-template.decl @llm.ffn.grouped_half.mxfp4_selected_body(%M: index, %threshold: index, %filter_short_window: i1, %count: view<3xi32>, %ids: view<[%M]x4xi32>, %input: view<[%M]x2880xf32>, %gate: view<141004800xi8>, %up: view<141004800xi8>, %down: view<141004800xi8>, %bg: view<32x2880xf32>, %bu: view<32x2880xf32>, %bd: view<32x2880xf32>, %output: view<[%M]x4x2880xf32>)
+target.decl @llm.platform.target.wave32
 
-template.def<@llm.ffn.grouped_half.mxfp4_selected_body> @llm_grouped_mxfp4_selected_body(%M: index, %threshold: index, %filter_short_window: i1, %count: view<3xi32>, %ids: view<[%M]x4xi32>, %input: view<[%M]x2880xf32>, %gate: view<141004800xi8>, %up: view<141004800xi8>, %down: view<141004800xi8>, %bg: view<32x2880xf32>, %bu: view<32x2880xf32>, %bd: view<32x2880xf32>, %output: view<[%M]x4x2880xf32>) where [range(%M, 1, 512)] {
+func.decl @llm.experts.group_effective_id(%experts: index, %clamp: i1, %raw_id: i32) -> (i32)
+
+// Small groups benefit from half WMMA only when routes reuse enough expert
+// weights. A wave ballots the distinct expert IDs in the live prefix.
+kernel.def target(@llm.platform.target.wave32) @llm.experts.mxfp4_small_grouping_count() {
+  %one = index.constant 1 : index
+  %wave = index.constant 32 : index
+  kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%wave, %one, %one) : index
+} launch(%M: index, %count: buffer, %ids: buffer, %selection_count: buffer) {
+  %origin = index.constant 0 : offset
+  %source = buffer.view %count[%origin] : buffer -> view<3xi32>
+  %selection = buffer.view %selection_count[%origin] : buffer -> view<3xi32>
+  %routes = buffer.view %ids[%origin] : buffer -> view<[%M]x4xi32>
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %fanout = index.constant 4 : index
+  %experts = index.constant 32 : index
+  %minimum = scalar.constant 16 : i32
+  %expert_limit = scalar.constant 8 : i32
+  %zero32 = scalar.constant 0 : i32
+  %one32 = scalar.constant 1 : i32
+  %clamp = scalar.constant true : i1
+  %active = view.load %source[0] : view<3xi32> -> i32
+  %capacity32 = index.cast %M : index to i32
+  %enough = scalar.cmpi sge, %active, %minimum : i32
+  %fits = scalar.cmpi sle, %active, %capacity32 : i32
+  %eligible = scalar.andi %enough, %fits : i1
+  %lane = kernel.subgroup.lane.id : index
+  %selected = scf.if %eligible -> (i32) {
+    %active_rows = index.cast %active : i32 to index
+    %live = index.cmp ult, %lane, %active_rows : index
+    %mask = scf.if %live -> (i32) {
+      %row = index.assume %lane [lt(%lane, %M)] : index
+      %bits = scf.for %slot = [%zero to %fanout step %one](%seen = %zero32 : i32) -> (i32) unroll {
+        %raw_id = view.load %routes[%row, %slot] : view<[%M]x4xi32> -> i32
+        %id = func.call @llm.experts.group_effective_id(%experts, %clamp, %raw_id) : (index, i1, i32) -> (i32)
+        %bit = scalar.shli %one32, %id : i32
+        %next = scalar.ori %seen, %bit : i32
+        scf.yield %next : i32
+      }
+      scf.yield %bits : i32
+    } else {
+      scf.yield %zero32 : i32
+    }
+    %union = kernel.subgroup.reduce<ori> %mask : i32
+    %distinct = scalar.ctpopi %union : i32
+    %reused = scalar.cmpi sle, %distinct, %expert_limit : i32
+    %kept = scf.select %reused, %active, %zero32 : i32
+    scf.yield %kept : i32
+  } else {
+    scf.yield %zero32 : i32
+  }
+  %leader = index.cmp eq, %lane, %zero : index
+  scf.if %leader {
+    %second = view.load %source[1] : view<3xi32> -> i32
+    %third = view.load %source[2] : view<3xi32> -> i32
+    view.store %selected, %selection[0] : i32, view<3xi32>
+    view.store %second, %selection[1] : i32, view<3xi32>
+    view.store %third, %selection[2] : i32, view<3xi32>
+  }
+  kernel.return
+}
+
+template.decl @llm.ffn.grouped_half.mxfp4_selected_body(%M: index, %threshold: index, %filter_grouping: i1, %count: view<3xi32>, %ids: view<[%M]x4xi32>, %input: view<[%M]x2880xf32>, %gate: view<141004800xi8>, %up: view<141004800xi8>, %down: view<141004800xi8>, %bg: view<32x2880xf32>, %bu: view<32x2880xf32>, %bd: view<32x2880xf32>, %output: view<[%M]x4x2880xf32>)
+
+template.def<@llm.ffn.grouped_half.mxfp4_selected_body> @llm_grouped_mxfp4_selected_body(%M: index, %threshold: index, %filter_grouping: i1, %count: view<3xi32>, %ids: view<[%M]x4xi32>, %input: view<[%M]x2880xf32>, %gate: view<141004800xi8>, %up: view<141004800xi8>, %down: view<141004800xi8>, %bg: view<32x2880xf32>, %bu: view<32x2880xf32>, %bd: view<32x2880xf32>, %output: view<[%M]x4x2880xf32>) where [range(%M, 1, 512)] {
 
   %zero = index.constant 0 : index
   %large_capacity = index.cmp uge, %M, %threshold : index
   %minimum = scf.select %large_capacity, %threshold, %zero : index
-  %selection_count = scf.if %filter_short_window -> (view<3xi32>) {
+  %selection_count = scf.if %filter_grouping -> (view<3xi32>) {
     %bytes = index.constant 12 : offset
     %origin = index.constant 0 : offset
     %storage = buffer.alloca<global> align(16) %bytes : buffer
-    kernel.launch @llm.experts.mxfp4_short_grouping_count(%count, %storage) : (view<3xi32>, buffer)
+    %small_limit = index.constant 32 : index
+    %small_batch = index.cmp ule, %M, %small_limit : index
+    scf.if %small_batch {
+      kernel.launch @llm.experts.mxfp4_small_grouping_count(%M, %count, %ids, %storage) : (index, view<3xi32>, view<[%M]x4xi32>, buffer)
+    } else {
+      kernel.launch @llm.experts.mxfp4_short_grouping_count(%count, %storage) : (view<3xi32>, buffer)
+    }
     %view = buffer.view %storage[%origin] : buffer -> view<3xi32>
     scf.yield %view : view<3xi32>
   } else {
@@ -117,31 +211,13 @@ template.def<@llm.ffn.grouped_half.mxfp4_experts_selected> @llm_grouped_mxfp4_ex
   %has_grouped_workspace = index.cmp uge, %M, %grouped_capacity : index
   %fits_short_capacity = index.cmp ult, %M, %next_grouped_capacity : index
   %use_short_grouping = scalar.andi %has_grouped_workspace, %fits_short_capacity : i1
-  %threshold = scf.select %use_short_grouping, %grouped_minimum, %grouped_capacity : index
-  template.apply<@llm.ffn.grouped_half.mxfp4_selected_body>(%M, %threshold, %use_short_grouping, %count, %ids, %input, %gate, %up, %down, %bg, %bu, %bd, %output) : (index, index, i1, view<3xi32>, view<[%M]x4xi32>, view<[%M]x2880xf32>, view<141004800xi8>, view<141004800xi8>, view<141004800xi8>, view<32x2880xf32>, view<32x2880xf32>, view<32x2880xf32>, view<[%M]x4x2880xf32>)
-  template.return
-}
-
-template.decl @llm.ffn.grouped_half.q4_q8_experts_selected(%M: index, %count: view<3xi32>, %ids: view<[%M]x8xi32>, %input: view<[%M]x2816xf32>, %gate: view<285474816xi8>, %down: view<269615104xi8>, %output: view<[%M]x8x2816xf32>)
-
-template.def<@llm.ffn.grouped_half.q4_q8_experts_selected> @llm_grouped_q4_q8_experts_selected(%M: index, %count: view<3xi32>, %ids: view<[%M]x8xi32>, %input: view<[%M]x2816xf32>, %gate: view<285474816xi8>, %down: view<269615104xi8>, %output: view<[%M]x8x2816xf32>) where [range(%M, 1, 512)] {
-
-  %q8 = scalar.constant true : i1
-  %DB = index.constant 269615104 : index
-  %threshold = index.constant 64 : index
-  template.apply<@llm.ffn.grouped_half.q4_selected_body>(%M, %threshold, %q8, %DB, %count, %ids, %input, %gate, %down, %output) : (index, index, i1, index, view<3xi32>, view<[%M]x8xi32>, view<[%M]x2816xf32>, view<285474816xi8>, view<269615104xi8>, view<[%M]x8x2816xf32>)
-
-  template.return
-}
-
-template.decl @llm.ffn.grouped_half.q4_q5_experts_selected(%M: index, %count: view<3xi32>, %ids: view<[%M]x8xi32>, %input: view<[%M]x2816xf32>, %gate: view<285474816xi8>, %down: view<174456832xi8>, %output: view<[%M]x8x2816xf32>)
-
-template.def<@llm.ffn.grouped_half.q4_q5_experts_selected> @llm_grouped_q4_q5_experts_selected(%M: index, %count: view<3xi32>, %ids: view<[%M]x8xi32>, %input: view<[%M]x2816xf32>, %gate: view<285474816xi8>, %down: view<174456832xi8>, %output: view<[%M]x8x2816xf32>) where [range(%M, 1, 512)] {
-
-  %q8 = scalar.constant false : i1
-  %DB = index.constant 174456832 : index
-  %threshold = index.constant 64 : index
-  template.apply<@llm.ffn.grouped_half.q4_selected_body>(%M, %threshold, %q8, %DB, %count, %ids, %input, %gate, %down, %output) : (index, index, i1, index, view<3xi32>, view<[%M]x8xi32>, view<[%M]x2816xf32>, view<285474816xi8>, view<174456832xi8>, view<[%M]x8x2816xf32>)
-
+  %small_batch = index.constant 16 : index
+  %small_enough = index.cmp ule, %M, %grouped_minimum : index
+  %large_enough = index.cmp uge, %M, %small_batch : index
+  %use_small_grouping = scalar.andi %small_enough, %large_enough : i1
+  %ordinary_threshold = scf.select %use_short_grouping, %grouped_minimum, %grouped_capacity : index
+  %threshold = scf.select %use_small_grouping, %small_batch, %ordinary_threshold : index
+  %filter_grouping = scalar.ori %use_small_grouping, %use_short_grouping : i1
+  template.apply<@llm.ffn.grouped_half.mxfp4_selected_body>(%M, %threshold, %filter_grouping, %count, %ids, %input, %gate, %up, %down, %bg, %bu, %bd, %output) : (index, index, i1, view<3xi32>, view<[%M]x4xi32>, view<[%M]x2880xf32>, view<141004800xi8>, view<141004800xi8>, view<141004800xi8>, view<32x2880xf32>, view<32x2880xf32>, view<32x2880xf32>, view<[%M]x4x2880xf32>)
   template.return
 }

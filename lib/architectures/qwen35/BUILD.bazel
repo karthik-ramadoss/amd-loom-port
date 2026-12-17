@@ -35,6 +35,8 @@ _NUMERICAL_SOURCES = [
     "//lib/kernels/qwen/attention:attention_common.loom",
     "//lib/kernels/attention:rotary.loom",
     "//lib/kernels/attention:normalization.loom",
+    "//lib/kernels/normalization:active_rmsnorm.loom",
+    "//lib/kernels/normalization:pack_q8.loom",
     "//lib/kernels/qwen/attention:attention_prefill.loom",
     "//lib/kernels/qwen/attention:attention_prefill_wmma.loom",
     "//lib/kernels/qwen/attention:attention_spans.loom",

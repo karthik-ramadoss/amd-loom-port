@@ -1,0 +1,34 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// One contiguous sequence per call. Control is {active rows, absolute start}.
+// Inputs and output are F32 [rows, heads, width], except beta [rows, heads].
+// State is [heads, value, key], history is [Q/K/V, heads, width, taps-1].
+// Convolution coefficients use that history order plus the current tap.
+// The decay bias and scale are [heads, width] and [heads]; norm is [width].
+// Pass a positive epsilon and finite nonpositive log-decay lower bound.
+// An active start at zero resets state and history. Invalid descriptors
+// leave both unchanged and zero the output. Buffers must be disjoint.
+
+kernel.decl @llm.decoder.kda_rows(%grid_heads: index) launch(%rows: index, %heads: index, %width: index, %taps: index, %epsilon: f32, %lower: f32, %control: buffer, %q_input: buffer, %k_input: buffer, %v_input: buffer, %decay_input: buffer, %beta_input: buffer, %gate_input: buffer, %conv_q: buffer, %conv_k: buffer, %conv_v: buffer, %conv_k_origin: offset, %conv_v_origin: offset, %control_origin: offset, %history_origin: offset, %state_origin: offset, %decay_scale: buffer, %decay_bias: buffer, %norm: buffer, %history: buffer, %state: buffer, %output: buffer)
+
+template.decl @llm.decoder.kda(%rows: index, %heads: index, %width: index, %taps: index, %epsilon: f32, %lower: f32, %control: buffer, %q_input: buffer, %k_input: buffer, %v_input: buffer, %decay_input: buffer, %beta_input: buffer, %gate_input: buffer, %conv_weights: buffer, %decay_scale: buffer, %decay_bias: buffer, %norm: buffer, %history: buffer, %state: buffer, %output: buffer)
+
+template.def<@llm.decoder.kda> @llm_decoder_kda(%rows: index, %heads: index, %width: index, %taps: index, %epsilon: f32, %lower: f32, %control: buffer, %q_input: buffer, %k_input: buffer, %v_input: buffer, %decay_input: buffer, %beta_input: buffer, %gate_input: buffer, %conv_weights: buffer, %decay_scale: buffer, %decay_bias: buffer, %norm: buffer, %history: buffer, %state: buffer, %output: buffer) where [range(%rows, 1, 512), range(%heads, 1, 128), range(%width, 1, 128), range(%taps, 2, 16)] {
+  %zero = index.constant 0 : offset
+  %four = index.constant 4 : offset
+  %channels = index.mul %heads, %width : index
+  %elements = index.mul %channels, %taps : index
+  %plane = index.scale %elements, %four : index, offset -> offset
+  %third = index.add %plane, %plane : offset
+  kernel.launch @llm.decoder.kda_rows[%heads](%rows, %heads, %width, %taps, %epsilon, %lower, %control, %q_input, %k_input, %v_input, %decay_input, %beta_input, %gate_input, %conv_weights, %conv_weights, %conv_weights, %plane, %third, %zero, %zero, %zero, %decay_scale, %decay_bias, %norm, %history, %state, %output) : [index](index, index, index, index, f32, f32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, offset, offset, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer)
+  template.return
+}
+
+template.decl @llm.decoder.kda_separate(%rows: index, %heads: index, %width: index, %taps: index, %channels: index, %conv_channels: index, %epsilon: f32, %lower: f32, %control: buffer, %q_input: buffer, %k_input: buffer, %v_input: buffer, %decay_input: buffer, %beta_input: buffer, %gate_input: buffer, %conv_q: view<[%conv_channels]xf32>, %conv_k: view<[%conv_channels]xf32>, %conv_v: view<[%conv_channels]xf32>, %control_origin: offset, %history_origin: offset, %state_origin: offset, %decay_scale: view<[%heads]xf32>, %decay_bias: view<[%channels]xf32>, %norm: view<[%width]xf32>, %history: buffer, %state: buffer, %output: buffer)
+
+template.def<@llm.decoder.kda_separate> @llm_decoder_kda_separate(%rows: index, %heads: index, %width: index, %taps: index, %channels: index, %conv_channels: index, %epsilon: f32, %lower: f32, %control: buffer, %q_input: buffer, %k_input: buffer, %v_input: buffer, %decay_input: buffer, %beta_input: buffer, %gate_input: buffer, %conv_q: view<[%conv_channels]xf32>, %conv_k: view<[%conv_channels]xf32>, %conv_v: view<[%conv_channels]xf32>, %control_origin: offset, %history_origin: offset, %state_origin: offset, %decay_scale: view<[%heads]xf32>, %decay_bias: view<[%channels]xf32>, %norm: view<[%width]xf32>, %history: buffer, %state: buffer, %output: buffer) where [range(%rows, 1, 512), range(%heads, 1, 128), range(%width, 1, 128), range(%taps, 2, 16)] {
+  %zero = index.constant 0 : offset
+  kernel.launch @llm.decoder.kda_rows[%heads](%rows, %heads, %width, %taps, %epsilon, %lower, %control, %q_input, %k_input, %v_input, %decay_input, %beta_input, %gate_input, %conv_q, %conv_k, %conv_v, %zero, %zero, %control_origin, %history_origin, %state_origin, %decay_scale, %decay_bias, %norm, %history, %state, %output) : [index](index, index, index, index, f32, f32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, view<[%conv_channels]xf32>, view<[%conv_channels]xf32>, view<[%conv_channels]xf32>, offset, offset, offset, offset, offset, view<[%heads]xf32>, view<[%channels]xf32>, view<[%width]xf32>, buffer, buffer, buffer)
+  template.return
+}

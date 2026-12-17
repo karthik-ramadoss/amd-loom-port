@@ -127,6 +127,8 @@ check.scenario @shortconv3.n1_base37 {
   check.return
 }
 
+check.benchmark<@shortconv3.n1_base37> @bench_shortconv3_n1_base37
+
 check.scenario @shortconv3.n2_base0 {
   check.trial[1](%trial: index, %entropy: check.entropy) {
     %count = check.generate.fill value(2) : tensor<3xi32>

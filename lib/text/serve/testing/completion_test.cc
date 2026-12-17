@@ -9,6 +9,7 @@
 #include "lib/text/serve/request_emitter.h"
 #include "lib/loom_port/token_policy.h"
 #include "gtest/gtest.h"
+#include <array>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -812,6 +813,27 @@ TEST_F(CompletionTest, LoopGenerationAndTerminalWhitespaceKeepExactReflow) {
       "8");
 }
 
+TEST_F(CompletionTest, InlineLiteralSuffixKeepsExactReflow) {
+  constexpr std::string_view source =
+      "{% for m in messages %}{% if m.role == 'assistant' %}"
+      "{{ '<assistant>' + m.content + ('' if loop.last and continue_final_message else '</turn>') }}"
+      "{% else %}{{ '<user>' + m.content + '</turn>' }}{% endif %}{% endfor %}"
+      "{% if add_generation_prompt %}{{ '<assistant>' }}{% endif %}";
+  ASSERT_NO_FATAL_FAILURE(PrepareReflow(source));
+  EXPECT_EQ(
+      Render(
+          R"({"messages":[{"role":"assistant","content":"Prior"}],"add_generation_prompt":false,"continue_final_message":true})"),
+      "8");
+  EXPECT_EQ(
+      Render(
+          R"({"messages":[{"role":"assistant","content":"Prior"}],"add_generation_prompt":false,"continue_final_message":false})"),
+      "0");
+  EXPECT_EQ(
+      Render(
+          R"({"messages":[{"role":"user","content":"Prior"}],"add_generation_prompt":false,"continue_final_message":true})"),
+      "0");
+}
+
 TEST_F(CompletionTest, LoopGenerationPreservesThePriorMessageTrailingBytes) {
   constexpr std::string_view source =
       "{% for m in messages %}"
@@ -1375,6 +1397,90 @@ TEST(CompletionFactsTest, PresenceAdmissionDoesNotExposeCallCounts) {
     EXPECT_NE(diagnostic.message.find("not call-list count"), std::string::npos)
         << diagnostic.message;
     EXPECT_EQ(turn.renderer.source, "preserved");
+  }
+}
+
+// Golden bytes from Jinja2 3.1.6 with trim_blocks and lstrip_blocks.
+TEST_F(CompletionTest, HistoryCarriedCallFlagMatchesJinja2) {
+  constexpr std::string_view source =
+      R"JINJA({% set flags = namespace(sent=false) %}{% for m in messages %}
+{%- if m.role == 'assistant' and m.content is none %}
+{%- for call in m.tool_calls %}
+{%- if not flags.sent %}{{ '<assistant><calls><call>' + call.type + ':' + call.function.name + '\n```json\n' + call.function.arguments + '\n```</call>' }}{% set flags.sent = true %}
+{%- else %}{{ '\n<call>' + call.type + ':' + call.function.name + '\n```json\n' + call.function.arguments + '\n```</call></calls></turn>' }}{% endif %}
+{%- endfor %}
+{%- elif m.role == 'assistant' %}{{ '<assistant>' + m.content + '</turn>' }}
+{%- else %}{{ '<user>' + m.content + '</turn>' }}{% endif %}
+{%- endfor %}{% if add_generation_prompt %}{{ '<assistant>' }}{% endif %})JINJA";
+  struct Golden {
+    const char *request;
+    const char *prompt;
+    std::array<const char *, 3> completion;
+  };
+  constexpr Golden cases[] = {
+      {R"JSON({"messages":[{"role":"user","content":"Next"}],"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{}}}}]})JSON",
+       "<user>Next</turn><assistant>",
+       {
+           "<user>Next</turn><assistant>answer</turn>",
+           "<user>Next</turn><assistant><calls><call>function:lookup\n"
+           "```json\n"
+           "{}\n"
+           "```</call>",
+           "<user>Next</turn><assistant><calls><call>function:lookup\n"
+           "```json\n"
+           "{}\n"
+           "```</call>\n"
+           "<call>function:lookup\n"
+           "```json\n"
+           "{}\n"
+           "```</call></calls></turn>",
+       }},
+      {R"JSON({"messages":[{"role":"user","content":"First"},{"role":"assistant","content":null,"tool_calls":[{"type":"function","function":{"name":"lookup","arguments":"{\"x\":1}"}}]},{"role":"user","content":"Next"}],"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{}}}}]})JSON",
+       "<user>First</turn><assistant><calls><call>function:lookup\n"
+       "```json\n"
+       "{\"x\":1}\n"
+       "```</call><user>Next</turn><assistant>",
+       {
+           "<user>First</turn><assistant><calls><call>function:lookup\n"
+           "```json\n"
+           "{\"x\":1}\n"
+           "```</call><user>Next</turn><assistant>answer</turn>",
+           "<user>First</turn><assistant><calls><call>function:lookup\n"
+           "```json\n"
+           "{\"x\":1}\n"
+           "```</call><user>Next</turn>\n"
+           "<call>function:lookup\n"
+           "```json\n"
+           "{}\n"
+           "```</call></calls></turn>",
+           "<user>First</turn><assistant><calls><call>function:lookup\n"
+           "```json\n"
+           "{\"x\":1}\n"
+           "```</call><user>Next</turn>\n"
+           "<call>function:lookup\n"
+           "```json\n"
+           "{}\n"
+           "```</call></calls></turn>\n"
+           "<call>function:lookup\n"
+           "```json\n"
+           "{}\n"
+           "```</call></calls></turn>",
+       }},
+  };
+  for (bool bytecode : {false, true}) {
+    bytecode_ = bytecode;
+    SCOPED_TRACE(bytecode ? "bytecode" : "source");
+    ASSERT_NO_FATAL_FAILURE(PrepareLive(source));
+    for (const auto &golden : cases)
+      EXPECT_EQ(Render(golden.request), golden.prompt);
+    for (int calls = 0; calls <= 2; ++calls) {
+      SCOPED_TRACE(calls);
+      ASSERT_NO_FATAL_FAILURE(Prepare(source, calls ? "" : "answer", "", "{}",
+                                      0, false, "different response", false, 0,
+                                      calls));
+      for (const auto &golden : cases)
+        EXPECT_EQ(Render(golden.request), golden.completion[calls]);
+    }
   }
 }
 

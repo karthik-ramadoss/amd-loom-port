@@ -66,32 +66,43 @@ func.def public inline @llm.routing.project_f32(%tokens: index, %token: index, %
   func.return
 }
 
+// Keep the expert dot-product order identical for fused and split routing.
+func.def public inline @llm.routing.project_f32_expert_wave(%tokens: index, %token: index, %experts: index, %expert: index, %groups: index, %input: buffer, %weights: buffer) -> (f32) {
+  %zero = index.constant 0 : index
+  %warp = index.constant 32 : index
+  %lane = kernel.subgroup.lane.id : index
+  %origin = index.constant 0 : offset
+  %x = buffer.view %input[%origin] : buffer -> view<[%tokens]x[%groups]x32xf32>
+  %w = buffer.view %weights[%origin] : buffer -> view<[%experts]x[%groups]x32xf32>
+  %initial = scalar.constant 0.0 : f32
+  %partial = scf.for %group = [%lane to %groups step %warp](%acc = %initial : f32) -> (f32) {
+    %g = index.assume %group [range(%group, 0, 255), lt(%group, %groups)] : index
+    %xv = vector.load %x[%token, %g, %zero] : view<[%tokens]x[%groups]x32xf32> -> vector<32xf32>
+    %wv = vector.load %w[%expert, %g, %zero] : view<[%experts]x[%groups]x32xf32> -> vector<32xf32>
+    %dot = vector.dotf<reassoc|contract> %xv, %wv, %initial : vector<32xf32>, vector<32xf32>, f32
+    %next = scalar.addf %acc, %dot : f32
+    scf.yield %next : f32
+  }
+  %logit = kernel.subgroup.reduce<addf> %partial : f32
+  func.return %logit : f32
+}
+
 // Unaligned expert counts use one expert per wave iteration. No padded
 // rows are read from the checkpoint, and the softmax sees the same extent.
 func.def public inline @llm.routing.project_f32_expert_tail(%tokens: index, %token: index, %experts: index, %width_arg: index, %input: buffer, %weights: buffer, %logits: buffer) {
   %width = index.assume %width_arg [range(%width_arg, 512, 8192), multiple_of(%width_arg, 32)] : index
   %zero = index.constant 0 : index
   %origin = index.constant 0 : offset
-  %stride = index.constant 8 : index
   %warp = index.constant 32 : index
+  %threads = kernel.workgroup.size<x> : index
+  %stride = index.div %threads, %warp : index
   %wave = kernel.subgroup.id : index
   %lane = kernel.subgroup.lane.id : index
   %leader = index.cmp eq, %lane, %zero : index
   %groups = index.div %width, %warp : index
-  %x = buffer.view %input[%origin] : buffer -> view<[%tokens]x[%groups]x32xf32>
-  %w = buffer.view %weights[%origin] : buffer -> view<[%experts]x[%groups]x32xf32>
   %y = buffer.view %logits[%origin] : buffer -> view<[%experts]xf32>
-  %initial = scalar.constant 0.0 : f32
   scf.for %expert = [%wave to %experts step %stride] {
-    %partial = scf.for %group = [%lane to %groups step %warp](%acc = %initial : f32) -> (f32) {
-      %g = index.assume %group [range(%group, 0, 255), lt(%group, %groups)] : index
-      %xv = vector.load %x[%token, %g, %zero] : view<[%tokens]x[%groups]x32xf32> -> vector<32xf32>
-      %wv = vector.load %w[%expert, %g, %zero] : view<[%experts]x[%groups]x32xf32> -> vector<32xf32>
-      %dot = vector.dotf<reassoc|contract> %xv, %wv, %initial : vector<32xf32>, vector<32xf32>, f32
-      %next = scalar.addf %acc, %dot : f32
-      scf.yield %next : f32
-    }
-    %logit = kernel.subgroup.reduce<addf> %partial : f32
+    %logit = func.call @llm.routing.project_f32_expert_wave(%tokens, %token, %experts, %expert, %groups, %input, %weights) : (index, index, index, index, index, buffer, buffer) -> (f32)
     scf.if %leader {
       view.store %logit, %y[%expert] : f32, view<[%experts]xf32>
     }

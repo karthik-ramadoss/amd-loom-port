@@ -151,7 +151,7 @@ struct Encoding {
   uint64_t bytes;
   const char *name;
 };
-Encoding Storage(uint32_t type) {
+Encoding Storage(uint32_t type, const std::string &tensor_name = {}) {
   // Exact GGML storage layouts used by the maintained numerical operations.
   switch (type) {
   case 0:
@@ -170,6 +170,8 @@ Encoding Storage(uint32_t type) {
     return {32, 24, "q5_1"};
   case 8:
     return {32, 34, "q8_0"};
+  case 10:
+    return {256, 84, "q2_K"};
   case 11:
     return {256, 110, "q3_K"};
   case 12:
@@ -178,6 +180,16 @@ Encoding Storage(uint32_t type) {
     return {256, 176, "q5_K"};
   case 14:
     return {256, 210, "q6_K"};
+  case 16:
+    return {256, 66, "iq2_XXS"};
+  case 17:
+    return {256, 74, "iq2_XS"};
+  case 18:
+    return {256, 98, "iq3_xxs"};
+  case 19:
+    return {256, 50, "iq1_S"};
+  case 29:
+    return {256, 56, "iq1_M"};
   case 20:
     return {32, 18, "iq4_NL"};
   case 21:
@@ -192,8 +204,12 @@ Encoding Storage(uint32_t type) {
     return {64, 36, "nvfp4"};
   case 41:
     return {128, 18, "q1_0"};
+  case 42:
+    return {64, 18, "q2_0"};
   default:
-    throw std::runtime_error("unsupported GGUF tensor encoding");
+    throw std::runtime_error(
+        "unsupported GGUF tensor encoding: " + tensor_name + " (GGML type " +
+        std::to_string(type) + ")");
   }
 }
 uint64_t SplitInteger(const GgufCatalog &catalog, const char *key) {
@@ -368,7 +384,7 @@ bool ReadGgufCatalog(FILE *file, GgufCatalog *info, std::string *error,
         elements = Multiply(elements, extent);
       }
       tensor.storage_type = reader.Number(4);
-      const auto encoding = Storage(tensor.storage_type);
+      const auto encoding = Storage(tensor.storage_type, tensor.name);
       Require(uint64_t(tensor.normalized_extents[0]) % encoding.block == 0,
               "GGUF tensor row is not divisible by encoding block size");
       tensor.storage_name = encoding.name;

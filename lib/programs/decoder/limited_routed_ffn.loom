@@ -1,12 +1,16 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
+config.decl @loom_port.model.hidden_size : index
+
+config.decl @loom_port.model.limited_expert_scale : f32
+
 func.decl pure @loom_port.config.layer_swiglu_limits(%layer: index) -> (index, index)
 
 template.decl @llm.ffn.corrected_shared_limited(%layer: index, %phase: index, %rows: index, %scale: f32, %hidden: index, %gamma: view<[%hidden]xf32>, %parameters: buffer, %residual: buffer, %count: buffer, %routed_limit: f32, %shared_limit: f32)
 
 command.def @loom_port.decoder.ffn(%layer: index, %phase: index, %rows: index) launch(%parameters: buffer, %residual: buffer, %count: buffer) where [range(%rows, 1, 512)] {
   %hidden = config.get @loom_port.model.hidden_size : index
-  %scale = scalar.constant 3.0 : f32
+  %scale = config.get @loom_port.model.limited_expert_scale : f32
   %norm = command.parameter %parameters, "blk.{}.ffn_norm.weight"[%layer] : view<[%hidden]xf32>
   %routed_bits, %shared_bits = func.call pure @loom_port.config.layer_swiglu_limits(%layer) : (index) -> (index, index)
   %routed_i32 = index.cast %routed_bits : index to i32

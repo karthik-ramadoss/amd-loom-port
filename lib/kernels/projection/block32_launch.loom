@@ -93,7 +93,10 @@ kernel.def target(@llm.platform.target.tuned_wave32) @llm.projection.block32_pai
 } launch(%input_width: index, %columns: index, %row_bytes: offset, %packed: buffer, %weight: buffer, %output: buffer) {
   %waves = index.constant 2 : index
   %tag = index.constant 8 : index
-  %partial = scalar.constant false : i1
+  %zero = index.constant 0 : index
+  %tile = index.constant 128 : index
+  %remainder = index.rem %input_width, %tile : index
+  %partial = index.cmp ne, %remainder, %zero : index
   template.apply<@llm.projection.block32_pair_body>(%partial, %waves, %tag, %input_width, %columns, %row_bytes, %packed, %weight, %output) : (i1, index, index, index, index, offset, buffer, buffer, buffer)
   kernel.return
 }

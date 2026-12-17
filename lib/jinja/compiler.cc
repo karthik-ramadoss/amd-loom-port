@@ -25,6 +25,45 @@ namespace {
 using internal::Lowering;
 using internal::LoweringProduct;
 
+void ReportLoweringFailure(std::string_view source, Diagnostic &error) {
+  const std::string_view message = error.message;
+  constexpr std::pair<std::string_view, std::string_view> named[]{
+      {"unsupported filter or arguments: ", "filter."},
+      {"unsupported value test: ", "test."},
+      {"unsupported method or arguments: ", "method."},
+      {"unsupported call or arguments: ", "call."},
+      {"unsupported loop attribute: ", "loop.attribute."},
+  };
+  for (const auto &[prefix, tag] : named) {
+    if (message.substr(0, prefix.size()) == prefix) {
+      error.unsupported = true;
+      AddMissingFeature(source, error.offset,
+                        std::string(tag) +
+                            std::string(message.substr(prefix.size())),
+                        message, error);
+      break;
+    }
+  }
+  if (message.substr(0, 7) == "format " ||
+      message == "break in a filtered loop is unsupported") {
+    error.unsupported = true;
+    AddMissingFeature(source, error.offset,
+                      message.substr(0, 7) == "format " ? "method.format"
+                                                        : "statement.break",
+                      message, error);
+  }
+  if (!error.unsupported &&
+      (message.find("unsupported") != std::string_view::npos ||
+       message.find("not supported") != std::string_view::npos ||
+       message.find("cannot be captured by macros") !=
+           std::string_view::npos)) {
+    error.unsupported = true;
+    AddMissingFeature(source, error.offset, "lowering.constraint", message,
+                      error);
+  }
+  CollectMissingSyntax(source, error);
+}
+
 bool MatchOwnership(const GeneratedTemplate &part, Diagnostic &error) {
   if (!part.module) {
     if (part.literals.empty() && part.macro_fragments.empty())
@@ -327,6 +366,8 @@ bool internal::CompileTemplate(const SourceTemplate &unit,
   GeneratedTemplate generated;
   Lowering lowering(source, &error);
   if (!lowering.Run(unit.ast(), &generated, &unit.macro_analysis())) {
+    if (diagnostic)
+      ReportLoweringFailure(source, error);
     LocateDiagnostic(source, source_name, &error);
     if (diagnostic)
       *diagnostic = std::move(error);

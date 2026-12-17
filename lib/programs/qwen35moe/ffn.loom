@@ -10,8 +10,6 @@ template.decl @llm.ffn.direct_routed(%C: index, %D: index, %F: index, %X: index,
 
 template.decl @llm.ffn.matrix_swiglu_products_prepared(%rows: index, %hidden: index, %ffn: index, %gt: index, %ut: index, %dt: index, %gb: index, %ub: index, %db: index, %count: buffer, %normal: buffer, %gate_weight: view<[%gb]xi8>, %up_weight: view<[%ub]xi8>, %down_weight: view<[%db]xi8>, %down: buffer, %prepared: i1, %packet: buffer, %factors: buffer)
 
-template.decl @llm.projection.f32_rows(%rows: index, %input_width: index, %output_width: index, %count: buffer, %input: buffer, %weight: view<[%output_width]x[%input_width]xf32>, %output: buffer)
-
 kernel.decl @qwen38_residual_add_f32_prefill(%rows: index) launch(%capacity: index, %lhs: buffer, %rhs: buffer, %output: buffer)
 
 func.decl pure @llm.projection.regular_pair_eligible(%C: index, %K: index, %N: index, %gt: index, %ut: index) -> (i1)
@@ -43,35 +41,9 @@ func.decl pure @loom_port.config.layer_shared_ffn(%layer: index) -> (index, inde
 
 kernel.decl @loom_port.qwen35moe.combine(%rows: index) launch(%count: buffer, %logits: buffer, %shared: buffer, %routed: buffer)
 
-template.decl @llm.ffn.project_shared_router(%rows: index, %hidden: index, %layer: index, %parameters: buffer, %count: buffer, %input: buffer, %output: buffer)
+func.decl pure @loom_port.config.layer_shared_router(%layer: index) -> (index, index)
 
-template.decl @llm.ffn.project_f32_shared_router(%rows: index, %hidden: index, %count: buffer, %input: buffer, %router: view<1x[%hidden]xf32>, %output: buffer)
-
-template.def<@llm.ffn.project_f32_shared_router> @llm_ffn_project_f32_shared_router(%rows: index, %hidden: index, %count: buffer, %input: buffer, %router: view<1x[%hidden]xf32>, %output: buffer) {
-  %one = index.constant 1 : index
-  template.apply<@llm.projection.f32_rows>(%rows, %hidden, %one, %count, %input, %router, %output) : (index, index, index, buffer, buffer, view<1x[%hidden]xf32>, buffer)
-  template.return
-}
-
-kernel.decl @llm.projection.f32_scalar_bulk(%rows: index) launch(%rows_arg: index, %width_arg: index, %count: buffer, %input: buffer, %weight: buffer, %output: buffer)
-
-template.def<@llm.ffn.project_f32_shared_router> priority(10) @llm_ffn_project_f32_shared_router_bulk(%rows: index, %hidden: index, %count: buffer, %input: buffer, %router: view<1x[%hidden]xf32>, %output: buffer) where [eq(%rows, 512), eq(%hidden, 2048)] {
-  kernel.launch @llm.projection.f32_scalar_bulk[%rows](%rows, %hidden, %count, %input, %router, %output) : [index](index, index, buffer, buffer, view<1x[%hidden]xf32>, buffer)
-  template.return
-}
-
-kernel.decl @loom_port.qwen35moe.shared_gate_h2048() launch(%count: buffer, %input: buffer, %weight: buffer, %output: buffer)
-
-template.def<@llm.ffn.project_f32_shared_router> priority(10) @llm_ffn_project_f32_shared_router_h2048_singleton(%rows: index, %hidden: index, %count: buffer, %input: buffer, %router: view<1x[%hidden]xf32>, %output: buffer) where [eq(%rows, 1), eq(%hidden, 2048)] {
-  kernel.launch @loom_port.qwen35moe.shared_gate_h2048(%count, %input, %router, %output) : (buffer, buffer, view<1x[%hidden]xf32>, buffer)
-  template.return
-}
-
-template.def<@llm.ffn.project_shared_router> @llm_ffn_project_shared_router_f32(%rows: index, %hidden: index, %layer: index, %parameters: buffer, %count: buffer, %input: buffer, %output: buffer) {
-  %router = command.parameter %parameters, "blk.{}.ffn_gate_inp_shexp.weight"[%layer] : view<1x[%hidden]xf32>
-  template.apply<@llm.ffn.project_f32_shared_router>(%rows, %hidden, %count, %input, %router, %output) : (index, index, buffer, buffer, view<1x[%hidden]xf32>, buffer)
-  template.return
-}
+template.decl @llm.ffn.project_shared_router(%rows: index, %hidden: index, %tag: index, %bytes: index, %count: buffer, %input: buffer, %weight: buffer, %output: buffer)
 
 // One post-mixer RMS; both branches and scalar gate consume the same F32 rows.
 command.def @loom_port.qwen35moe.ffn_body(%rows: index, %schedule: index, %layer: index, %verification: index, %spans: index, %post_add: index) launch(%parameters: buffer, %residual: buffer, %count: buffer, %addend: buffer) where [range(%rows, 1, 512), range(%schedule, 1, 512), range(%layer, 0, 63), eq(%verification, 0), range(%spans, 0, 64)] {
@@ -127,7 +99,10 @@ command.def @loom_port.qwen35moe.ffn_body(%rows: index, %schedule: index, %layer
   }
   template.apply<@llm.ffn.direct_routed>(%rows, %hidden, %ffn, %experts, %top, %gt, %ut, %dt, %gb, %ub, %db, %count, %normal, %router, %gate, %up, %down, %routed) : (index, index, index, index, index, index, index, index, index, index, index, buffer, buffer, view<[%experts]x[%hidden]xf32>, view<[%gb]xi8>, view<[%ub]xi8>, view<[%db]xi8>, buffer)
   template.apply<@llm.ffn.matrix_swiglu_products_prepared>(%rows, %hidden, %ffn, %sgt, %sut, %sdt, %sgb, %sub, %sdb, %count, %normal, %shared_gate, %shared_up, %shared_down, %shared, %prepared, %packet, %factors) : (index, index, index, index, index, index, index, index, index, buffer, buffer, view<[%sgb]xi8>, view<[%sub]xi8>, view<[%sdb]xi8>, buffer, i1, buffer, buffer)
-  template.apply<@llm.ffn.project_shared_router>(%rows, %hidden, %layer, %parameters, %count, %normal, %logits) : (index, index, index, buffer, buffer, buffer, buffer)
+  %router_tag, %router_bytes = func.call pure @loom_port.config.layer_shared_router(%layer) : (index) -> (index, index)
+  %shared_router = command.parameter %parameters, "blk.{}.ffn_gate_inp_shexp.weight"[%layer] : view<[%router_bytes]xi8>
+  %router_base = command.parameter.base %shared_router : view<[%router_bytes]xi8> -> buffer
+  template.apply<@llm.ffn.project_shared_router>(%rows, %hidden, %router_tag, %router_bytes, %count, %normal, %router_base, %logits) : (index, index, index, index, buffer, buffer, buffer, buffer)
   kernel.launch @loom_port.qwen35moe.combine[%rows](%count, %logits, %shared, %routed) : [index](buffer, buffer, buffer, buffer)
   kernel.launch @llm.decoder.residual[%rows, %hidden](%hidden, %count, %routed, %residual) : [index, index](index, buffer, buffer, buffer)
   command.return

@@ -240,12 +240,14 @@ bool ConfigurePackageData(
 #else
       std::fopen(gguf.c_str(), "rb"), std::fclose);
 #endif
-  if (!input || std::setvbuf(input.get(), nullptr, _IONBF, 0))
-    return Fail(error, "cannot open unbuffered GGUF for package token binding");
+  if (!input)
+    return Fail(error, "cannot open GGUF for package token binding");
   std::string tokenizer_json;
   const char *tokenizer_source = "";
   if (!package.tokenizer.empty()) {
-    if (!ReadText(package.tokenizer, &tokenizer_json, error))
+    if (!ReadText(package.tokenizer, &tokenizer_json, error) ||
+        !ExtendTokenizerFromGguf(input.get(), text_metadata, &tokenizer_json,
+                                 error))
       return false;
   } else if (text_metadata.embedded_tokenizer_json) {
     tokenizer_source = model::kEmbeddedTokenizerJson;
@@ -270,8 +272,15 @@ bool ConfigurePackageData(
   PreparedTextControl text;
   if (!PrepareGeneratedText(selected, input.get(), text_metadata,
                             publication_tokens, tokenizer_json,
-                            analysis_options, &text, error, tokenizer_source))
+                            analysis_options, &text, error, tokenizer_source,
+                            package.template_fallback_file))
     return false;
+  if (!text.fallback_warning.empty() && package.template_warning)
+    package.template_warning(text.fallback_warning);
+  if (!text.fallback_source.empty()) {
+    selected.source_key = "local.chat_template_fallback";
+    selected.source_text = std::move(text.fallback_source);
+  }
   if (text.derived_tokenizer_json.empty())
     text.derived_tokenizer_json = std::move(tokenizer_json);
   if (std::fclose(input.release()) != 0)
@@ -451,8 +460,13 @@ bool GgufConfiguration::WritePackage(loomc_context_t *context,
     return false;
   // The effective manifest rejects arbitrary metadata. Documentary identity is
   // kept in the existing text provider, without changing the runtime contract.
-  const char *template_origin =
-      package.template_file ? "// Local template " : "// GGUF template ";
+  const char *template_origin = "// GGUF template ";
+  if (impl_->package->source_key == kBuiltinChatMlSourceKey)
+    template_origin = "// Built-in template ";
+  else if (impl_->package->source_key == "local.chat_template_fallback")
+    template_origin = "// Temporary fallback template ";
+  else if (package.template_file)
+    template_origin = "// Local template ";
   companions.control = template_origin + Json(impl_->package->source_key) +
                        " bytes " + std::to_string(impl_->package->source_size) +
                        "\n" + companions.control;

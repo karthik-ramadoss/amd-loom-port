@@ -63,11 +63,15 @@ bool DeriveConfiguration(const model::ModelDescriptor &m,
     return Fail(error,
                 "configuration requires output and source asset identity");
   const auto *architecture = SelectArchitecture(m.family);
-  const auto *spec = model::FindArchitectureSpec(m.family);
-  if (!architecture || !spec)
+  const auto *base = model::FindArchitectureSpec(m.family);
+  if (!architecture || !base)
     return Fail(error, "unsupported model family");
+  const auto resolved =
+      model::DecoderSpecForExperts(*base, m.routed_experts.has_value());
+  const auto *spec = &resolved;
   if (m.low_rank_attention &&
-      spec->attention.geometry != model::AttentionGeometry::kLowRank)
+      spec->attention.geometry != model::AttentionGeometry::kLowRank &&
+      spec->attention.geometry != model::AttentionGeometry::kAbsorbedLowRank)
     return Fail(error,
                 "unsupported low-rank attention for architecture operations");
   if (m.routed_experts && spec->ffn != model::FeedForward::kRouted)

@@ -34,10 +34,13 @@ TEST(ScheduleRouter, RetainsTheOrderedEarlyBindings) {
       "llm.platform.projection.cooperative_raw_singleton",
       "llm.platform.projection.block32_pair_decode",
       "llm.platform.projection.decode_rows_enabled",
+      "llm.platform.projection.q6k_wide_singleton",
+      "llm.platform.projection.full_count_f16_qkv",
       "llm.platform.normalization.post_add",
       "llm.platform.attention.paged16.enabled",
       "llm.platform.attention.grouped_h128_decode",
       "loom_port.attention.grouped_h128_gqa7",
+      "llm.platform.attention.compact_h64",
       "llm.platform.attention.wide_split_rows",
       "llm.platform.projection.singleton_qkv",
       "llm.platform.projection.gemma4_singleton_gemv",
@@ -52,6 +55,7 @@ TEST(ScheduleRouter, RetainsTheOrderedEarlyBindings) {
       {8, "llm.platform.projection.split_q8_t8"},
       {32, {}},
       {128, "llm.platform.projection.q4_0_attention_residual"},
+      {256, {}},
   };
   for (const auto &[capacity, binding] : cases) {
     auto expected = shared;
@@ -62,6 +66,7 @@ TEST(ScheduleRouter, RetainsTheOrderedEarlyBindings) {
     EXPECT_EQ(Keys({*SelectPlatform("amdgpu:gfx1151"), capacity}), expected);
     EXPECT_EQ(Keys({*SelectPlatform("amdgpu:gfx11-generic"), capacity}),
               (std::vector<std::string_view>{
+                  "llm.platform.attention.compact_h64",
                   "llm.platform.attention.wide_split_rows"}));
   }
   auto full = shared;
@@ -77,6 +82,7 @@ TEST(ScheduleRouter, RetainsTheOrderedEarlyBindings) {
   EXPECT_EQ(Keys({*SelectPlatform("amdgpu:gfx1151"), 512}), full);
   EXPECT_EQ(Keys({*SelectPlatform("amdgpu:gfx11-generic"), 512}),
             (std::vector<std::string_view>{
+                "llm.platform.attention.compact_h64",
                 "llm.platform.attention.wide_split_rows"}));
 }
 
@@ -342,6 +348,14 @@ TEST(PlatformProfile, ResolvesLiveAndOfflineTargets) {
   EXPECT_EQ(ResolvePlatform("auto", {110000, 110501}).profile, nullptr);
   EXPECT_EQ(ResolvePlatform("auto", {94002}).profile, nullptr);
   EXPECT_EQ(ResolvePlatform("amdgpu:gfx1151", {94002}).profile, halo);
+  const auto *desktop = SelectPlatform("amdgpu:gfx1100");
+  ASSERT_NE(desktop, nullptr);
+  ASSERT_NE(generic, nullptr);
+  EXPECT_EQ(ResolvePlatform("amdgpu:gfx1100", {110501}).profile, desktop);
+  EXPECT_STREQ(desktop->targets, generic->targets);
+  EXPECT_EQ(desktop->products, generic->products);
+  EXPECT_EQ(ResolvePlatform("amdgpu:gfx1201", {}).profile, nullptr);
+  EXPECT_EQ(ResolvePlatform("auto", {120001}).profile, nullptr);
   EXPECT_EQ(ResolvePlatform("invalid", {}).profile, nullptr);
 }
 
@@ -404,7 +418,8 @@ TEST(PlatformProfile, DeviceTuningCannotMakeOtherMmaAbisLegal) {
 }
 
 TEST(ScheduleRouter, MaintainedPlatformDiagnosticUsesRegistryOrder) {
-  EXPECT_EQ(MaintainedPlatforms(), "amdgpu:gfx11-generic, amdgpu:gfx1151");
+  EXPECT_EQ(MaintainedPlatforms(),
+            "amdgpu:gfx11-generic, amdgpu:gfx1100, amdgpu:gfx1151");
 }
 } // namespace
 } // namespace hrx::loom_port

@@ -83,17 +83,21 @@ config.decl @qwen.model.hidden_divisor : f32
 
 kernel.decl @llm.embedding.rms_q8(%launch_rows: index) launch(%rows: index, %ids: buffer, %embedding: buffer, %epsilon: f32, %divisor: f32, %gamma: buffer, %residual: buffer, %normalized: buffer, %packed: buffer)
 
-command.def public @qwen38_gdn_layer_prefill(%token_count: index, %schedule_token_count: index, %layer: index, %gdn_ordinal: index, %verification_depth: index, %span_capacity: index) launch(%parameters: buffer, %residual: buffer, %gdn_state: buffer, %token_count_data: buffer, %transition_capture: buffer, %rows: buffer) where [range(%token_count, 1, 512), range(%schedule_token_count, 1, 512), range(%layer, 0, 63), range(%gdn_ordinal, 0, 47), range(%verification_depth, 0, 8), range(%span_capacity, 1, 64)] {
+command.def public @qwen38_gdn_layer_prefill(%token_count: index, %schedule_token_count: index, %layer: index, %gdn_ordinal: index, %verification_depth: index, %span_capacity: index) launch(%parameters: buffer, %residual: buffer, %gdn_state: buffer, %token_count_data: buffer, %transition_capture: buffer, %rows: buffer) where [range(%token_count, 1, 512), range(%schedule_token_count, 1, 512), range(%layer, 0, 127), range(%gdn_ordinal, 0, 127), range(%verification_depth, 0, 8), range(%span_capacity, 1, 64)] {
   %source = index.constant 0 : index
   command.launch @qwen38_gdn_layer_prefill_body[%source, %token_count, %schedule_token_count, %layer, %gdn_ordinal, %verification_depth, %span_capacity](%parameters, %residual, %gdn_state, %token_count_data, %transition_capture, %rows, %rows) : [index, index, index, index, index, index, index](buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   command.return
 }
 
-command.def public @qwen38_gdn_embedded_prefill(%token_count: index, %schedule_token_count: index, %layer: index, %gdn_ordinal: index, %verification_depth: index, %span_capacity: index) launch(%parameters: buffer, %residual: buffer, %gdn_state: buffer, %token_count_data: buffer, %transition_capture: buffer, %rows: buffer, %ids: buffer) where [range(%token_count, 1, 512), range(%schedule_token_count, 1, 512), range(%layer, 0, 63), range(%gdn_ordinal, 0, 47), range(%verification_depth, 0, 8), range(%span_capacity, 1, 64)] {
+command.def public @qwen38_gdn_embedded_prefill(%token_count: index, %schedule_token_count: index, %layer: index, %gdn_ordinal: index, %verification_depth: index, %span_capacity: index) launch(%parameters: buffer, %residual: buffer, %gdn_state: buffer, %token_count_data: buffer, %transition_capture: buffer, %rows: buffer, %ids: buffer) where [range(%token_count, 1, 512), range(%schedule_token_count, 1, 512), range(%layer, 0, 127), range(%gdn_ordinal, 0, 127), range(%verification_depth, 0, 8), range(%span_capacity, 1, 64)] {
   %source = index.constant 1 : index
   command.launch @qwen38_gdn_layer_prefill_body[%source, %token_count, %schedule_token_count, %layer, %gdn_ordinal, %verification_depth, %span_capacity](%parameters, %residual, %gdn_state, %token_count_data, %transition_capture, %rows, %ids) : [index, index, index, index, index, index, index](buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   command.return
 }
+
+func.decl pure @loom_port.config.gdn_fused_projections(%ordinal: index) -> (index, index)
+
+template.decl @llm.gdn.slice_weight_pair(%first: index, %second: index, %total: index, %weights: view<[%total]xi8>) -> (view<[%first]xi8>, view<[%second]xi8>)
 
 template.decl @llm.gdn.project_inputs(%embedding_input: index, %token_count: index, %layer: index, %gdn_ordinal: index, %parameters: buffer, %residual: buffer, %token_count_data: buffer, %ids: buffer, %qkv: buffer, %z: buffer, %alpha: buffer, %beta: buffer)
 
@@ -115,11 +119,30 @@ template.def<@llm.gdn.project_inputs> @qwen_gdn_project_split(%embedding_input: 
   %hidden_bytes = index.cast %shape_hidden_capacity_bytes : index to offset
   %normalized = buffer.alloca<global> align(256) %hidden_bytes : buffer
   %hidden_q8_bytes = index.cast %shape_hidden_q8_capacity_bytes : index to offset
-  %attention_gate_weight = command.parameter %parameters, "blk.{}.attn_gate.weight"[%layer] : view<[%shape_gdn_gate_weight_bytes]xi8>
   %attention_norm_weight = command.parameter %parameters, "blk.{}.attn_norm.weight"[%layer] : view<[%shape_hidden_size]xf32>
-  %qkv_weight = command.parameter %parameters, "blk.{}.attn_qkv.weight"[%layer] : view<[%shape_gdn_qkv_weight_bytes]xi8>
-  %alpha_weight = command.parameter %parameters, "blk.{}.ssm_alpha.weight"[%layer] : view<[%shape_gdn_alpha_weight_bytes]xi8>
-  %beta_weight = command.parameter %parameters, "blk.{}.ssm_beta.weight"[%layer] : view<[%shape_gdn_beta_weight_bytes]xi8>
+  %qkv_layout, %ba_layout = func.call pure @loom_port.config.gdn_fused_projections(%gdn_ordinal) : (index) -> (index, index)
+  %fused_qkv = index.cmp ne, %qkv_layout, %zero : index
+  %fused_ba = index.cmp ne, %ba_layout, %zero : index
+  %qkv_weight, %attention_gate_weight = scf.if %fused_qkv -> (view<[%shape_gdn_qkv_weight_bytes]xi8>, view<[%shape_gdn_gate_weight_bytes]xi8>) {
+    %bytes = index.add %shape_gdn_qkv_weight_bytes, %shape_gdn_gate_weight_bytes : index
+    %merged = command.parameter %parameters, "blk.{}.attn_qkv_gate.weight"[%layer] : view<[%bytes]xi8>
+    %qkv_part, %z_part = template.apply<@llm.gdn.slice_weight_pair>(%shape_gdn_qkv_weight_bytes, %shape_gdn_gate_weight_bytes, %bytes, %merged) : (index, index, index, view<[%bytes]xi8>) -> (view<[%shape_gdn_qkv_weight_bytes]xi8>, view<[%shape_gdn_gate_weight_bytes]xi8>)
+    scf.yield %qkv_part, %z_part : view<[%shape_gdn_qkv_weight_bytes]xi8>, view<[%shape_gdn_gate_weight_bytes]xi8>
+  } else {
+    %qkv_part = command.parameter %parameters, "blk.{}.attn_qkv.weight"[%layer] : view<[%shape_gdn_qkv_weight_bytes]xi8>
+    %z_part = command.parameter %parameters, "blk.{}.attn_gate.weight"[%layer] : view<[%shape_gdn_gate_weight_bytes]xi8>
+    scf.yield %qkv_part, %z_part : view<[%shape_gdn_qkv_weight_bytes]xi8>, view<[%shape_gdn_gate_weight_bytes]xi8>
+  }
+  %beta_weight, %alpha_weight = scf.if %fused_ba -> (view<[%shape_gdn_beta_weight_bytes]xi8>, view<[%shape_gdn_alpha_weight_bytes]xi8>) {
+    %bytes = index.add %shape_gdn_beta_weight_bytes, %shape_gdn_alpha_weight_bytes : index
+    %merged = command.parameter %parameters, "blk.{}.ssm_beta_alpha.weight"[%layer] : view<[%bytes]xi8>
+    %beta_part, %alpha_part = template.apply<@llm.gdn.slice_weight_pair>(%shape_gdn_beta_weight_bytes, %shape_gdn_alpha_weight_bytes, %bytes, %merged) : (index, index, index, view<[%bytes]xi8>) -> (view<[%shape_gdn_beta_weight_bytes]xi8>, view<[%shape_gdn_alpha_weight_bytes]xi8>)
+    scf.yield %beta_part, %alpha_part : view<[%shape_gdn_beta_weight_bytes]xi8>, view<[%shape_gdn_alpha_weight_bytes]xi8>
+  } else {
+    %beta_part = command.parameter %parameters, "blk.{}.ssm_beta.weight"[%layer] : view<[%shape_gdn_beta_weight_bytes]xi8>
+    %alpha_part = command.parameter %parameters, "blk.{}.ssm_alpha.weight"[%layer] : view<[%shape_gdn_alpha_weight_bytes]xi8>
+    scf.yield %beta_part, %alpha_part : view<[%shape_gdn_beta_weight_bytes]xi8>, view<[%shape_gdn_alpha_weight_bytes]xi8>
+  }
   %qkv_matrix = func.call pure @llm.projection.regular_eligible(%token_count, %hidden_size, %qkv_size, %qkv_tag) : (index, index, index, index) -> (i1)
   %z_matrix = func.call pure @llm.projection.regular_eligible(%token_count, %hidden_size, %gdn_size, %gate_tag) : (index, index, index, index) -> (i1)
   %alpha_raw = func.call pure @llm.projection.raw_tag(%alpha_tag) : (index) -> (i1)
@@ -197,7 +220,7 @@ template.def<@llm.gdn.transition> @gdn_transition_ordinary(%verification_depth: 
   template.return
 }
 
-command.def @qwen38_gdn_layer_prefill_body(%embedding_input: index, %token_count: index, %schedule_token_count: index, %layer: index, %gdn_ordinal: index, %verification_depth: index, %span_capacity: index) launch(%parameters: buffer, %residual: buffer, %gdn_state: buffer, %token_count_data: buffer, %transition_capture: buffer, %rows: buffer, %ids: buffer) where [range(%embedding_input, 0, 1), range(%token_count, 1, 512), range(%schedule_token_count, 1, 512), range(%layer, 0, 63), range(%gdn_ordinal, 0, 47), range(%verification_depth, 0, 8), range(%span_capacity, 1, 64)] {
+command.def @qwen38_gdn_layer_prefill_body(%embedding_input: index, %token_count: index, %schedule_token_count: index, %layer: index, %gdn_ordinal: index, %verification_depth: index, %span_capacity: index) launch(%parameters: buffer, %residual: buffer, %gdn_state: buffer, %token_count_data: buffer, %transition_capture: buffer, %rows: buffer, %ids: buffer) where [range(%embedding_input, 0, 1), range(%token_count, 1, 512), range(%schedule_token_count, 1, 512), range(%layer, 0, 127), range(%gdn_ordinal, 0, 127), range(%verification_depth, 0, 8), range(%span_capacity, 1, 64)] {
   %qkv_tag, %gate_tag, %alpha_tag, %beta_tag, %output_tag, %shape_gdn_qkv_weight_bytes, %shape_gdn_gate_weight_bytes, %shape_gdn_alpha_weight_bytes, %shape_gdn_beta_weight_bytes, %shape_projection_weight_bytes = func.call pure @loom_port.config.gdn_projections(%gdn_ordinal) : (index) -> (index, index, index, index, index, index, index, index, index, index)
   %canonical = index.constant 1 : index
   %zero = index.constant 0 : index
@@ -247,8 +270,10 @@ command.def @qwen38_gdn_layer_prefill_body(%embedding_input: index, %token_count
   // Both publication modes reuse gdn_norm_gate_prefill.value: identical
   // reduction/gating arithmetic, with packet conversion owned by projection.
   %normalized_gdn = buffer.alloca<global> align(256) %gdn_bytes : buffer
+  %raw_weight = func.call pure @llm.projection.raw_tag(%output_tag) : (index) -> (i1)
   %output_matrix = func.call pure @llm.projection.regular_eligible(%token_count, %gdn_size, %hidden_size, %output_tag) : (index, index, index, index) -> (i1)
-  scf.if %output_matrix {
+  %raw_input = scalar.ori %raw_weight, %output_matrix : i1
+  scf.if %raw_input {
     kernel.launch @qwen38_gdn_norm_gate_prefill[%token_count](%token_capacity, %epsilon, %raw_gdn, %ssm_norm_weight, %z, %normalized_gdn) : [index](index, f32, buffer, view<[%shape_gdn_head_size]xf32>, buffer, buffer)
     template.apply<@llm.projection.dense>(%canonical, %token_count, %gdn_size, %hidden_size, %output_tag, %shape_projection_weight_bytes, %token_count_data, %normalized_gdn, %ssm_output_weight, %attention_output) : (index, index, index, index, index, index, buffer, buffer, view<[%shape_projection_weight_bytes]xi8>, buffer)
   } else {

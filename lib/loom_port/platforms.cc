@@ -15,7 +15,7 @@
 namespace hrx::loom_port {
 namespace {
 
-const std::array<PlatformProfile, 2> &RegisteredPlatforms() {
+const std::array<PlatformProfile, 3> &RegisteredPlatforms() {
   static const auto profiles = [] {
     constexpr PlatformIsa isa{true, true, MmaAbi::kWmmaGfx11, true};
     PlatformCapabilities capabilities{
@@ -43,8 +43,12 @@ const std::array<PlatformProfile, 2> &RegisteredPlatforms() {
         {.wide_partition_tokens = 32,
          .wide_split_min_context = 128,
          .integer_m256_min_rows = 256,
-         .early_bindings = {{"llm.platform.attention.wide_split_rows"}}},
+         .early_bindings = {{"llm.platform.attention.compact_h64"},
+                            {"llm.platform.attention.wide_split_rows"}}},
     };
+    // RDNA3 desktop uses the portable gfx11 targets and schedule predicates.
+    auto desktop = generic;
+    desktop.selector = "amdgpu:gfx1100";
     auto tuned = generic;
     tuned.selector = "amdgpu:gfx1151";
     tuned.targets = resources::kGfx1151Targets;
@@ -62,10 +66,13 @@ const std::array<PlatformProfile, 2> &RegisteredPlatforms() {
         {"llm.platform.projection.donor_q4_prefill_shapes", 512},
         {"llm.platform.projection.m256", 512},
         {"llm.platform.projection.m128_block32_prefill", 512},
+        {"llm.platform.projection.q6k_wide_singleton"},
+        {"llm.platform.projection.full_count_f16_qkv"},
         {"llm.platform.normalization.post_add"},
         {"llm.platform.attention.paged16.enabled"},
         {"llm.platform.attention.grouped_h128_decode"},
         {"loom_port.attention.grouped_h128_gqa7"},
+        {"llm.platform.attention.compact_h64"},
         {"llm.platform.attention.wide_split_rows"},
         {"llm.platform.projection.singleton_qkv"},
         // Gemma4 owns the PLE callers and checks their row, layout and codec
@@ -83,7 +90,7 @@ const std::array<PlatformProfile, 2> &RegisteredPlatforms() {
         {"llm.platform.attention.llama_direct_value_cache", 512},
         {"llm.platform.attention.llama_fused_rope"},
     };
-    return std::array{std::move(generic), std::move(tuned)};
+    return std::array{std::move(generic), std::move(desktop), std::move(tuned)};
   }();
   return profiles;
 }

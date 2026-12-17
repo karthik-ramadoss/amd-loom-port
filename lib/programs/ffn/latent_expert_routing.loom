@@ -1,0 +1,51 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+template.decl @llm.routing.corrected_layer(%layer: index, %rows: index, %hidden: index, %experts: index, %top: index, %scale: f32, %parameters: buffer, %count_view: view<3xi32>, %input_view: view<[%rows]x[%hidden]xf32>, %router: view<[%experts]x[%hidden]xf32>, %ids_view: view<[%rows]x[%top]xi32>, %weight_view: view<[%rows]x[%top]xf32>)
+
+template.def<@llm.routing.corrected_layer> priority(10) @llm_routing_latent_layer(%layer: index, %rows: index, %hidden: index, %experts: index, %top: index, %scale: f32, %parameters: buffer, %count_view: view<3xi32>, %input_view: view<[%rows]x[%hidden]xf32>, %router: view<[%experts]x[%hidden]xf32>, %ids_view: view<[%rows]x[%top]xi32>, %weight_view: view<[%rows]x[%top]xf32>) {
+  %correction = func.call pure @loom_port.config.layer_expert_correction(%layer) : (index) -> (index)
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %biased = index.cmp ne, %correction, %zero : index
+  %score = config.get @loom_port.model.expert_scoring_function : index
+  %softmax = index.cmp eq, %score, %one : index
+  %normalize = config.get @loom_port.model.normalize_expert_weights : index
+  %normalize_on = index.cmp eq, %normalize, %one : index
+  %groups = config.get @loom_port.model.expert_groups : index
+  %selected = config.get @loom_port.model.selected_expert_groups : index
+  %norm_mode = scf.select %normalize_on, %zero, %two : index
+  %standard_bank = index.constant 256 : index
+  %wide = index.cmp ugt, %experts, %standard_bank : index
+  scf.if %biased {
+    %bias = command.parameter %parameters, "blk.{}.exp_probs_b.bias"[%layer] : view<[%experts]xf32>
+    scf.if %wide {
+      template.apply<@llm.routing.wide_topk>(%rows, %experts, %hidden, %top, %scale, %biased, %softmax, %norm_mode, %groups, %selected, %input_view, %router, %count_view, %bias, %ids_view, %weight_view) : (index, index, index, index, f32, i1, i1, index, index, index, view<[%rows]x[%hidden]xf32>, view<[%experts]x[%hidden]xf32>, view<3xi32>, view<[%experts]xf32>, view<[%rows]x[%top]xi32>, view<[%rows]x[%top]xf32>)
+    } else {
+      kernel.launch @llm.routing.probability_topk_policy[%rows](%rows, %experts, %hidden, %top, %scale, %biased, %softmax, %norm_mode, %groups, %selected, %input_view, %router, %count_view, %bias, %ids_view, %weight_view) : [index](index, index, index, index, f32, i1, i1, index, index, index, view<[%rows]x[%hidden]xf32>, view<[%experts]x[%hidden]xf32>, view<3xi32>, view<[%experts]xf32>, view<[%rows]x[%top]xi32>, view<[%rows]x[%top]xf32>)
+    }
+  } else {
+    scf.if %wide {
+      kernel.launch @llm.routing.probability_topk_wide[%rows](%rows, %experts, %hidden, %top, %scale, %biased, %softmax, %norm_mode, %groups, %selected, %input_view, %router, %count_view, %router, %ids_view, %weight_view) : [index](index, index, index, index, f32, i1, i1, index, index, index, view<[%rows]x[%hidden]xf32>, view<[%experts]x[%hidden]xf32>, view<3xi32>, view<[%experts]x[%hidden]xf32>, view<[%rows]x[%top]xi32>, view<[%rows]x[%top]xf32>)
+    } else {
+      kernel.launch @llm.routing.probability_topk_policy[%rows](%rows, %experts, %hidden, %top, %scale, %biased, %softmax, %norm_mode, %groups, %selected, %input_view, %router, %count_view, %router, %ids_view, %weight_view) : [index](index, index, index, index, f32, i1, i1, index, index, index, view<[%rows]x[%hidden]xf32>, view<[%experts]x[%hidden]xf32>, view<3xi32>, view<[%experts]x[%hidden]xf32>, view<[%rows]x[%top]xi32>, view<[%rows]x[%top]xf32>)
+    }
+  }
+  template.return
+}
+
+config.decl @loom_port.model.expert_groups : index
+
+config.decl @loom_port.model.selected_expert_groups : index
+
+config.decl @loom_port.model.expert_scoring_function : index
+
+config.decl @loom_port.model.normalize_expert_weights : index
+
+func.decl pure @loom_port.config.layer_expert_correction(%layer: index) -> (index)
+
+kernel.decl @llm.routing.probability_topk_policy(%tokens: index) launch(%tokens_arg: index, %experts: index, %width: index, %top: index, %scale: f32, %biased: i1, %softmax: i1, %normalization: index, %groups: index, %selected_groups: index, %input: buffer, %router: buffer, %count: buffer, %bias: buffer, %ids: buffer, %weights: buffer)
+
+kernel.decl @llm.routing.probability_topk_wide(%tokens: index) launch(%tokens_arg: index, %experts: index, %width: index, %top: index, %scale: f32, %biased: i1, %softmax: i1, %normalization: index, %groups: index, %selected_groups: index, %input: buffer, %router: buffer, %count: buffer, %bias: buffer, %ids: buffer, %weights: buffer)
+
+template.decl @llm.routing.wide_topk(%tokens: index, %experts: index, %width: index, %top: index, %scale: f32, %biased: i1, %softmax: i1, %normalization: index, %groups: index, %selected: index, %input: view<[%tokens]x[%width]xf32>, %router: view<[%experts]x[%width]xf32>, %count: view<3xi32>, %bias: view<[%experts]xf32>, %ids: view<[%tokens]x[%top]xi32>, %weights: view<[%tokens]x[%top]xf32>)

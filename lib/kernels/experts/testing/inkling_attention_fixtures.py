@@ -102,19 +102,27 @@ kernel.decl @llm.inkling2.attend(%T:index) launch(%T:index,%capacity:index,%pool
 
     # The distant cases distinguish local masking from zero relative bias on
     # older full-attention keys. Every head and value lane has distinct data.
-    for base, window, active, physical_pool in [
-        (0, 0, 2, None),
-        (63, 0, 2, None),
-        (1024, 0, 2, None),
-        (1024, 1024, 2, None),
-        (0, 0, 0, None),
-        (63, 0, 2, 4160),
+    for base, window, active, physical_pool, capacity in [
+        (0, 0, 2, None, 128),
+        (63, 0, 2, None, 128),
+        (1024, 0, 2, None, 1088),
+        (1024, 1024, 2, None, 1088),
+        (0, 0, 0, None, 128),
+        (63, 0, 2, 4160, 128),
+        (8191, 0, 2, 128, 32768),
+        (32766, 0, 2, 128, 32768),
+        (32766, 1024, 2, 128, 32768),
     ]:
-        T, C = 2, (1088 if base > 128 else 128)
+        T, C = 2, capacity
         pool = physical_pool or C
         pages = C // 64
         page_map = list(reversed(range(pages)))
-        if physical_pool:
+        repeated_pages = C > pool
+        if repeated_pages:
+            # Read-only aliased pages model a 32K address space without bulky
+            # literal KV data. Publication is checked with distinct pages below.
+            page_map = [1 - (i % 2) for i in range(pages)]
+        elif physical_pool:
             # Logical page zero reaches the last physical token (4159), while
             # page one starts at zero. Logical context remains only128.
             page_map = [pool // 64 - 1, 0]
@@ -124,13 +132,14 @@ kernel.decl @llm.inkling2.attend(%T:index) launch(%T:index,%capacity:index,%pool
             h.F(((d + 3 * c) % 17 - 8) / 32) for d in range(1024) for c in range(16)
         ]
         sink = [h.F((head % 5 - 2) * 4) for row in range(T) for head in range(24)]
+        source_rows = pool if repeated_pages else C
         key = [
             [
                 h.H(((p + head * 3 + c) % 13 - 6) / 16)
                 for head in range(8)
                 for c in range(128)
             ]
-            for p in range(C)
+            for p in range(source_rows)
         ]
         value = [
             [
@@ -138,10 +147,10 @@ kernel.decl @llm.inkling2.attend(%T:index) launch(%T:index,%capacity:index,%pool
                 for head in range(8)
                 for c in range(128)
             ]
-            for p in range(C)
+            for p in range(source_rows)
         ]
         cache = bytearray(2 * pool * 1024 * 2)
-        for p in range(C):
+        for p in range(source_rows):
             physical = page_map[p // 64] * 64 + p % 64
             for plane, values in enumerate((key, value)):
                 struct.pack_into(
@@ -151,13 +160,17 @@ kernel.decl @llm.inkling2.attend(%T:index) launch(%T:index,%capacity:index,%pool
         for row in range(T):
             pos = base + row
             positions = list(range(max(0, pos - window + 1) if window else 0, pos + 1))
+            tau = 1 if window else 1 + 0.1 * math.log(max(1, (pos + 1) / 8192))
             for head in range(24):
+                q_row = (row * 24 + head) * 128
+                kv_head = (head // 3) * 128
+                dots = [
+                    math.fsum(q[q_row + c] * key[p][kv_head + c] for c in range(128))
+                    for p in range(source_rows)
+                ]
                 scores = []
                 for p in positions:
-                    dot = math.fsum(
-                        q[(row * 24 + head) * 128 + c] * key[p][(head // 3) * 128 + c]
-                        for c in range(128)
-                    )
+                    dot = dots[p % source_rows]
                     distance = pos - p
                     bias = (
                         math.fsum(
@@ -167,15 +180,20 @@ kernel.decl @llm.inkling2.attend(%T:index) launch(%T:index,%capacity:index,%pool
                         if distance < 1024
                         else 0
                     )
-                    scores.append(dot / math.sqrt(128) + bias - sink[row * 24 + head])
+                    scores.append(
+                        tau * (dot / math.sqrt(128) + bias) - sink[row * 24 + head]
+                    )
                 maximum = max([0] + scores)
                 weights = [math.exp(v - maximum) for v in scores]
                 denominator = math.exp(-maximum) + math.fsum(weights)
+                weight_by_row = [0.0] * source_rows
+                for w, p in zip(weights, positions):
+                    weight_by_row[p % source_rows] += w
                 for c in range(128):
                     expected.append(
                         math.fsum(
-                            w * value[p][(head // 3) * 128 + c]
-                            for w, p in zip(weights, positions)
+                            w * value[p][kv_head + c]
+                            for p, w in enumerate(weight_by_row)
                         )
                         / denominator
                         if row < active
@@ -216,8 +234,8 @@ kernel.decl @llm.inkling2.attend(%T:index) launch(%T:index,%capacity:index,%pool
     value = [((i * 5) % 31 - 15) / 4 for i in range(2048)]
     data = {
         "count": packed([2, 0, 0], "i"),
-        "epoch": packed([2, 63, 0, 0, 0], "i"),
-        "map": packed([64, 0], "i"),
+        "epoch": packed([2, 32703, 0, 0, 0], "i"),
+        "map": packed([0] * 510 + [64, 0], "i"),
         "key": packed(key),
         "value": packed(value),
     }
@@ -245,7 +263,7 @@ kernel.decl @llm.inkling2.attend(%T:index) launch(%T:index,%capacity:index,%pool
         name + ".actual",
         args,
         f""" %T=index.constant 2:index
- %C=index.constant 128:index
+ %C=index.constant 32768:index
  %P=index.constant {pool}:index
  %z=index.constant 0:offset
  %vo=index.constant {pool*2048}:offset

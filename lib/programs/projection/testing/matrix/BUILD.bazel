@@ -78,9 +78,9 @@ filegroup(
     name = "matrix_provider_sources",
     testonly = True,
     srcs = [
+        "//lib/kernels/experts:bf16_sources",
         "//lib/platforms/amdgpu/gfx11:targets.loom",
         "//lib/platforms/amdgpu/gfx11/projection:sources",
-        "//lib/kernels/experts:bf16_sources",
         "//lib/programs/projection:matrix_sources",
         "//lib/programs/projection:packed_sources",
         "//lib/programs/projection:prepared_rows_sources",
@@ -151,7 +151,10 @@ filegroup(
     name = name,
     checks = [":" + name + "_fixtures"],
     execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
-    provider_name = "matrix_provider",
+    provider_name = "matrix_provider" if name not in [
+        "iq3_s",
+        "iq2_s",
+    ] else "tile_provider",
 ) for name in [
     "classic",
     "iq4_xs",
@@ -183,6 +186,7 @@ loom_provider_checks(
         "//lib/kernels/projection:block32_sources",
         "//lib/kernels/projection:block32_launch.loom",
         "//lib/kernels/projection:classic_q4.loom",
+        "//lib/kernels/projection:classic_q4_codec.loom",
         "//lib/kernels/quantization:q8_1_x4.loom",
         "//lib/platforms/amdgpu/gfx11:targets.loom",
     ],
@@ -223,9 +227,9 @@ genrule(
 filegroup(
     name = "fixture_provider_sources",
     srcs = [
+        "//lib/kernels/experts:bf16_sources",
         "//lib/platforms/amdgpu/gfx11:targets.loom",
         "//lib/platforms/amdgpu/gfx11/projection:sources",
-        "//lib/kernels/experts:bf16_sources",
         "//lib/programs/ffn:gate_up_sources",
         "//lib/programs/ffn:matrix_gate_up_sources",
         "//lib/programs/projection:matrix_sources",
@@ -238,8 +242,8 @@ loom_merge(
     name = "fixture_module",
     testonly = True,
     srcs = [
-        ":fixtures",
         ":fixture_provider_sources",
+        ":fixtures",
     ],
 )
 
@@ -249,8 +253,8 @@ loom_merge(
     name = "shared_compute_module_" + format,
     testonly = True,
     srcs = [
-        ":fixtures",
         ":fixture_provider_sources",
+        ":fixtures",
     ],
     output_format = format,
 ) for format in [
@@ -284,8 +288,8 @@ loom_merge(
     name = "negative_controls_module",
     testonly = True,
     srcs = [
-        ":negative_controls_fixtures",
         ":fixture_provider_sources",
+        ":negative_controls_fixtures",
     ],
     output_format = "text",
 )
@@ -303,9 +307,9 @@ genrule(
     name = "output_rows_provider_" + format,
     testonly = True,
     srcs = [
+        "//lib/kernels/experts:bf16_sources",
         "//lib/platforms/amdgpu/gfx11:targets.loom",
         "//lib/platforms/amdgpu/gfx11/projection:sources",
-        "//lib/kernels/experts:bf16_sources",
         "//lib/programs/projection:matrix_sources",
         "//lib/programs/projection:packed_sources",
         "//lib/programs/projection:prepared_rows_sources",
@@ -347,9 +351,9 @@ genrule(
     testonly = True,
     srcs = [
         ":shared_preparation_fixtures",
+        "//lib/kernels/experts:bf16_sources",
         "//lib/platforms/amdgpu/gfx11:targets.loom",
         "//lib/platforms/amdgpu/gfx11/projection:sources",
-        "//lib/kernels/experts:bf16_sources",
         "//lib/programs/ffn:gate_up_sources",
         "//lib/programs/ffn:matrix_gate_up_sources",
         "//lib/programs/projection:matrix_sources",
@@ -389,9 +393,9 @@ genrule(
     testonly = True,
     srcs = [
         ":canonical_fixtures",
+        "//lib/kernels/experts:bf16_sources",
         "//lib/platforms/amdgpu/gfx11:targets.loom",
         "//lib/platforms/amdgpu/gfx11/projection:sources",
-        "//lib/kernels/experts:bf16_sources",
         "//lib/programs/projection:matrix_sources",
         "//lib/programs/projection:packed_sources",
         "//lib/programs/projection:prepared_rows_sources",
@@ -450,6 +454,66 @@ genrule(
     "bc",
 ]]
 
+genrule(
+    name = "core_qkv_smoke_fixtures",
+    testonly = True,
+    srcs = [
+        "core_qkv_smoke_cases.json",
+        "//lib/kernels/qwen/testing/common:fixture_helpers.py",
+        "//lib/programs/ffn/testing:independent_fixtures.py",
+        "//lib/programs/projection/testing:fixture_config.py",
+    ],
+    outs = ["core_qkv_smoke_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location //lib/programs/ffn/testing:independent_fixtures.py) $(location //lib/kernels/qwen/testing/common:fixture_helpers.py) prefill_qkv $@ $(location core_qkv_smoke_cases.json) core_q4k_qkv_m512 policy",
+)
+
+[loom_merge(
+    name = "core_qkv_smoke_" + format,
+    testonly = True,
+    srcs = [
+        ":core_qkv_smoke_fixtures",
+        ":matrix_provider_sources",
+        "//lib/kernels/normalization:active_rmsnorm.loom",
+        "//lib/kernels/normalization:pack_q8.loom",
+        "//lib/kernels/normalization:rmsnorm_row.loom",
+        "//lib/platforms/amdgpu/gfx11:wmma_abi.loom",
+        "//lib/platforms/amdgpu/gfx11/projection/testing/raw_bulk:finite_fragment.loom",
+    ],
+    declarations = "//lib/serving:model_config.loom",
+    output_format = format,
+) for format in [
+    "text",
+    "bc",
+]]
+
+# Provider-only closure for exact model-shaped QKV fixtures generated by
+# loom-bench. Keep this identical to the exercised core QKV production closure.
+loom_merge(
+    name = "exact_qkv_provider_text",
+    testonly = True,
+    srcs = [
+        ":matrix_provider_sources",
+        "//lib/kernels/normalization:active_rmsnorm.loom",
+        "//lib/kernels/normalization:pack_q8.loom",
+        "//lib/kernels/normalization:rmsnorm_row.loom",
+        "//lib/platforms/amdgpu/gfx11:wmma_abi.loom",
+    ],
+    declarations = "//lib/serving:model_config.loom",
+    output_format = "text",
+    visibility = ["//tools/bench:__pkg__"],
+)
+
+[loom_test(
+    name = "core_qkv_smoke_" + format + "_test",
+    srcs = [":core_qkv_smoke_" + format],
+    benchmark_smoke = False,
+    execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    tags = ["manual"] if format == "text" else [],
+) for format in [
+    "text",
+    "bc",
+]]
+
 [genrule(
     name = name + "_tiny_fixtures",
     testonly = True,
@@ -484,9 +548,9 @@ genrule(
     srcs = [
         "wide_q6_w1.loom",
         ":wide_q6_config",
+        "//lib/kernels/experts:bf16_sources",
         "//lib/platforms/amdgpu/gfx11:targets.loom",
         "//lib/platforms/amdgpu/gfx11/projection:sources",
-        "//lib/kernels/experts:bf16_sources",
         "//lib/programs/projection:matrix_sources",
         "//lib/programs/projection:packed_sources",
         "//lib/programs/projection:prepared_rows_sources",
@@ -578,19 +642,26 @@ loom_checks(
 )
 
 exports_files([
+    "classic_fixtures.py",
+    "q3k_fixtures.py",
     "canonical_fixtures.py",
     "q5_1_fixtures.py",
+    "iq2_s_fixtures.py",
     "iq3_s_fixtures.py",
+    "iq4_xs_fixtures.py",
 ])
 
 exports_files(
     ["preparation_subjects_fixtures.py"],
     visibility = [
+        "//lib/architectures/phi3/testing:__pkg__",
+        "//lib/kernels/attention/testing:__pkg__",
+        "//lib/kernels/convolution/testing:__pkg__",
+        "//lib/kernels/attention/testing/h512_tiled:__pkg__",
         "//lib/kernels/projection/testing/q1:__pkg__",
         "//lib/kernels/qwen/gdn/testing:__pkg__",
         "//lib/kernels/qwen/testing/output:__pkg__",
         "//lib/programs/ffn/testing:__pkg__",
-        "//lib/kernels/attention/testing/h512_tiled:__pkg__",
     ],
 )
 
@@ -630,9 +701,9 @@ genrule(
     testonly = True,
     srcs = [
         ":canonical_tail_fixtures",
+        "//lib/kernels/experts:bf16_sources",
         "//lib/platforms/amdgpu/gfx11:targets.loom",
         "//lib/platforms/amdgpu/gfx11/projection:sources",
-        "//lib/kernels/experts:bf16_sources",
         "//lib/programs/projection:matrix_sources",
         "//lib/programs/projection:packed_sources",
         "//lib/programs/projection:prepared_rows_sources",
@@ -769,7 +840,8 @@ genrule(
     outs = ["donor_tile_provider_text.loom"],
     cmd = "set -euo pipefail; source=$(location :tile_provider_text); " +
           "test \"$$(grep -c 'donor_q4_prefill_shapes = 0' \"$$source\")\" = 1; " +
-          "sed 's/donor_q4_prefill_shapes = 0/donor_q4_prefill_shapes = 1/' \"$$source\" > $@; " +
+          "sed -e 's/donor_q4_prefill_shapes = 0/donor_q4_prefill_shapes = 1/' " +
+          "-e 's/llm.platform.projection.m256 = 0/llm.platform.projection.m256 = 1/' \"$$source\" > $@; " +
           "test \"$$(grep -c 'donor_q4_prefill_shapes = 1' $@)\" = 1; " +
           "! grep -q 'donor_q4_prefill_shapes = 0' $@",
 )
@@ -1009,17 +1081,17 @@ filegroup(
     name = "scenario_helpers",
     testonly = True,
     srcs = [
-        "preparation_subjects_fixtures.py",
         "canonical_fixtures.py",
+        "preparation_subjects_fixtures.py",
         "//lib/programs/projection/testing:fixture_config.py",
     ],
     visibility = [
-        "//lib/kernels/decoder/testing:__pkg__",
-        "//lib/programs/ffn/testing/routed:__pkg__",
-        "//lib/kernels/experts/testing:__pkg__",
-        "//lib/programs/output/testing:__pkg__",
-        "//lib/architectures/minicpm3/testing:__pkg__",
         "//lib/architectures/gemma4/testing:__pkg__",
+        "//lib/architectures/minicpm3/testing:__pkg__",
+        "//lib/kernels/decoder/testing:__pkg__",
+        "//lib/kernels/experts/testing:__pkg__",
+        "//lib/programs/ffn/testing/routed:__pkg__",
+        "//lib/programs/output/testing:__pkg__",
     ],
 )
 
@@ -1032,8 +1104,8 @@ filegroup(
         "wide_q6_fixtures.py",
     ],
     visibility = [
-        "//lib/architectures/minicpm3/testing:__pkg__",
         "//lib/architectures/gemma4/testing:__pkg__",
+        "//lib/architectures/minicpm3/testing:__pkg__",
     ],
 )
 
@@ -1101,24 +1173,24 @@ cc_test(
     srcs = ["block32_native_test.cc"],
     copts = ["-std=c++17"],
     data = [
-        ":block32_down_text_test_module",
         ":block32_down_bc_test_module",
-        ":paired_codec_tiles_text_test_module",
+        ":block32_down_text_test_module",
         ":paired_codec_tiles_bc_test_module",
-        ":paired_local_tiles_text_test_module",
+        ":paired_codec_tiles_text_test_module",
         ":paired_local_tiles_bc_test_module",
-        "//lib/programs/projection/testing/regions:paired_qwen3_q4_k_control_full_ffn_candidate_text",
-        "//lib/programs/projection/testing/regions:paired_qwen3_q4_k_control_full_ffn_candidate_bc",
-        "//lib/programs/projection/testing/regions:paired_qwen35_08b_q5_k_xl_full_ffn_candidate_text",
-        "//lib/programs/projection/testing/regions:paired_qwen35_08b_q5_k_xl_full_ffn_candidate_bc",
-        "//lib/programs/projection/testing/regions:local_tiles_llama_q6_down_r128_text",
+        ":paired_local_tiles_text_test_module",
         "//lib/programs/projection/testing/regions:local_tiles_llama_q6_down_r128_bc",
-        "//lib/programs/projection/testing/regions:local_tiles_llama_q6_down_r256_text",
+        "//lib/programs/projection/testing/regions:local_tiles_llama_q6_down_r128_text",
         "//lib/programs/projection/testing/regions:local_tiles_llama_q6_down_r256_bc",
-        "//lib/programs/projection/testing/regions:local_tiles_qwen3_gate_up_r128_text",
+        "//lib/programs/projection/testing/regions:local_tiles_llama_q6_down_r256_text",
         "//lib/programs/projection/testing/regions:local_tiles_qwen3_gate_up_r128_bc",
-        "//lib/programs/projection/testing/regions:local_tiles_qwen3_gate_up_r256_text",
+        "//lib/programs/projection/testing/regions:local_tiles_qwen3_gate_up_r128_text",
         "//lib/programs/projection/testing/regions:local_tiles_qwen3_gate_up_r256_bc",
+        "//lib/programs/projection/testing/regions:local_tiles_qwen3_gate_up_r256_text",
+        "//lib/programs/projection/testing/regions:paired_qwen35_08b_q5_k_xl_full_ffn_candidate_bc",
+        "//lib/programs/projection/testing/regions:paired_qwen35_08b_q5_k_xl_full_ffn_candidate_text",
+        "//lib/programs/projection/testing/regions:paired_qwen3_q4_k_control_full_ffn_candidate_bc",
+        "//lib/programs/projection/testing/regions:paired_qwen3_q4_k_control_full_ffn_candidate_text",
     ],
     linkstatic = True,
     deps = [
@@ -1174,13 +1246,13 @@ genrule(
     testonly = True,
     srcs = [
         ":codec_tile_fixtures",
-        "//lib/programs/projection:matrix_sources",
-        "//lib/programs/projection:packed_sources",
-        "//lib/programs/projection:prepared_rows_sources",
+        "//lib/kernels/experts:bf16_sources",
         "//lib/kernels/projection:raw_f16_staging.loom",
         "//lib/platforms/amdgpu/gfx11:targets.loom",
         "//lib/platforms/amdgpu/gfx11/projection:sources",
-        "//lib/kernels/experts:bf16_sources",
+        "//lib/programs/projection:matrix_sources",
+        "//lib/programs/projection:packed_sources",
+        "//lib/programs/projection:prepared_rows_sources",
     ],
     output_format = form,
 ) for form in [
@@ -1229,17 +1301,17 @@ loom_provider_checks(
 filegroup(
     name = "codec_fixture_helpers",
     srcs = [
-        "goldens.py",
-        "fixtures.py",
-        "codec_tile_fixtures.py",
         "canonical_fixtures.py",
         "classic_fixtures.py",
-        "q5_1_fixtures.py",
-        "q3k_fixtures.py",
+        "codec_tile_fixtures.py",
+        "fixtures.py",
+        "goldens.py",
         "iq2_s_fixtures.py",
         "iq3_s_fixtures.py",
         "iq4_nl_fixtures.py",
         "iq4_xs_fixtures.py",
+        "q3k_fixtures.py",
+        "q5_1_fixtures.py",
         "//lib/programs/projection/testing:fixture_config.py",
     ],
     visibility = [
@@ -1263,13 +1335,13 @@ genrule(
     testonly = True,
     srcs = [
         ":paired_codec_tile_fixtures",
-        "//lib/programs/projection:matrix_sources",
-        "//lib/programs/projection:packed_sources",
-        "//lib/programs/projection:prepared_rows_sources",
+        "//lib/kernels/experts:bf16_sources",
         "//lib/kernels/projection:raw_f16_staging.loom",
         "//lib/platforms/amdgpu/gfx11:targets.loom",
         "//lib/platforms/amdgpu/gfx11/projection:sources",
-        "//lib/kernels/experts:bf16_sources",
+        "//lib/programs/projection:matrix_sources",
+        "//lib/programs/projection:packed_sources",
+        "//lib/programs/projection:prepared_rows_sources",
     ],
     output_format = form,
 ) for form in [
@@ -1306,13 +1378,13 @@ genrule(
     testonly = True,
     srcs = [
         ":paired_local_tile_fixtures",
-        "//lib/programs/projection:matrix_sources",
-        "//lib/programs/projection:packed_sources",
-        "//lib/programs/projection:prepared_rows_sources",
+        "//lib/kernels/experts:bf16_sources",
         "//lib/kernels/projection:raw_f16_staging.loom",
         "//lib/platforms/amdgpu/gfx11:targets.loom",
         "//lib/platforms/amdgpu/gfx11/projection:sources",
-        "//lib/kernels/experts:bf16_sources",
+        "//lib/programs/projection:matrix_sources",
+        "//lib/programs/projection:packed_sources",
+        "//lib/programs/projection:prepared_rows_sources",
     ],
     output_format = form,
 ) for form in [
@@ -1349,13 +1421,13 @@ genrule(
     testonly = True,
     srcs = [
         ":paired_local_tail_fixtures",
-        "//lib/programs/projection:matrix_sources",
-        "//lib/programs/projection:packed_sources",
-        "//lib/programs/projection:prepared_rows_sources",
+        "//lib/kernels/experts:bf16_sources",
         "//lib/kernels/projection:raw_f16_staging.loom",
         "//lib/platforms/amdgpu/gfx11:targets.loom",
         "//lib/platforms/amdgpu/gfx11/projection:sources",
-        "//lib/kernels/experts:bf16_sources",
+        "//lib/programs/projection:matrix_sources",
+        "//lib/programs/projection:packed_sources",
+        "//lib/programs/projection:prepared_rows_sources",
     ],
     output_format = form,
 ) for form in [
@@ -1381,9 +1453,12 @@ filegroup(
     srcs = [
         "canonical_fixtures.py",
         "preparation_subjects_fixtures.py",
+        "//lib/programs/projection/testing:fixture_config.py",
     ],
     visibility = [
         "//lib/programs/projection/testing/regions:__pkg__",
+        "//tools/bench:__pkg__",
+        "//lib/architectures/gpt2:__pkg__",
     ],
 )
 
@@ -1462,6 +1537,86 @@ loom_checks(
     provider_name = "matrix_provider",
 )
 
+genrule(
+    name = "regular_tail_fixtures",
+    srcs = [
+        "regular_tail_fixtures.py",
+        "codec_tile_fixtures.py",
+        ":codec_fixture_helpers",
+    ],
+    outs = ["regular_tail_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location regular_tail_fixtures.py) $@",
+)
+
+genrule(
+    name = "q4_m256_tail_fixtures",
+    testonly = True,
+    srcs = [
+        "regular_tail_fixtures.py",
+        "codec_tile_fixtures.py",
+        ":codec_fixture_helpers",
+    ],
+    outs = ["q4_m256_tail_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location regular_tail_fixtures.py) $@ --m256",
+)
+
+loom_checks(
+    name = "q4_m256_tails",
+    checks = [":q4_m256_tail_fixtures"],
+    execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    parity = True,
+    provider_name = "donor_tile_provider",
+)
+
+[loom_merge(
+    name = "q4_m256_tail_module_" + form,
+    testonly = True,
+    srcs = [
+        ":donor_tile_provider_" + form,
+        ":q4_m256_tail_fixtures",
+    ],
+    output_format = form,
+) for form in [
+    "text",
+    "bc",
+]]
+
+loom_provider_checks(
+    name = "regular_tails",
+    checks = [":regular_tail_fixtures"],
+    execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    parity = True,
+    provider_name = "regular_tail_provider",
+    provider_srcs = [
+        ":matrix_provider_sources",
+        "//lib/platforms/amdgpu/gfx11:wmma_abi.loom",
+        "//lib/platforms/amdgpu/gfx11/projection/testing/raw_bulk:finite_fragment.loom",
+    ],
+)
+
+loom_merge(
+    name = "regular_tail_bc_module",
+    testonly = True,
+    srcs = [
+        ":regular_tail_fixtures",
+        ":regular_tail_provider_bc",
+    ],
+    output_format = "bc",
+)
+
+[loom_merge(
+    name = "regular_tail_" + form + "_test_module",
+    testonly = True,
+    srcs = [
+        ":regular_tail_provider_" + form,
+        ":regular_tail_fixtures",
+    ],
+    output_format = form,
+) for form in [
+    "text",
+    "bc",
+]]
+
 [genrule(
     name = "paired_logical_c" + str(capacity) + "_fixtures",
     outs = ["paired_logical_c" + str(capacity) + "_checks.loom"],
@@ -1508,14 +1663,16 @@ _PUBLIC_PAIR_CASES = [
     name = "public_pair_provider_" + form,
     testonly = True,
     srcs = [
+        "//lib/kernels/experts:bf16_sources",
+        "//lib/platforms/amdgpu/gfx11:targets.loom",
+        "//lib/platforms/amdgpu/gfx11:wmma_abi.loom",
+        "//lib/platforms/amdgpu/gfx11/projection/testing/raw_bulk:finite_fragment.loom",
+        "//lib/platforms/amdgpu/gfx11/projection:sources",
+        "//lib/programs/ffn:gate_up_sources",
+        "//lib/programs/ffn:matrix_gate_up_sources",
         "//lib/programs/projection:matrix_sources",
         "//lib/programs/projection:packed_sources",
         "//lib/programs/projection:prepared_rows_sources",
-        "//lib/programs/ffn:matrix_gate_up_sources",
-        "//lib/programs/ffn:gate_up_sources",
-        "//lib/platforms/amdgpu/gfx11:targets.loom",
-        "//lib/platforms/amdgpu/gfx11/projection:sources",
-        "//lib/kernels/experts:bf16_sources",
     ],
     output_format = form,
 ) for form in [
@@ -1530,6 +1687,33 @@ _PUBLIC_PAIR_CASES = [
     execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
     provider_name = "public_pair_provider",
 ) for name, capacity, entrypoint in _PUBLIC_PAIR_CASES if name != "public_pair_c17"]
+
+[genrule(
+    name = "public_gated_tail_" + shape + "_fixtures",
+    testonly = True,
+    outs = ["public_gated_tail_" + shape + "_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location paired_codec_tile_fixtures.py) $@ --gated-tails " + shape,
+    tools = [
+        "paired_codec_tile_fixtures.py",
+        ":codec_fixture_helpers",
+    ],
+) for shape in [
+    "k_block",
+    "block32",
+    "p512",
+]]
+
+loom_checks(
+    name = "public_gated_tails",
+    size = "medium",
+    checks = [
+        ":public_gated_tail_k_block_fixtures",
+        ":public_gated_tail_block32_fixtures",
+    ],
+    execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    parity = True,
+    provider_name = "public_pair_provider",
+)
 
 # Reuse prepared products across count variants in this bytecode-only pilot.
 # The original fixtures keep individual diagnostic cases and benchmark aliases.
@@ -1622,3 +1806,224 @@ loom_checks(
 )
 
 exports_files(["private_setup.py"])
+
+filegroup(
+    name = "lowbit256_fixture_generator",
+    testonly = True,
+    srcs = ["lowbit256_fixtures.py"],
+    visibility = ["//lib/kernels/experts/testing:__pkg__"],
+)
+
+[genrule(
+    name = "lowbit256_q" + str(tag) + "_fixtures",
+    testonly = True,
+    srcs = [
+        "canonical_fixtures.py",
+        "iq3_s_fixtures.py",
+        "lowbit256_fixtures.py",
+        "//lib/programs/projection/testing:fixture_config.py",
+    ],
+    outs = ["lowbit256_q" + str(tag) + "_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location lowbit256_fixtures.py) $(location canonical_fixtures.py) $@ " + str(tag),
+) for tag in [
+    10,
+    18,
+]]
+
+loom_checks(
+    name = "lowbit256",
+    args = ["--sanitizer=access"],
+    checks = [
+        ":lowbit256_q10_fixtures",
+        ":lowbit256_q18_fixtures",
+    ],
+    execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    provider_name = "tile_provider",
+)
+
+exports_files(["iq2_scalar.py"])
+
+[genrule(
+    name = name + "_fixtures",
+    testonly = True,
+    srcs = [
+        "canonical_fixtures.py",
+        "iq2_fixtures.py",
+        "iq2_scalar.py",
+        "iq3_s_fixtures.py",
+        "//lib/programs/projection/testing:fixture_config.py",
+    ],
+    outs = [name + "_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location iq2_fixtures.py) $(location canonical_fixtures.py) $@ " + str(tag),
+) for name, tag in [
+    ("iq2_xxs", 16),
+    ("iq2_xs", 17),
+]]
+
+[loom_checks(
+    name = name,
+    checks = [
+        ":" + name + "_fixtures",
+        "//lib/platforms/amdgpu/gfx11:wmma_abi.loom",
+        "//lib/platforms/amdgpu/gfx11/projection/testing/raw_bulk:finite_fragment.loom",
+    ],
+    execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    provider_name = "matrix_provider",
+) for name in [
+    "iq2_xxs",
+    "iq2_xs",
+]]
+
+[genrule(
+    name = name + "_fixtures",
+    testonly = True,
+    srcs = [
+        "ultralow_fixtures.py",
+        "iq3_s_fixtures.py",
+        "canonical_fixtures.py",
+        "//lib/programs/projection/testing:fixture_config.py",
+    ],
+    outs = [name + "_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location ultralow_fixtures.py) $(location canonical_fixtures.py) " + name + " $@",
+) for name in [
+    "iq1_s",
+    "iq1_m",
+    "q2_0",
+]]
+
+[loom_checks(
+    name = name,
+    checks = [":" + name + "_fixtures"],
+    execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    provider_name = "tile_provider",
+) for name in [
+    "iq1_s",
+    "iq1_m",
+    "q2_0",
+]]
+
+exports_files([
+    "iq3_s_fixtures.py",
+    "ultralow_fixtures.py",
+])
+
+_LOWBIT_PREFILL_SELECTORS = [
+    "10",
+    "11",
+    "16",
+    "17",
+    "18",
+    "19",
+    "21",
+    "22",
+    "29",
+    "42",
+    "pairs",
+]
+
+[genrule(
+    name = "lowbit_prefill_" + selector + "_fixtures",
+    testonly = True,
+    srcs = [
+        "iq2_fixtures.py",
+        "iq2_scalar.py",
+        "lowbit256_fixtures.py",
+        "lowbit_prefill_fixtures.py",
+        "paired_codec_tile_fixtures.py",
+        "ultralow_fixtures.py",
+        ":codec_fixture_helpers",
+        "//lib/programs/projection/testing:fixture_config.py",
+    ],
+    outs = ["lowbit_prefill_" + selector + "_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location lowbit_prefill_fixtures.py) $@ " + selector,
+) for selector in _LOWBIT_PREFILL_SELECTORS]
+
+[loom_checks(
+    name = "lowbit_prefill_" + selector,
+    args = ["--sanitizer=access"],
+    checks = [":lowbit_prefill_" + selector + "_fixtures"],
+    execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    parity = True,
+    provider_name = "tile_provider",
+) for selector in _LOWBIT_PREFILL_SELECTORS if selector != "pairs"]
+
+loom_provider_checks(
+    name = "lowbit_prefill_pairs",
+    args = ["--sanitizer=access"],
+    checks = [":lowbit_prefill_pairs_fixtures"],
+    execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    parity = True,
+    provider_name = "lowbit_prefill_pairs_provider",
+    provider_srcs = [
+        ":matrix_provider_sources",
+        "//lib/platforms/amdgpu/gfx11:wmma_abi.loom",
+        "//lib/platforms/amdgpu/gfx11/projection/testing/raw_bulk:finite_fragment.loom",
+        "//lib/programs/ffn:matrix_products_sources",
+    ],
+)
+
+genrule(
+    name = "lowbit_decode_fixtures",
+    testonly = True,
+    srcs = [
+        "canonical_fixtures.py",
+        "iq2_fixtures.py",
+        "iq2_s_fixtures.py",
+        "iq2_scalar.py",
+        "iq3_s_fixtures.py",
+        "iq4_nl_fixtures.py",
+        "iq4_xs_fixtures.py",
+        "lowbit256_fixtures.py",
+        "lowbit_decode_fixtures.py",
+        "q3k_fixtures.py",
+        "ultralow_fixtures.py",
+        "//lib/programs/projection/testing:fixture_config.py",
+        "//tools/bench:core_suite.py",
+    ],
+    outs = ["lowbit_decode_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location lowbit_decode_fixtures.py) $(location canonical_fixtures.py) $(location //tools/bench:core_suite.py) $@",
+)
+
+[loom_merge(
+    name = "lowbit_decode_" + form,
+    testonly = True,
+    srcs = [
+        ":matrix_provider_" + form,
+        ":lowbit_decode_fixtures",
+        "//lib/platforms/amdgpu/gfx11:wmma_abi.loom",
+        "//lib/platforms/amdgpu/gfx11/projection/testing/raw_bulk:finite_fragment.loom",
+    ],
+    output_format = form,
+) for form in [
+    "text",
+    "bc",
+]]
+
+genrule(
+    name = "qkv_decode_fixtures",
+    testonly = True,
+    srcs = [
+        "policy_qkv_fixtures.py",
+        "canonical_fixtures.py",
+        "//lib/programs/projection/testing:fixture_config.py",
+    ],
+    outs = ["qkv_decode_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location policy_qkv_fixtures.py) $(location canonical_fixtures.py) decode $@",
+)
+
+[loom_merge(
+    name = "qkv_decode_" + form,
+    testonly = True,
+    srcs = [
+        ":matrix_provider_sources",
+        ":qkv_decode_fixtures",
+        "//lib/kernels/normalization:active_rmsnorm.loom",
+        "//lib/kernels/normalization:pack_q8.loom",
+        "//lib/kernels/normalization:rmsnorm_row.loom",
+        "//lib/programs/ffn:matrix_products_sources",
+    ],
+    output_format = form,
+) for form in [
+    "text",
+    "bc",
+]]

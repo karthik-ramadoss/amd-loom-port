@@ -18,6 +18,8 @@ template.decl @llm.projection.policy_rows(%profile: index, %rows: index, %input_
 
 func.decl pure @llm.projection.policy(%profile: index, %tag: index) -> (index)
 
+kernel.decl @llm.rmsnorm.pack_canonical_q8_1_x4_singleton(%width: index) launch(%width_arg: index, %epsilon: f32, %count: buffer, %input: buffer, %gamma: buffer, %output: buffer)
+
 kernel.decl @gemma3_rmsnorm_active_f32(%rows$24: index) launch(%rows$25: index, %begin: index, %origin: offset, %count: buffer, %input: buffer, %gamma: buffer, %output: buffer)
 
 kernel.decl @gemma3_residual(%rows: index) launch(%count: buffer, %source: buffer, %residual: buffer)
@@ -84,7 +86,20 @@ template.def<@llm.gemma.geglu> @llm_gemma_geglu(%layer: index, %phase: index, %r
   } else {
     scf.yield %count : buffer
   }
-  kernel.launch @gemma3_rmsnorm_active_f32[%rows](%rows, %zero, %origin, %consumer_count, %residual, %pregamma, %normal) : [index](index, index, offset, buffer, buffer, view<[%hidden]xf32>, buffer)
+  %q5 = index.constant 6 : index
+  %gate_q5 = index.cmp eq, %gt, %q5 : index
+  %up_q5 = index.cmp eq, %ut, %q5 : index
+  %both_q5 = scalar.andi %gate_q5, %up_q5 : i1
+  %shape = func.call pure @llm.projection.block32_pair_eligible(%rows, %rows, %hidden, %f, %block) : (index, index, index, index, index) -> (i1)
+  %paired = scalar.andi %shape, %both_q5 : i1
+  %maximum = index.constant 8192 : index
+  %bounded = index.cmp ule, %hidden, %maximum : index
+  %staged = scalar.andi %paired, %bounded : i1
+  %yes = scalar.constant true : i1
+  %separate_norm = scalar.xori %staged, %yes : i1
+  scf.if %separate_norm {
+    kernel.launch @gemma3_rmsnorm_active_f32[%rows](%rows, %zero, %origin, %consumer_count, %residual, %pregamma, %normal) : [index](index, index, offset, buffer, buffer, view<[%hidden]xf32>, buffer)
+  }
   %fused_shape = func.call pure @llm.projection.q5_gated_m128_eligible(%rows, %hidden, %f, %gt, %ut) : (index, index, index, index, index) -> (i1)
   %fused = scalar.andi %prefill, %fused_shape : i1
   scf.if %fused {
@@ -98,14 +113,7 @@ template.def<@llm.gemma.geglu> @llm_gemma_geglu(%layer: index, %phase: index, %r
     %up_bytes = index.scale %up_elements, %word : index, offset -> offset
     %up = buffer.alloca<global> align(256) %up_bytes : buffer
     %shared = scalar.andi %prefill, %any_regular : i1
-    %yes = scalar.constant true : i1
     %use_packed = scalar.xori %shared, %yes : i1
-    %q5 = index.constant 6 : index
-    %gate_q5 = index.cmp eq, %gt, %q5 : index
-    %up_q5 = index.cmp eq, %ut, %q5 : index
-    %both_q5 = scalar.andi %gate_q5, %up_q5 : i1
-    %shape = func.call pure @llm.projection.block32_pair_eligible(%rows, %rows, %hidden, %f, %block) : (index, index, index, index, index) -> (i1)
-    %paired = scalar.andi %shape, %both_q5 : i1
     %fuse_singleton = scalar.andi %use_packed, %paired : i1
     scf.if %shared {
       template.apply<@llm.projection.matrix_pair>(%rows, %hidden, %f, %f, %gt, %ut, %gb, %ub, %count, %normal, %gw, %uw, %gate, %up) : (index, index, index, index, index, index, index, index, buffer, buffer, view<[%gb]xi8>, view<[%ub]xi8>, buffer, buffer)
@@ -123,7 +131,12 @@ template.def<@llm.gemma.geglu> @llm_gemma_geglu(%layer: index, %phase: index, %r
         %packed_groups = index.mul %rows, %packed_row_groups : index
         %packed_bytes = index.scale %packed_groups, %packed_block : index, offset -> offset
         %storage = buffer.alloca<global> align(256) %packed_bytes : buffer
-        template.apply<@llm.projection.pack_input>(%policy, %rows, %rows, %hidden, %zero, %dynamic, %origin, %count, %normal, %storage) : (index, index, index, index, index, i32, offset, buffer, buffer, buffer)
+        scf.if %staged {
+          %epsilon = config.get @loom_port.model.rms_epsilon : f32
+          kernel.launch @llm.rmsnorm.pack_canonical_q8_1_x4_singleton[%hidden](%hidden, %epsilon, %consumer_count, %residual, %pregamma, %storage) : [index](index, f32, buffer, buffer, view<[%hidden]xf32>, buffer)
+        } else {
+          template.apply<@llm.projection.pack_input>(%policy, %rows, %rows, %hidden, %zero, %dynamic, %origin, %count, %normal, %storage) : (index, index, index, index, index, i32, offset, buffer, buffer, buffer)
+        }
         scf.yield %storage : buffer
       }
       scf.if %fuse_singleton {

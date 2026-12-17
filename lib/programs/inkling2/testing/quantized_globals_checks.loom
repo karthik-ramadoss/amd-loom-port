@@ -1,0 +1,493 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+config.def @inkling2.model.padded_vocabulary_size = 256 : index
+
+config.def @qwen38.greedy_argmax.output_capacity = 256 : index
+
+config.def @loom_port.model.vocabulary_size = 255 : index
+
+config.def @loom_port.model.output_tag = 14 : index
+
+config.def @loom_port.model.output_arithmetic = 1 : index
+
+config.def @loom_port.model.rms_epsilon = 9.9999999999999995e-07 : f32
+
+config.def @ggml.quantize_q8_1_x4.group_capacity = 306 : index
+
+config.def @ggml.linear_q6k_q8_1_x4.token_capacity = 2 : index
+
+config.def @ggml.linear_q6k_q8_1_x4.output_capacity = 256 : index
+
+// Minimal limits for unselected codecs in the shared packed provider.
+config.def @ggml.linear_iq2_s_q8_1_x4.token_capacity = 17 : index
+
+config.def @ggml.linear_iq2_s_q8_1_x4.output_capacity = 1 : index
+
+config.def @ggml.linear_iq3_s_q8_1_x4.token_capacity = 17 : index
+
+config.def @ggml.linear_iq3_s_q8_1_x4.output_capacity = 1 : index
+
+config.def @ggml.linear_iq4_nl_q8_1_x4.token_capacity = 17 : index
+
+config.def @ggml.linear_iq4_nl_q8_1_x4.output_capacity = 1 : index
+
+config.def @ggml.linear_iq4_xs_q8_1_x4.token_capacity = 17 : index
+
+config.def @ggml.linear_iq4_xs_q8_1_x4.output_capacity = 1 : index
+
+config.def @ggml.linear_q1_0_q8_1_x4.token_capacity = 17 : index
+
+config.def @ggml.linear_q1_0_q8_1_x4.output_capacity = 1 : index
+
+config.def @ggml.linear_q3k_q8_1_x4.token_capacity = 17 : index
+
+config.def @ggml.linear_q3k_q8_1_x4.output_capacity = 1 : index
+
+config.def @ggml.linear_q4_0_q8_1_x4.token_capacity = 17 : index
+
+config.def @ggml.linear_q4_0_q8_1_x4.output_capacity = 1 : index
+
+config.def @ggml.linear_q4_1_q8_1_x4.token_capacity = 17 : index
+
+config.def @ggml.linear_q4_1_q8_1_x4.output_capacity = 1 : index
+
+config.def @ggml.linear_q5_0_q8_1_x4.token_capacity = 17 : index
+
+config.def @ggml.linear_q5_0_q8_1_x4.output_capacity = 1 : index
+
+config.def @ggml.linear_q5_1_q8_1_x4.token_capacity = 17 : index
+
+config.def @ggml.linear_q5_1_q8_1_x4.output_capacity = 1 : index
+
+config.def @ggml.linear_q5k_q8_1_x4.token_capacity = 17 : index
+
+config.def @ggml.linear_q5k_q8_1_x4.output_capacity = 1 : index
+
+config.def @ggml.linear_q8_0_q8_1_x4.token_capacity = 17 : index
+
+config.def @ggml.linear_q8_0_q8_1_x4.output_capacity = 24 : index
+
+template.decl @llm.embedding.ordinary_f32(%T: index, %E: index, %V: index, %tag: index, %B: index, %origin: offset, %epoch: buffer, %count: buffer, %ids: buffer, %weight: view<[%B]xi8>, %output: view<[%T]x[%E]xf32>)
+
+command.decl @loom_port.inkling2.head_bound(%T: index, %B: index) launch(%count: buffer, %input: buffer, %gamma: view<2304xf32>, %weight: view<[%B]xi8>, %selected: buffer)
+
+func.def @inkling_test.seed_embedding(%weight: buffer) {
+  %zero = index.constant 0 : offset
+  %table = buffer.view %weight[%zero] : buffer -> view<2x9x144xi8>
+  %scale = scalar.constant 60 : i8
+  %one = scalar.constant 1 : i8
+  %two = scalar.constant 2 : i8
+  // Q4_K token 1, final K256 block. Set d=1, group scale=1, first code=2.
+  view.store %scale, %table[1, 8, 1] : i8, view<2x9x144xi8>
+  view.store %one, %table[1, 8, 4] : i8, view<2x9x144xi8>
+  view.store %two, %table[1, 8, 16] : i8, view<2x9x144xi8>
+  func.return
+}
+
+kernel.def @inkling_test.seed_embedding_gpu() {
+  %one = index.constant 1 : index
+  kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%one, %one, %one) : index
+} launch(%weight: buffer) {
+  func.call @inkling_test.seed_embedding(%weight) : (buffer)
+  kernel.return
+}
+
+command.def public @inkling_test.q4_embedding() launch(%epoch: buffer, %count: buffer, %ids: buffer, %weight: buffer, %output: buffer) {
+  %T = index.constant 2 : index
+  %E = index.constant 2304 : index
+  %tag = index.constant 12 : index
+  %bytes = index.constant 2592 : index
+  %descriptor = index.constant 12 : offset
+  %zero = index.constant 0 : offset
+  %w = buffer.view %weight[%zero] : buffer -> view<2592xi8>
+  %y = buffer.view %output[%zero] : buffer -> view<2x2304xf32>
+  kernel.launch @inkling_test.seed_embedding_gpu(%weight) : (buffer)
+  template.apply<@llm.embedding.ordinary_f32>(%T, %E, %T, %tag, %bytes, %descriptor, %epoch, %count, %ids, %w, %y) : (index, index, index, index, index, offset, buffer, buffer, buffer, view<2592xi8>, view<2x2304xf32>)
+  command.return
+}
+
+func.def @inkling_test.q4_reference(%epoch: buffer, %count: buffer, %ids: buffer, %weight: buffer, %output: buffer) {
+  func.call @inkling_test.seed_embedding(%weight) : (buffer)
+  %origin = index.constant 0 : offset
+  %bytes = index.constant 18432 : offset
+  %zero = scalar.constant 0.0 : f32
+  %two = scalar.constant 2.0 : f32
+  buffer.fill %zero, %output[%origin], %bytes : f32
+  %y = buffer.view %output[%origin] : buffer -> view<2x2304xf32>
+  view.store %two, %y[0, 2048] : f32, view<2x2304xf32>
+  func.return
+}
+
+check.scenario @inkling_q4k_embedding {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %epoch = check.generate.fill value(0) : tensor<8xi32>
+    %count = check.generate.fill value(1) : tensor<3xi32>
+    %ids = check.generate.fill value(1) : tensor<2xi32>
+    %weight = check.generate.fill value(0) : tensor<2592xi8>
+    %output = check.generate.fill value(-913.0) : tensor<2x2304xf32>
+    check.compare<@inkling_test.q4_embedding, @inkling_test.q4_reference>(%epoch, %count, %ids, %weight, %output) : (tensor<8xi32>, tensor<3xi32>, tensor<2xi32>, tensor<2592xi8>, tensor<2x2304xf32>) -> () {
+      check.expect.bitwise actual(%output) expected(%output) : tensor<2x2304xf32>
+    }
+  }
+  check.return
+}
+
+func.def @inkling_test.seed_head(%weight: buffer) {
+  %zero = index.constant 0 : offset
+  %one = index.constant 1 : index
+  %sixteen = index.constant 16 : index
+  %table = buffer.view %weight[%zero] : buffer -> view<256x9x210xi8>
+  %scale = scalar.constant 60 : i8
+  %lo = scalar.constant 1 : i8
+  %hi = scalar.constant 2 : i8
+  %high_plane = index.constant 128 : index
+  // Q6_K row 7 has one positive coefficient. In its first group encode
+  // 33 (signed +1) followed by 32s (signed zero).
+  view.store %scale, %table[7, 0, 209] : i8, view<256x9x210xi8>
+  view.store %lo, %table[7, 0, 192] : i8, view<256x9x210xi8>
+  view.store %lo, %table[7, 0, 0] : i8, view<256x9x210xi8>
+  %start = index.constant 0 : index
+  scf.for %i = [%start to %sixteen step %one] {
+    %pos = index.add %high_plane, %i : index
+    view.store %hi, %table[7, 0, %pos] : i8, view<256x9x210xi8>
+  }
+  func.return
+}
+
+kernel.def @inkling_test.seed_head_gpu() {
+  %one = index.constant 1 : index
+  kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%one, %one, %one) : index
+} launch(%weight: buffer) {
+  func.call @inkling_test.seed_head(%weight) : (buffer)
+  kernel.return
+}
+
+command.def public @inkling_test.q6_head() launch(%count: buffer, %input: buffer, %gamma: buffer, %weight: buffer, %selected: buffer) {
+  %T = index.constant 2 : index
+  %B = index.constant 483840 : index
+  %origin = index.constant 0 : offset
+  %g = buffer.view %gamma[%origin] : buffer -> view<2304xf32>
+  %w = buffer.view %weight[%origin] : buffer -> view<[%B]xi8>
+  kernel.launch @inkling_test.seed_head_gpu(%weight) : (buffer)
+  command.launch @loom_port.inkling2.head_bound[%T, %B](%count, %input, %g, %w, %selected) : [index, index](buffer, buffer, view<2304xf32>, view<[%B]xi8>, buffer)
+  command.return
+}
+
+func.def @inkling_test.q6_reference(%count: buffer, %input: buffer, %gamma: buffer, %weight: buffer, %selected: buffer) {
+  func.call @inkling_test.seed_head(%weight) : (buffer)
+  %zero = index.constant 0 : offset
+  %result = buffer.view %selected[%zero] : buffer -> view<4xi32>
+  %id = scalar.constant 7 : i32
+  %valid = scalar.constant 1 : i32
+  view.store %id, %result[0] : i32, view<4xi32>
+  view.store %valid, %result[1] : i32, view<4xi32>
+  func.return
+}
+
+check.scenario @inkling_q6k_head {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %count = check.generate.fill value(1) : tensor<3xi32>
+    %input = check.generate.fill value(1.0) : tensor<2x2304xf32>
+    %gamma = check.generate.fill value(1.0) : tensor<2304xf32>
+    %weight = check.generate.fill value(0) : tensor<483840xi8>
+    %selected = check.generate.fill value(-913) : tensor<4xi32>
+    check.compare<@inkling_test.q6_head, @inkling_test.q6_reference>(%count, %input, %gamma, %weight, %selected) : (tensor<3xi32>, tensor<2x2304xf32>, tensor<2304xf32>, tensor<483840xi8>, tensor<4xi32>) -> () {
+      check.expect.bitwise actual(%selected) expected(%selected) : tensor<4xi32>
+    }
+  }
+  check.return
+}
+
+config.def @ggml.linear_q4k_q8_1_x4.token_capacity = 17 : index
+
+config.def @ggml.linear_q4k_q8_1_x4.output_capacity = 24 : index
+
+template.decl @inkling2.narrow_projection(%T: index, %K: index, %N: index, %tag: index, %B: index, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer)
+
+command.def public @inkling_test.q4_sink() launch(%count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %T = index.constant 17 : index
+  %K = index.constant 2304 : index
+  %N = index.constant 24 : index
+  %tag = index.constant 12 : index
+  %B = index.constant 31104 : index
+  %zero = index.constant 0 : offset
+  %w = buffer.view %weight[%zero] : buffer -> view<31104xi8>
+  kernel.launch @inkling_test.seed_embedding_gpu(%weight) : (buffer)
+  template.apply<@inkling2.narrow_projection>(%T, %K, %N, %tag, %B, %count, %input, %w, %output) : (index, index, index, index, index, buffer, buffer, view<31104xi8>, buffer)
+  command.return
+}
+
+func.def @inkling_test.q4_sink_reference(%count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  func.call @inkling_test.seed_embedding(%weight) : (buffer)
+  %origin = index.constant 0 : offset
+  %bytes = index.constant 96 : offset
+  %zero = scalar.constant 0.0 : f32
+  %two = scalar.constant 254.0 : f32
+  buffer.fill %zero, %output[%origin], %bytes : f32
+  %y = buffer.view %output[%origin] : buffer -> view<17x24xf32>
+  view.store %two, %y[0, 1] : f32, view<17x24xf32>
+  func.return
+}
+
+check.scenario @inkling_q4k_narrow_sink {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %count = check.generate.fill value(1) : tensor<3xi32>
+    %input = check.generate.fill value(127.0) : tensor<17x2304xf32>
+    %weight = check.generate.fill value(0) : tensor<31104xi8>
+    %output = check.generate.fill value(-913.0) : tensor<17x24xf32>
+    %first = check.tensor.view %output offset(0) : tensor<17x24xf32> -> tensor<24xf32>
+    check.compare<@inkling_test.q4_sink, @inkling_test.q4_sink_reference>(%count, %input, %weight, %output) : (tensor<3xi32>, tensor<17x2304xf32>, tensor<31104xi8>, tensor<17x24xf32>) -> () {
+      check.expect.bitwise actual(%first) expected(%first) : tensor<24xf32>
+    }
+  }
+  check.return
+}
+
+// The small output and partial active count exercise the same route as sinks.
+func.def @inkling_test.q8_seed(%weight: buffer) {
+  %i = index.constant 1 : offset
+  %marker = scalar.constant 60 : i8
+  %w = buffer.view %weight[%i] : buffer -> view<1xi8>
+  view.store %marker, %w[0] : i8, view<1xi8>
+  %payload = index.constant 2 : offset
+  %payload_view = buffer.view %weight[%payload] : buffer -> view<1xi8>
+  %two = scalar.constant 2 : i8
+  view.store %two, %payload_view[0] : i8, view<1xi8>
+  func.return
+}
+
+command.def public @inkling_test.q8_sink() launch(%count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %T = index.constant 17 : index
+  %K = index.constant 2304 : index
+  %N = index.constant 24 : index
+  %tag = index.constant 8 : index
+  %B = index.constant 58752 : index
+  %zero = index.constant 0 : offset
+  %w = buffer.view %weight[%zero] : buffer -> view<58752xi8>
+  template.apply<@inkling2.narrow_projection>(%T, %K, %N, %tag, %B, %count, %input, %w, %output) : (index, index, index, index, index, buffer, buffer, view<58752xi8>, buffer)
+  command.return
+}
+
+func.def @inkling_test.q8_sink_reference(%count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %bytes = index.constant 96 : offset
+  %zero = scalar.constant 0.0 : f32
+  %expected = scalar.constant 254.0 : f32
+  buffer.fill %zero, %output[%origin], %bytes : f32
+  %y = buffer.view %output[%origin] : buffer -> view<17x24xf32>
+  view.store %expected, %y[0, 0] : f32, view<17x24xf32>
+  func.return
+}
+
+check.scenario @inkling_q8_narrow_sink {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %count = check.generate.fill value(1) : tensor<3xi32>
+    %input = check.generate.fill value(127.0) : tensor<17x2304xf32>
+    %weight = check.generate.fill value(0) : tensor<58752xi8>
+    check.generate<@inkling_test.q8_seed>(%weight) : (tensor<58752xi8>) -> ()
+    %output = check.generate.fill value(-913.0) : tensor<17x24xf32>
+    %first = check.tensor.view %output offset(0) : tensor<17x24xf32> -> tensor<24xf32>
+    check.compare<@inkling_test.q8_sink, @inkling_test.q8_sink_reference>(%count, %input, %weight, %output) : (tensor<3xi32>, tensor<17x2304xf32>, tensor<58752xi8>, tensor<17x24xf32>) -> () {
+      check.expect.bitwise actual(%first) expected(%first) : tensor<24xf32>
+    }
+  }
+  check.return
+}
+
+// The small output and partial active count exercise the same route as sinks.
+// The raw matrix provider owns 64 physical rows for capacity 17. The final
+// sentinel row in these fixtures is outside that storage.
+func.def @inkling_test.f16_seed(%weight: buffer) {
+  %i = index.constant 1 : offset
+  %marker = scalar.constant 60 : i8
+  %w = buffer.view %weight[%i] : buffer -> view<1xi8>
+  view.store %marker, %w[0] : i8, view<1xi8>
+
+  func.return
+}
+
+command.def public @inkling_test.f16_sink() launch(%count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %T = index.constant 17 : index
+  %K = index.constant 2304 : index
+  %N = index.constant 24 : index
+  %tag = index.constant 1 : index
+  %B = index.constant 110592 : index
+  %zero = index.constant 0 : offset
+  %w = buffer.view %weight[%zero] : buffer -> view<110592xi8>
+  template.apply<@inkling2.narrow_projection>(%T, %K, %N, %tag, %B, %count, %input, %w, %output) : (index, index, index, index, index, buffer, buffer, view<110592xi8>, buffer)
+  command.return
+}
+
+func.def @inkling_test.f16_sink_reference(%count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %bytes = index.constant 6144 : offset
+  %zero = scalar.constant 0.0 : f32
+  %expected = scalar.constant 127.0 : f32
+  buffer.fill %zero, %output[%origin], %bytes : f32
+  %y = buffer.view %output[%origin] : buffer -> view<65x24xf32>
+  view.store %expected, %y[0, 0] : f32, view<65x24xf32>
+  func.return
+}
+
+check.scenario @inkling_f16_narrow_sink {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %count = check.generate.fill value(1) : tensor<3xi32>
+    %input = check.generate.fill value(127.0) : tensor<17x2304xf32>
+    %weight = check.generate.fill value(0) : tensor<110592xi8>
+    check.generate<@inkling_test.f16_seed>(%weight) : (tensor<110592xi8>) -> ()
+    %output = check.generate.fill value(-913.0) : tensor<65x24xf32>
+    check.compare<@inkling_test.f16_sink, @inkling_test.f16_sink_reference>(%count, %input, %weight, %output) : (tensor<3xi32>, tensor<17x2304xf32>, tensor<110592xi8>, tensor<65x24xf32>) -> () {
+      check.expect.bitwise actual(%output) expected(%output) : tensor<65x24xf32>
+    }
+  }
+  check.return
+}
+
+// The small output and partial active count exercise the same route as sinks.
+func.def @inkling_test.bf16_seed(%weight: buffer) {
+  %i = index.constant 1 : offset
+  %marker = scalar.constant 63 : i8
+  %w = buffer.view %weight[%i] : buffer -> view<1xi8>
+  view.store %marker, %w[0] : i8, view<1xi8>
+  %low = index.constant 0 : offset
+  %low_view = buffer.view %weight[%low] : buffer -> view<1xi8>
+  %high_mantissa = scalar.constant -128 : i8
+  view.store %high_mantissa, %low_view[0] : i8, view<1xi8>
+  func.return
+}
+
+command.def public @inkling_test.bf16_sink() launch(%count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %T = index.constant 17 : index
+  %K = index.constant 2304 : index
+  %N = index.constant 24 : index
+  %tag = index.constant 30 : index
+  %B = index.constant 110592 : index
+  %zero = index.constant 0 : offset
+  %w = buffer.view %weight[%zero] : buffer -> view<110592xi8>
+  template.apply<@inkling2.narrow_projection>(%T, %K, %N, %tag, %B, %count, %input, %w, %output) : (index, index, index, index, index, buffer, buffer, view<110592xi8>, buffer)
+  command.return
+}
+
+func.def @inkling_test.bf16_sink_reference(%count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %bytes = index.constant 6144 : offset
+  %zero = scalar.constant 0.0 : f32
+  %expected = scalar.constant 127.0 : f32
+  buffer.fill %zero, %output[%origin], %bytes : f32
+  %y = buffer.view %output[%origin] : buffer -> view<65x24xf32>
+  view.store %expected, %y[0, 0] : f32, view<65x24xf32>
+  func.return
+}
+
+check.scenario @inkling_bf16_narrow_sink {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %count = check.generate.fill value(1) : tensor<3xi32>
+    %input = check.generate.fill value(127.0) : tensor<17x2304xf32>
+    %weight = check.generate.fill value(0) : tensor<110592xi8>
+    check.generate<@inkling_test.bf16_seed>(%weight) : (tensor<110592xi8>) -> ()
+    %output = check.generate.fill value(-913.0) : tensor<65x24xf32>
+    check.compare<@inkling_test.bf16_sink, @inkling_test.bf16_sink_reference>(%count, %input, %weight, %output) : (tensor<3xi32>, tensor<17x2304xf32>, tensor<110592xi8>, tensor<65x24xf32>) -> () {
+      check.expect.bitwise actual(%output) expected(%output) : tensor<65x24xf32>
+    }
+  }
+  check.return
+}
+
+command.decl @loom_port.inkling2.legacy_messages(%T: index, %query_rows: index, %query_row: index, %two_rows: offset) launch(%count: buffer, %previous: buffer, %queries: view<[%query_rows]x2304xf32>, %kv_queries: view<[%query_rows]x2304xf32>, %messages: buffer)
+
+command.def public @inkling_test.legacy_queries() launch(%count: buffer, %bank: buffer, %main: buffer, %kv: buffer, %messages: buffer) {
+  %T = index.constant 2 : index
+  %query_rows = index.constant 4 : index
+  %query_row = index.constant 2 : index
+  %origin = index.constant 0 : offset
+  %two_rows = index.constant 36864 : offset
+  %main_view = buffer.view %main[%origin] : buffer -> view<[%query_rows]x2304xf32>
+  %kv_view = buffer.view %kv[%origin] : buffer -> view<[%query_rows]x2304xf32>
+  command.launch @loom_port.inkling2.legacy_messages[%T, %query_rows, %query_row, %two_rows](%count, %bank, %main_view, %kv_view, %messages) : [index, index, index, offset](buffer, buffer, view<[%query_rows]x2304xf32>, view<[%query_rows]x2304xf32>, buffer)
+  command.return
+}
+
+// The selected rows hold four distinct constants. Their two candidates have
+// unit RMS and opposite signs, so the normalized mixture is tanh(48 * query).
+func.def @inkling_test.legacy_queries_expected(%count: buffer, %bank: buffer, %main: buffer, %kv: buffer, %messages: buffer) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %four = index.constant 4 : index
+  %origin = index.constant 0 : offset
+  %row_bytes = index.constant 9216 : offset
+  %twice = index.constant 18432 : offset
+  %all_bytes = index.constant 73728 : offset
+  %zero_f32 = scalar.constant 0.0 : f32
+  buffer.fill %zero_f32, %messages[%origin], %all_bytes : f32
+  %epsilon = scalar.constant 1.0000009999999999 : f32
+  %inverse = scalar.rsqrtf %epsilon : f32
+  %multiplier = scalar.constant 48.0 : f32
+  %main_view = buffer.view %main[%origin] : buffer -> view<4x2304xf32>
+  %kv_view = buffer.view %kv[%origin] : buffer -> view<4x2304xf32>
+  scf.for %slot = [%zero to %four step %one] {
+    %main_slot = index.cmp ult, %slot, %two : index
+    %q = scf.if %main_slot -> (f32) {
+      %r = index.add %slot, %two : index
+      %x = view.load %main_view[%r, 0] : view<4x2304xf32> -> f32
+      scf.yield %x : f32
+    } else {
+      %x = view.load %kv_view[%slot, 0] : view<4x2304xf32> -> f32
+      scf.yield %x : f32
+    }
+    %dot = scalar.mulf %q, %multiplier : f32
+    %normalized = scalar.mulf %dot, %inverse : f32
+    %g = scalar.tanhf %normalized : f32
+    %y = scalar.mulf %g, %inverse : f32
+    %offset = index.scale %slot, %twice : index, offset -> offset
+    buffer.fill %y, %messages[%offset], %row_bytes : f32
+  }
+  func.return
+}
+
+func.def @inkling_test.legacy_candidates(%bank: buffer) {
+  %offset = index.constant 18432 : offset
+  %rows = index.constant 9216 : offset
+  %negative = scalar.constant -1.0 : f32
+  buffer.fill %negative, %bank[%offset], %rows : f32
+  func.return
+}
+
+func.def @inkling_test.legacy_main(%queries: buffer) {
+  %offset = index.constant 18432 : offset
+  %next = index.constant 27648 : offset
+  %bytes = index.constant 9216 : offset
+  %a = scalar.constant 0.015625 : f32
+  %b = scalar.constant -0.03125 : f32
+  buffer.fill %a, %queries[%offset], %bytes : f32
+  buffer.fill %b, %queries[%next], %bytes : f32
+  func.return
+}
+
+func.def @inkling_test.legacy_kv(%queries: buffer) {
+  %offset = index.constant 18432 : offset
+  %next = index.constant 27648 : offset
+  %bytes = index.constant 9216 : offset
+  %a = scalar.constant 0.046875 : f32
+  %b = scalar.constant -0.0625 : f32
+  buffer.fill %a, %queries[%offset], %bytes : f32
+  buffer.fill %b, %queries[%next], %bytes : f32
+  func.return
+}
+
+check.scenario @inkling_legacy_query_rows {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %count = check.generate.fill value(1) : tensor<3xi32>
+    %bank = check.generate.fill value(1.0) : tensor<2x2x2304xf32>
+    check.generate<@inkling_test.legacy_candidates>(%bank) : (tensor<2x2x2304xf32>) -> ()
+    %main = check.generate.fill value(-913.0) : tensor<4x2304xf32>
+    check.generate<@inkling_test.legacy_main>(%main) : (tensor<4x2304xf32>) -> ()
+    %kv = check.generate.fill value(-913.0) : tensor<4x2304xf32>
+    check.generate<@inkling_test.legacy_kv>(%kv) : (tensor<4x2304xf32>) -> ()
+    %messages = check.generate.fill value(-913.0) : tensor<4x2x2304xf32>
+    check.compare<@inkling_test.legacy_queries, @inkling_test.legacy_queries_expected>(%count, %bank, %main, %kv, %messages) : (tensor<3xi32>, tensor<2x2x2304xf32>, tensor<4x2304xf32>, tensor<4x2304xf32>, tensor<4x2x2304xf32>) -> () {
+      check.expect.approximate actual(%messages) expected(%messages) atol(0.0001) rtol(0.0001) nan(same) : tensor<4x2x2304xf32>, tensor<4x2x2304xf32>
+    }
+  }
+  check.return
+}

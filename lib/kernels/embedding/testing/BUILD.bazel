@@ -191,6 +191,7 @@ genrule(
         "//lib/kernels/embedding:gather_f32_sources",
         "//lib/kernels/embedding:ordinary_f32_sources",
         "//lib/platforms/amdgpu/gfx11:targets.loom",
+        "//lib/kernels/quantization:q8_1_x4.loom",
     ],
     output_format = format,
 ) for format in [
@@ -235,25 +236,71 @@ loom_checks(
     provider_name = "f16_gather_provider",
 )
 
-genrule(
-    name = "q5_1_gather_fixtures",
+[genrule(
+    name = codec + "_gather_fixtures",
     testonly = True,
     srcs = [
+        "mxfp4_fixtures.py",
         "q5_1_gather_fixtures.py",
         "//lib/programs/projection/testing/matrix:canonical_fixtures.py",
         "//lib/programs/projection/testing/matrix:q5_1_fixtures.py",
+        "//lib/programs/projection/testing/matrix:classic_fixtures.py",
+        "//lib/programs/projection/testing/matrix:q3k_fixtures.py",
         "//lib/programs/projection/testing/matrix:iq3_s_fixtures.py",
+        "//lib/programs/projection/testing/matrix:iq2_s_fixtures.py",
+        "//lib/programs/projection/testing/matrix:ultralow_fixtures.py",
         "//lib/programs/projection/testing:fixture_config.py",
     ],
-    outs = ["q5_1_gather_checks.loom"],
-    cmd = "$(LOOM_PORT_PYTHON) $(location q5_1_gather_fixtures.py) $(location //lib/programs/projection/testing/matrix:canonical_fixtures.py) $(location //lib/programs/projection/testing/matrix:q5_1_fixtures.py) $@",
+    outs = [codec + "_gather_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location q5_1_gather_fixtures.py) $(location //lib/programs/projection/testing/matrix:canonical_fixtures.py) $(location //lib/programs/projection/testing/matrix:q5_1_fixtures.py) $@ " + codec,
+) for codec in [
+    "q5_1",
+    "q2_0",
+]]
+
+[loom_checks(
+    name = codec + "_gather",
+    args = ["--sanitizer=access"],
+    checks = [":" + codec + "_gather_fixtures"],
+    execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    parity = True,
+    provider_name = "contract_provider",
+) for codec in [
+    "q5_1",
+    "q2_0",
+]]
+
+genrule(
+    name = "qwen4exp_embedding_fixtures",
+    testonly = True,
+    srcs = [
+        "mxfp4_fixtures.py",
+        "qwen4exp_fixtures.py",
+        "//lib/programs/projection/testing/matrix:canonical_fixtures.py",
+        "//lib/programs/projection/testing/matrix:iq3_s_fixtures.py",
+        "//lib/programs/projection/testing/matrix:iq2_s_fixtures.py",
+        "//lib/programs/projection/testing:fixture_config.py",
+    ],
+    outs = ["qwen4exp_embedding_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location qwen4exp_fixtures.py) $(location //lib/programs/projection/testing/matrix:canonical_fixtures.py) $(location //lib/programs/projection/testing/matrix:iq3_s_fixtures.py) $@",
 )
 
-loom_checks(
-    name = "q5_1_gather",
-    checks = [":q5_1_gather_fixtures"],
+loom_provider_checks(
+    name = "qwen4exp_embedding",
+    args = ["--sanitizer=access"],
+    checks = [":qwen4exp_embedding_fixtures"],
     execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
-    provider_name = "contract_provider",
+    parity = True,
+    provider_name = "qwen4exp_embedding_provider",
+    provider_srcs = [
+        "//lib/kernels/epoch:recurrent_counts.loom",
+        "//lib/kernels/projection:bf16_q8.loom",
+        "//lib/kernels/projection:q8_values.loom",
+        "//lib/kernels/qwen:bf16_model_io.loom",
+        "//lib/kernels/selection:greedy_argmax.loom",
+        "//lib/platforms/amdgpu/gfx11:targets.loom",
+        "//lib/programs/qwen4exp:endpoint_storage_sources",
+    ],
 )
 
 # Distinguish the two existing Q6 row policies, including F32 destination guards.
@@ -265,5 +312,30 @@ loom_provider_checks(
     provider_srcs = [
         "//lib/kernels/embedding:q6k_rows.loom",
         "//lib/kernels/qwen:output/embedding.loom",
+    ],
+)
+
+genrule(
+    name = "iq4_ple_fixtures",
+    testonly = True,
+    srcs = [
+        "iq4_ple_fixtures.py",
+        "//lib/programs/ffn/testing/routed:fixtures.py",
+        "//lib/programs/ffn/testing/routed:real_weight_generator",
+    ],
+    outs = ["iq4_ple_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location iq4_ple_fixtures.py) $(location //lib/programs/ffn/testing/routed:fixtures.py) $@",
+)
+
+loom_provider_checks(
+    name = "iq4_ple",
+    args = ["--sanitizer=access"],
+    checks = [":iq4_ple_fixtures"],
+    execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    provider_name = "iq4_ple_provider",
+    provider_srcs = [
+        "//lib/kernels/embedding:ordinary_f32_sources",
+        "//lib/kernels/embedding:gather_f32_sources",
+        "//lib/platforms/amdgpu/gfx11:targets.loom",
     ],
 )

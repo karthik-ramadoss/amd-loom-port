@@ -98,13 +98,20 @@ std::vector<Input> Inputs() {
       {0, 1, 4},      {1, 1, 2},      {2, 32, 18},    {3, 32, 20},
       {6, 32, 22},    {7, 32, 24},    {8, 32, 34},    {11, 256, 110},
       {12, 256, 144}, {13, 256, 176}, {14, 256, 210}, {20, 32, 18},
-      {21, 256, 110}, {22, 256, 82},  {23, 256, 136}, {30, 1, 2},
-      {41, 128, 18}};
+      {16, 256, 66},  {17, 256, 74},  {21, 256, 110}, {22, 256, 82},
+      {23, 256, 136}, {30, 1, 2},     {41, 128, 18}};
   std::vector<Input> cases = {
       {"canonical_q4"},
       {"canonical_q5_1_k640", 1, 7, 640, 1, 4, 23520},
       {"canonical_q5_1_full_root", 1, 7, 640, 1, 4, 125829120, 524288, 262144,
        true, 262144},
+      {"canonical_iq2_xxs_tail", 1, 16, 512, 1, 4, 1716, 524288, 262144, true,
+       13},
+      {"canonical_iq2_xs_tail", 1, 17, 512, 1, 4, 1924, 524288, 262144, true,
+       13},
+      {"iq2_xs_wrong_extent", 1, 17, 512, 1, 4, 1716, 524288, 262144, false,
+       13},
+      {"iq2_xxs_bad_block", 1, 16, 128, 1, 4, 858, 524288, 262144, false, 13},
       {"canonical_iq2_s_down", 1, 22, 2048, 1, 4, 419840, 524288, 262144, true,
        640},
       {"q5_1_short", 1, 7, 640, 1, 4, 23519, 524288, 262144, false},
@@ -135,6 +142,11 @@ std::vector<Input> Inputs() {
       {"canonical_iq4_nl_minimum", 1, 20, 128, 1, 4, 3528},
       {"canonical_iq3_s", 1, 21, 256, 1, 4, 5390},
       {"canonical_q3k", 1, 11, 256, 1, 4, 5390},
+      {"canonical_q2_k", 1, 10, 256, 1, 4, 4116},
+      {"canonical_iq3_xxs", 1, 18, 256, 1, 4, 4802},
+      {"bad_q2_k_wire_extent", 1, 10, 256, 1, 4, 4115, 524288, 262144, false},
+      {"bad_iq3_xxs_block_alignment", 1, 18, 128, 1, 4, 2401, 524288, 262144,
+       false},
       {"canonical_q1_rows2_boundary_retained", 1, 41, 2048, 1, 4, 294912,
        524288, 262144, true, 1024},
       {"canonical_q1_rows2_boundary_enabled", 1, 41, 2048, 1, 4, 295200, 524288,
@@ -143,10 +155,14 @@ std::vector<Input> Inputs() {
        262144, true, 2048},
       {"canonical_q1_rows2_wave_tile_head", 1, 41, 2048, 1, 4, 43680672, 524288,
        262144, true, 151669},
-      {"canonical_q1_rows2_bonsai_gate", 1, 41, 2048, 1, 4, 1769472, 524288,
+      {"canonical_q1_rows2_wide_aligned", 1, 41, 2048, 1, 4, 1769472, 524288,
        262144, true, 6144},
-      {"canonical_q1_rows2_bonsai_t2_retained", 1, 41, 2048, 2, 2, 1769472,
-       524288, 262144, true, 6144},
+      {"canonical_q1_rows2_wave_tile_non_square", 1, 41, 2560, 1, 4, 552960,
+       524288, 262144, true, 1536},
+      {"canonical_q1_rows2_k_tail", 1, 41, 2304, 1, 4, 497664, 524288, 262144,
+       true, 1536},
+      {"canonical_q1_rows2_t2_retained", 1, 41, 2048, 2, 2, 1769472, 524288,
+       262144, true, 6144},
       {"bad_iq4_nl_wire_extent", 1, 20, 128, 1, 4, 3527, 524288, 262144, false},
       {"bad_iq3_s_wire_extent", 1, 21, 256, 1, 4, 5389, 524288, 262144, false},
       {"bad_q3k_wire_extent", 1, 11, 256, 1, 4, 5391, 524288, 262144, false},
@@ -843,6 +859,22 @@ std::vector<Input> Inputs() {
       }
     }
   }
+  for (const auto &[rows, width, columns] :
+       {std::tuple{1, 2048, 6144}, std::tuple{1, 2560, 1536},
+        std::tuple{1, 1280, 1536}, std::tuple{2, 2560, 1536}}) {
+    Input v;
+    v.name = "q1_gated_" + std::to_string(rows) + "_" + std::to_string(width) +
+             "_" + std::to_string(columns);
+    v.tag = v.up_tag = 41;
+    v.width = width;
+    v.rows = v.capacity = rows;
+    v.columns = columns;
+    v.bytes = v.up_bytes = columns * (width / 128) * 18;
+    v.gated_dense_route = v.gated_matrix_route = v.distinct_gate_up = true;
+    v.dense_arithmetic = 1;
+    v.matrix_route = true;
+    cases.push_back(v);
+  }
   // Public fusion boundaries, ordered codec roles and arithmetic permission.
   for (const auto &[gt, ut] :
        {std::pair{12, 14}, std::pair{14, 12}, std::pair{14, 14},
@@ -882,6 +914,26 @@ std::vector<Input> Inputs() {
         cases.push_back(v);
       }
     }
+  }
+  for (const auto &[gate, up, width, columns, gate_row, up_row] :
+       {std::tuple{8, 8, 96, 67, 102, 102},
+        std::tuple{13, 8, 256, 65, 176, 272},
+        std::tuple{14, 23, 256, 65, 210, 136},
+        std::tuple{23, 14, 256, 65, 136, 210}}) {
+    Input v;
+    v.name =
+        "gated_matrix_tail_" + std::to_string(gate) + "_" + std::to_string(up);
+    v.tag = gate;
+    v.up_tag = up;
+    v.width = width;
+    v.columns = columns;
+    v.rows = v.capacity = 17;
+    v.bytes = columns * gate_row;
+    v.up_bytes = columns * up_row;
+    v.matrix_route = v.gated_dense_route = v.distinct_gate_up = true;
+    v.gated_matrix_route = true;
+    v.dense_arithmetic = 1;
+    cases.push_back(v);
   }
   // The shared operation exposes the finite block32 cell without an FFN name.
   for (int tag : {6, 8}) {
@@ -1040,6 +1092,17 @@ std::vector<Input> Inputs() {
     v.width = 1024;
     v.columns = 3072;
     v.bytes = v.up_bytes = 1769472;
+    v.matrix_route = v.gated_dense_route = v.regular_pair = true;
+    cases.push_back(v);
+  }
+  {
+    Input v;
+    v.name = "regular_codec_pair_k_tail_q8";
+    v.tag = v.up_tag = 8;
+    v.rows = v.capacity = 128;
+    v.width = 288;
+    v.columns = 768;
+    v.bytes = v.up_bytes = 768 * (288 / 32) * 34;
     v.matrix_route = v.gated_dense_route = v.regular_pair = true;
     cases.push_back(v);
   }
@@ -1297,8 +1360,7 @@ TEST_P(ProjectionMaterializationTest,
         input.columns % 128 == 0;
     const bool integer_m256 = integer_q8_q5 || integer_iq4_xs;
     const bool half = input.dense_arithmetic == 1 && input.rows > 16 &&
-                      input.width % 256 == 0 && input.columns >= 64 &&
-                      input.columns % 64 == 0 && !integer_m256;
+                      input.width % 32 == 0 && !integer_m256;
     EXPECT_EQ(text.find("kernel.launch @llm.platform." +
                         std::string("regular_projection.codec") +
                         std::to_string(input.tag) + "[") != std::string::npos,
@@ -1334,6 +1396,21 @@ TEST_P(ProjectionMaterializationTest,
         ++n;
       return n;
     };
+    if (input.tag == 41 && input.up_tag == 41) {
+      const bool q1_fused = input.rows == 1 && input.width % 512 == 0;
+      EXPECT_EQ(count("kernel.launch @llm.projection.q1_0_swiglu_decode["),
+                q1_fused ? 1u : 0u)
+          << text;
+      EXPECT_EQ(count("kernel.launch @ggml_quantize_q8_1_x4_counted_f32["),
+                q1_fused ? 1u : 2u)
+          << text;
+      EXPECT_EQ(count("kernel.launch @llm.projection.active_swiglu["),
+                q1_fused ? 0u : 1u)
+          << text;
+      EXPECT_EQ(count("kernel.launch @llm.projection.prepare_f32_prefix["),
+                q1_fused ? 0u : 1u)
+          << text;
+    }
     const auto supported = [](int tag) {
       return tag == 12 || tag == 13 || tag == 23;
     };
@@ -1371,8 +1448,11 @@ TEST_P(ProjectionMaterializationTest,
               fused || mixed_m256 ? 1u : 0u)
         << text;
     if (integer_m256 || mixed_m256 || fused || !mixed) {
-      EXPECT_EQ(count("kernel.launch @llm.projection.prepare_scaled_f16["),
-                mixed_m256 || same_f16 || fused ? 1u : 0u)
+      EXPECT_EQ(
+          count("kernel.launch @llm.projection.prepare_scaled_f16[") +
+              count(
+                  "kernel.launch @llm.projection.prepare_scaled_f16_vector4["),
+          mixed_m256 || same_f16 || fused ? 1u : 0u)
           << text;
     }
     if (mixed_m256 || fused || integer_m256) {
@@ -1405,7 +1485,8 @@ TEST_P(ProjectionMaterializationTest,
     const auto bytes = loomc_source_contents(printed.get());
     const std::string text(reinterpret_cast<const char *>(bytes.data),
                            bytes.data_length);
-    const bool reuse = input.rows >= 4 && input.rows <= 16 &&
+    const int reuse_min_rows = input.tag == 13 ? 4 : 2;
+    const bool reuse = input.rows >= reuse_min_rows && input.rows <= 16 &&
                        (input.tag != 12 || input.rows == input.capacity) &&
                        input.row_origin == 0 && input.count_origin == 0 &&
                        input.fixed_count == -1 && input.columns <= 32768;
@@ -1480,7 +1561,7 @@ TEST_P(ProjectionMaterializationTest,
     if (!fused && (input.tag == 12 || input.tag == 14)) {
       const auto format =
           input.tag == 12 ? std::string("q4k") : std::string("q6k");
-      const bool quad = input.rows >= 4 && input.rows <= 16;
+      const bool quad = input.rows >= 2 && input.rows <= 16;
       const bool scaled = input.rows > 16 && !scaled_fused;
       EXPECT_EQ(text.find("kernel.launch @llm.projection." + format +
                           "_q8_quad[") != std::string::npos,
@@ -1507,12 +1588,19 @@ TEST_P(ProjectionMaterializationTest,
     const auto bytes = loomc_source_contents(printed.get());
     const std::string text(reinterpret_cast<const char *>(bytes.data),
                            bytes.data_length);
-    EXPECT_NE(text.find("kernel.launch @llm.projection.bf16_rows_kernel["),
-              std::string::npos);
+    const bool tiled = input.matrix_route && input.rows > 16;
+    EXPECT_EQ(text.find("kernel.launch @llm.projection.bf16_rows_kernel[") !=
+                  std::string::npos,
+              !tiled);
+    EXPECT_EQ(
+        text.find("kernel.launch @llm.platform.regular_projection.codec30[") !=
+            std::string::npos,
+        tiled);
     EXPECT_EQ(text.find("kernel.launch @ggml_quantize_q8_1_x4_f32["),
               std::string::npos);
-    EXPECT_EQ(text.find("kernel.launch @llm.projection.prepare_scaled_f16["),
-              std::string::npos);
+    EXPECT_EQ(text.find("kernel.launch @llm.projection.prepare_scaled_f16[") !=
+                  std::string::npos,
+              tiled);
   }
   if (succeeded && !input.gated_dense_route &&
       input.name.find("regular_codec") != 0 &&
@@ -1527,6 +1615,8 @@ TEST_P(ProjectionMaterializationTest,
     const auto bytes = loomc_source_contents(printed.get());
     const std::string text(reinterpret_cast<const char *>(bytes.data),
                            bytes.data_length);
+    const bool tiled = input.matrix_route && !input.residual_route &&
+                       input.rows > 16 && input.columns <= 32768;
     for (const auto &[tag, name] : std::vector<std::pair<int, const char *>>{
              {20, "iq4_nl"}, {21, "iq3_s"}, {11, "q3k"}, {41, "q1_0"}}) {
       const auto launch =
@@ -1534,13 +1624,13 @@ TEST_P(ProjectionMaterializationTest,
       const bool rows2 =
           input.tag == 41 && input.rows == 1 && input.columns > 1024;
       const bool original =
-          input.tag == tag && (tag != 41 || input.rows < 4) && !rows2;
+          input.tag == tag && (tag != 41 || input.rows < 4) && !rows2 && !tiled;
       EXPECT_EQ(text.find(launch) != std::string::npos, original) << text;
     }
     const bool rows2 =
         input.tag == 41 && input.rows == 1 && input.columns > 1024;
-    const bool wave_tile = rows2 && input.width == 2048 &&
-                           (input.columns == 2048 || input.columns == 151669);
+    const bool wave_tile = rows2 && input.width % 512 == 0 &&
+                           (input.columns % 8 == 0 || input.columns >= 4096);
     EXPECT_EQ(text.find("kernel.launch @llm.projection.q1_0_rows2[") !=
                   std::string::npos,
               rows2 && !wave_tile)
@@ -1548,21 +1638,41 @@ TEST_P(ProjectionMaterializationTest,
     EXPECT_EQ(
         text.find("kernel.launch @llm.projection.q1_0_rows2_wave_tile[") !=
             std::string::npos,
-        wave_tile)
+        wave_tile && input.columns <= 32768)
+        << text;
+    EXPECT_EQ(
+        text.find("kernel.launch @llm.projection.q1_0_rows2_wave_tile_wide[") !=
+            std::string::npos,
+        wave_tile && input.columns > 32768)
         << text;
     EXPECT_EQ(text.find("kernel.launch @llm.projection.q1_0_cohort[") !=
                   std::string::npos,
-              input.tag == 41 && input.rows >= 4)
+              input.tag == 41 && input.rows >= 4 && !tiled)
         << text;
     if (input.matrix_route && !input.residual_route) {
       EXPECT_EQ(text.find("kernel.launch @llm.projection.prepare_f32_prefix["),
                 std::string::npos);
       EXPECT_EQ(text.find("kernel.launch @ggml_quantize_q8_1_x4_f32["),
                 std::string::npos);
-      EXPECT_NE(text.find("kernel.launch @ggml_quantize_q8_1_x4_counted_f32["),
-                std::string::npos);
-      EXPECT_EQ(text.find("kernel.launch @llm.projection.prepare_scaled_f16["),
-                std::string::npos);
+      EXPECT_EQ(
+          text.find("kernel.launch @ggml_quantize_q8_1_x4_counted_f32[") !=
+              std::string::npos,
+          !tiled);
+      const bool vector4 = tiled && input.rows >= 64 && input.rows % 64 == 0 &&
+                           input.width >= 64 && input.width % 64 == 0;
+      EXPECT_EQ(
+          text.find("kernel.launch @llm.projection.prepare_scaled_f16[") !=
+              std::string::npos,
+          tiled && !vector4);
+      EXPECT_EQ(
+          text.find(
+              "kernel.launch @llm.projection.prepare_scaled_f16_vector4[") !=
+              std::string::npos,
+          vector4);
+      EXPECT_EQ(
+          text.find("kernel.launch @llm.platform.regular_projection.codec" +
+                    std::to_string(input.tag) + "[") != std::string::npos,
+          tiled);
     }
   }
   if (succeeded && input.name.find("regular_codec") == 0) {
@@ -1582,8 +1692,10 @@ TEST_P(ProjectionMaterializationTest,
         ++n;
       return n;
     };
-    EXPECT_EQ(count("kernel.launch @llm.projection.prepare_scaled_f16["),
-              input.regular_pair ? 0u : 1u)
+    EXPECT_EQ(
+        count("kernel.launch @llm.projection.prepare_scaled_f16[") +
+            count("kernel.launch @llm.projection.prepare_scaled_f16_vector4["),
+        input.regular_pair ? 0u : 1u)
         << text;
     EXPECT_EQ(
         count(input.name == "regular_codec_pair_local_c128"
@@ -1591,7 +1703,9 @@ TEST_P(ProjectionMaterializationTest,
               : input.regular_pair
                   ? "kernel.launch @llm.platform.paired_projection["
                   : "kernel.launch @llm.platform.regular_projection.codec" +
-                        std::to_string(input.tag) +
+                        (input.tag == 16 || input.tag == 17
+                             ? "_iq2"
+                             : std::to_string(input.tag)) +
                         (input.name == "regular_codec14_retained_m128"
                              ? "_m128["
                              : "[")),
@@ -1881,8 +1995,11 @@ TEST_P(ProjectionComponents, SeparateProductsAcceptLateConfiguration) {
           EXPECT_EQ(count("kernel.launch @ggml_linear_iq4_xs_q8_1_x4["), 1u)
               << text;
         if (probe.qkv >= 8) {
-          EXPECT_EQ(count("kernel.launch @llm.projection.prepare_scaled_f16["),
-                    probe.qkv == 9 ? 1u : 0u)
+          EXPECT_EQ(
+              count("kernel.launch @llm.projection.prepare_scaled_f16[") +
+                  count(
+                      "kernel.launch @llm.projection.prepare_scaled_f16_vector4["),
+              probe.qkv == 9 ? 1u : 0u)
               << text;
           EXPECT_EQ(
               count("kernel.launch @llm.platform.regular_projection.codec12["),
@@ -1912,14 +2029,17 @@ TEST_P(ProjectionComponents, SeparateProductsAcceptLateConfiguration) {
             ++n;
           return n;
         };
-        EXPECT_EQ(count("kernel.launch @llm.projection.prepare_scaled_f16["),
-                  1u)
+        EXPECT_EQ(
+            count("kernel.launch @llm.projection.prepare_scaled_f16[") +
+                count(
+                    "kernel.launch @llm.projection.prepare_scaled_f16_vector4["),
+            1u)
             << text;
         EXPECT_EQ(count("kernel.launch @llm.platform.regular_projection.codec"),
-                  probe.qkv == 10 ? 3u : 1u)
+                  3u)
             << text;
         EXPECT_EQ(count("kernel.launch @ggml_quantize_q8_1_x4_counted_f32["),
-                  probe.qkv == 10 ? 0u : 1u)
+                  0u)
             << text;
       }
       if (probe.omit_dependency) {

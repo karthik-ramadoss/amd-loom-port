@@ -37,6 +37,14 @@ def declare(source):
         out.add(source)
 
 
+def q5_1_packet(expert, channel, block):
+    scale = (1 + (expert + channel) % 2) / 64
+    minimum = -(1 + block % 3) / 16
+    high_bits = 0x91A2B3C4 ^ ((expert & 1) * 0xFFFFFFFF)
+    payload = bytes((19 * i + 29 * block + channel) % 256 for i in range(16))
+    return struct.pack("<eeI", scale, minimum, high_bits) + payload
+
+
 def emit(kind, tag, c, active):
     expert = kind != "dense"
     gate = kind == "gate"
@@ -44,7 +52,7 @@ def emit(kind, tag, c, active):
     N = 704 if gate else 2816
     A = c * 8 if expert else c
     experts = 128 if expert else 1
-    bv, bb = h.BLOCKS[tag]
+    bv, bb = (32, 24) if tag == 7 else h.BLOCKS[tag]
     rb = K // bv * bb
     stride = rb * N * (2 if gate else 1)
     extent = stride * experts
@@ -63,7 +71,11 @@ def emit(kind, tag, c, active):
         for ch in witness_channels:
             for up in ([False, True] if gate else [False]):
                 wire = b"".join(
-                    h.packet(tag, e, ch, b, up=up, down=not gate)
+                    (
+                        q5_1_packet(e, ch, b)
+                        if tag == 7
+                        else h.packet(tag, e, ch, b, up=up, down=not gate)
+                    )
                     for b in range(K // bv)
                 )
                 offset = e * stride + (ch + (N if up else 0)) * rb
@@ -71,7 +83,16 @@ def emit(kind, tag, c, active):
                 values = []
                 for i in range(K):
                     block = wire[(i // bv) * bb : (i // bv + 1) * bb]
-                    q, d, m = h.decode(block, tag, i % bv)
+                    if tag == 7:
+                        lane = i % bv
+                        d, minimum, high = struct.unpack_from("<eeI", block)
+                        payload = block[8 + lane % 16]
+                        q = ((payload >> (4 * (lane // 16))) & 15) | (
+                            (high >> lane) & 1
+                        ) * 16
+                        m = -minimum
+                    else:
+                        q, d, m = h.decode(block, tag, i % bv)
                     values.append(F(F(q * d) - m))
                 rows[e, ch, up] = values
     for a in range(A):
@@ -117,7 +138,21 @@ def emit(kind, tag, c, active):
     out.func(name + ".expected", args)
     out.add(f"  func.call @{name}.load_expected(%output) : (buffer)")
     out.end()
-    if gate:
+    if tag in (7, 13):
+        symbol = "gemma4_expert_geglu_small" if gate else "gemma4_expert_down_q5_small"
+        extra = "%up:buffer," if gate else ""
+        declare(
+            f"kernel.decl @{symbol}(%codec:index,%N:index,%A:index,%min:index,%control:view<3xi32>) "
+            f"launch(%tag:index,%N0:index,%A0:index,%count:buffer,%ids:buffer,%input:buffer,%weight:buffer,{extra}%output:buffer)"
+        )
+        duplicate_weight = "%weight," if gate else ""
+        duplicate_type = "buffer," if gate else ""
+        call = f"""%tag = index.constant {tag} : index
+ %minimum = index.constant 0 : index
+ %zero = index.constant 0 : offset
+ %control = buffer.view %count[%zero] : buffer -> view<3xi32>
+ kernel.launch @{symbol}[%tag,%n,%a,%minimum,%control](%tag,%n,%a,%count,%ids,%input,%weight,{duplicate_weight}%output) : [index,index,index,index,view<3xi32>](index,index,index,buffer,buffer,buffer,buffer,{duplicate_type}buffer)"""
+    elif gate:
         symbol = "gemma4_expert_geglu"
         declare(
             f"kernel.decl @{symbol}(%N:index,%A:index) launch(%N0:index,%A0:index,%count:buffer,%ids:buffer,%input:buffer,%gate:buffer,%up:buffer,%output:buffer)"
@@ -161,8 +196,10 @@ def emit(kind, tag, c, active):
 
 for kind, tag in [
     ("gate", 12),
+    ("gate", 13),
     ("expert", 8),
     ("expert", 6),
+    ("expert", 7),
     ("dense", 8),
     ("dense", 6),
 ]:

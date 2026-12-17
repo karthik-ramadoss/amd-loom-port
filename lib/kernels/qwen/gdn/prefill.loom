@@ -244,20 +244,26 @@ template.def<@qwen38.gdn_conv_prepare_tile.body> device @qwen38_gdn_conv_prepare
       view.store %v1_value, %output_view[%token, %value1_channel0] : f32, view<[%bounded_token_count]x[%shape_gdn_qkv_size]xf32>
     }
 
-    %q_sum = kernel.workgroup.reduce<addf> %q_square : f32
-    %k_sum = kernel.workgroup.reduce<addf> %k_square : f32
-    %is_leader = index.cmp eq, %thread, %c0 : index
-    scf.if %is_leader {
-      %q_length = scalar.sqrtf<nnan|ninf|nsz|afn> %q_sum : f32
-      %k_length = scalar.sqrtf<nnan|ninf|nsz|afn> %k_sum : f32
-      %safe_q_length = scalar.maxnumf %q_length, %l2_epsilon : f32
-      %safe_k_length = scalar.maxnumf %k_length, %l2_epsilon : f32
-      %q_inverse = scalar.divf<nnan|ninf|nsz|arcp> %c1_f32, %safe_q_length : f32
-      %k_inverse = scalar.divf<nnan|ninf|nsz|arcp> %c1_f32, %safe_k_length : f32
-      %norm_base = index.mul %head, %c2 : index
-      %k_norm_index = index.add %norm_base, %c1 : index
-      view.store %q_inverse, %inverse_norm_view[%token, %norm_base] : f32, view<[%bounded_token_count]x[%shape_gdn_qk_norm_elements]xf32>
-      view.store %k_inverse, %inverse_norm_view[%token, %k_norm_index] : f32, view<[%bounded_token_count]x[%shape_gdn_qk_norm_elements]xf32>
+    // Full-span tiles feed the chunked scan, which normalizes Q/K itself.
+    // Serial spans still publish inverse norms for the F32 recurrence.
+    %true = scalar.constant true : i1
+    %needs_inverse = scalar.xori %tiled, %true : i1
+    scf.if %needs_inverse {
+      %q_sum = kernel.workgroup.reduce<addf> %q_square : f32
+      %k_sum = kernel.workgroup.reduce<addf> %k_square : f32
+      %is_leader = index.cmp eq, %thread, %c0 : index
+      scf.if %is_leader {
+        %q_length = scalar.sqrtf<nnan|ninf|nsz|afn> %q_sum : f32
+        %k_length = scalar.sqrtf<nnan|ninf|nsz|afn> %k_sum : f32
+        %safe_q_length = scalar.maxnumf %q_length, %l2_epsilon : f32
+        %safe_k_length = scalar.maxnumf %k_length, %l2_epsilon : f32
+        %q_inverse = scalar.divf<nnan|ninf|nsz|arcp> %c1_f32, %safe_q_length : f32
+        %k_inverse = scalar.divf<nnan|ninf|nsz|arcp> %c1_f32, %safe_k_length : f32
+        %norm_base = index.mul %head, %c2 : index
+        %k_norm_index = index.add %norm_base, %c1 : index
+        view.store %q_inverse, %inverse_norm_view[%token, %norm_base] : f32, view<[%bounded_token_count]x[%shape_gdn_qk_norm_elements]xf32>
+        view.store %k_inverse, %inverse_norm_view[%token, %k_norm_index] : f32, view<[%bounded_token_count]x[%shape_gdn_qk_norm_elements]xf32>
+      }
     }
     scf.yield %next_qk_history0, %next_qk_history1, %next_qk_history2, %next_v0_history0, %next_v0_history1, %next_v0_history2, %next_v1_history0, %next_v1_history1, %next_v1_history2 : f32, f32, f32, f32, f32, f32, f32, f32, f32
   }

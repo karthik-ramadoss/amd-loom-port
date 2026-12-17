@@ -31,25 +31,23 @@ template.def<@loom_port.qwen.model_layout> @loom_port_qwen_model_layout(%hidden:
   template.return
 }
 
-template.decl @loom_port.qwen.embedding_encoding(%tag: index)
-
-template.def<@loom_port.qwen.embedding_encoding> @loom_port_qwen_embedding_q4(%tag: index) where [eq(%tag, 12)] {
-  template.return
-}
-
-template.def<@loom_port.qwen.embedding_encoding> @loom_port_qwen_embedding_q5(%tag: index) where [eq(%tag, 13)] {
-  template.return
-}
-
-template.def<@loom_port.qwen.embedding_encoding> @loom_port_qwen_embedding_q6(%tag: index) where [eq(%tag, 14)] {
-  template.return
-}
-
-template.def<@loom_port.qwen.embedding_encoding> @loom_port_qwen_embedding_q8(%tag: index) where [eq(%tag, 8)] {
-  template.return
-}
-
 template.decl @loom_port.qwen.output_encoding(%tag: index)
+
+template.def<@loom_port.qwen.output_encoding> @loom_port_qwen_output_bf16(%tag: index) where [eq(%tag, 30)] {
+  template.return
+}
+
+template.def<@loom_port.qwen.output_encoding> @loom_port_qwen_output_q4(%tag: index) where [eq(%tag, 12)] {
+  template.return
+}
+
+template.def<@loom_port.qwen.output_encoding> @loom_port_qwen_output_q5(%tag: index) where [eq(%tag, 13)] {
+  template.return
+}
+
+template.def<@loom_port.qwen.output_encoding> @loom_port_qwen_output_q1_or_q2(%tag: index) where [range(%tag, 41, 42)] {
+  template.return
+}
 
 template.def<@loom_port.qwen.output_encoding> @loom_port_qwen_output_q6(%tag: index) where [eq(%tag, 14)] {
   template.return
@@ -114,7 +112,6 @@ command.def @loom_port.qwen.model_body(%tokens: index, %tap_enabled: index, %ver
   %output_tag = config.get @loom_port.model.output_tag : index
   template.apply<@loom_port.qwen.output_encoding>(%output_tag) : (index)
   %embedding_tag = config.get @loom_port.model.embedding_tag : index
-  template.apply<@loom_port.qwen.embedding_encoding>(%embedding_tag) : (index)
   %platform = config.get @llm.platform.embedding.rms_q8_prefill : index
   %platform_ok = index.cmp eq, %platform, %one : index
   %p128 = index.constant 128 : index

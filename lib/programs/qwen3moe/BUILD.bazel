@@ -6,6 +6,7 @@ filegroup(
     name = "implementation_sources",
     srcs = [
         "//lib/programs/decoder:routed_ffn.loom",
+        "//lib/programs/decoder:routed_ffn_command.loom",
         "//lib/kernels/publication:epoch_two_stops.loom",
     ],
 )

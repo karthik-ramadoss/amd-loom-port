@@ -1,0 +1,21 @@
+# Copyright 2026 AMD ROCm™ Software
+# SPDX-License-Identifier: MIT
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "attention.loom",
+    "matrix_attention.loom",
+    "sigmoid.loom",
+])
+
+filegroup(
+    name = "implementation_sources",
+    srcs = [
+        "attention.loom",
+        "matrix_attention.loom",
+        "sigmoid.loom",
+        "//lib/programs/decoder:prepare_qkv_rotary.loom",
+        "//lib/programs/attention:decode_gated_scalar.loom",
+        "//lib/kernels/attention:factored_rows.loom",
+    ],
+)

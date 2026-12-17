@@ -10,6 +10,12 @@ func.def public inline @llm.experts.mxfp4_codes(%w: buffer, %origin: offset) -> 
   %code_origin = index.add %origin, %one : offset
   %code_view = buffer.view %w[%code_origin] : buffer -> view<16xi8>
   %e8 = view.load %e_view[0] : view<1xi8> -> i8
+  %payload = vector.load %code_view[0] : view<16xi8> -> vector<16xi8>
+  %codes, %d = func.call @llm.experts.mxfp4_unpack(%e8, %payload) : (i8, vector<16xi8>) -> (vector<32xi8>, f32)
+  func.return %codes, %d : vector<32xi8>, f32
+}
+
+func.def inline @llm.experts.mxfp4_unpack(%e8: i8, %payload: vector<16xi8>) -> (vector<32xi8>, f32) {
   %e = scalar.extui %e8 : i8 to i32
   %c1_i = scalar.constant 1 : i32
   %c2_i = scalar.constant 2 : i32
@@ -21,7 +27,6 @@ func.def public inline @llm.experts.mxfp4_codes(%w: buffer, %origin: offset) -> 
   %normal = scalar.shli %em1, %c23_i : i32
   %bits = scf.select %e_low, %tiny, %normal : i32
   %d = scalar.bitcast %bits : i32 to f32
-  %payload = vector.load %code_view[0] : view<16xi8> -> vector<16xi8>
   %mask = vector.splati 15 : vector<16xi8>
   %four = vector.splati 4 : vector<16xi8>
   %lower = vector.andi %payload, %mask : vector<16xi8>
@@ -55,4 +60,83 @@ func.def public inline @llm.experts.mxfp4_values(%w: buffer, %origin: offset) ->
   %ds = vector.splat %d : vector<32xf32>
   %values = vector.mulf %codes, %ds : vector<32xf32>
   func.return %values : vector<32xf32>
+}
+
+// The complete weight buffer is dword-aligned and its byte size is a
+// multiple of four. These five aligned words cover the block without reading
+// beyond that buffer, even at the first or last encoded block.
+func.def inline @llm.experts.mxfp4_aligned_codes(%w: buffer, %origin: offset) -> (vector<32xi8>, f32) {
+  %byte = index.cast %origin : offset to index
+  %four = index.constant 4 : index
+  %word_bytes = index.constant 4 : offset
+  %word = index.div %byte, %four : index
+  %aligned = index.scale %word, %word_bytes : index, offset -> offset
+  %words = buffer.view %w[%aligned] : buffer -> view<5xi32>
+  %lo = vector.load %words[0] : view<5xi32> -> vector<4xi32>
+  %word1 = vector.extract %lo[1] : vector<4xi32> -> i32
+  %word2 = vector.extract %lo[2] : vector<4xi32> -> i32
+  %word3 = vector.extract %lo[3] : vector<4xi32> -> i32
+  %word4 = view.load %words[4] : view<5xi32> -> i32
+  %hi = vector.from_elements %word1, %word2, %word3, %word4 : vector<4xi32>
+  %r = index.rem %byte, %four : index
+  %r32 = index.cast %r : index to i32
+  %eight = scalar.constant 8 : i32
+  %shift = scalar.muli %r32, %eight : i32
+  %first = vector.extract %lo[0] : vector<4xi32> -> i32
+  %word_exp = scalar.shrui %first, %shift : i32
+  %exponent = scalar.trunci %word_exp : i32 to i8
+  %last = scalar.constant 3 : i32
+  %upper = scalar.cmpi eq, %r32, %last : i32
+  %twentyfour = scalar.constant 24 : i32
+  %thirtytwo = scalar.constant 32 : i32
+  %payload_shift0 = scalar.addi %shift, %eight : i32
+  %payload_shift = scalar.minui %payload_shift0, %twentyfour : i32
+  %carry_shift = scalar.subi %thirtytwo, %payload_shift : i32
+  %lo_shift = vector.splat %payload_shift : vector<4xi32>
+  %hi_shift = vector.splat %carry_shift : vector<4xi32>
+  %lower = vector.shrui %lo, %lo_shift : vector<4xi32>
+  %higher = vector.shli %hi, %hi_shift : vector<4xi32>
+  %joined = vector.ori %lower, %higher : vector<4xi32>
+  %packed = scf.select %upper, %hi, %joined : vector<4xi32>
+  %payload = vector.bitcast %packed : vector<4xi32> to vector<16xi8>
+  %raw, %scale = func.call @llm.experts.mxfp4_unpack(%exponent, %payload) : (i8, vector<16xi8>) -> (vector<32xi8>, f32)
+  func.return %raw, %scale : vector<32xi8>, f32
+}
+
+func.def public inline @llm.experts.mxfp4_aligned_values(%w: buffer, %origin: offset) -> (vector<32xf32>) {
+  %raw, %scale = func.call @llm.experts.mxfp4_aligned_codes(%w, %origin) : (buffer, offset) -> (vector<32xi8>, f32)
+  %codes = vector.sitofp %raw : vector<32xi8> to vector<32xf32>
+  %scales = vector.splat %scale : vector<32xf32>
+  %values = vector.mulf %codes, %scales : vector<32xf32>
+  func.return %values : vector<32xf32>
+}
+
+// A normal MXFP4 block uses one binary scale. Apply it once after the
+// lane-local dot and keep per-value scaling for extreme wire exponents.
+func.def public inline @llm.experts.mxfp4_decode_dot(%aligned: i1, %weight: buffer, %origin: offset, %input: vector<32xf32>) -> (f32) {
+  %raw, %scale = scf.if %aligned -> (vector<32xi8>, f32) {
+    %codes, %factor = func.call @llm.experts.mxfp4_aligned_codes(%weight, %origin) : (buffer, offset) -> (vector<32xi8>, f32)
+    scf.yield %codes, %factor : vector<32xi8>, f32
+  } else {
+    %codes, %factor = func.call @llm.experts.mxfp4_codes(%weight, %origin) : (buffer, offset) -> (vector<32xi8>, f32)
+    scf.yield %codes, %factor : vector<32xi8>, f32
+  }
+  %codes = vector.sitofp %raw : vector<32xi8> to vector<32xf32>
+  %lo = scalar.constant 7.8886090522101181e-31 : f32
+  %hi = scalar.constant 1.2676506002282294e+30 : f32
+  %low_ok = scalar.cmpf oge, %scale, %lo : f32
+  %high_ok = scalar.cmpf ole, %scale, %hi : f32
+  %normal = scalar.andi %low_ok, %high_ok : i1
+  %zero = scalar.constant 0.0 : f32
+  %value = scf.if %normal -> (f32) {
+    %dot = vector.dotf<reassoc|contract> %codes, %input, %zero : vector<32xf32>, vector<32xf32>, f32
+    %scaled = scalar.mulf %dot, %scale : f32
+    scf.yield %scaled : f32
+  } else {
+    %scale_v = vector.splat %scale : vector<32xf32>
+    %weights = vector.mulf %codes, %scale_v : vector<32xf32>
+    %dot = vector.dotf<reassoc|contract> %weights, %input, %zero : vector<32xf32>, vector<32xf32>, f32
+    scf.yield %dot : f32
+  }
+  func.return %value : f32
 }

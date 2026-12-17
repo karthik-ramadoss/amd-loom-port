@@ -3,6 +3,7 @@
 #ifndef LOOM_PORT_LOOM_PORT_CONFIGURATION_TEST_FIXTURE_H_
 #define LOOM_PORT_LOOM_PORT_CONFIGURATION_TEST_FIXTURE_H_
 #include "tools/model/model_descriptor.h"
+#include <algorithm>
 #include <cstdlib>
 #include <map>
 namespace hrx::loom_port::testing {
@@ -88,6 +89,70 @@ LlamaModelFacts(uint64_t hidden = 3072, uint64_t vocabulary = 128256,
   }
   return m;
 }
+// Header-shaped facts using the GGML merged expert-bank layout.
+inline model::GgufCatalog LlamaRoutedCatalog(uint64_t width = 6144,
+                                             uint64_t expert_width = 16384,
+                                             uint64_t experts = 8,
+                                             uint64_t fanout = 2) {
+  constexpr uint64_t vocabulary = 32768;
+  const auto dense = LlamaModelFacts(width, vocabulary, expert_width, 1,
+                                     width / 128, 12, false, false);
+  model::GgufCatalog catalog;
+  catalog.architecture = "llama";
+  catalog.name = "Routed Llama fixture";
+  for (auto [key, value] : std::map<std::string, uint64_t>{
+           {"block_count", 1},
+           {"context_length", 65536},
+           {"embedding_length", width},
+           {"feed_forward_length", expert_width},
+           {"attention.head_count", width / 128},
+           {"attention.head_count_kv", 8},
+           {"expert_count", experts},
+           {"expert_used_count", fanout},
+       })
+    catalog.metadata.push_back({"llama." + key, 4, value});
+  catalog.metadata.push_back(
+      {"llama.attention.layer_norm_rms_epsilon", 6, double(float(1e-5))});
+  catalog.metadata.push_back({"llama.rope.freq_base", 6, 1000000.0});
+  model::MetadataRecord tokens;
+  tokens.key = "tokenizer.ggml.tokens";
+  tokens.source_type = 9;
+  tokens.element_type = 8;
+  tokens.element_count = vocabulary;
+  catalog.metadata.push_back(tokens);
+  uint64_t offset = 4096;
+  const auto append = [&](model::TensorRecord tensor) {
+    if (!model::EncodedTensorByteSize(
+            tensor.storage_type, tensor.normalized_extents[0],
+            tensor.normalized_extents[1] * tensor.normalized_extents[2],
+            &tensor.byte_size))
+      std::abort();
+    tensor.absolute_offset = offset;
+    offset += (tensor.byte_size + 31) / 32 * 32;
+    catalog.tensors.push_back(tensor);
+  };
+  for (const auto &global : dense.globals)
+    append(global.tensor);
+  for (const auto &binding : dense.layers.front().tensors) {
+    auto tensor = binding.tensor;
+    if (binding.role == "ffn_gate" || binding.role == "ffn_up" ||
+        binding.role == "ffn_down") {
+      tensor.name.insert(tensor.name.find(".weight"), "_exps");
+      tensor.rank = 3;
+      tensor.normalized_extents[2] = experts;
+    }
+    append(tensor);
+  }
+  model::TensorRecord router;
+  router.name = "blk.0.ffn_gate_inp.weight";
+  router.rank = 2;
+  router.storage_type = 0;
+  router.normalized_extents = {int64_t(width), int64_t(experts), 1, 1};
+  append(router);
+  catalog.file_size = offset;
+  return catalog;
+}
+
 // Same role geometry as the two cached Q8 witnesses, with coherent tied
 // aliases.
 inline model::ModelDescriptor LlamaQ8ModelFacts(bool independent_head = false) {
@@ -155,9 +220,10 @@ inline model::ModelDescriptor LlamaPlainModelFacts() {
     place(l.tensors);
   return m;
 }
-inline model::ModelDescriptor QwenModelFacts(bool large = false,
-                                             uint64_t hidden = 0) {
-  const size_t layers = large ? 64 : 24;
+inline model::ModelDescriptor
+QwenModelFacts(bool large = false, uint64_t hidden = 0, size_t layers = 0) {
+  if (!layers)
+    layers = large ? 64 : 24;
   constexpr bool small = false;
   model::ModelDescriptor f;
   f.family = "qwen35";
@@ -292,6 +358,44 @@ inline model::ModelDescriptor WithGdnGateFormats(model::ModelDescriptor model,
       tensor.absolute_offset = next;
       next += tensor.byte_size;
     }
+  return model;
+}
+// Replace only the first recurrent layer to exercise mixed layouts.
+inline model::ModelDescriptor WithFusedGdnInputs(model::ModelDescriptor model,
+                                                 bool qkvz, bool beta_alpha) {
+  uint64_t offset = 0;
+  for (const auto &layer : model.layers)
+    for (const auto &binding : layer.tensors)
+      offset = std::max(offset, binding.tensor.absolute_offset +
+                                    binding.tensor.byte_size);
+  auto &tensors = model.layers.front().tensors;
+  auto fuse = [&](const char *left, const char *right, const char *role,
+                  const char *name) {
+    auto first = std::find_if(tensors.begin(), tensors.end(),
+                              [&](const auto &b) { return b.role == left; });
+    auto second = std::find_if(tensors.begin(), tensors.end(),
+                               [&](const auto &b) { return b.role == right; });
+    auto fused = *first;
+    fused.role = role;
+    fused.tensor.name = name;
+    fused.tensor.normalized_extents[1] += second->tensor.normalized_extents[1];
+    fused.tensor.byte_size += second->tensor.byte_size;
+    offset = (offset + 255) / 256 * 256;
+    fused.tensor.absolute_offset = offset;
+    offset += fused.tensor.byte_size;
+    tensors.erase(std::remove_if(tensors.begin(), tensors.end(),
+                                 [&](const auto &b) {
+                                   return b.role == left || b.role == right;
+                                 }),
+                  tensors.end());
+    tensors.push_back(std::move(fused));
+  };
+  if (qkvz)
+    fuse("recurrent_qkv", "recurrent_gate", "recurrent_qkv_gate",
+         "blk.0.attn_qkv_gate.weight");
+  if (beta_alpha)
+    fuse("beta", "alpha", "recurrent_beta_alpha",
+         "blk.0.ssm_beta_alpha.weight");
   return model;
 }
 } // namespace hrx::loom_port::testing

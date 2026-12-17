@@ -1,0 +1,65 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+template.decl @llm.decoder.attend_h128(%rows: index, %qh: index, %kh: index, %layer: index, %layers: index, %capacity: index, %pool: index, %scale: f32, %cache_base: offset, %control_origin: offset, %map_origin: offset, %epoch: buffer, %map: buffer, %query: buffer, %cache: buffer, %output: buffer)
+
+func.def @fresh_donor_continuation.control(%control: buffer) {
+  %origin = index.constant 0 : offset
+  %packet = buffer.view %control[%origin] : buffer -> view<3xi32>
+  %count = scalar.constant 512 : i32
+  %position = scalar.constant 2048 : i32
+  view.store %count, %packet[0] : i32, view<3xi32>
+  view.store %position, %packet[1] : i32, view<3xi32>
+  func.return
+}
+
+command.def @fresh_donor_continuation.actual() launch(%control: buffer, %map: buffer, %query: buffer, %cache: buffer, %output: buffer) {
+  %rows = index.constant 512 : index
+  %qh = index.constant 32 : index
+  %kh = index.constant 8 : index
+  %layer = index.constant 0 : index
+  %layers = index.constant 1 : index
+  %capacity = index.constant 4096 : index
+  %origin = index.constant 0 : offset
+  %scale = scalar.constant 0.088388347648318447 : f32
+  template.apply<@llm.decoder.attend_h128>(%rows, %qh, %kh, %layer, %layers, %capacity, %capacity, %scale, %origin, %origin, %origin, %control, %map, %query, %cache, %output) : (index, index, index, index, index, index, index, f32, offset, offset, offset, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+func.def @fresh_donor_continuation.expected(%control: buffer, %map: buffer, %query: buffer, %cache: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %begin = index.constant 0 : index
+  %end = index.constant 2097152 : index
+  %step = index.constant 1 : index
+  // Every V is 0.5, so the normalized attention result is 0.5 at each live row.
+  %value = scalar.constant 0.5 : f32
+  %out = buffer.view %output[%origin] : buffer -> view<2097152xf32>
+  scf.for %column = [%begin to %end step %step] {
+    view.store %value, %out[%column] : f32, view<2097152xf32>
+  }
+  func.return
+}
+
+check.scenario @fresh_donor_continuation {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %packet = check.generate.fill value(-23) : tensor<3xi32>
+    %map = check.generate.iota offset(0) step(1) : tensor<64xi32>
+    %query = check.generate.fill value(0.125) : tensor<2097152xf32>
+    %cache = check.generate.fill value(0.5) : tensor<8388608xf16>
+    %out_owner = check.generate.fill value(-99.0) : tensor<2097280xf32>
+    %out = check.tensor.view %out_owner offset(256) : tensor<2097280xf32> -> tensor<2097152xf32>
+    %prefix = check.tensor.view %out_owner offset(0) : tensor<2097280xf32> -> tensor<64xf32>
+    %suffix = check.tensor.view %out_owner offset(8388864) : tensor<2097280xf32> -> tensor<64xf32>
+    check.generate<@fresh_donor_continuation.control>(%packet) : (tensor<3xi32>) -> ()
+    check.compare<@fresh_donor_continuation.actual, @fresh_donor_continuation.expected>(%packet, %map, %query, %cache, %out) : (tensor<3xi32>, tensor<64xi32>, tensor<2097152xf32>, tensor<8388608xf16>, tensor<2097152xf32>) -> () {
+      check.expect.approximate actual(%out) expected(%out) atol(1.0000000000000001e-05) rtol(1.0000000000000001e-05) nan(same) : tensor<2097152xf32>, tensor<2097152xf32>
+      check.expect.bitwise actual(%prefix) expected(%prefix) : tensor<64xf32>
+      check.expect.bitwise actual(%suffix) expected(%suffix) : tensor<64xf32>
+      check.expect.bitwise actual(%packet) expected(%packet) : tensor<3xi32>
+      check.expect.bitwise actual(%map) expected(%map) : tensor<64xi32>
+      check.expect.bitwise actual(%cache) expected(%cache) : tensor<8388608xf16>
+      check.expect.bitwise actual(%query) expected(%query) : tensor<2097152xf32>
+    }
+  }
+  check.return
+}

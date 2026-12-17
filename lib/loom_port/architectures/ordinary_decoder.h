@@ -40,7 +40,8 @@ void EmitDecoderStateFacts(Producer &, const model::ModelDescriptor &,
                            const OrdinaryLayout &, uint64_t, uint64_t, uint64_t,
                            uint64_t historybase = 256,
                            uint64_t historybytes = 4,
-                           uint64_t output_capacity = 0);
+                           uint64_t output_capacity = 0,
+                           uint64_t planes_per_layer = 2);
 bool EmitLoopFacts(Producer &, const model::ModelDescriptor &,
                    const ConfigurationSettings &,
                    const model::ArchitectureSpec &,
@@ -56,6 +57,10 @@ bool EmitGatedDeltaFacts(Producer &, const model::ModelDescriptor &,
                          const model::ArchitectureSpec &,
                          const OrdinaryLayout &,
                          const OrdinaryEmbeddingFacts &);
+bool EmitNemotronHFacts(Producer &, const model::ModelDescriptor &,
+                        const ConfigurationSettings &,
+                        const model::ArchitectureSpec &, const OrdinaryLayout &,
+                        const OrdinaryEmbeddingFacts &);
 bool AdmitDecisionFacts(const model::ModelDescriptor &, std::string *);
 bool EmitDecisionPacketFacts(Producer &, const model::ModelDescriptor &,
                              const ConfigurationSettings &);

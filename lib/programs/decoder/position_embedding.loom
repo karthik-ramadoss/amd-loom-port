@@ -1,0 +1,51 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+config.decl @loom_port.model.learned_position_rows : index
+
+config.decl @loom_port.model.context_capacity : index
+
+func.decl @llm.decoder.position(%row: index, %rows: index, %capacity: index, %origin: offset, %epoch: buffer) -> (i1, index)
+
+template.decl @llm.decoder.post_embedding(%rows: index, %width: index, %origin: offset, %epoch: buffer, %parameters: buffer, %count: buffer, %residual: buffer)
+
+template.def<@llm.decoder.post_embedding> priority(10) @llm_decoder_learned_position(%rows: index, %width: index, %origin: offset, %epoch: buffer, %parameters: buffer, %count: buffer, %residual: buffer) {
+  %table_rows = config.get @loom_port.model.learned_position_rows : index
+  %context = config.get @loom_port.model.context_capacity : index
+  %table = command.parameter %parameters, "position_embd.weight" : view<[%table_rows]x[%width]xf32>
+  kernel.launch @llm.decoder.add_position_embedding[%rows, %width](%width, %table_rows, %context, %origin, %epoch, %table, %residual) : [index, index](index, index, index, offset, buffer, view<[%table_rows]x[%width]xf32>, buffer)
+  template.return
+}
+
+kernel.def @llm.decoder.add_position_embedding(%rows: index, %width: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 256 : index
+  %tail = index.constant 255 : index
+  %rounded = index.add %width, %tail : index
+  %groups = index.div %rounded, %threads : index
+  kernel.launch.config workgroups(%groups, %rows, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%width: index, %table_rows: index, %context: index, %descriptor_origin: offset, %epoch: buffer, %table: buffer, %residual: buffer) {
+  %rows0 = kernel.workgroup.count<y> : index
+  %rows = index.assume %rows0 [range(%rows0, 1, 512)] : index
+  %row0 = kernel.workgroup.id<y> : index
+  %row = index.assume %row0 [lt(%row0, %rows)] : index
+  %capacity = index.min %table_rows, %context : index
+  %valid, %position = func.call @llm.decoder.position(%row, %rows, %capacity, %descriptor_origin, %epoch) : (index, index, index, offset, buffer) -> (i1, index)
+  %group = kernel.workgroup.id<x> : index
+  %lane = kernel.workitem.id<x> : index
+  %threads = index.constant 256 : index
+  %column0 = index.madd %group, %threads, %lane : index
+  %within = index.cmp ult, %column0, %width : index
+  %active = scalar.andi %valid, %within : i1
+  scf.if %active {
+    %position_row = index.assume %position [lt(%position, %table_rows)] : index
+    %column = index.assume %column0 [lt(%column0, %width)] : index
+    %origin = index.constant 0 : offset
+    %positions = buffer.view %table[%origin] : buffer -> view<[%table_rows]x[%width]xf32>
+    %output = buffer.view %residual[%origin] : buffer -> view<[%rows]x[%width]xf32>
+    %weight = view.load %positions[%position_row, %column] : view<[%table_rows]x[%width]xf32> -> f32
+    %token = view.load %output[%row, %column] : view<[%rows]x[%width]xf32> -> f32
+    %sum = scalar.addf %token, %weight : f32
+    view.store %sum, %output[%row, %column] : f32, view<[%rows]x[%width]xf32>
+  }
+  kernel.return
+}

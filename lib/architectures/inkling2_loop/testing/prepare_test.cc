@@ -27,7 +27,8 @@ const OrdinaryPreparationCase kCase{
     "generated.inkling2_loop_decode_epoch"};
 
 TEST(Inkling2PreparationTest, ActualRootsAndDeploymentStateRecords) {
-  CheckPreparationRecords(kCase, {{1, 64}, {17, 512}, {128, 512}, {512, 4096}});
+  CheckPreparationRecords(kCase,
+                          {{1, 64}, {17, 512}, {128, 512}, {512, 32768}});
 }
 TEST(Inkling2PreparationTest, SingletonShapesKeepNativeStageOrdinals) {
   CheckReturnedCommandStages(kCase);

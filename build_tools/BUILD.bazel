@@ -27,6 +27,7 @@ py_test(
 )
 
 exports_files([
+    "patches/hrx-canonical-parameter-placement.patch",
     "patches/hrx-command-compile-cache.patch",
     "patches/hrx-unreachable-low-calls.patch",
     "patches/hrx-wide-ssa-encoding.patch",

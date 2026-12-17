@@ -27,7 +27,7 @@ func.def inline @llm.projection.packet_row_live(%row: index, %capacity: index, %
 func.def inline @llm.projection.prepare_scaled_f16_row(%capacity_arg: index, %padded_arg: index, %width_arg: index, %source_rows_arg: index, %source_row_arg: index, %count_origin: offset, %count: buffer, %input: buffer, %scales: buffer, %output: buffer) {
   %capacity = index.assume %capacity_arg [range(%capacity_arg, 1, 512)] : index
   %padded = index.assume %padded_arg [range(%padded_arg, 1, 512), le(%capacity, %padded_arg)] : index
-  %width = index.assume %width_arg [range(%width_arg, 64, 32768), multiple_of(%width_arg, 64)] : index
+  %width = index.assume %width_arg [range(%width_arg, 32, 32768), multiple_of(%width_arg, 32)] : index
   %source_rows = index.assume %source_rows_arg [range(%source_rows_arg, 1, 512)] : index
   %row_id = kernel.workgroup.id<x> : index
   %row = index.assume %row_id [lt(%row_id, %padded)] : index
@@ -92,7 +92,7 @@ kernel.def @llm.projection.prepare_scaled_f16(%capacity: index, %padded_capacity
   kernel.launch.config workgroups(%padded_capacity, %one, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%capacity_arg: index, %padded_arg: index, %width_arg: index, %count_origin: offset, %count: buffer, %input: buffer, %scales: buffer, %output: buffer) {
   // The packet stride is element-based; storage codec admission is caller-owned.
-  %width = index.assume %width_arg [range(%width_arg, 64, 32768), multiple_of(%width_arg, 64)] : index
+  %width = index.assume %width_arg [range(%width_arg, 32, 32768), multiple_of(%width_arg, 32)] : index
   func.call @llm.projection.prepare_scaled_f16_body(%capacity_arg, %padded_arg, %width, %count_origin, %count, %input, %scales, %output) : (index, index, index, offset, buffer, buffer, buffer, buffer)
   kernel.return
 }
@@ -176,4 +176,86 @@ kernel.def @llm.projection.pad_f32_rows(%rows0: index, %width0: index, %padded0:
     view.store %value, %destination[%row, %column] : f32, view<[%rows]x[%padded]xf32>
   }
   kernel.return
+}
+
+// Contiguous packet I/O for full-width matrix launches.
+kernel.def @llm.projection.prepare_scaled_f16_vector4(%rows: index, %width: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%rows, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%rows_arg: index, %width_arg: index, %count: buffer, %input: buffer, %scales: buffer, %output: buffer) {
+  %rows = index.assume %rows_arg [range(%rows_arg, 1, 512)] : index
+  %width = index.assume %width_arg [range(%width_arg, 64, 32768), multiple_of(%width_arg, 64)] : index
+  %four = index.constant 4 : index
+  %groups = index.div %width, %four : index
+  %row_id = kernel.workgroup.id<x> : index
+  %row = index.assume %row_id [lt(%row_id, %rows)] : index
+  %lane0 = kernel.workitem.id<x> : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 255)] : index
+  %step = index.constant 256 : index
+  %origin = index.constant 0 : offset
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %zero_f32 = scalar.constant 0.0 : f32
+  %live = func.call @llm.projection.packet_row_live(%row, %rows, %origin, %count) : (index, index, offset, buffer) -> (i1)
+  %metadata = buffer.view %scales[%origin] : buffer -> view<[%rows]x2xf32>
+  %destination = buffer.view %output[%origin] : buffer -> view<[%rows]x[%groups]x4xf16>
+  %scale, %inverse = scf.if %live -> (f32, f32) {
+    %source = buffer.view %input[%origin] : buffer -> view<[%rows]x[%groups]x4xf32>
+    %local = scf.for %g = [%lane to %groups step %step](%maximum = %zero_f32 : f32) -> (f32) {
+      %value = vector.load %source[%row, %g, %zero] : view<[%rows]x[%groups]x4xf32> -> vector<4xf32>
+      %magnitude = vector.absf %value : vector<4xf32>
+      %next = vector.reduce<maxnumf> %magnitude, %maximum : vector<4xf32>, f32
+      scf.yield %next : f32
+    }
+    %maximum = kernel.workgroup.reduce<maxnumf> %local : f32
+    %factor, %reciprocal = func.call @llm.projection.scaled_f16_factors(%maximum) : (f32) -> (f32, f32)
+    %scale_vector = vector.splat %factor : vector<4xf32>
+    scf.for %g = [%lane to %groups step %step] {
+      %value = vector.load %source[%row, %g, %zero] : view<[%rows]x[%groups]x4xf32> -> vector<4xf32>
+      %scaled = vector.mulf %value, %scale_vector : vector<4xf32>
+      %half = vector.fptrunc %scaled : vector<4xf32> to vector<4xf16>
+      vector.store %half, %destination[%row, %g, %zero] : vector<4xf16>, view<[%rows]x[%groups]x4xf16>
+    }
+    scf.yield %factor, %reciprocal : f32, f32
+  } else {
+    %zero_half = vector.splatf 0.0 : vector<4xf16>
+    scf.for %g = [%lane to %groups step %step] {
+      vector.store %zero_half, %destination[%row, %g, %zero] : vector<4xf16>, view<[%rows]x[%groups]x4xf16>
+    }
+    scf.yield %zero_f32, %zero_f32 : f32, f32
+  }
+  %writer = index.cmp eq, %lane, %zero : index
+  scf.if %writer {
+    view.store %scale, %metadata[%row, %zero] : f32, view<[%rows]x2xf32>
+    view.store %inverse, %metadata[%row, %one] : f32, view<[%rows]x2xf32>
+  }
+  kernel.return
+}
+
+template.decl @llm.projection.prepare_matrix_scaled_f16(%rows: index, %padded: index, %width: index, %count: buffer, %input: buffer, %scales: buffer, %output: buffer)
+
+template.def<@llm.projection.prepare_matrix_scaled_f16> @llm_projection_prepare_matrix_scaled_f16_rows(%rows: index, %padded: index, %width: index, %count: buffer, %input: buffer, %scales: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  kernel.launch @llm.projection.prepare_scaled_f16[%rows, %padded, %width](%rows, %padded, %width, %origin, %count, %input, %scales, %output) : [index, index, index](index, index, index, offset, buffer, buffer, buffer, buffer)
+  template.return
+}
+
+template.def<@llm.projection.prepare_matrix_scaled_f16> priority(10) @llm_projection_prepare_full_matrix_vector4(%rows: index, %padded: index, %width: index, %count: buffer, %input: buffer, %scales: buffer, %output: buffer) where [range(%rows, 64, 512), multiple_of(%rows, 64), eq(%padded, %rows), range(%width, 64, 32768), multiple_of(%width, 64)] {
+  kernel.launch @llm.projection.prepare_scaled_f16_vector4[%rows, %width](%rows, %width, %count, %input, %scales, %output) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  template.return
+}
+
+template.decl @llm.projection.prepare_matrix_m256_scaled_f16(%rows: index, %width: index, %count: buffer, %input: buffer) -> (buffer, buffer)
+
+template.def<@llm.projection.prepare_matrix_m256_scaled_f16> @llm_projection_prepare_matrix_m256_scaled_f16(%rows: index, %width: index, %count: buffer, %input: buffer) -> (buffer, buffer) {
+  %two = index.constant 2 : offset
+  %eight = index.constant 8 : offset
+  %elements = index.mul %rows, %width : index
+  %prepared_bytes = index.scale %elements, %two : index, offset -> offset
+  %scale_bytes = index.scale %rows, %eight : index, offset -> offset
+  %prepared = buffer.alloca<global> align(256) %prepared_bytes : buffer
+  %scales = buffer.alloca<global> align(256) %scale_bytes : buffer
+  template.apply<@llm.projection.prepare_matrix_scaled_f16>(%rows, %rows, %width, %count, %input, %scales, %prepared) : (index, index, index, buffer, buffer, buffer, buffer)
+  template.return %prepared, %scales : buffer, buffer
 }

@@ -1,0 +1,64 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+func.decl pure @ggml.qk.storage_geometry(%tag: index) -> (index, index)
+
+kernel.decl @llm.projection.per_head_rows(%rows$3: index, %heads$4: index, %output_width$5: index, %tag$6: index, %input_width$7: index, %gate_mode: i1) launch(%rows$8: index, %heads$9: index, %input_width$10: index, %output_width$11: index, %input_stride: index, %output_stride: index, %tag$14: index, %weight_stride: offset, %gated: i1, %capacity: index, %control_origin: offset, %count: buffer, %input: buffer, %weight: buffer, %gate: buffer, %output: buffer)
+
+kernel.decl @llm.projection.per_head_q8_tile(%tiles_rows: index, %tiles_heads: index, %tiles_channels: index) launch(%rows: index, %heads: index, %input_width: index, %output_width: index, %input_stride: index, %output_stride: index, %weight_stride: offset, %count: buffer, %input: buffer, %weight: buffer, %output: buffer)
+
+template.decl @llm.projection.per_head(%rows: index, %heads: index, %input_width: index, %output_width: index, %input_stride: index, %output_stride: index, %tag: index, %weight_bytes: index, %count: buffer, %input: buffer, %weight: view<[%weight_bytes]xi8>, %output: buffer)
+
+template.decl @llm.projection.per_head_extent(%input_width: index, %block: index, %weight_bytes: index, %expected: index, %supported: index)
+
+template.def<@llm.projection.per_head_extent> @llm_head_extent(%input_width: index, %block: index, %weight_bytes: index, %expected: index, %supported: index) where [range(%block, 1, 256), multiple_of(%input_width, %block), eq(%weight_bytes, %expected), eq(%supported, 1)] {
+  template.return
+}
+
+template.decl @llm.projection.per_head_impl(%rows: index, %heads: index, %input_width: index, %output_width: index, %input_stride: index, %output_stride: index, %tag: index, %weight_bytes: index, %count: buffer, %input: buffer, %weight: view<[%weight_bytes]xi8>, %output: buffer, %gated: i1, %capacity: index, %control_origin: offset, %gate: buffer)
+
+template.def<@llm.projection.per_head> @llm_per_head(%rows: index, %heads: index, %input_width: index, %output_width: index, %input_stride: index, %output_stride: index, %tag: index, %weight_bytes: index, %count: buffer, %input: buffer, %weight: view<[%weight_bytes]xi8>, %output: buffer) where [range(%rows, 1, 512), range(%heads, 1, 128), range(%input_width, 4, 1024), multiple_of(%input_width, 4), range(%output_width, 1, 1024), range(%input_stride, 4, 2048), range(%output_stride, 1, 2048), le(%input_width, %input_stride), le(%output_width, %output_stride)] {
+  %ungated = scalar.constant false : i1
+  %origin = index.constant 0 : offset
+  template.apply<@llm.projection.per_head_impl>(%rows, %heads, %input_width, %output_width, %input_stride, %output_stride, %tag, %weight_bytes, %count, %input, %weight, %output, %ungated, %rows, %origin, %input) : (index, index, index, index, index, index, index, index, buffer, buffer, view<[%weight_bytes]xi8>, buffer, i1, index, offset, buffer)
+  template.return
+}
+
+template.def<@llm.projection.per_head_impl> @llm_per_head_impl(%rows: index, %heads: index, %input_width: index, %output_width: index, %input_stride: index, %output_stride: index, %tag: index, %weight_bytes: index, %count: buffer, %input: buffer, %weight: view<[%weight_bytes]xi8>, %output: buffer, %gated: i1, %capacity: index, %control_origin: offset, %gate: buffer) where [range(%rows, 1, 512), range(%heads, 1, 128), range(%input_width, 4, 1024), multiple_of(%input_width, 4), range(%output_width, 1, 1024), range(%input_stride, 4, 2048), range(%output_stride, 1, 2048), le(%input_width, %input_stride), le(%output_width, %output_stride)] {
+  %block, %bytes = func.call pure @ggml.qk.storage_geometry(%tag) : (index) -> (index, index)
+  %blocks = index.div %input_width, %block : index
+  %row_bytes = index.mul %blocks, %bytes : index
+  %matrix_rows = index.mul %heads, %output_width : index
+  %expected = index.mul %matrix_rows, %row_bytes : index
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %supported = scf.lookup %tag {
+    0 = (%one),
+    1 = (%one),
+    2 = (%one),
+    3 = (%one),
+    6 = (%one),
+    7 = (%one),
+    8 = (%one),
+    12 = (%one),
+    13 = (%one),
+    14 = (%one),
+    20 = (%one),
+    30 = (%one)
+  } default(%zero) : index
+  template.apply<@llm.projection.per_head_extent>(%input_width, %block, %weight_bytes, %expected, %supported) : (index, index, index, index, index)
+  %stride = index.cast %row_bytes : index to offset
+  %q8_tag = index.constant 8 : index
+  %q8 = index.cmp eq, %tag, %q8_tag : index
+  %four = index.constant 4 : index
+  %has_tile = index.cmp uge, %rows, %four : index
+  %tiled = scalar.andi %q8, %has_tile : i1
+  %ungated = scalar.constant false : i1
+  %ordinary = scalar.cmpi eq, %gated, %ungated : i1
+  %use_tile = scalar.andi %tiled, %ordinary : i1
+  scf.if %use_tile {
+    kernel.launch @llm.projection.per_head_q8_tile[%rows, %heads, %output_width](%rows, %heads, %input_width, %output_width, %input_stride, %output_stride, %stride, %count, %input, %weight, %output) : [index, index, index](index, index, index, index, index, index, offset, buffer, buffer, view<[%weight_bytes]xi8>, buffer)
+  } else {
+    kernel.launch @llm.projection.per_head_rows[%rows, %heads, %output_width, %tag, %input_width, %gated](%rows, %heads, %input_width, %output_width, %input_stride, %output_stride, %tag, %stride, %gated, %capacity, %control_origin, %count, %input, %weight, %gate, %output) : [index, index, index, index, index, i1](index, index, index, index, index, index, index, offset, i1, index, offset, buffer, buffer, view<[%weight_bytes]xi8>, buffer, buffer)
+  }
+  template.return
+}

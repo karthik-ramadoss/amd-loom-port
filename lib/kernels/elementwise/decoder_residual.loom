@@ -3,7 +3,21 @@
 // Count-aware residual launch, independently linkable from attention programs.
 func.decl @llm.decoder.active_row(%row: index, %rows: index, %count: buffer) -> (i1)
 
-template.decl @llm.residual_add_f32.row(%width: index, %rows: index, %row: index, %lhs: buffer, %rhs: buffer, %output: buffer)
+template.decl @llm.residual_add_f32.row_impl(%width: index, %rows: index, %row: index, %scaled: i1, %factor: f32, %lhs: buffer, %rhs: buffer, %output: buffer)
+
+template.decl @llm.decoder.residual_body(%width0: index, %scaled: i1, %factor: f32, %count: buffer, %source: buffer, %residual: buffer)
+
+template.def<@llm.decoder.residual_body> device @llm_decoder_residual_body(%width0: index, %scaled: i1, %factor: f32, %count: buffer, %source: buffer, %residual: buffer) {
+  %width = index.assume %width0 [range(%width0, 4, 32768), multiple_of(%width0, 4)] : index
+  %rows = kernel.workgroup.count<y> : index
+  %row0 = kernel.workgroup.id<y> : index
+  %row = index.assume %row0 [range(%row0, 0, 511), lt(%row0, %rows)] : index
+  %active = func.call @llm.decoder.active_row(%row, %rows, %count) : (index, index, buffer) -> (i1)
+  scf.if %active {
+    template.apply<@llm.residual_add_f32.row_impl>(%width, %rows, %row, %scaled, %factor, %residual, %source, %residual) : (index, index, index, i1, f32, buffer, buffer, buffer)
+  }
+  template.return
+}
 
 kernel.def @llm.decoder.residual(%rows0: index, %width0: index) {
   %rows = index.assume %rows0 [range(%rows0, 1, 512)] : index
@@ -16,13 +30,24 @@ kernel.def @llm.decoder.residual(%rows0: index, %width0: index) {
   %threads = index.constant 256 : index
   kernel.launch.config workgroups(%groups, %rows, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%width0: index, %count: buffer, %source: buffer, %residual: buffer) {
+  %scaled = scalar.constant false : i1
+  %factor = scalar.constant 1.0 : f32
+  template.apply<@llm.decoder.residual_body>(%width0, %scaled, %factor, %count, %source, %residual) : (index, i1, f32, buffer, buffer, buffer)
+  kernel.return
+}
+
+kernel.def @llm.decoder.residual_scaled(%rows0: index, %width0: index) {
+  %rows = index.assume %rows0 [range(%rows0, 1, 512)] : index
   %width = index.assume %width0 [range(%width0, 4, 32768), multiple_of(%width0, 4)] : index
-  %rows = kernel.workgroup.count<y> : index
-  %row0 = kernel.workgroup.id<y> : index
-  %row = index.assume %row0 [range(%row0, 0, 511), lt(%row0, %rows)] : index
-  %active = func.call @llm.decoder.active_row(%row, %rows, %count) : (index, index, buffer) -> (i1)
-  scf.if %active {
-    template.apply<@llm.residual_add_f32.row>(%width, %rows, %row, %residual, %source, %residual) : (index, index, index, buffer, buffer, buffer)
-  }
+  %bias = index.constant 1023 : index
+  %tile = index.constant 1024 : index
+  %rounded = index.add %width, %bias : index
+  %groups = index.div %rounded, %tile : index
+  %one = index.constant 1 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%groups, %rows, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%width0: index, %factor: f32, %count: buffer, %source: buffer, %residual: buffer) {
+  %scaled = scalar.constant true : i1
+  template.apply<@llm.decoder.residual_body>(%width0, %scaled, %factor, %count, %source, %residual) : (index, i1, f32, buffer, buffer, buffer)
   kernel.return
 }

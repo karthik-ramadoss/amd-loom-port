@@ -1,0 +1,29 @@
+# Copyright 2026 AMD ROCm™ Software
+# SPDX-License-Identifier: MIT
+load("//build_tools:loom_testing.bzl", "AMD_GPU_HARDWARE_PROFILE", "loom_provider_checks")
+
+loom_provider_checks(
+    name = "quantized_globals",
+    args = ["--sanitizer=access"],
+    checks = ["quantized_globals_checks.loom"],
+    declarations = "//lib/serving:model_config.loom",
+    execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    provider_name = "quantized_globals_provider",
+    provider_srcs = [
+        "//lib/programs/inkling2:output.loom",
+        "//lib/programs/inkling2:projection.loom",
+        "//lib/kernels/inkling2:rows.loom",
+        "//lib/kernels/inkling2:depth_mix.loom",
+        "//lib/kernels/embedding:ordinary_f32_sources",
+        "//lib/kernels/experts:bf16_sources",
+        "//lib/kernels/selection:greedy_argmax.loom",
+        "//lib/programs/projection:packed_sources",
+        "//lib/programs/projection:matrix_sources",
+        "//lib/programs/projection:prepared_rows_sources",
+        "//lib/platforms/amdgpu/gfx11:targets.loom",
+        "//lib/platforms/amdgpu/gfx11:wmma_abi.loom",
+        "//lib/platforms/amdgpu/gfx11/projection/testing/raw_bulk:finite_fragment.loom",
+        "//lib/platforms/amdgpu/gfx11/projection:sources",
+        "//lib/kernels/decoder:implementation_sources",
+    ],
+)

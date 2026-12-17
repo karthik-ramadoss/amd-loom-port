@@ -4164,3 +4164,89 @@ func.def public @jinja.items_row_tuple(%row: buffer, %kind: i64) -> (buffer, i64
   }
   func.return %result, %tag : buffer, i64
 }
+
+// Dict construction accepts bounded lists of string-keyed pairs. Bound the
+// input before opening a member table or copying a concatenation operand.
+func.def public @jinja.check_dict_pairs(%value: buffer, %kind: i64) -> (i64) {
+  %raw_kind = scalar.constant 3 : i64
+  %packed_kind = scalar.constant 9 : i64
+  %raw = scalar.cmpi eq, %kind, %raw_kind : i64
+  %packed = scalar.cmpi eq, %kind, %packed_kind : i64
+  %list = scalar.ori %raw, %packed : i1
+  func.call @jinja.check(%list) : (i1)
+  %limit = index.constant 16777216 : offset
+  %length = buffer.length %value
+  %fits = index.cmp ule, %length, %limit : offset
+  func.call @jinja.check(%fits) : (i1)
+  %count = func.call @jinja.length(%value, %kind) : (buffer, i64) -> (i64)
+  %maximum = scalar.constant 4096 : i64
+  %fits_count = scalar.cmpi ule, %count, %maximum : i64
+  func.call @jinja.check(%fits_count) : (i1)
+  func.return %count : i64
+}
+
+func.def public noinline @jinja.dict_from_pairs(%value: buffer, %kind: i64) -> (buffer) {
+  %count0 = func.call @jinja.check_dict_pairs(%value, %kind) : (buffer, i64) -> (i64)
+  %count = scalar.assume %count0 [range(%count0, 0, 4096)] : i64
+  %size = index.cast %count : i64 to index
+  %sixteen = index.constant 16 : offset
+  %directory_size = index.scale %size, %sixteen : index, offset -> offset
+  %directory = buffer.alloca<private> align(8) %directory_size : buffer
+  %origin = index.constant 0 : offset
+  %offsets = buffer.view %directory[%origin] : buffer -> view<[%size]x2xi64>
+  %packed_kind = scalar.constant 9 : i64
+  %packed = scalar.cmpi eq, %kind, %packed_kind : i64
+  %table, %members = func.call @jinja.list_members(%value, %packed) : (buffer, i1) -> (buffer, i64)
+  %zero64 = scalar.constant 0 : i64
+  %one64 = scalar.constant 1 : i64
+  %two64 = scalar.constant 2 : i64
+  %array_tag = scalar.constant 3 : i64
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %empty = global.load @jinja.empty : buffer
+  %keys, %rows, %used = scf.for %i = [%zero to %size step %one](%keys = %zero : index, %rows = %empty : buffer, %used = %origin : offset) -> (index, buffer, offset) {
+    %ordinal = index.cast %i : index to i64
+    %pair, %tag = func.call @jinja.list_member(%value, %table, %members, %packed, %ordinal) : (buffer, buffer, i64, i1, i64) -> (buffer, i64)
+    %packed_pair = func.call @jinja.is_packed_sequence(%tag) : (i64) -> (i1)
+    %array_pair = scalar.cmpi eq, %tag, %array_tag : i64
+    %sequence = scalar.ori %packed_pair, %array_pair : i1
+    func.call @jinja.check(%sequence) : (i1)
+    %length = func.call @jinja.length(%pair, %tag) : (buffer, i64) -> (i64)
+    %is_pair = scalar.cmpi eq, %length, %two64 : i64
+    func.call @jinja.check(%is_pair) : (i1)
+    %key, %key_tag = func.call @jinja.index(%pair, %tag, %zero64) : (buffer, i64, i64) -> (buffer, i64)
+    %string_key = scalar.cmpi eq, %key_tag, %zero64 : i64
+    func.call @jinja.check(%string_key) : (i1)
+    %item, %item_tag = func.call @jinja.index(%pair, %tag, %one64) : (buffer, i64, i64) -> (buffer, i64)
+
+    // The first occurrence fixes insertion order. Later entries replace only
+    // its value offset. Payload storage stays linear in supplied pair bytes.
+    %slot = scf.for %j = [%zero to %keys step %one](%slot = %keys : index) -> (index) {
+      // There is at most one distinct key per previously processed pair.
+      %prior_slot = index.assume %j [lt(%j, %size), range(%j, 0, 4095)] : index
+      %offset = view.load %offsets[%prior_slot, 0] : view<[%size]x2xi64> -> i64
+      %prior, %prior_tag = func.call @jinja.stream_row_at(%rows, %offset) : (buffer, i64) -> (buffer, i64)
+      %matches = func.call @text.equal(%prior, %key) : (buffer, buffer) -> (i1)
+      %found = scf.select %matches, %j, %slot : index
+      scf.yield %found : index
+    }
+    %destination = index.assume %slot [lt(%slot, %size), range(%slot, 0, 4095)] : index
+    %new = index.cmp eq, %destination, %keys : index
+    %with_key, %value_at, %new_keys = scf.if %new -> (buffer, offset, index) {
+      %key_at = index.cast %used : offset to i64
+      view.store %key_at, %offsets[%destination, 0] : i64, view<[%size]x2xi64>
+      %updated, %next = func.call @jinja.stream_row_append(%rows, %used, %key, %key_tag) : (buffer, offset, buffer, i64) -> (buffer, offset)
+      %new_keys = index.add %keys, %one : index
+      scf.yield %updated, %next, %new_keys : buffer, offset, index
+    } else {
+      scf.yield %rows, %used, %keys : buffer, offset, index
+    }
+    %item_at = index.cast %value_at : offset to i64
+    view.store %item_at, %offsets[%destination, 1] : i64, view<[%size]x2xi64>
+    %updated, %next = func.call @jinja.stream_row_append(%with_key, %value_at, %item, %item_tag) : (buffer, offset, buffer, i64) -> (buffer, offset)
+    scf.yield %new_keys, %updated, %next : index, buffer, offset
+  }
+  %entries_used = index.scale %keys, %sixteen : index, offset -> offset
+  %mapping = func.call @jinja.packed_finish(%directory, %entries_used, %rows, %used) : (buffer, offset, buffer, offset) -> (buffer)
+  func.return %mapping : buffer
+}

@@ -1,0 +1,56 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+config.decl @loom_port.model.hidden_size : index
+
+config.decl @loom_port.model.rms_epsilon : f32
+
+config.decl @loom_port.model.rms_norm_groups : index
+
+func.decl pure @llm.projection.matrix_output_rows(%rows: index) -> (index)
+
+kernel.decl @llm.normalization.grouped_rmsnorm(%grid_rows: index, %groups$6: index) launch(%rows: index, %hidden: index, %groups$9: index, %begin: index, %control_origin: offset, %epsilon: f32, %last_only: i1, %control: buffer, %input: buffer, %gamma: buffer, %output: buffer)
+
+kernel.decl @llm.decoder.residual(%rows: index, %width: index) launch(%width_arg: index, %count: buffer, %source: buffer, %residual: buffer)
+
+template.decl @llm.decoder.dense_ffn_projection(%layer: index, %rows: index, %hidden: index, %physical: index, %parameters: buffer, %count: buffer, %input: buffer, %output: buffer)
+
+template.decl @llm.decoder.attention_input_f32(%rows: index, %hidden: index, %epsilon: f32, %count: buffer, %residual: buffer, %gamma: view<[%hidden]xf32>) -> (buffer)
+
+template.def<@llm.decoder.attention_input_f32> priority(10) @llm_decoder_grouped_input(%rows: index, %hidden: index, %epsilon: f32, %count: buffer, %residual: buffer, %gamma: view<[%hidden]xf32>) -> (buffer) {
+  %groups = config.get @loom_port.model.rms_norm_groups : index
+  %word = index.constant 4 : offset
+  %elements = index.mul %rows, %hidden : index
+  %bytes = index.scale %elements, %word : index, offset -> offset
+  %normalized = buffer.alloca<global> align(256) %bytes : buffer
+  %zero = index.constant 0 : index
+  %origin = index.constant 0 : offset
+  %no = scalar.constant false : i1
+  kernel.launch @llm.normalization.grouped_rmsnorm[%rows, %groups](%rows, %hidden, %groups, %zero, %origin, %epsilon, %no, %count, %residual, %gamma, %normalized) : [index, index](index, index, index, index, offset, f32, i1, buffer, buffer, view<[%hidden]xf32>, buffer)
+  template.return %normalized : buffer
+}
+
+command.def @loom_port.decoder.ffn(%layer: index, %phase: index, %rows: index) launch(%parameters: buffer, %residual: buffer, %count: buffer) where [range(%rows, 1, 512), range(%phase, 0, 1)] {
+  %hidden = config.get @loom_port.model.hidden_size : index
+  %epsilon = config.get @loom_port.model.rms_epsilon : f32
+  %gamma = command.parameter %parameters, "blk.{}.ffn_norm.weight"[%layer] : view<[%hidden]xf32>
+  %normalized = template.apply<@llm.decoder.attention_input_f32>(%rows, %hidden, %epsilon, %count, %residual, %gamma) : (index, index, f32, buffer, buffer, view<[%hidden]xf32>) -> (buffer)
+  %physical = func.call pure @llm.projection.matrix_output_rows(%rows) : (index) -> (index)
+  %word = index.constant 4 : offset
+  %elements = index.mul %physical, %hidden : index
+  %bytes = index.scale %elements, %word : index, offset -> offset
+  %branch = buffer.alloca<global> align(256) %bytes : buffer
+  template.apply<@llm.decoder.dense_ffn_projection>(%layer, %rows, %hidden, %physical, %parameters, %count, %normalized, %branch) : (index, index, index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @llm.decoder.residual[%rows, %hidden](%hidden, %count, %branch, %residual) : [index, index](index, buffer, buffer, buffer)
+  command.return
+}
+
+template.decl @llm.output.norm_last(%capacity: index, %begin: index, %origin: offset, %hidden: index, %control: buffer, %input: buffer, %gamma: view<[%hidden]xf32>, %output: buffer)
+
+template.def<@llm.output.norm_last> priority(10) @llm_decoder_grouped_output(%capacity: index, %begin: index, %origin: offset, %hidden: index, %control: buffer, %input: buffer, %gamma: view<[%hidden]xf32>, %output: buffer) {
+  %epsilon = config.get @loom_port.model.rms_epsilon : f32
+  %groups = config.get @loom_port.model.rms_norm_groups : index
+  %one = index.constant 1 : index
+  %yes = scalar.constant true : i1
+  kernel.launch @llm.normalization.grouped_rmsnorm[%one, %groups](%capacity, %hidden, %groups, %begin, %origin, %epsilon, %yes, %control, %input, %gamma, %output) : [index, index](index, index, index, index, offset, f32, i1, buffer, buffer, view<[%hidden]xf32>, buffer)
+  template.return
+}

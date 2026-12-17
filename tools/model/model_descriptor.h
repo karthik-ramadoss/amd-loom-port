@@ -14,7 +14,14 @@
 
 namespace hrx::model {
 
-enum class LayerKind { kAttention, kGatedDeltaNet, kShortConvolution };
+enum class LayerKind {
+  kAttention,
+  kGatedDeltaNet,
+  kVectorDecay,
+  kShortConvolution,
+  kMamba2,
+  kFeedForward
+};
 
 struct TensorBinding {
   std::string role;
@@ -76,6 +83,12 @@ struct SsmDescriptor {
   uint64_t recurrent_state_elements = 0;
 };
 
+struct VectorDecayDescriptor {
+  uint64_t width = 0;
+  uint64_t taps = 0;
+  float lower_bound = 0;
+};
+
 struct ShortConvolutionDescriptor {
   uint64_t width = 0;
   uint64_t kernel = 0;
@@ -90,6 +103,11 @@ struct RoutedExpertsDescriptor {
   uint64_t shared_feed_forward_width = 0;
   uint64_t shared_expert_count = 0;
   uint64_t leading_dense_layers = 0;
+  uint64_t expert_groups = 1;
+  uint64_t selected_groups = 1;
+  uint64_t scoring_function = 0;
+  float weight_scale = 1;
+  bool normalize_weights = false;
 };
 
 struct VisionLanguageDescriptor {
@@ -102,6 +120,9 @@ struct VisionLanguageDescriptor {
 struct LowRankAttentionDescriptor {
   uint64_t query_rank = 0;
   uint64_t kv_rank = 0;
+  uint64_t query_head_width = 0;
+  uint64_t projected_value_width = 0;
+  float score_scale = 0;
 };
 
 struct DecisionDescriptor {
@@ -149,6 +170,8 @@ struct Qwen4ExpDescriptor {
 
 // Physical layer facts. Repeated loop passes share these weights, not state.
 struct Inkling2Descriptor {
+  bool legacy_loop_layout = false;
+  bool loop_varying = false;
   uint64_t padded_vocabulary_size = 0;
   uint64_t relative_width = 0;
   uint64_t relative_extent = 0;
@@ -183,6 +206,7 @@ struct ModelDescriptor {
   uint64_t key_head_width = 0;
   uint64_t value_head_width = 0;
   double rms_epsilon = 0;
+  uint64_t rms_norm_groups = 1;
   struct DecoderScales {
     double embedding, residual, attention, logits_divisor;
   };
@@ -199,12 +223,19 @@ struct ModelDescriptor {
   RopeDescriptor rope;
   std::optional<LowRankAttentionDescriptor> low_rank_attention;
   std::optional<SsmDescriptor> ssm;
+  std::optional<VectorDecayDescriptor> vector_decay;
   std::optional<ShortConvolutionDescriptor> short_convolution;
   std::optional<RoutedExpertsDescriptor> routed_experts;
   std::optional<DecisionDescriptor> decision;
   std::optional<Gemma3nDescriptor> gemma3n;
   std::optional<Qwen4ExpDescriptor> qwen4exp;
   std::optional<Inkling2Descriptor> inkling2;
+  struct RepeatedStack {
+    uint64_t passes;
+    bool normalize_between;
+    double attention_scale;
+  };
+  std::optional<RepeatedStack> repeated_stack;
   bool output_tied_to_embedding = false;
   std::vector<TensorBinding> globals;
   std::vector<LayerDescriptor> layers;

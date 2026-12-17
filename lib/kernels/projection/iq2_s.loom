@@ -17,7 +17,7 @@ func.def inline @ggml_iq2s_grid(%index: i32) -> (i64) {
   func.return %value : i64
 }
 
-func.def inline @ggml_iq2_s_values(%w: buffer, %origin: offset, %group: index) -> (vector<32xf32>) {
+func.def inline @ggml.iq2_s.codes32(%w: buffer, %origin: offset, %group: index) -> (vector<32xi8>, f32, f32) {
   %g = index.assume %group [range(%group, 0, 7)] : index
   %four = index.constant 4 : index
   %g4 = index.mul %g, %four : index
@@ -83,7 +83,6 @@ func.def inline @ggml_iq2_s_values(%w: buffer, %origin: offset, %group: index) -
   %grid3 = func.call @ggml_iq2s_grid(%ix3) : (i32) -> (i64)
   %words = vector.from_elements %grid0, %grid1, %grid2, %grid3 : vector<4xi64>
   %bytes = vector.bitcast %words : vector<4xi64> to vector<32xi8>
-  %mag = vector.uitofp %bytes : vector<32xi8> to vector<32xf32>
   %zero = index.constant 0 : offset
   %dv = buffer.view %w[%origin] : buffer -> view<1xf16>
   %dh = view.load %dv[0] : view<1xf16> -> f16
@@ -103,8 +102,6 @@ func.def inline @ggml_iq2_s_values(%w: buffer, %origin: offset, %group: index) -
   %ds1 = scalar.mulf %d, %s1 : f32
   %dl0 = scalar.mulf %ds0, %quarter : f32
   %dl1 = scalar.mulf %ds1, %quarter : f32
-  %scales = vector.from_elements %dl0, %dl0, %dl0, %dl0, %dl0, %dl0, %dl0, %dl0, %dl0, %dl0, %dl0, %dl0, %dl0, %dl0, %dl0, %dl0, %dl1, %dl1, %dl1, %dl1, %dl1, %dl1, %dl1, %dl1, %dl1, %dl1, %dl1, %dl1, %dl1, %dl1, %dl1, %dl1 : vector<32xf32>
-  %scaled = vector.mulf %mag, %scales : vector<32xf32>
   %sw = vector.bitcast %sg : vector<4xi8> to vector<1xi32>
   %sword = vector.extract %sw[0] : vector<1xi32> -> i32
   %sv = vector.splat %sword : vector<32xi32>
@@ -114,11 +111,21 @@ func.def inline @ggml_iq2_s_values(%w: buffer, %origin: offset, %group: index) -
   %shifted = vector.shrui %sv, %iota : vector<32xi32>
   %ones = vector.splati 1 : vector<32xi32>
   %bits = vector.andi %shifted, %ones : vector<32xi32>
-  %bitf = vector.uitofp %bits : vector<32xi32> to vector<32xf32>
-  %twos = vector.splatf -2.0 : vector<32xf32>
-  %onef = vector.splatf 1.0 : vector<32xf32>
-  %sign = vector.fmaf %bitf, %twos, %onef : vector<32xf32>
-  %values = vector.mulf %scaled, %sign : vector<32xf32>
+  %bits8 = vector.trunci %bits : vector<32xi32> to vector<32xi8>
+  %zero8 = vector.splati 0 : vector<32xi8>
+  %mask8 = vector.subi %zero8, %bits8 : vector<32xi8>
+  %flipped = vector.xori %bytes, %mask8 : vector<32xi8>
+  %codes = vector.subi %flipped, %mask8 : vector<32xi8>
+  func.return %codes, %dl0, %dl1 : vector<32xi8>, f32, f32
+}
+
+func.def inline @ggml_iq2_s_values(%w: buffer, %origin: offset, %group: index) -> (vector<32xf32>) {
+  %codes, %dl0, %dl1 = func.call @ggml.iq2_s.codes32(%w, %origin, %group) : (buffer, offset, index) -> (vector<32xi8>, f32, f32)
+  %numbers = vector.sitofp %codes : vector<32xi8> to vector<32xf32>
+  %lo = vector.splat %dl0 : vector<16xf32>
+  %hi = vector.splat %dl1 : vector<16xf32>
+  %scales = vector.concat<0> %lo, %hi : vector<16xf32>, vector<16xf32> -> vector<32xf32>
+  %values = vector.mulf %numbers, %scales : vector<32xf32>
   func.return %values : vector<32xf32>
 }
 
@@ -129,7 +136,7 @@ template.def<@ggml.iq256.values> device @ggml_iq2_s_group(%tag: index, %weight: 
   template.return %values : vector<32xf32>
 }
 
-template.decl @ggml.iq256.project(%tag: index, %block_bytes: offset, %token_capacity: index, %output_capacity: index, %token_count: index, %input_size: index, %output_size: index, %input_noalias: buffer, %weight_noalias: buffer, %output_noalias: buffer)
+template.decl @ggml.iq256.project(%ultralow: i1, %tag: index, %block_bytes: offset, %token_capacity: index, %output_capacity: index, %token_count: index, %input_size: index, %output_size: index, %input_noalias: buffer, %weight_noalias: buffer, %output_noalias: buffer)
 
 config.decl @ggml.linear_iq2_s_q8_1_x4.token_capacity : %value: index where [range(%value, 1, 2048)]
 
@@ -154,6 +161,7 @@ kernel.def target(@llm.platform.target.wave32) export("ggml_linear_iq2_s_q8_1_x4
   %output_capacity = config.get @ggml.linear_iq2_s_q8_1_x4.output_capacity : index
   %tag = index.constant 22 : index
   %block_bytes = index.constant 82 : offset
-  template.apply<@ggml.iq256.project>(%tag, %block_bytes, %token_capacity, %output_capacity, %token_count, %input_size, %output_size, %input_noalias, %weight_noalias, %output_noalias) : (index, offset, index, index, index, index, index, buffer, buffer, buffer)
+  %ultralow = scalar.constant false : i1
+  template.apply<@ggml.iq256.project>(%ultralow, %tag, %block_bytes, %token_capacity, %output_capacity, %token_count, %input_size, %output_size, %input_noalias, %weight_noalias, %output_noalias) : (i1, index, offset, index, index, index, index, index, buffer, buffer, buffer)
   kernel.return
 }

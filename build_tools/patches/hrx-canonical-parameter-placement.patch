@@ -1,0 +1,62 @@
+diff --git a/loom/src/loom/target/arch/cmd/lower/parameters.c b/loom/src/loom/target/arch/cmd/lower/parameters.c
+--- a/loom/src/loom/target/arch/cmd/lower/parameters.c
++++ b/loom/src/loom/target/arch/cmd/lower/parameters.c
+@@ -45,7 +45,7 @@
+   // First source row referencing the same root and concrete key.
+   iree_host_size_t canonical_row;
+ 
+-  // Dense requirement ordinal assigned during source-order placement.
++  // Dense requirement ordinal assigned during canonical placement.
+   iree_host_size_t requirement_index;
+ } loom_cmd_parameter_source_row_t;
+ 
+@@ -403,11 +403,10 @@
+                                        const loom_cmd_parameter_source_row_t*,
+                                        loom_cmd_parameter_row_less)
+ 
+-// Immutable content identity is independent of SSA dominance and scheduling
+-// scopes. Group the collected rows without revisiting IR, then retain the
+-// first source occurrence for placement and aggregate its required footprint.
++// Group by immutable content identity and return the same order for placement.
+ static iree_status_t loom_cmd_parameter_group_rows(
+-    loom_cmd_parameter_build_t* build) {
++    loom_cmd_parameter_build_t* build, iree_host_size_t** out_sorted_indices) {
++  *out_sorted_indices = NULL;
+   if (build->row_count == 0) {
+     return iree_ok_status();
+   }
+@@ -419,6 +418,7 @@
+     indices[i] = i;
+   }
+   loom_cmd_parameter_sort_rows(build->rows, indices, build->row_count);
++  *out_sorted_indices = indices;
+   iree_host_size_t canonical_index = indices[0];
+   iree_status_t status = iree_ok_status();
+   for (iree_host_size_t i = 0;
+@@ -544,7 +544,9 @@
+   if (walk_result == LOOM_WALK_ABORT) {
+     return iree_ok_status();
+   }
+-  IREE_RETURN_IF_ERROR(loom_cmd_parameter_group_rows(&build));
++  iree_host_size_t* sorted_indices = NULL;
++  IREE_RETURN_IF_ERROR(
++      loom_cmd_parameter_group_rows(&build, &sorted_indices));
+ 
+   bool* fixed_bindings = NULL;
+   uint64_t* placement_cursors = NULL;
+@@ -615,10 +617,13 @@
+   char* key_cursor = out_requirements->key_storage;
+   iree_host_size_t requirement_index = 0;
+   iree_status_t status = iree_ok_status();
++  // Independently compiled stages can first use the same keys in different
++  // orders. Assign offsets by binding and key so they can share one bank.
+   for (iree_host_size_t i = 0; i < build.row_count && iree_status_is_ok(status);
+        ++i) {
+-    loom_cmd_parameter_source_row_t* source = &build.rows[i];
+-    if (source->canonical_row != i) {
++    const iree_host_size_t source_index = sorted_indices[i];
++    loom_cmd_parameter_source_row_t* source = &build.rows[source_index];
++    if (source->canonical_row != source_index) {
+       source->requirement_index =
+           build.rows[source->canonical_row].requirement_index;
+       continue;

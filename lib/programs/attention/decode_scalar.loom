@@ -5,7 +5,7 @@ kernel.decl @llm.decoder.attention_rows_h128(%rows: index, %heads: index, %key_h
 
 kernel.decl @llm.decoder.attention_rows_h64(%rows: index, %heads: index, %key_heads$91: index) launch(%key_heads$92: index, %layer: index, %layers: index, %capacity: index, %pool: index, %scale: f32, %cache_base: offset, %control_origin: offset, %map_origin: offset, %epoch: buffer, %map: buffer, %query: buffer, %cache: buffer, %output: buffer)
 
-kernel.decl @llm.decoder.attention_rows_h80(%rows: index, %heads: index, %key_heads$91: index) launch(%key_heads$92: index, %layer: index, %layers: index, %capacity: index, %pool: index, %scale: f32, %cache_base: offset, %control_origin: offset, %map_origin: offset, %epoch: buffer, %map: buffer, %query: buffer, %cache: buffer, %output: buffer)
+kernel.decl @llm.decoder.attention_rows_compact(%rows: index, %heads: index, %key_heads$91: index) launch(%width_arg: index, %key_heads$92: index, %layer: index, %layers: index, %capacity: index, %pool: index, %scale: f32, %cache_base: offset, %control_origin: offset, %map_origin: offset, %epoch: buffer, %map: buffer, %query: buffer, %cache: buffer, %output: buffer)
 
 template.decl @llm.attention.decode_native_or_scalar(%H: index, %rows: index, %qh: index, %kh: index, %layer: index, %layers: index, %capacity: index, %pool: index, %scale: f32, %cache_base: offset, %control_origin: offset, %map_origin: offset, %epoch: buffer, %map: buffer, %query: buffer, %cache: buffer, %output: buffer)
 
@@ -27,8 +27,8 @@ template.def<@llm.attention.decode_native_or_scalar> priority(1) @llm_attention_
   template.return
 }
 
-template.def<@llm.attention.decode_native_or_scalar> priority(1) @llm_attention_decode_compact_rows(%H: index, %rows: index, %qh: index, %kh: index, %layer: index, %layers: index, %capacity: index, %pool: index, %scale: f32, %cache_base: offset, %control_origin: offset, %map_origin: offset, %epoch: buffer, %map: buffer, %query: buffer, %cache: buffer, %output: buffer) where [eq(%H, 80)] {
-  kernel.launch @llm.decoder.attention_rows_h80[%rows, %qh, %kh](%kh, %layer, %layers, %capacity, %pool, %scale, %cache_base, %control_origin, %map_origin, %epoch, %map, %query, %cache, %output) : [index, index, index](index, index, index, index, index, f32, offset, offset, offset, buffer, buffer, buffer, buffer, buffer)
+template.def<@llm.attention.decode_native_or_scalar> priority(1) @llm_attention_decode_compact_rows(%H: index, %rows: index, %qh: index, %kh: index, %layer: index, %layers: index, %capacity: index, %pool: index, %scale: f32, %cache_base: offset, %control_origin: offset, %map_origin: offset, %epoch: buffer, %map: buffer, %query: buffer, %cache: buffer, %output: buffer) where [range(%H, 80, 112), multiple_of(%H, 16)] {
+  kernel.launch @llm.decoder.attention_rows_compact[%rows, %qh, %kh](%H, %kh, %layer, %layers, %capacity, %pool, %scale, %cache_base, %control_origin, %map_origin, %epoch, %map, %query, %cache, %output) : [index, index, index](index, index, index, index, index, index, f32, offset, offset, offset, buffer, buffer, buffer, buffer, buffer)
   template.return
 }
 

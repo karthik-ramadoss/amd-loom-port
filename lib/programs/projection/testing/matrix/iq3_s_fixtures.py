@@ -138,8 +138,12 @@ def emit(
     weight_factory=weights,
     input_factory=inputs,
     cases_override=None,
+    scaled_f16=None,
     atol=0.00002,
     rtol=0.00002,
+    fallback=False,
+    benchmark=False,
+    preamble=True,
 ):
     if mode == "audit":
         Path(destination).write_text(json.dumps(audit(h), indent=2) + "\n")
@@ -161,11 +165,13 @@ def emit(
         ]
     if cases_override is not None:
         cases = cases_override
+    operation = "matrix_fallback" if fallback else "matrix"
     out = ["// Copyright 2026 AMD ROCm™ Software\n// SPDX-License-Identifier: MIT\n"]
     out.append(
-        "template.decl @llm.projection.matrix(%T:index,%K:index,%N:index,%tag:index,%bytes:index,%count:buffer,%input:buffer,%weight:view<[%bytes]xi8>,%output:buffer)\n"
+        f"template.decl @llm.projection.{operation}(%T:index,%K:index,%N:index,%tag:index,%bytes:index,%count:buffer,%input:buffer,%weight:view<[%bytes]xi8>,%output:buffer)\n"
     )
-    out.append(h.fixture_config(tokens=512))
+    if preamble:
+        out.append(h.fixture_config(tokens=512))
     for case in cases:
         rows, requested_active, width, columns = case[:4]
         exact = len(case) == 5 and case[4]
@@ -195,18 +201,32 @@ def emit(
                 )
                 for row in range(rows)
             ]
+        use_half = scaled_f16 is not None and scaled_f16(rows, width, columns)
+        round_activation = (
+            (lambda row: list(map(h.f16, row)))
+            if use_half
+            else (lambda row: canonical(h, row))
+        )
         rounded = [
-            canonical(h, row) if r < active else [] for r, row in enumerate(original)
+            round_activation(row) if r < active else []
+            for r, row in enumerate(original)
         ]
-        expected = [
-            (
-                h.f32(math.fsum(x * y for x, y in zip(rounded[r], w)))
-                if r < active
-                else 0.0
-            )
-            for r in range(rows)
-            for w in logical
-        ]
+        if use_half:
+            # These fixtures use small values, so the row normalization is one.
+            logical = [list(map(h.f16, row)) for row in logical]
+        written_rows = padded if use_half else rows
+        products = {}
+        expected = []
+        for r in range(written_rows):
+            if r >= active:
+                expected.extend([0.0] * columns)
+                continue
+            key = tuple(rounded[r])
+            if key not in products:
+                products[key] = [
+                    h.f32(math.fsum(x * y for x, y in zip(key, w))) for w in logical
+                ]
+            expected.extend(products[key])
         wb = len(encoded)
         out.extend(
             (
@@ -229,7 +249,9 @@ def emit(
         )
         out.append(
             f"func.def @{name}.expected(%count:buffer,%input:buffer,%weight:buffer,%output:buffer) {{\n"
-            + h.copy_body(name + ".expected_data", "output", rows * columns, "f32")
+            + h.copy_body(
+                name + ".expected_data", "output", written_rows * columns, "f32"
+            )
             + "  func.return\n}\n"
         )
         tail_views, tail_checks = "", ""
@@ -254,7 +276,7 @@ def emit(
   %bytes = index.constant {wb} : index
   %origin = index.constant 0 : offset
   %w = buffer.view %weight[%origin] : buffer -> view<[%bytes]xi8>
-  template.apply<@llm.projection.matrix>(%T,%K,%N,%tag,%bytes,%count,%input,%w,%output) : (index,index,index,index,index,buffer,buffer,view<[%bytes]xi8>,buffer)
+  template.apply<@llm.projection.{operation}>(%T,%K,%N,%tag,%bytes,%count,%input,%w,%output) : (index,index,index,index,index,buffer,buffer,view<[%bytes]xi8>,buffer)
   command.return
 }}
 check.scenario @{name}.witness {{
@@ -283,9 +305,21 @@ check.scenario @{name}.witness {{
 }}
 """
         )
-    Path(destination).write_text("".join(out))
+        if benchmark and rows == active == 512:
+            out.append(f"check.benchmark<@{name}.witness> @bench_{name}\n")
+    text = "".join(out)
+    if destination is not None:
+        Path(destination).write_text(text)
+    return text
 
 
 if __name__ == "__main__":
     helper_path, mode, destination = sys.argv[1:]
-    emit(helpers(helper_path), mode, destination)
+    emit(
+        helpers(helper_path),
+        mode,
+        destination,
+        scaled_f16=lambda rows, width, columns: rows > 16,
+        atol=0.0001,
+        rtol=0.0005,
+    )

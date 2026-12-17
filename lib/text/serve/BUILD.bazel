@@ -2,13 +2,14 @@
 # SPDX-License-Identifier: MIT
 load("@hrx_system//build_tools/bazel:cc.bzl", "iree_cc_library")
 load("@hrx_system//build_tools/bazel:cc_test.bzl", "cc_test")
+load("//build_tools:cc_options.bzl", "CXX17_OPTS")
 
 package(default_visibility = ["//visibility:public"])
 
 iree_cc_library(
     name = "template_types",
     hdrs = ["template_analysis.h"],
-    cxxopts = ["-std=c++17"],
+    cxxopts = CXX17_OPTS,
     visibility = [
         "//lib/text/serve:__pkg__",
         "//lib/text/serve/testing:__pkg__",
@@ -24,7 +25,7 @@ iree_cc_library(
     name = "pattern_lowering",
     srcs = ["pattern_lowering.cc"],
     hdrs = ["pattern_lowering.h"],
-    cxxopts = ["-std=c++17"],
+    cxxopts = CXX17_OPTS,
     visibility = [
         "//lib/text/serve:__pkg__",
         "//lib/text/serve/testing:__pkg__",
@@ -41,7 +42,7 @@ iree_cc_library(
     name = "discovery_support",
     srcs = ["discovery_support.cc"],
     hdrs = ["discovery_support.h"],
-    cxxopts = ["-std=c++17"],
+    cxxopts = CXX17_OPTS,
     visibility = [
         "//lib/text/serve:__pkg__",
         "//lib/text/serve/testing:__pkg__",
@@ -59,7 +60,7 @@ iree_cc_library(
 iree_cc_library(
     name = "control_module",
     hdrs = ["control_module.h"],
-    cxxopts = ["-std=c++17"],
+    cxxopts = CXX17_OPTS,
     visibility = ["//lib/text/serve:__pkg__"],
     deps = ["//lib/jinja:compiler"],
 )
@@ -67,7 +68,7 @@ iree_cc_library(
 iree_cc_library(
     name = "format_dispatch",
     hdrs = ["format_dispatch.h"],
-    cxxopts = ["-std=c++17"],
+    cxxopts = CXX17_OPTS,
     visibility = ["//lib/text/serve:__pkg__"],
     deps = ["//lib/jinja:compiler"],
 )
@@ -75,7 +76,7 @@ iree_cc_library(
 iree_cc_library(
     name = "native_bindings",
     hdrs = ["native_bindings.h"],
-    cxxopts = ["-std=c++17"],
+    cxxopts = CXX17_OPTS,
     visibility = [
         "//lib/text/analysis/testing:__pkg__",
         "//lib/text/serve:__pkg__",
@@ -92,7 +93,7 @@ iree_cc_library(
         "turn_controls.cc",
     ],
     hdrs = [],
-    cxxopts = ["-std=c++17"],
+    cxxopts = CXX17_OPTS,
     deps = [
         ":control_module",
         ":native_bindings",
@@ -114,7 +115,7 @@ iree_cc_library(
     name = "request_emitter",
     srcs = ["request_emitter.cc"],
     hdrs = ["request_emitter.h"],
-    cxxopts = ["-std=c++17"],
+    cxxopts = CXX17_OPTS,
     deps = [
         ":control_module",
         "//lib/jinja:compiler",
@@ -126,7 +127,7 @@ iree_cc_library(
     name = "output_emitter",
     srcs = ["output_emitter.cc"],
     hdrs = ["output_emitter.h"],
-    cxxopts = ["-std=c++17"],
+    cxxopts = CXX17_OPTS,
     deps = [
         ":control_module",
         ":format_dispatch",
@@ -139,7 +140,7 @@ iree_cc_library(
     name = "text_control",
     srcs = ["text_control.cc"],
     hdrs = ["text_control.h"],
-    cxxopts = ["-std=c++17"],
+    cxxopts = CXX17_OPTS,
     deps = [
         ":control_module",
         ":template_analysis",

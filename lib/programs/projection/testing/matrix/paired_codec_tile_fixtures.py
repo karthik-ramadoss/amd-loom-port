@@ -22,13 +22,15 @@ def emit(
     local_256=False,
     ordinary_tile=False,
     group_trials=False,
+    dimensions=None,
+    codec_pairs=None,
 ):
     assert entrypoint in ("prepared", "matrix", "dense")
     assert not ordinary_tile or (
         local_256 and not public_route and entrypoint == "prepared"
     )
     tiles = ((256, 64),) if local_256 else TILES
-    K, N = 256, 128
+    K, N = dimensions or (256, 128)
     pairs = list(
         dict.fromkeys(
             [(t, 12) for t in c.TAGS]
@@ -41,6 +43,8 @@ def emit(
         pairs = [(8, 12), (12, 8)]
     if entrypoint == "dense":
         pairs = [(12, 14), (14, 12), (14, 14), (13, 13), (8, 8), (13, 8), (8, 13)]
+    if codec_pairs is not None:
+        pairs = codec_pairs
     out = [
         "// Copyright 2026 AMD ROCm™ Software\n// SPDX-License-Identifier: MIT\n",
         h.fixture_config(tokens=512),
@@ -65,8 +69,9 @@ def emit(
     if local_256 and not capacity:
         pairs = [pair for pair in pairs if pair in geometry_pairs]
 
+    input_stem = f"pairinputs_k{K}_c" if dimensions else "pairinputs"
     data = {}
-    for tag in c.TAGS:
+    for tag in sorted({tag for pair in pairs for tag in pair}):
         wire, logical = c.weights(tag, K, N)
         row_bytes = len(wire) // N
         up_wire = wire[row_bytes:] + wire[:row_bytes]
@@ -87,7 +92,9 @@ def emit(
         input_rows = capacity if public_route else rows
         inputs = [c.x(r, k) for r in range(input_rows) for k in range(K)]
         out.append(
-            h.bank(f"pairinputs{rows}", b"".join(struct.pack("<f", v) for v in inputs))
+            h.bank(
+                f"{input_stem}{rows}", b"".join(struct.pack("<f", v) for v in inputs)
+            )
         )
     for gt, ut in pairs:
         gw, _, gl, _ = data[gt]
@@ -95,9 +102,10 @@ def emit(
         prefix = f"paircodec_g{gt}_u{ut}"
         golden = []
         for r in range(96):
+            live_k = range(r % 16, K, 16)
             for col in range(N):
-                gate = h.f32(math.fsum(c.x(r, k) * gl[col][k] for k in range(K)))
-                up = h.f32(math.fsum(c.x(r, k) * ul[col][k] for k in range(K)))
+                gate = h.f32(math.fsum(c.x(r, k) * gl[col][k] for k in live_k))
+                up = h.f32(math.fsum(c.x(r, k) * ul[col][k] for k in live_k))
                 activation = h.f32(gate / (1.0 + math.exp(-gate)))
                 golden.append(h.f32(activation * up))
         out.append(
@@ -187,7 +195,7 @@ def emit(
   command.return
 }}
 func.def @{name}.initialize({args}) {{
-{c.copy_fixture_bytes(f"pairinputs{rows}", "input", input_rows * K * 4)}{c.copy_fixture_bytes(f"paircodec{gt}.gate", "gate", len(gw))}{c.copy_fixture_bytes(f"paircodec{ut}.up", "up", len(uw))}{poison}  func.return
+{c.copy_fixture_bytes(f"{input_stem}{rows}", "input", input_rows * K * 4)}{c.copy_fixture_bytes(f"paircodec{gt}.gate", "gate", len(gw))}{c.copy_fixture_bytes(f"paircodec{ut}.up", "up", len(uw))}{poison}  func.return
 }}
 func.def @{name}.expected({args}) {{
 {c.write_expected_rows(prefix + ".golden", rows, N, capacity or rows)}  func.return
@@ -206,6 +214,8 @@ func.def @{name}.expected({args}) {{
                 actives = (0, rows)
             if local_256 and (gt, ut) == (12, 12):
                 actives += (-1, rows + 1)
+            if dimensions:
+                actives = (0, 1, capacity - 1, capacity, capacity + 1)
             if group_trials:
                 out.append(f"check.scenario @{name}_counts {{\n")
             for active in actives:
@@ -250,7 +260,38 @@ if __name__ == "__main__":
     group_trials = "--group-trials" in sys.argv
     if group_trials:
         sys.argv.remove("--group-trials")
-    if len(sys.argv) > 2 and sys.argv[2] in ("--local-256", "--ordinary-local-256"):
+    if len(sys.argv) == 4 and sys.argv[2] == "--gated-tails":
+        # K-block encodings require whole blocks. Q8_0 also exercises the
+        # partial K tile, while every pair exercises an odd N tile.
+        shape = sys.argv[3]
+        K, N, pairs = {
+            "k_block": (
+                256,
+                65,
+                [
+                    (13, 13),
+                    (14, 14),
+                    (23, 23),
+                    (12, 14),
+                    (23, 12),
+                    (23, 14),
+                    (13, 8),
+                    (8, 23),
+                ],
+            ),
+            "block32": (96, 67, [(8, 8)]),
+            "p512": (1024, 769, [(14, 23)]),
+        }[shape]
+        emit(
+            sys.argv[1],
+            512 if shape == "p512" else 17,
+            True,
+            "matrix",
+            group_trials=shape != "p512",
+            dimensions=(K, N),
+            codec_pairs=pairs,
+        )
+    elif len(sys.argv) > 2 and sys.argv[2] in ("--local-256", "--ordinary-local-256"):
         emit(
             sys.argv[1],
             int(sys.argv[3]) if len(sys.argv) > 3 else 0,

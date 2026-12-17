@@ -1,0 +1,24 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// Q and K already include the absorbed non-positional projection and rotary
+// components. Attend to the latent prefix, then expand with V_B and apply one
+// sigmoid per token/head as the projection writes the final F32 channels.
+// The caller supplies the original QK scale, prepared rows, and final O projection.
+template.decl @llm.attention.latent_prefix(%rows: index, %heads: index, %width: index, %prefix: index, %capacity: index, %pool: index, %cache_origin: offset, %control_origin: offset, %map_origin: offset, %scale: f32, %control: buffer, %map: buffer, %query: buffer, %key: buffer, %cache: buffer, %output: buffer)
+
+template.decl @llm.projection.per_head_impl(%rows: index, %heads: index, %input_width: index, %output_width: index, %input_stride: index, %output_stride: index, %tag: index, %weight_bytes: index, %count: buffer, %input: buffer, %weight: view<[%weight_bytes]xi8>, %output: buffer, %gated: i1, %capacity: index, %control_origin: offset, %gate: buffer)
+
+template.decl @llm.attention.gated_latent_prefix(%rows: index, %heads: index, %width: index, %prefix: index, %value_width: index, %v_tag: index, %v_bytes: index, %capacity: index, %pool: index, %cache_origin: offset, %control_origin: offset, %map_origin: offset, %scale: f32, %control: buffer, %map: buffer, %query: buffer, %key: buffer, %cache: buffer, %gate_logits: buffer, %value_weight: view<[%v_bytes]xi8>, %output: buffer)
+
+template.def<@llm.attention.gated_latent_prefix> @llm_attention_gated_latent_prefix(%rows: index, %heads: index, %width: index, %prefix: index, %value_width: index, %v_tag: index, %v_bytes: index, %capacity: index, %pool: index, %cache_origin: offset, %control_origin: offset, %map_origin: offset, %scale: f32, %control: buffer, %map: buffer, %query: buffer, %key: buffer, %cache: buffer, %gate_logits: buffer, %value_weight: view<[%v_bytes]xi8>, %output: buffer) where [range(%rows, 1, 512), range(%heads, 1, 128), range(%width, 32, 1024), multiple_of(%width, 32), range(%prefix, 4, 1024), multiple_of(%prefix, 4), lt(%prefix, %width), range(%value_width, 1, 1024), range(%capacity, 1, 262144), range(%pool, 0, 4194304), multiple_of(%pool, 64)] {
+  %word = index.constant 4 : offset
+  %gate = scalar.constant true : i1
+  %lanes = index.mul %heads, %prefix : index
+  %elements = index.mul %rows, %lanes : index
+  %bytes = index.scale %elements, %word : index, offset -> offset
+  %latent = buffer.alloca<global> align(256) %bytes : buffer
+  template.apply<@llm.attention.latent_prefix>(%rows, %heads, %width, %prefix, %capacity, %pool, %cache_origin, %control_origin, %map_origin, %scale, %control, %map, %query, %key, %cache, %latent) : (index, index, index, index, index, index, offset, offset, offset, f32, buffer, buffer, buffer, buffer, buffer, buffer)
+  template.apply<@llm.projection.per_head_impl>(%rows, %heads, %prefix, %value_width, %prefix, %value_width, %v_tag, %v_bytes, %control, %latent, %value_weight, %output, %gate, %capacity, %control_origin, %gate_logits) : (index, index, index, index, index, index, index, index, buffer, buffer, view<[%v_bytes]xi8>, buffer, i1, index, offset, buffer)
+  template.return
+}

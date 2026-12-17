@@ -11,6 +11,75 @@ inspect that workload. Ordinary GGUF/module/package generation remains with
 See [GPU implementation contracts](hardware-support.md) for the separation of
 generation requirements, physical-device qualification and runtime smoke checks.
 
+## Operation benchmark runner
+
+Run `python -m tools.bench.loom_bench` from the checkout root with the pinned
+tools and a private Bazel output base. Use `--suite=core` for composed
+projection/QKV, FFN, attention, MoE, MLA and SSM cases, `--suite=lowbit` for
+low-bit projection subjects, `--suite=routed` for routed-expert cases, or
+`--suite=long-attention` for long-context attention. `--filter` selects case names by regex in suite mode. The cases use
+deterministic synthetic inputs and require no model downloads.
+
+```bash
+bench=( python -m tools.bench.loom_bench
+        --output-base="$bench_state/bazel" --device=amdgpu:gfx1151
+        --runtime-device=amdgpu://0 )
+"${bench[@]}" --suite=core --filter='^matrix_q4k_decode$' --dry-run
+"${bench[@]}" --suite=core --filter='^matrix_q4k_decode$' --cache-mode=hot \
+  --check --run-under="$gpu_lease_wrapper" --jsonl="$bench_state/core.jsonl"
+```
+
+`--device` selects the compiler target; `--runtime-device` selects the HAL
+device independently. Supply the site's exclusive GPU wrapper with
+`--run-under`; only native access checks and timing commands use it. Use
+`--bazel` if the pinned launcher is outside `PATH`. Paths to pinned binaries
+can be provided via `--loom-benchmark`, `--loom-test` and
+`--loom-model-inspect`. Override `--peak-tflops` and `--peak-gbps` for device
+utilization estimates on other hardware.
+
+`--check` requires nonempty, passing SOURCE and bytecode access-sanitizer
+trials before timing the candidate. Every timed run enables scenario
+correctness. Report p50 and p90 and keep the selected kernel and device
+with the results. Cache-hot uses one input ring entry; displaced uses an
+input ring with a minimum budget of 67,108,865 bytes. `--cache-mode=both`
+keeps those measurements separate. Confirm memory residency independently
+when making DRAM-bandwidth claims.
+
+### Derive exact cases from a GGUF header
+
+```bash
+"${bench[@]}" --from-gguf-header=/path/to/model.gguf --dry-run
+"${bench[@]}" --from-gguf-header=/path/to/model.gguf --check \
+  --run-under="$gpu_lease_wrapper" --jsonl="$bench_state/header-cases.jsonl"
+```
+
+The inspector reads tensor metadata, including split members when present.
+The runner derives operation shapes, codecs and multiplicities, generates
+synthetic fixtures, and links eligible cases against production providers.
+It retains unsupported rows with a reason. Header mode uses substring
+matching on the operation key for `--filter`. Use suite mode for `--compare-ref` and `--baseline`. Exact-case latency and
+multiplicity-weighted estimates help triage hotspots. Measure model latency
+with a separate end-to-end run.
+
+### Compare implementations with ABABA
+
+Run a matching A/A control with an unchanged checkout and its ref to establish
+variance. Then keep the fixture and device settings fixed on the candidate.
+
+```bash
+"${bench[@]}" --filter='^matrix_q8_prefill_m512_k288_n768$' --cache-mode=hot \
+  --check --compare-ref=origin/main --interleave=ABABA \
+  --run-under="$gpu_lease_wrapper" --jsonl="$bench_state/ababa.jsonl"
+```
+
+The runner builds modules for A from a temporary Git archive of the reference
+with the benchmark fixtures overlaid. B comes from the current checkout.
+The outcome uses the median of B's run-level p50 and p90 and reports the
+median A p50 divided by the median B p50 as the speedup. The JSONL preserves
+each arm's timing and kernel identity. Compare the gain with A/A spread and
+use a separate profiling run to attribute it. Keep builds, inputs and evidence
+outside the checkout.
+
 ## 1. Match tools and choose the boundary
 
 Use the HRX revision pinned in `MODULE.bazel` for fixture generation, execution,

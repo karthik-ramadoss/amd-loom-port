@@ -98,3 +98,36 @@ loom_provider_checks(
         "//lib/platforms/amdgpu/gfx11:targets.loom",
     ],
 )
+
+genrule(
+    name = "decode_checks",
+    testonly = True,
+    srcs = [
+        "contraction_fixtures.py",
+        "decode_fixtures.py",
+    ],
+    outs = ["decode_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location decode_fixtures.py) $@",
+)
+
+loom_provider_checks(
+    name = "decode",
+    checks = [
+        ":decode_checks",
+        "//lib/programs/projection/testing:fixture_config",
+    ],
+    execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    provider_name = "decode_provider",
+    provider_srcs = [
+        "//lib/programs/projection:packed_sources",
+        "//lib/programs/projection:prepared_rows_sources",
+        "//lib/kernels/attention:kv_position.loom",
+        "//lib/kernels/decoder:rows.loom",
+        "//lib/kernels/epoch:active_rows.loom",
+        "//lib/kernels/normalization:pack_q8.loom",
+        "//lib/kernels/normalization:post_add_f32_singleton.loom",
+        "//lib/kernels/normalization:rmsnorm_row.loom",
+        "//lib/platforms/amdgpu/gfx11:targets.loom",
+        "//lib/serving:model_config.loom",
+    ],
+)

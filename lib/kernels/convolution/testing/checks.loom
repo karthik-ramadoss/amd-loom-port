@@ -522,3 +522,5 @@ check.scenario @shortconv.wide2048.fresh {
   }
   check.return
 }
+
+check.benchmark<@shortconv.wide2048.fresh> @bench_shortconv_wide2048_fresh

@@ -77,7 +77,7 @@ TEST(SigmoidMaterialization, FiniteTypedProfiles) {
                                      : 1;
         int D = k == "wrong_D" ? 1025 : policy == 3 ? 2880 : 2048;
         int experts = k == "wrong_X" ? 48 : X;
-        int topk = k == "wrong_T" ? T + 1 : T;
+        int topk = k == "wrong_T" ? (policy == 2 ? 17 : T + 1) : T;
         std::vector<std::pair<std::string, std::string>> views = {
             {"count", k == "count_short"  ? "2xi32"
                       : k == "count_long" ? "4xi32"

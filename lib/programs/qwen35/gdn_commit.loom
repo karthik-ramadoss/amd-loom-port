@@ -33,7 +33,7 @@ kernel.decl @qwen38_gdn_recurrent_commit_spans(%span_capacity: index) launch(%ep
 // traversal or copies the full recurrent state. Known spans are absent from
 // replay, having published in the target traversal. Scratch and captured rows
 // retain original_span*4 placement even when acceptance compacts descriptors.
-command.def public @qwen38_gdn_commit_layer(%span_capacity: index, %token_capacity: index, %layer: index, %ordinal: index) launch(%parameters: buffer, %capture: buffer, %replay: buffer, %rows: buffer, %state: buffer) where [range(%span_capacity, 1, 64), range(%token_capacity, 1, 512), range(%layer, 0, 63), range(%ordinal, 0, 47)] {
+command.def public @qwen38_gdn_commit_layer(%span_capacity: index, %token_capacity: index, %layer: index, %ordinal: index) launch(%parameters: buffer, %capture: buffer, %replay: buffer, %rows: buffer, %state: buffer) where [range(%span_capacity, 1, 64), range(%token_capacity, 1, 512), range(%layer, 0, 127), range(%ordinal, 0, 127)] {
   %shape_gdn_qkv_size = config.get @qwen.model.gdn_qkv_size : index
   %shape_gdn_value_heads = config.get @qwen.model.gdn_value_heads : index
   %shape_gdn_width = config.get @qwen.model.gdn_width : index

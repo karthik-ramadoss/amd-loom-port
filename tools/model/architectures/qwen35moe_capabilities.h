@@ -4,8 +4,11 @@
 #define LOOM_PORT_TOOLS_MODEL_QWEN35MOE_CAPABILITIES_H_
 #include "tools/model/model_descriptor.h"
 #include <algorithm>
+#include <initializer_list>
 
 namespace hrx::model {
+inline constexpr std::initializer_list<uint32_t> kRoutedGdnWeightFormats = {
+    8, 12, 13, 14, 16, 17};
 // Intersection of the existing 256/top8 router, indexed projections and
 // Qwen hybrid layout. These are operation bounds, not checkpoint identities.
 inline bool CheckRoutedGdnCapabilities(const ModelDescriptor &m, bool grouped,
@@ -73,20 +76,22 @@ inline bool CheckRoutedGdnCapabilities(const ModelDescriptor &m, bool grouped,
       const auto &t = it->tensor;
       const bool expert = std::string(role).find("expert_") == 0;
       const bool down = std::string(role).find("down") != std::string::npos;
-      const bool gate = std::string(role) == "expert_gate";
       const auto tag = t.storage_type;
-      const bool valid_tag = grouped ? (tag == 12 || tag == 14)
-                             : expert
-                                 ? (tag == 12 || tag == 14 ||
-                                    (!gate && tag == 8) || (down && tag == 13))
-                                 : (tag == 12 || tag == 14 || tag == 8);
+      // IQ expert matrices use indexed reduction. The original K-quant
+      // down projection retains its tile geometry requirements.
+      const bool iq_expert = expert && tag >= 21 && tag <= 23;
+      const bool valid_tag =
+          tag == 8 || tag == 12 || tag == 13 || tag == 14 || tag == 16 ||
+          tag == 17 || iq_expert || (expert && (tag == 10 || tag == 18)) ||
+          (!expert && ((tag >= 21 && tag <= 23) || tag == 30));
       if (!valid_tag)
         return fail(label + " unsupported encoding " + std::to_string(tag));
       if (expert && down) {
         const bool supported =
-            tag == 8 ? ((F <= 1024) || (F == 1536 && E <= 2304))
-                     : (F % 256 == 0 && ((F <= 1024 && E % 1024 == 0) ||
-                                         (F == 1536 && E == 2048)));
+            iq_expert ||
+            (tag == 8 ? ((F <= 1024) || (F == 1536 && E <= 2304))
+                      : (F % 256 == 0 && ((F <= 1024 && E % 1024 == 0) ||
+                                          (F == 1536 && E == 2048))));
         if (!supported)
           return fail(label + " encoding " + std::to_string(tag) +
                       " cannot execute hidden/expert widths " +

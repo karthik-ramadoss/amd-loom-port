@@ -46,17 +46,20 @@ def config(grain, max_size=134217728):
 """
 
 
-def coordinates(kh, h, checker, padding=0, layer=1, max_tokens=MAX_TOKENS):
+def coordinates(
+    kh, h, checker, padding=0, layer=1, max_tokens=MAX_TOKENS, prefix=PREFIX
+):
     text = f"""%origin = index.constant 0 : offset
 %zero = index.constant 0 : index
 %one = index.constant 1 : index
 %width = index.constant {kh*h} : index
 %head_width = index.constant {h} : index
 %page_size = index.constant 64 : index
-%prefix = index.constant {PREFIX} : index
+%prefix = index.constant {prefix} : index
 %plane = index.mul %physical,%width : index
-%twice = index.add %plane,%plane : index
-%ks = index.add %prefix,%twice : index
+%layer_planes = index.constant {2*layer} : index
+%layer_start = index.mul %plane,%layer_planes : index
+%ks = index.add %prefix,%layer_start : index
 %vs = index.add %ks,%plane : index
 %end = index.add %vs,%plane : index
 %kl = index.cmp uge,%i,%ks : index
@@ -86,11 +89,6 @@ def coordinates(kh, h, checker, padding=0, layer=1, max_tokens=MAX_TOKENS):
 } else { %no = scalar.constant false : i1
   scf.yield %no : i1
 }""",
-        )
-    if layer == 0:
-        text = text.replace(
-            "%ks = index.add %prefix,%twice : index",
-            "%ks = index.add %prefix,%zero : index",
         )
     inside = "%start = scf.select %is_key,%ks,%vs : index\n%relative = index.sub %i,%start : index\n"
     inside += udiv("row", "relative", "row_width" if padding else "width") + udiv(
@@ -290,21 +288,29 @@ scf.yield %bits : i16
     return text
 
 
-def cache_symbol(kh, h, padding=0, layer=1, style="biased"):
+def cache_symbol(kh, h, padding=0, layer=1, style="biased", prefix=PREFIX):
     suffix = f"_p{padding}_l{layer}" if padding or layer != 1 else ""
     return (
         f"fixture.context_gpu.k{kh}h{h}"
         + suffix
+        + (f"_prefix{prefix}" if prefix != PREFIX else "")
         + ("_" + style if style != "biased" else "")
     )
 
 
 def cache_kernels(
-    kh, h, padding=0, layer=1, style="biased", max_tokens=MAX_TOKENS, max_size=134217728
+    kh,
+    h,
+    padding=0,
+    layer=1,
+    style="biased",
+    max_tokens=MAX_TOKENS,
+    max_size=134217728,
+    prefix=PREFIX,
 ):
-    symbol = cache_symbol(kh, h, padding, layer, style)
+    symbol = cache_symbol(kh, h, padding, layer, style, prefix)
     params = "%size:index,%physical:index,%pool:index,%blocks:index,%inverse:index,%length:index"
-    common, coords = coordinates(kh, h, False, padding, layer, max_tokens)
+    common, coords = coordinates(kh, h, False, padding, layer, max_tokens, prefix)
     body = common
     inner = coords + "%live = index.cmp ult,%token,%length : index\n"
     inner += (
@@ -324,7 +330,7 @@ def cache_kernels(
         + indent(body, 4)
         + "  }\n  kernel.return\n}\n"
     )
-    common, coords = coordinates(kh, h, True, padding, layer, max_tokens)
+    common, coords = coordinates(kh, h, True, padding, layer, max_tokens, prefix)
     inner = (
         coords
         + "%prefix_live = index.cmp ult,%token,%length : index\n%first = index.cmp eq,%token,%append1 : index\n%second = index.cmp eq,%token,%append2 : index\n%appended = scalar.ori %first,%second : i1\n%live = scalar.ori %prefix_live,%appended : i1\n"
@@ -605,11 +611,14 @@ def migrate(text, cases, key, value, bridge=False):
         h = case["head_size"]
         padding = case["row_padding"]
         layer = case["cache_layer"]
-        cache = cache_symbol(kh, h, padding, layer)
+        prefix = case.get("cache_prefix", PREFIX)
+        cache = cache_symbol(kh, h, padding, layer, prefix=prefix)
         qh = case["qh"]
         physical = case["P"] or case["C"]
         assert physical <= MAX_TOKENS and (not case["P"] or case["P"] % 64 == 0)
-        case["halves"] = PREFIX + 4 * physical * (kh * h + padding) + 8
+        case["halves"] = (
+            prefix + 2 * max(2, layer + 1) * physical * (kh * h + padding) + 8
+        )
         case["chunks"] = (case["halves"] + CHUNK - 1) // CHUNK
         if (kh, h) not in banks:
             banks.add((kh, h))
@@ -646,10 +655,10 @@ def migrate(text, cases, key, value, bridge=False):
                     ),
                 )
             )
-        geometry = (kh, h, padding, layer)
+        geometry = (kh, h, padding, layer, prefix)
         if geometry not in geometries:
             geometries.add(geometry)
-            extra.append(cache_kernels(*geometry))
+            extra.append(cache_kernels(kh, h, padding, layer, prefix=prefix))
         query_offset = case["query_offset"]
         sinks = case["sinks"]
         query_geometry = (

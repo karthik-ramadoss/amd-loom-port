@@ -4,7 +4,7 @@
 // Each group stores 32 signed codes and the pair (rounded scale, code sum).
 // Input and output are disjoint. The output holds rows * width * 5 / 4 bytes.
 func.def inline @llm.quantization.split_q8.pack_group(%rows_arg: index, %width_arg: index, %row_arg: index, %group_arg: index, %active: i1, %x: buffer, %xq: buffer) {
-  %rows = index.assume %rows_arg [range(%rows_arg, 1, 4096)] : index
+  %rows = index.assume %rows_arg [range(%rows_arg, 1, 8192)] : index
   %width = index.assume %width_arg [range(%width_arg, 32, 32768), multiple_of(%width_arg, 32)] : index
   %zero = index.constant 0 : offset
   %c0 = index.constant 0 : index
@@ -25,7 +25,7 @@ func.def inline @llm.quantization.split_q8.pack_group(%rows_arg: index, %width_a
 }
 
 func.def inline @llm.quantization.split_q8.pack_values(%rows_arg: index, %width_arg: index, %row_arg: index, %group_arg: index, %v: vector<32xf32>, %xq: buffer) {
-  %rows = index.assume %rows_arg [range(%rows_arg, 1, 4096)] : index
+  %rows = index.assume %rows_arg [range(%rows_arg, 1, 8192)] : index
   %width = index.assume %width_arg [range(%width_arg, 32, 32768), multiple_of(%width_arg, 32)] : index
   %zero = index.constant 0 : offset
   %c0 = index.constant 0 : index
@@ -62,5 +62,45 @@ func.def inline @llm.quantization.split_q8.pack_values(%rows_arg: index, %width_
   %da = scalar.extf %dh : f16 to f32
   %meta = vector.from_elements %da, %qsf : vector<2xf32>
   vector.store %meta, %m_view[%row, %g, %c0] : vector<2xf32>, view<[%rows]x[%groups]x2xf32>
+  func.return
+}
+
+// One value per lane of a full wave32, using the same split packet and
+// conversion as pack_values. This lets a producer publish its result directly.
+func.def inline @llm.quantization.split_q8.pack_wave_value(%rows: index, %width: index, %row_arg: index, %group_arg: index, %lane_arg: index, %value: f32, %packed: buffer) {
+  %origin = index.constant 0 : offset
+  %first_index = index.constant 0 : index
+  %block = index.constant 32 : index
+  %zero = scalar.constant 0.0 : f32
+  %qmax = scalar.constant 127.0 : f32
+  %groups = index.div %width, %block : index
+  %row = index.assume %row_arg [lt(%row_arg, %rows)] : index
+  %group = index.assume %group_arg [lt(%group_arg, %groups)] : index
+  %lane = index.assume %lane_arg [range(%lane_arg, 0, 31)] : index
+  %codes = buffer.view %packed[%origin] : buffer -> view<[%rows]x[%groups]x32xi8>
+  %stride = index.cast %width : index to offset
+  %metadata_offset = index.scale %rows, %stride : index, offset -> offset
+  %metadata = buffer.view %packed[%metadata_offset] : buffer -> view<[%rows]x[%groups]x2xf32>
+
+  %absolute = scalar.absf %value : f32
+  %largest = kernel.subgroup.reduce<maxnumf> %absolute : f32
+  %maximum = scalar.maxnumf %largest, %zero : f32
+  %scale = scalar.divf %maximum, %qmax : f32
+  %nonzero = scalar.cmpf one, %maximum, %zero : f32
+  %scaled = scalar.divf %value, %scale : f32
+  %rounded = scalar.roundf %scaled : f32
+  %bounded = scf.select %nonzero, %rounded, %zero : f32
+  %integer = scalar.fptosi %bounded : f32 to i32
+  %code = scalar.trunci %integer : i32 to i8
+  view.store %code, %codes[%row, %group, %lane] : i8, view<[%rows]x[%groups]x32xi8>
+  %sum = kernel.subgroup.reduce<addi> %integer : i32
+  %leader = index.cmp eq, %lane, %first_index : index
+  scf.if %leader {
+    %raw_sum = scalar.sitofp %sum : i32 to f32
+    %scale_f16 = scalar.fptrunc %scale : f32 to f16
+    %packed_scale = scalar.extf %scale_f16 : f16 to f32
+    %pair = vector.from_elements %packed_scale, %raw_sum : vector<2xf32>
+    vector.store %pair, %metadata[%row, %group, %first_index] : vector<2xf32>, view<[%rows]x[%groups]x2xf32>
+  }
   func.return
 }

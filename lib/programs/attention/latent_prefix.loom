@@ -1,0 +1,43 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+kernel.decl @llm.attention.publish_latent_key(%rows$0: index, %width$1: index) launch(%rows$2: index, %width$3: index, %capacity: index, %pool: index, %cache_origin: offset, %control_origin: offset, %map_origin: offset, %control: buffer, %map: buffer, %key: buffer, %cache: buffer)
+
+kernel.decl @llm.attention.attend_latent_prefix(%rows$13: index, %heads$14: index, %width$15: index, %launch_y: index) launch(%rows$16: index, %heads$17: index, %width$18: index, %prefix: index, %capacity: index, %pool: index, %slots: index, %cache_origin: offset, %control_origin: offset, %map_origin: offset, %scale: f32, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %state: buffer, %output: buffer)
+
+kernel.decl @llm.attention.merge_latent_prefix(%launch_heads: index) launch(%heads: index, %width: index, %prefix: index, %capacity: index, %slots: index, %co: offset, %control: buffer, %state: buffer, %output: buffer)
+
+func.decl pure @llm.attention.latent_parts(%visible: index, %slots: index) -> (index)
+
+func.decl readonly @llm.attention.latent_decode_parts(%capacity: index, %slots: index, %origin: offset, %control: buffer) -> (index)
+
+template.decl @llm.attention.latent_prefix(%rows: index, %heads: index, %width: index, %prefix: index, %capacity: index, %pool: index, %cache_origin: offset, %control_origin: offset, %map_origin: offset, %scale: f32, %control: buffer, %map: buffer, %query: buffer, %key: buffer, %cache: buffer, %output: buffer)
+
+template.def<@llm.attention.latent_prefix> @llm_attention_latent_prefix(%rows: index, %heads: index, %width: index, %prefix: index, %capacity: index, %pool: index, %cache_origin: offset, %control_origin: offset, %map_origin: offset, %scale: f32, %control: buffer, %map: buffer, %query: buffer, %key: buffer, %cache: buffer, %output: buffer) where [range(%rows, 1, 512), range(%heads, 1, 128), range(%width, 32, 1024), multiple_of(%width, 32), range(%prefix, 1, 1024), lt(%prefix, %width), range(%capacity, 1, 262144), range(%pool, 0, 4194304), multiple_of(%pool, 64)] {
+  kernel.launch @llm.attention.publish_latent_key[%rows, %width](%rows, %width, %capacity, %pool, %cache_origin, %control_origin, %map_origin, %control, %map, %key, %cache) : [index, index](index, index, index, index, offset, offset, offset, buffer, buffer, buffer, buffer)
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %max_slots = index.constant 64 : index
+  %slots = func.call pure @llm.attention.latent_parts(%capacity, %max_slots) : (index, index) -> (index)
+  %single = index.cmp eq, %rows, %one : index
+  %multiple_slots = index.cmp ugt, %slots, %one : index
+  %split = scalar.andi %single, %multiple_slots : i1
+  scf.if %split {
+    %eight = index.constant 8 : index
+    %word = index.constant 4 : offset
+    %fields = index.add %width, %eight : index
+    %records = index.mul %heads, %slots : index
+    %elements = index.mul %records, %fields : index
+    %bytes = index.scale %elements, %word : index, offset -> offset
+    %state = buffer.alloca<global> align(256) %bytes : buffer
+    %parts0 = func.call readonly @llm.attention.latent_decode_parts(%capacity, %slots, %control_origin, %control) : (index, index, offset, buffer) -> (index)
+    %parts = index.assume %parts0 [range(%parts0, 1, 64)] : index
+    %need_merge = index.cmp ugt, %parts, %one : index
+    %merge_heads0 = scf.select %need_merge, %heads, %zero : index
+    %merge_heads = index.assume %merge_heads0 [range(%merge_heads0, 0, 128)] : index
+    kernel.launch @llm.attention.attend_latent_prefix[%rows, %heads, %width, %parts](%rows, %heads, %width, %prefix, %capacity, %pool, %slots, %cache_origin, %control_origin, %map_origin, %scale, %control, %map, %query, %cache, %state, %output) : [index, index, index, index](index, index, index, index, index, index, index, offset, offset, offset, f32, buffer, buffer, buffer, buffer, buffer, buffer)
+    kernel.launch @llm.attention.merge_latent_prefix[%merge_heads](%heads, %width, %prefix, %capacity, %slots, %control_origin, %control, %state, %output) : [index](index, index, index, index, index, offset, buffer, buffer, buffer)
+  } else {
+    kernel.launch @llm.attention.attend_latent_prefix[%rows, %heads, %width, %rows](%rows, %heads, %width, %prefix, %capacity, %pool, %one, %cache_origin, %control_origin, %map_origin, %scale, %control, %map, %query, %cache, %output, %output) : [index, index, index, index](index, index, index, index, index, index, index, offset, offset, offset, f32, buffer, buffer, buffer, buffer, buffer, buffer)
+  }
+  template.return
+}

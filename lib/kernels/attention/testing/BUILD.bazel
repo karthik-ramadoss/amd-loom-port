@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 load("@hrx_system//loom/build_tools/bazel:defs.bzl", "loom_test")
 load("//build_tools:loom_merge.bzl", "loom_merge")
-load("//build_tools:loom_testing.bzl", "AMD_GPU_HARDWARE_PROFILE")
+load("//build_tools:loom_testing.bzl", "AMD_GPU_HARDWARE_PROFILE", "loom_provider_checks")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -73,3 +73,29 @@ genrule(
     "text",
     "bc",
 ]]
+
+genrule(
+    name = "text_rope_fixtures",
+    testonly = True,
+    srcs = [
+        "text_rope_fixtures.py",
+        "//lib/programs/projection/testing/matrix:canonical_fixtures.py",
+        "//lib/programs/projection/testing/matrix:preparation_subjects_fixtures.py",
+        "//lib/programs/projection/testing:fixture_config.py",
+    ],
+    outs = ["text_rope_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location text_rope_fixtures.py) $(location //lib/programs/projection/testing/matrix:preparation_subjects_fixtures.py) $@",
+)
+
+loom_provider_checks(
+    name = "text_rope",
+    checks = [":text_rope_fixtures"],
+    execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    provider_name = "text_rope_provider",
+    provider_srcs = [
+        "//lib/kernels/attention:qk_rope_store.loom",
+        "//lib/kernels/decoder:implementation_sources",
+        "//lib/kernels/qwen/attention:attention_common.loom",
+        "//lib/kernels/qwen/attention:attention_prefill.loom",
+    ],
+)

@@ -15,6 +15,7 @@
 #include "lib/loom_port/testing/gemma3_fixture.h"
 #include "lib/loom_port/testing/qwen3_fixture.h"
 #include "lib/loom_port/testing/alternating_qwen_fixture.h"
+#include "tools/model/dflash_descriptor.h"
 #include "tools/model/gguf_catalog.h"
 #include "tools/model/model_descriptor.h"
 #include "gtest/gtest.h"
@@ -45,6 +46,32 @@ Scalars(const std::string &text) {
                     .second);
   return out;
 }
+TEST(LlamaRoutedConfiguration, ReadsMergedExpertsAndRejectsOversizedFanout) {
+  for (const auto fanout : {2u, 17u}) {
+    auto catalog = testing::LlamaRoutedCatalog(6144, 16384, 24, fanout);
+    model::ModelDescriptor descriptor;
+    std::string error;
+    ASSERT_TRUE(model::LoadModelDescriptor(catalog, &descriptor, &error))
+        << error;
+    ASSERT_TRUE(descriptor.routed_experts);
+    EXPECT_EQ(descriptor.routed_experts->experts_per_token, fanout);
+    EXPECT_EQ(descriptor.routed_experts->feed_forward_width, 16384u);
+    ConfigurationFacts facts;
+    if (fanout == 2) {
+      ASSERT_TRUE(DeriveConfiguration(descriptor, "fixture", {17, 32768},
+                                      &facts, &error))
+          << error;
+      EXPECT_NE(facts.source.find("@loom_port.model.expert_count = 24"),
+                std::string::npos);
+    } else {
+      EXPECT_FALSE(DeriveConfiguration(descriptor, "fixture", {17, 32768},
+                                       &facts, &error));
+      EXPECT_NE(error.find("selected routing operation geometry"),
+                std::string::npos);
+    }
+  }
+}
+
 TEST(ConfigurationFactsTest, PlatformProductsHaveOneOrderedOwner) {
   const auto *p = SelectPlatform("amdgpu:gfx11-generic");
   ASSERT_NE(p, nullptr);
@@ -71,6 +98,32 @@ TEST(PlatformMaterialization, llama_and_qwen35) {
       testing::LlamaModelFacts());
   ::hrx::loom_port::testing::CheckPlatformMaterialization(
       testing::QwenModelFacts());
+}
+TEST(ConfigurationFactsTest, DFlashSizesSharedProjectionProducts) {
+  const auto descriptor = testing::QwenModelFacts();
+  model::TensorRecord projection{};
+  projection.rank = 2;
+  projection.storage_type = 12;
+  projection.normalized_extents = {25600, 5120, 1, 1};
+  model::DFlashDescriptor draft{};
+  draft.globals.push_back({"fc.weight", projection});
+  projection.storage_type = 8;
+  projection.normalized_extents = {5120, 24576, 1, 1};
+  draft.layers.resize(1);
+  draft.layers.front().tensors.push_back({"ffn_up.weight", projection});
+  ConfigurationSettings settings{128, 8192};
+  settings.dflash = &draft;
+  ConfigurationFacts facts;
+  std::string error;
+  ASSERT_TRUE(
+      DeriveConfiguration(descriptor, "fixture.gguf", settings, &facts, &error))
+      << error;
+  const auto scalars = Scalars(facts.source);
+  EXPECT_EQ(scalars.at("ggml.linear_q4k_q8_1_x4.output_capacity").first,
+            "5120");
+  EXPECT_EQ(scalars.at("ggml.linear_q8_0_q8_1_x4.output_capacity").first,
+            "24576");
+  EXPECT_EQ(scalars.at("ggml.quantize_q8_1_x4.group_capacity").first, "102400");
 }
 TEST(RotaryFrequencyTable, EmitsStaticDataAndKeepsUnsupportedInputsUnchanged) {
   std::vector<uint32_t> bits;
@@ -416,6 +469,72 @@ TEST(ConfigurationFactsTest,
   std::string error;
   EXPECT_FALSE(DeriveConfiguration(m, "fixture", {}, &facts, &error));
 }
+TEST(ConfigurationFactsTest, QwenAdmitsExactQ2EmbeddingExtent) {
+  auto descriptor = testing::QwenModelFacts();
+  auto embedding =
+      std::find_if(descriptor.globals.begin(), descriptor.globals.end(),
+                   [](const auto &b) { return b.role == "token_embedding"; });
+  ASSERT_NE(embedding, descriptor.globals.end());
+  embedding->tensor.storage_type = 42;
+  embedding->tensor.byte_size =
+      descriptor.embedding_width / 64 * 18 * descriptor.vocabulary_size;
+  if (descriptor.output_tied_to_embedding)
+    for (auto &binding : descriptor.globals)
+      if (binding.role == "output")
+        binding.tensor = embedding->tensor;
+  ConfigurationFacts facts;
+  std::string error;
+  ASSERT_TRUE(
+      DeriveConfiguration(descriptor, "fixture", {512, 32768}, &facts, &error))
+      << error;
+  const auto values = Scalars(facts.source);
+  EXPECT_EQ(values.at("loom_port.model.embedding_tag").first, "42");
+  EXPECT_EQ(values.at("loom_port.model.embedding_weight_bytes").first,
+            std::to_string(embedding->tensor.byte_size));
+  --embedding->tensor.byte_size;
+  EXPECT_FALSE(
+      DeriveConfiguration(descriptor, "fixture", {512, 32768}, &facts, &error));
+  EXPECT_NE(error.find("invalid encoded tensor byte range: token_embd.weight"),
+            std::string::npos)
+      << error;
+}
+
+TEST(ConfigurationFactsTest, QwenGdnFusedPairsAreIndependentlyOptional) {
+  for (bool qkvz : {false, true}) {
+    for (bool beta_alpha : {false, true}) {
+      auto m = testing::WithFusedGdnInputs(testing::QwenModelFacts(), qkvz,
+                                           beta_alpha);
+      ConfigurationFacts facts;
+      std::string error;
+      ASSERT_TRUE(
+          DeriveConfiguration(m, "fixture", {512, 32768}, &facts, &error))
+          << error;
+      for (const auto &[role, present] :
+           {std::pair{"recurrent_qkv_gate", qkvz},
+            std::pair{"recurrent_beta_alpha", beta_alpha},
+            std::pair{"recurrent_qkv", !qkvz},
+            std::pair{"alpha", !beta_alpha}}) {
+        EXPECT_EQ(std::count_if(facts.parameters.begin(),
+                                facts.parameters.end(),
+                                [&](const auto &value) {
+                                  return value.layer == 0 && value.role == role;
+                                }),
+                  present ? 1 : 0);
+      }
+      if (qkvz || beta_alpha) {
+        auto &tensors = m.layers.front().tensors;
+        const std::string role =
+            qkvz ? "recurrent_qkv_gate" : "recurrent_beta_alpha";
+        auto merged =
+            std::find_if(tensors.begin(), tensors.end(),
+                         [&](const auto &b) { return b.role == role; });
+        ASSERT_NE(merged, tensors.end());
+        --merged->tensor.byte_size;
+        EXPECT_FALSE(DeriveConfiguration(m, "fixture", {}, &facts, &error));
+      }
+    }
+  }
+}
 TEST(ConfigurationFactsTest, Qwen27UsesActualFormatsBindingsAnd64LayerLookups) {
   const auto model = testing::QwenModelFacts(true);
   ConfigurationFacts facts;
@@ -459,6 +578,33 @@ TEST(ConfigurationFactsTest, Qwen27UsesActualFormatsBindingsAnd64LayerLookups) {
     EXPECT_EQ(unchanged.source, "sentinel");
   }
 }
+TEST(ConfigurationFactsTest, QwenDeepStackPreservesOrdinalAndYarnFacts) {
+  auto model = testing::QwenModelFacts(true, 5120, 96);
+  model.rope.scaling_kind = "yarn";
+  model.rope.scaling_factor = 4;
+  model.rope.original_context = 262144;
+  model.rope.yarn_low = 14;
+  model.rope.yarn_high = 22;
+  model.rope.yarn_amplitude = 1.1386294f;
+  ConfigurationFacts facts;
+  std::string error;
+  ASSERT_TRUE(DeriveConfiguration(model, "asset", {512, 32768}, &facts, &error))
+      << error;
+  const auto scalars = Scalars(facts.source);
+  EXPECT_EQ(scalars.at("loom_port.model.layer_count").first, "96");
+  EXPECT_EQ(scalars.at("qwen.model.target_kv_planes").first, "48");
+  EXPECT_EQ(scalars.at("loom_port.serving.recurrent_bytes").first, "235339776");
+  EXPECT_EQ(scalars.at("loom_port.model.rope_yarn").first, "1");
+  EXPECT_FLOAT_EQ(std::stof(scalars.at("loom_port.model.rope_factor").first),
+                  4);
+  EXPECT_EQ(model.layers[94].recurrent_ordinal, 71);
+  EXPECT_EQ(model.layers[95].attention_ordinal, 23);
+
+  model.rope.sections = {10, 11, 11, 0};
+  EXPECT_FALSE(DeriveConfiguration(model, "asset", {}, &facts, &error));
+  EXPECT_NE(error.find("stationary"), std::string::npos);
+}
+
 TEST(ConfigurationFactsTest,
      QwenStoredLayersDoNotIntroduceAuxiliaryParameters) {
   auto model = testing::QwenModelFacts(true);

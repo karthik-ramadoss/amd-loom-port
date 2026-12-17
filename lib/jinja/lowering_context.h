@@ -402,6 +402,7 @@ private:
     const Node *owner;
     const Node *constructor;
     bool yes;
+    bool demoted = false;
   };
   static void RegionCandidates(
       const std::vector<Node> &nodes,
@@ -409,7 +410,7 @@ private:
   bool ClosedRegionFrame(const std::vector<Node> &nodes,
                          const std::string &root,
                          const std::vector<ClosedRegion> &regions,
-                         bool *crossed);
+                         bool *crossed, size_t *remaining, bool module_frame);
   void DiscoverClosedRegions(const std::vector<Node> &nodes,
                              const std::vector<std::string> &parameters = {});
   void ReferencedNames(const std::vector<Node> &nodes,
@@ -571,7 +572,8 @@ private:
   ValueId MappingViewContains(const Expr &expr, MappingView mode, Value item,
                               State &state);
   static bool IsStreamProducer(const Expr &expr);
-  bool PrepareStream(const Expr &expr, State &state, Stream *out);
+  bool PrepareStream(const Expr &expr, State &state, Stream *out,
+                     bool allow_pair_items = false);
   Loop BeginStream(const Stream &stream, State &state);
   std::set<size_t> InitializeSeenKeys(const Stream &stream,
                                       LoopProgressMap &progress);
@@ -600,7 +602,9 @@ private:
   Value MacroCall(const Expr &expr, State &state);
   void EmitMacro(const Node &macro);
   void EmitMacroFragment();
+  Value FormatLiteral(const Expr &expr, const std::vector<Value> &args);
   Value Function(const Expr &expr, State &state);
+  Value DictSequence(const Expr &expr, State &state);
 
   static bool AppendIntegerJson(std::string_view text, bool negate,
                                 std::string &json);
@@ -671,7 +675,9 @@ private:
   std::map<std::string, MacroCaptures> macro_captures_;
   std::set<std::string> module_names_;
   std::map<std::string, size_t> module_bindings_;
+  std::map<std::string, size_t> ambiguous_module_namespaces_;
   std::set<const Node *> closed_region_constructors_;
+  std::set<const Node *> closed_region_demotions_;
   std::map<const Node *,
            std::pair<std::set<std::string>, std::set<std::string>>>
       closed_region_roots_;

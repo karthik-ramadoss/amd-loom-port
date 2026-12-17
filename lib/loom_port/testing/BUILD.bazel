@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 load("@hrx_system//build_tools/bazel:cc.bzl", "cc_binary", "iree_cc_library")
 load("@hrx_system//build_tools/bazel:cc_test.bzl", "cc_test")
+load("@rules_python//python:defs.bzl", "py_test")
 load("//build_tools:model_assembly.bzl", "native_registry")
 load("//lib/loom_port/testing/decode_fixture:assembly.bzl", "DECODE_ENTRY", "DEFAULT_ENTRY")
 
@@ -91,6 +92,7 @@ exports_files(
         "smollm3_configuration_test.cc",
         "qwen3moe_configuration_test.cc",
         "qwen35moe_configuration_test.cc",
+        "qwen_routed_gdn_fixture.h",
         "mistral3_configuration_test.cc",
         "qwen3moe_fixture.h",
         "gemma3_fixture.h",
@@ -104,7 +106,20 @@ exports_files(
     visibility = ["//lib/loom_port:__pkg__"],
 )
 
-exports_files(["minicpm3_configuration_test.cc"])
+exports_files([
+    "deepseek2_configuration_test.cc",
+    "bailingmoe3_configuration_test.cc",
+    "minicpm3_configuration_test.cc",
+    "minicpm5_moe_configuration_test.cc",
+])
+
+iree_cc_library(
+    name = "minicpm5_moe_fixture",
+    testonly = True,
+    hdrs = ["minicpm5_moe_fixture.h"],
+    visibility = ["//visibility:public"],
+    deps = ["//tools/model:model_descriptor"],
+)
 
 iree_cc_library(
     name = "qwen3moe_fixture",
@@ -487,24 +502,53 @@ cc_binary(
     ],
 )
 
+iree_cc_library(
+    name = "qwen_routed_gdn_fixture",
+    testonly = True,
+    hdrs = ["qwen_routed_gdn_fixture.h"],
+    visibility = ["//lib/loom_port:__pkg__"],
+    deps = [
+        "//tools/model:model_descriptor",
+        "@googletest//:gtest",
+    ],
+)
+
+iree_cc_library(
+    name = "bailingmoe3_fixture",
+    testonly = True,
+    hdrs = ["bailingmoe3_fixture.h"],
+    visibility = ["//lib/loom_port:__pkg__"],
+    deps = ["//tools/model:gguf_catalog"],
+)
+
 cc_test(
     name = "linked_config_test",
     size = "large",
     srcs = ["linked_config_test.cc"],
     copts = ["-std=c++17"],
     data = [
+        "//lib/architectures/bailingmoe3:implementation",
+        "//lib/architectures/bailingmoe3:implementation_text",
         "//lib/architectures/smollm3:implementation",
         "//lib/architectures/smollm3:implementation_text",
         "//lib/architectures/gemma4:implementation",
         "//lib/architectures/gemma4:implementation_text",
+        "//lib/architectures/gpt2:implementation",
+        "//lib/architectures/gpt2:implementation_text",
         "//lib/architectures/gpt-oss:implementation",
         "//lib/architectures/gpt-oss:implementation_text",
         "//lib/architectures/minicpm3:implementation",
         "//lib/architectures/minicpm3:implementation_text",
+        "//lib/architectures/minicpm5_moe:implementation",
+        "//lib/architectures/minicpm5_moe:implementation_text",
         "//lib/architectures/qwen2vl:implementation",
         "//lib/architectures/qwen2vl:implementation_text",
         "//lib/architectures/qwen3vl:implementation",
         "//lib/architectures/qwen3vl:implementation_text",
+        "//lib/architectures/hunyuan-dense:implementation",
+        "//lib/architectures/hunyuan-dense:implementation_text",
+        "//lib/architectures/k2-horizon:implementation",
+        "//lib/architectures/k2-horizon:implementation_text",
         "//lib/architectures/muse-glimmer:implementation",
         "//lib/architectures/muse-glimmer:implementation_text",
         "//lib/architectures/flint:implementation",
@@ -523,20 +567,27 @@ cc_test(
         "//lib/architectures/spark2_5:implementation_text",
         "//lib/architectures/lfm3:implementation",
         "//lib/architectures/lfm3:implementation_text",
+        "//lib/architectures/qwen4exp:implementation",
+        "//lib/architectures/qwen4exp:implementation_text",
         "//lib/architectures/qwen2:implementation",
         "//lib/architectures/qwen2:implementation_text",
         "//lib/architectures/mistral3:implementation",
         "//lib/architectures/mistral3:implementation_text",
         "//lib/architectures/qwen3moe:implementation",
         "//lib/architectures/qwen3moe:implementation_text",
+        "//lib/architectures/nemotron_h:implementation",
+        "//lib/architectures/nemotron_h:implementation_text",
         "//lib/architectures/llama:implementation",
         "//lib/architectures/llama:implementation_text",
+        "//lib/architectures/nanbeige:implementation",
+        "//lib/architectures/nanbeige:implementation_text",
         "//lib/architectures/gemma3:implementation",
         "//lib/architectures/gemma3:implementation_text",
         "//lib/architectures/inkling2_loop:implementation",
         "//lib/architectures/inkling2_loop:implementation_text",
         "//lib/platforms/amdgpu/gfx11:attention_paged16_implementation",
         "//lib/platforms/amdgpu/gfx11:attention_paged16_implementation_text",
+        "//lib/platforms/amdgpu/gfx11/experts:bucket_q8.loom",
         "//lib/platforms/amdgpu/gfx11/experts:inkling2_implementation",
         "//lib/platforms/amdgpu/gfx11/experts:inkling2_implementation_text",
         "//lib/architectures/qwen3:implementation",
@@ -548,6 +599,18 @@ cc_test(
         "//lib/programs/decoder:attention_gqa2.loom",
         "//lib/platforms/amdgpu/gfx11:attention_h128_rows.loom",
         "//lib/architectures/qwen35:implementation",
+        "//lib/architectures/qwen35moe:implementation",
+        "//lib/architectures/qwen35moe:implementation_text",
+        "//lib/architectures/llama4:implementation",
+        "//lib/architectures/llama4:implementation_text",
+        "//lib/architectures/mimo2:implementation",
+        "//lib/architectures/mimo2:implementation_text",
+        "//lib/architectures/olmoe:implementation",
+        "//lib/architectures/olmoe:implementation_text",
+        "//lib/architectures/step35:implementation",
+        "//lib/architectures/step35:implementation_text",
+        "//lib/architectures/qwen3next:implementation",
+        "//lib/architectures/qwen3next:implementation_text",
         "//lib/architectures/qwen35:implementation_text",
         "//lib/platforms/amdgpu/gfx11:targets",
         "//lib/platforms/amdgpu/gfx11:targets_gfx1151",
@@ -577,10 +640,14 @@ cc_test(
     linkstatic = True,
     shard_count = 8,
     deps = [
+        ":bailingmoe3_fixture",
         ":gemma3_fixture",
+        ":gemma4_fixture",
+        ":qwen_routed_gdn_fixture",
         ":lfm3_fixture",
         ":mellum_fixture",
         ":laguna_fixture",
+        ":minicpm5_moe_fixture",
         "//tools/model/testing:inkling2_fixture",
         "//tools/model/testing:smollm3_fixture",
         "//tools/model:model_descriptor",
@@ -802,6 +869,7 @@ cc_test(
         "//lib/text/serve:template_analysis",
         "//lib/loom_port:architecture_selection",
         "//lib/loom_port:token_policy",
+        "//tools/model:model_descriptor",
         "//tools/model:text_metadata",
         "@googletest//:gtest_main",
         "@hrx_system//runtime/src/iree/tokenizer",
@@ -837,3 +905,42 @@ iree_cc_library(
 )
 
 exports_files(["schedule_router_test.cc"])
+
+cc_test(
+    name = "stock_chat_template_test",
+    srcs = ["stock_chat_template_test.cc"],
+    cxxopts = _CXXOPTS,
+    data = [
+        "//lib/jinja/testing:guarded_chat_templates",
+        "//lib/text/testing/fixtures:chat_templates",
+        "//lib/text/common:jinja.loom",
+        "//lib/text/common:unicode_case_data.loom",
+        "//lib/text/common:unicode_case.loom",
+        "//lib/text/common:jinja_float.loom",
+        "//lib/text/common:jinja_numeric.loom",
+        "//lib/text/common:unicode_collections.loom",
+        "//lib/text/common:json.loom",
+        "//lib/text/common:strings.loom",
+    ],
+    linkstatic = True,
+    shard_count = 4,
+    deps = [
+        "//lib/jinja:compiler",
+        "//lib/jinja/native:template_runner",
+        "//lib/text/serve:template_analysis",
+        "@googletest//:gtest_main",
+    ],
+)
+
+py_test(
+    name = "stage_parameter_placement_test",
+    srcs = ["stage_parameter_placement_test.py"],
+    args = [
+        "$(rootpath //lib/loom_port:reflect_parameters)",
+        "$(rootpath @hrx_system//loom/src/loom/tools/loom-link:loom-link)",
+    ],
+    data = [
+        "//lib/loom_port:reflect_parameters",
+        "@hrx_system//loom/src/loom/tools/loom-link",
+    ],
+)

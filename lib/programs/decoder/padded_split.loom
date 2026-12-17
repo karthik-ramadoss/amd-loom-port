@@ -18,6 +18,8 @@ kernel.decl @llm.attention.attend_padded_h256(%C$33: index, %heads$34: index) la
 
 kernel.decl @llm.attention.attend_padded_h256_small(%C$33: index, %heads$34: index) launch(%C$35: index, %heads$36: index, %kh: index, %capacity: index, %window: index, %pool: index, %stride: offset, %key_origin: offset, %value_origin: offset, %map_origin: offset, %control_origin: offset, %query_origin: offset, %output_origin: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %output: buffer)
 
+kernel.decl @llm.attention.attend_padded_h256_scaled_grouped(%C0: index, %heads0: index) launch(%C: index, %heads: index, %kh: index, %capacity: index, %window: index, %scale: f32, %pool: index, %stride: offset, %ko: offset, %vo: offset, %mo: offset, %co: offset, %qo: offset, %oo: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %output: buffer, %strict_count: i1, %head_gate: i1, %gate_origin: offset, %gate: buffer)
+
 kernel.decl @llm.attention.attend_padded_h256_bulk(%C$33: index, %heads$34: index) launch(%C$35: index, %heads$36: index, %kh: index, %capacity: index, %window: index, %pool: index, %stride: offset, %key_origin: offset, %value_origin: offset, %map_origin: offset, %control_origin: offset, %query_origin: offset, %output_origin: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %output: buffer)
 
 kernel.decl @llm.attention.attend_padded_h512_bulk(%C$86: index, %heads$87: index) launch(%C$88: index, %heads$89: index, %kh: index, %capacity: index, %window: index, %pool: index, %stride: offset, %key_origin: offset, %value_origin: offset, %map_origin: offset, %control_origin: offset, %query_origin: offset, %output_origin: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %output: buffer)
@@ -63,7 +65,21 @@ template.def<@llm.attention.padded_evaluate> @llm_attention_padded_evaluate_256(
   %bulk = index.cmp ugt, %C, %small_rows : index
   scf.if %bulk {
     kernel.launch @llm.attention.attend_padded_h256_small[%C, %native_heads](%C, %QH, %KH, %capacity, %window, %pool, %stride, %ko, %vo, %origin, %origin, %origin, %origin, %control, %map, %query, %cache, %output) : [index, index](index, index, index, index, index, index, offset, offset, offset, offset, offset, offset, offset, view<5xi32>, view<[%map_count]xi32>, view<[%C]x[%QH]x[%H]xf32>, view<[%cache_bytes]xi8>, view<[%C]x[%QH]x[%H]xf32>)
-    kernel.launch @llm.attention.attend_padded_h256_bulk[%C, %native_heads](%C, %QH, %KH, %capacity, %window, %pool, %stride, %ko, %vo, %origin, %origin, %origin, %origin, %control, %map, %query, %cache, %output) : [index, index](index, index, index, index, index, index, offset, offset, offset, offset, offset, offset, offset, view<5xi32>, view<[%map_count]xi32>, view<[%C]x[%QH]x[%H]xf32>, view<[%cache_bytes]xi8>, view<[%C]x[%QH]x[%H]xf32>)
+    // Four query heads can share one tile when each KV head owns whole groups.
+    %four = index.constant 4 : index
+    %zero = index.constant 0 : index
+    %per_kv = index.div %QH, %KH : index
+    %tail = index.rem %per_kv, %four : index
+    %whole_groups = index.cmp eq, %tail, %zero : index
+    %local = index.cmp ugt, %window, %zero : index
+    %grouped = scalar.andi %whole_groups, %local : i1
+    scf.if %grouped {
+      %groups = index.div %native_heads, %four : index
+      %strict = scalar.constant true : i1
+      kernel.launch @llm.attention.attend_padded_h256_scaled_grouped[%C, %groups](%C, %QH, %KH, %capacity, %window, %scale, %pool, %stride, %ko, %vo, %origin, %origin, %origin, %origin, %control, %map, %query, %cache, %output, %strict, %no, %origin, %query) : [index, index](index, index, index, index, index, f32, index, offset, offset, offset, offset, offset, offset, offset, view<5xi32>, view<[%map_count]xi32>, view<[%C]x[%QH]x[%H]xf32>, view<[%cache_bytes]xi8>, view<[%C]x[%QH]x[%H]xf32>, i1, i1, offset, view<[%C]x[%QH]x[%H]xf32>)
+    } else {
+      kernel.launch @llm.attention.attend_padded_h256_bulk[%C, %native_heads](%C, %QH, %KH, %capacity, %window, %pool, %stride, %ko, %vo, %origin, %origin, %origin, %origin, %control, %map, %query, %cache, %output) : [index, index](index, index, index, index, index, index, offset, offset, offset, offset, offset, offset, offset, view<5xi32>, view<[%map_count]xi32>, view<[%C]x[%QH]x[%H]xf32>, view<[%cache_bytes]xi8>, view<[%C]x[%QH]x[%H]xf32>)
+    }
   } else {
     kernel.launch @llm.attention.attend_padded_h256[%C, %native_heads](%C, %QH, %KH, %capacity, %window, %pool, %stride, %ko, %vo, %origin, %origin, %origin, %origin, %control, %map, %query, %cache, %output) : [index, index](index, index, index, index, index, index, offset, offset, offset, offset, offset, offset, offset, view<5xi32>, view<[%map_count]xi32>, view<[%C]x[%QH]x[%H]xf32>, view<[%cache_bytes]xi8>, view<[%C]x[%QH]x[%H]xf32>)
   }

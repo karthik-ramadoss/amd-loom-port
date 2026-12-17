@@ -18,6 +18,9 @@ if __name__ == "__main__":
     for rows in (1, 8, 17, 64):
         for active in sorted({-1, 0, 1, rows // 2, rows, rows + 1}):
             text += fixture(rows, 128, 7, active, route="rows", tag=30, bits=BITS)
+            if active == rows and rows in (1, 64):
+                name = f"bf16_rows_r{rows}_k128_n7_c{active}_p{rows}.witness"
+                text += f"check.benchmark<@{name}> @bench_{name}\n"
     text += fixture(3, 7, 257, 2, capacity=8, tag=30, bits=BITS)
     text += fixture(1, 128, 7, 1, route="fixed", tag=30, bits=BITS)
     text += fixture(8, 128, 7, 3, route="offset", tag=30, bits=BITS)

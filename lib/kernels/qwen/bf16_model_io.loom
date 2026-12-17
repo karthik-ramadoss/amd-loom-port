@@ -1,6 +1,6 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
-// Ordinary Q8 model endpoints. Logical IDs are distinct from stored rows.
+// Ordinary BF16 model endpoints. Logical IDs are distinct from stored rows.
 config.decl @loom_port.model.token_capacity : %v: index where [range(%v, 1, 32768)]
 
 config.decl @loom_port.model.vocabulary_size : %v: index where [range(%v, 256, 248320)]
@@ -13,7 +13,15 @@ target.decl @llm.platform.target.wave32
 
 func.decl @llm.epoch.recurrent_token_count(%epoch: buffer, %capacity: index) -> (index)
 
-func.decl @ggml.q8_0.values32(%weight: buffer, %row_origin: offset, %block: index) -> (vector<32xf32>)
+config.decl @qwen4exp.model.embedding_tag : index
+
+config.decl @qwen4exp.model.output_tag : index
+
+template.decl @qwen4exp.storage_values32(%tag: index, %weight: buffer, %row_origin: offset, %group: index) -> (vector<32xf32>)
+
+func.decl pure @qwen4exp.storage_row_bytes(%width: index, %tag: index) -> (offset)
+
+template.decl @qwen4exp.storage_bf16_partial(%tag: index, %width: index, %input_origin: offset, %weight_origin: offset, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (f32)
 
 func.decl @ggml.q8_0.bf16_partial(%width: index, %input_origin: offset, %weight_origin: offset, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (f32)
 
@@ -23,9 +31,9 @@ template.decl @qwen38.greedy_argmax_f32.row(%rows: index, %row: index, %columns:
 
 // Producer must reject nonlogical IDs. Defensively publish zeros for such an
 // active row rather than consuming padding or reading outside the source table.
-template.decl @qwen4exp.embedding_rows(%streams: index, %epoch_arg: buffer, %ids_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+template.decl @qwen4exp.embedding_rows(%streams: index, %tag: index, %epoch_arg: buffer, %ids_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
 
-template.def<@qwen4exp.embedding_rows> device @qwen4exp_embedding_rows(%streams: index, %epoch_arg: buffer, %ids_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
+template.def<@qwen4exp.embedding_rows> device @qwen4exp_embedding_rows(%streams: index, %tag: index, %epoch_arg: buffer, %ids_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
   %epoch, %ids, %weight, %output = buffer.assume.noalias %epoch_arg, %ids_arg, %weight_arg, %output_arg : buffer, buffer, buffer, buffer
   %T = config.get @loom_port.model.token_capacity : index
   %end = func.call @llm.epoch.recurrent_token_count(%epoch, %T) : (buffer, index) -> (index)
@@ -49,11 +57,20 @@ template.def<@qwen4exp.embedding_rows> device @qwen4exp_embedding_rows(%streams:
     %valid = scalar.andi %positive, %inside : i1
     %packed = scf.if %valid -> (vector<32xbf16>) {
       %id = index.assume %value [range(%value, 0, 248319), lt(%value, %logical)] : index
-      %block_bytes = index.constant 34 : offset
-      %bytes = index.scale %blocks, %block_bytes : index, offset -> offset
+      %bytes = func.call pure @qwen4exp.storage_row_bytes(%width, %tag) : (index, index) -> (offset)
       %origin = index.scale %id, %bytes : index, offset -> offset
-      %decoded = func.call @ggml.q8_0.values32(%weight, %origin, %block) : (buffer, offset, index) -> (vector<32xf32>)
-      %bf = vector.fptrunc %decoded : vector<32xf32> to vector<32xbf16>
+      %bf16_tag = index.constant 30 : index
+      %raw_bf16 = index.cmp eq, %tag, %bf16_tag : index
+      %bf = scf.if %raw_bf16 -> (vector<32xbf16>) {
+        %row = buffer.view %weight[%origin] : buffer -> view<[%width]xbf16>
+        %column = index.mul %block, %K : index
+        %value = vector.load %row[%column] : view<[%width]xbf16> -> vector<32xbf16>
+        scf.yield %value : vector<32xbf16>
+      } else {
+        %decoded = template.apply<@qwen4exp.storage_values32>(%tag, %weight, %origin, %block) : (index, buffer, offset, index) -> (vector<32xf32>)
+        %value = vector.fptrunc %decoded : vector<32xf32> to vector<32xbf16>
+        scf.yield %value : vector<32xbf16>
+      }
       scf.yield %bf : vector<32xbf16>
     } else {
       %bf = vector.splatf 0.0 : vector<32xbf16>
@@ -77,7 +94,8 @@ kernel.def @qwen4exp_embedding() {
   kernel.launch.config workgroups(%T, %one, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%epoch_arg: buffer, %ids_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
   %streams = index.constant 4 : index
-  template.apply<@qwen4exp.embedding_rows>(%streams, %epoch_arg, %ids_arg, %weight_arg, %output_arg) : (index, buffer, buffer, buffer, buffer)
+  %tag = config.get @qwen4exp.model.embedding_tag : index
+  template.apply<@qwen4exp.embedding_rows>(%streams, %tag, %epoch_arg, %ids_arg, %weight_arg, %output_arg) : (index, index, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
@@ -88,7 +106,8 @@ kernel.def @qwen4exp_mtp_embedding() {
   kernel.launch.config workgroups(%T, %one, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%epoch_arg: buffer, %ids_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
   %streams = index.constant 1 : index
-  template.apply<@qwen4exp.embedding_rows>(%streams, %epoch_arg, %ids_arg, %weight_arg, %output_arg) : (index, buffer, buffer, buffer, buffer)
+  %tag = config.get @qwen4exp.model.embedding_tag : index
+  template.apply<@qwen4exp.embedding_rows>(%streams, %tag, %epoch_arg, %ids_arg, %weight_arg, %output_arg) : (index, index, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
@@ -237,12 +256,19 @@ kernel.def target(@llm.platform.target.wave32) @qwen4exp_vocabulary() {
   scf.if %live {
     %width = config.get @loom_port.model.hidden_size : index
     %stride = index.constant 32 : index
-    %blocks = index.div %width, %stride : index
-    %block_bytes = index.constant 34 : offset
-    %bytes = index.scale %blocks, %block_bytes : index, offset -> offset
+    %tag = config.get @qwen4exp.model.output_tag : index
+    %bytes = func.call pure @qwen4exp.storage_row_bytes(%width, %tag) : (index, index) -> (offset)
     %origin = index.scale %row, %bytes : index, offset -> offset
     %lane = kernel.subgroup.lane.id : index
-    %part = func.call @ggml.q8_0.bf16_partial(%width, %o, %origin, %lane, %stride, %mixed, %weight) : (index, offset, offset, index, index, buffer, buffer) -> (f32)
+    %q8 = index.constant 8 : index
+    %is_q8 = index.cmp eq, %tag, %q8 : index
+    %part = scf.if %is_q8 -> (f32) {
+      %dot = func.call @ggml.q8_0.bf16_partial(%width, %o, %origin, %lane, %stride, %mixed, %weight) : (index, offset, offset, index, index, buffer, buffer) -> (f32)
+      scf.yield %dot : f32
+    } else {
+      %dot = template.apply<@qwen4exp.storage_bf16_partial>(%tag, %width, %o, %origin, %lane, %stride, %mixed, %weight) : (index, index, offset, offset, index, index, buffer, buffer) -> (f32)
+      scf.yield %dot : f32
+    }
     func.call @qwen4exp_store_vocabulary_row(%row, %lane, %live, %part, %logits) : (index, index, i1, f32, buffer)
   }
   kernel.return

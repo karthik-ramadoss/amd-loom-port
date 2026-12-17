@@ -7,8 +7,6 @@
 // schedule. The shared IQ4 codebook retains low-half then high-half ordering.
 func.decl @ggml.iq4.codes32(%payload: vector<16xi8>) -> (vector<32xi8>)
 
-func.decl @ggml_iq4_q8_values32(%input: buffer, %row: offset, %block: index) -> (vector<32xf32>)
-
 // One 18-byte block is a signed F16 scale and 16 packed nibble pairs.
 func.def public inline @ggml.iq4_nl.codes32(%weight: buffer, %origin: offset) -> (vector<32xi8>, f32) {
   %two = index.constant 2 : offset
@@ -29,6 +27,8 @@ func.def inline @ggml_iq4_nl_values(%weight: buffer, %origin: offset) -> (vector
   %values = vector.mulf %codes, %ds : vector<32xf32>
   func.return %values : vector<32xf32>
 }
+
+func.decl @ggml.q8_1_x4.scaled_dot32(%weight: vector<32xi8>, %weight_scale: f32, %input: buffer, %row: offset, %block: index) -> (f32)
 
 config.decl @ggml.linear_iq4_nl_q8_1_x4.token_capacity : %value: index where [range(%value, 1, 2048)]
 
@@ -88,9 +88,8 @@ kernel.def target(@llm.platform.target.wave32) export("ggml_linear_iq4_nl_q8_1_x
         %group = index.assume %group0 [range(%group0, 0, 1023), lt(%group0, %groups)] : index
         %block_add = index.scale %group, %block_bytes : index, offset -> offset
         %origin = index.add %weight_row, %block_add : offset
-        %w = func.call @ggml_iq4_nl_values(%weight_noalias, %origin) : (buffer, offset) -> (vector<32xf32>)
-        %x = func.call @ggml_iq4_q8_values32(%input_noalias, %input_row, %group) : (buffer, offset, index) -> (vector<32xf32>)
-        %dot = vector.dotf<reassoc|contract> %w, %x, %zero_f32 : vector<32xf32>, vector<32xf32>, f32
+        %codes, %scale = func.call @ggml.iq4_nl.codes32(%weight_noalias, %origin) : (buffer, offset) -> (vector<32xi8>, f32)
+        %dot = func.call @ggml.q8_1_x4.scaled_dot32(%codes, %scale, %input_noalias, %input_row, %group) : (vector<32xi8>, f32, buffer, offset, index) -> (f32)
         scf.yield %dot : f32
       } else {
         scf.yield %zero_f32 : f32

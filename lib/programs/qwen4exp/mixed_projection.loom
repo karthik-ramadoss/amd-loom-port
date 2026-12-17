@@ -1,0 +1,16 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+command.decl @llm.projection.counted_bf16_q8(%rows: index, %K: index, %N: index, %weight_base: offset) launch(%count: buffer, %input: buffer, %weight: buffer, %output: buffer)
+
+kernel.decl @qwen4exp_counted_bf16_mixed(%rows: index, %columns: index, %tag$10: index) launch(%tag$11: index, %width: index, %column_count: index, %capacity: index, %weight_base: offset, %count: buffer, %input: buffer, %weight: buffer, %output: buffer)
+
+command.def @qwen4exp_project(%rows: index, %K: index, %N: index, %weight_base: offset, %tag: index) launch(%count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %q8 = index.constant 8 : index
+  %fast = index.cmp eq, %tag, %q8 : index
+  scf.if %fast {
+    command.launch @llm.projection.counted_bf16_q8[%rows, %K, %N, %weight_base](%count, %input, %weight, %output) : [index, index, index, offset](buffer, buffer, buffer, buffer)
+  } else {
+    kernel.launch @qwen4exp_counted_bf16_mixed[%rows, %N, %tag](%tag, %K, %N, %rows, %weight_base, %count, %input, %weight, %output) : [index, index, index](index, index, index, index, offset, buffer, buffer, buffer, buffer)
+  }
+  command.return
+}

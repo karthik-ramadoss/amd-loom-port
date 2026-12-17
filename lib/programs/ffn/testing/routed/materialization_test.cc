@@ -65,12 +65,26 @@ struct Case {
   bool small_matmul = false;
   int minimum = 0;
   int expected_grouped = -1;
+  bool expected_packed_singleton = false;
 };
 
 int64_t WeightBytes(int k, int n, int experts, int tag) {
   int block_values = 0;
   int block_bytes = 0;
   switch (tag) {
+  case 10:
+    block_values = 256;
+    block_bytes = 84;
+    break;
+  case 18:
+    block_values = 256;
+    block_bytes = 98;
+    break;
+  case 16:
+  case 17:
+    block_values = 256;
+    block_bytes = tag == 16 ? 66 : 74;
+    break;
   case 12:
     block_values = 256;
     block_bytes = 144;
@@ -175,6 +189,10 @@ std::vector<Case> BytecodeCases() {
     }
   }
 
+  cases.push_back(RoutedCase("pair_iq2_xxs_xs", 17, 2048, 512, 32, 8, 16, 17));
+  cases.push_back(SingleCase("single_iq2_xxs_down", false, false, 16));
+  cases.push_back(SingleCase("single_iq2_xs_down", false, true, 17));
+
   // The four gate and five down codec definitions each have two width-based
   // launch branches. Keep one independently reported case for every branch.
   for (bool wide : {false, true}) {
@@ -233,6 +251,13 @@ std::vector<Case> BytecodeCases() {
     cases.push_back(wide);
   }
 
+  auto singleton =
+      RoutedCase("selected_split_q8_top6", 1, 2560, 1280, 64, 6, 12, 8, 14);
+  singleton.selected = true;
+  singleton.expected_grouped = 0;
+  singleton.expected_packed_singleton = true;
+  cases.push_back(singleton);
+
   auto same_width = RoutedCase("selected_equal_hidden_and_expert_width", 1,
                                2048, 2048, 64, 8, 12, 12, 14);
   same_width.selected = true;
@@ -268,22 +293,29 @@ std::vector<Case> BytecodeCases() {
   cases.push_back(expert_count_high);
   cases.push_back(RoutedCase("routed_top4", 17, 2048, 512, 64, 4));
   cases.push_back(RoutedCase("routed_top6", 17, 2048, 512, 128, 6));
-  auto routed_top5 = RoutedCase("routed_rejects_top5", 17, 2048, 512, 64, 5);
-  routed_top5.expected = false;
-  cases.push_back(routed_top5);
-  auto selected_top5 = RoutedCase("selected_rejects_top5", 1, 2048, 512, 64, 5);
-  selected_top5.selected = true;
-  selected_top5.expected = false;
-  cases.push_back(selected_top5);
+  auto routed_top17 = RoutedCase("routed_rejects_top17", 17, 2048, 512, 64, 17);
+  routed_top17.expected = false;
+  cases.push_back(routed_top17);
+  auto selected_top17 =
+      RoutedCase("selected_rejects_top17", 1, 2048, 512, 64, 17);
+  selected_top17.selected = true;
+  selected_top17.expected = false;
+  cases.push_back(selected_top17);
 
   // Tag admission and exact-extent failures are independent contracts; avoid
   // repeating them for every geometry and role combination.
-  auto gate_q5 = RoutedCase("gate_rejects_q5_0", 1, 2048, 512, 64, 8, 6);
-  gate_q5.expected = false;
-  cases.push_back(gate_q5);
-  auto up_q5 = RoutedCase("up_rejects_q5_0", 1, 2048, 512, 64, 8, 12, 6);
-  up_q5.expected = false;
-  cases.push_back(up_q5);
+  cases.push_back(RoutedCase("gate_supports_q5_0", 1, 2048, 512, 64, 8, 6));
+  cases.push_back(RoutedCase("up_supports_q5_0", 1, 2048, 512, 64, 8, 12, 6));
+  auto unknown_gate =
+      RoutedCase("gate_rejects_unknown_tag", 1, 2048, 512, 64, 8, 6);
+  unknown_gate.gate_tag = 99;
+  unknown_gate.expected = false;
+  cases.push_back(unknown_gate);
+  auto unknown_up =
+      RoutedCase("up_rejects_unknown_tag", 1, 2048, 512, 64, 8, 12, 6);
+  unknown_up.up_tag = 99;
+  unknown_up.expected = false;
+  cases.push_back(unknown_up);
   auto unknown_down =
       RoutedCase("down_rejects_unknown_tag", 1, 2048, 512, 64, 8, 12, 12, 99);
   unknown_down.expected = false;
@@ -291,6 +323,17 @@ std::vector<Case> BytecodeCases() {
   auto auxiliary_down =
       RoutedCase("down_supports_classic_q4_0", 1, 2048, 512, 64, 8, 12, 12, 2);
   cases.push_back(auxiliary_down);
+  for (int tag : {10, 18}) {
+    auto lowbit = RoutedCase("selected_lowbit_q" + std::to_string(tag), 17,
+                             2048, 512, 64, 8, tag, tag, tag);
+    lowbit.selected = true;
+    lowbit.expected_grouped = false;
+    cases.push_back(lowbit);
+    lowbit.name += "_bad_down_extent";
+    --lowbit.down_bytes;
+    lowbit.expected = false;
+    cases.push_back(lowbit);
+  }
   auto gate_short = RoutedCase("gate_extent_short", 1, 2048, 512, 64, 8);
   --gate_short.gate_bytes;
   gate_short.expected = false;
@@ -341,8 +384,8 @@ std::vector<Case> BytecodeCases() {
                   indexed_experts.experts, indexed_experts.down_tag);
   cases.push_back(indexed_experts);
   auto indexed_per_token =
-      SingleCase("indexed_per_token_too_small", false, false, 12);
-  indexed_per_token.assignments_per_token = 2;
+      SingleCase("indexed_per_token_too_large", false, false, 12);
+  indexed_per_token.assignments_per_token = 17;
   indexed_per_token.expected = false;
   cases.push_back(indexed_per_token);
   auto indexed_capacity = SingleCase("indexed_capacity_513", false, false, 12);
@@ -526,6 +569,12 @@ TEST_P(RoutedMaterializationTest, MaterializesExpectedContract) {
     EXPECT_EQ(ir.find("kernel.launch @llm.experts.group64_counts_large[") !=
                   std::string::npos,
               input.expected_grouped != 0);
+    if (input.expected_packed_singleton) {
+      EXPECT_NE(ir.find("kernel.launch @llm.experts.indexed_swiglu_split_q8["),
+                std::string::npos);
+      EXPECT_NE(ir.find("kernel.launch @llm.experts.indexed_down_accumulate["),
+                std::string::npos);
+    }
   }
   if (!input.expected) {
     EXPECT_EQ(raw_module, nullptr);

@@ -25,12 +25,37 @@ template.decl @qwen38.attention.rope_text_value(%position: i32, %lane0: index, %
 // This helper does not normalize Q/K or impose a model position convention.
 template.decl @llm.attention.rope_neox_value(%head_size: index, %rope_half: index, %rope_size: index, %log_frequency_step: f32, %position: i32, %lane0: index, %head_data: buffer) -> (f32)
 
+config.decl @loom_port.model.rope_yarn : index
+
+config.decl @loom_port.model.rope_factor : f32
+
+config.decl @loom_port.model.rope_correction_low : f32
+
+config.decl @loom_port.model.rope_correction_high : f32
+
+config.decl @loom_port.model.rope_amplitude : f32
+
+template.decl @llm.attention.rope_neox_yarn_value(%h: index, %half: index, %size: index, %step: f32, %position: i32, %lane: index, %factor: f32, %low: f32, %high: f32, %amplitude: f32, %head: buffer) -> (f32)
+
 template.def<@qwen38.attention.rope_text_value> device @qwen38_attention_rope_text_value(%position: i32, %lane0: index, %normalized_head: buffer) -> (f32) {
   %head_size = config.get @loom_port.model.head_size : index
   %rope_half = config.get @qwen.model.rope_half : index
   %rope_size = config.get @qwen.model.rope_size : index
   %log_step = config.get @loom_port.model.rope_log_step : f32
-  %result = template.apply<@llm.attention.rope_neox_value>(%head_size, %rope_half, %rope_size, %log_step, %position, %lane0, %normalized_head) : (index, index, index, f32, i32, index, buffer) -> (f32)
+  %policy = config.get @loom_port.model.rope_yarn : index
+  %zero = index.constant 0 : index
+  %yarn = index.cmp ne, %policy, %zero : index
+  %result = scf.if %yarn -> (f32) {
+    %factor = config.get @loom_port.model.rope_factor : f32
+    %low = config.get @loom_port.model.rope_correction_low : f32
+    %high = config.get @loom_port.model.rope_correction_high : f32
+    %amplitude = config.get @loom_port.model.rope_amplitude : f32
+    %rotated = template.apply<@llm.attention.rope_neox_yarn_value>(%head_size, %rope_half, %rope_size, %log_step, %position, %lane0, %factor, %low, %high, %amplitude, %normalized_head) : (index, index, index, f32, i32, index, f32, f32, f32, f32, buffer) -> (f32)
+    scf.yield %rotated : f32
+  } else {
+    %rotated = template.apply<@llm.attention.rope_neox_value>(%head_size, %rope_half, %rope_size, %log_step, %position, %lane0, %normalized_head) : (index, index, index, f32, i32, index, buffer) -> (f32)
+    scf.yield %rotated : f32
+  }
   template.return %result : f32
 }
 

@@ -1,6 +1,7 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 #include "lib/loom_port/configuration.h"
+#include <cmath>
 #include "lib/loom_port/architectures.h"
 #include "lib/loom_port/platforms.h"
 #include "lib/loom_port/schedule_router.h"
@@ -8,11 +9,15 @@
 #include "tools/model/testing/smollm3_fixture.h"
 #include "lib/loom_port/linking.h"
 #include "lib/loom_port/testing/configuration_fixture.h"
+#include "lib/loom_port/testing/bailingmoe3_fixture.h"
 #include "lib/loom_port/testing/qwen3_fixture.h"
+#include "lib/loom_port/testing/gemma4_fixture.h"
+#include "lib/loom_port/testing/qwen_routed_gdn_fixture.h"
 #include "lib/loom_port/testing/gemma3_fixture.h"
 #include "lib/loom_port/testing/lfm3_fixture.h"
 #include "lib/loom_port/testing/mellum_fixture.h"
 #include "lib/loom_port/testing/laguna_fixture.h"
+#include "lib/loom_port/testing/minicpm5_moe_fixture.h"
 #include "lib/loom_port/testing/qwen2_fixture.h"
 #include "lib/loom_port/testing/phi3_fixture.h"
 #include "lib/loom_port/testing/publication_fixture.h"
@@ -432,7 +437,10 @@ protected:
     return -1;
   }
   std::string MatrixRoot(int rows, int columns = 256, int width = 256,
-                         int tag = 12) {
+                         int tag = 12, bool residual = false) {
+    const auto *projection = residual ? "matrix_add_residual" : "matrix";
+    uint64_t weight_bytes = 0;
+    hrx::model::EncodedTensorByteSize(tag, width, columns, &weight_bytes);
     std::ostringstream s;
     for (const auto *format :
          {"q4k", "q5k", "q6k", "q8_0", "q5_0", "q4_0", "q4_1", "iq4_xs",
@@ -443,20 +451,21 @@ protected:
         << "_q8_1_x4.output_capacity = 256 : index\n";
     s << "config.def @ggml.quantize_q8_1_x4.group_capacity = 1024 : index\n"
       << "func.decl pure @llm.projection.matrix_output_rows(%rows:index)->(index)\n"
-      << "template.decl @llm.projection.matrix(%T:index,%K:index,%N:index,%tag:index,%B:index,%count:buffer,%input:buffer,%weight:view<[%B]xi8>,%output:buffer)\n"
+      << "template.decl @llm.projection." << projection
+      << "(%T:index,%K:index,%N:index,%tag:index,%B:index,%count:buffer,%input:buffer,%weight:view<[%B]xi8>,%output:buffer)\n"
       << "command.def public @proof.root() launch(%count:buffer,%input:buffer,%weight:buffer) {\n"
       << "%T = index.constant " << rows << " : index\n"
       << "%K = index.constant " << width << " : index\n%N = index.constant "
       << columns << " : index\n%tag = index.constant " << tag
-      << " : index\n%B = index.constant "
-      << width / 256 * columns * (tag == 14 ? 210 : 144) << " : index\n"
+      << " : index\n%B = index.constant " << weight_bytes << " : index\n"
       << "%origin = index.constant 0 : offset\n%word = index.constant 4 : offset\n"
       << "%P = func.call pure @llm.projection.matrix_output_rows(%T):(index)->(index)\n"
       << "%elements = index.mul %P, %N : index\n"
       << "%bytes = index.scale %elements,%word : index,offset -> offset\n"
       << "%output = buffer.alloca<global> align(256) %bytes : buffer\n"
       << "%w = buffer.view %weight[%origin] : buffer -> view<[%B]xi8>\n"
-      << "template.apply<@llm.projection.matrix>(%T,%K,%N,%tag,%B,%count,%input,%w,%output):(index,index,index,index,index,buffer,buffer,view<[%B]xi8>,buffer)\n"
+      << "template.apply<@llm.projection." << projection
+      << ">(%T,%K,%N,%tag,%B,%count,%input,%w,%output):(index,index,index,index,index,buffer,buffer,view<[%B]xi8>,buffer)\n"
       << "command.return\n}\n";
     return s.str();
   }
@@ -2196,17 +2205,19 @@ TEST_P(LinkedConfigTest, ActualQwen3CallersAllocateAndPreparePaddedRows) {
 }
 TEST_P(LinkedConfigTest, EveryOrdinaryBucketResolvesTheModelEntrypoint) {
   for (const char *family :
-       {"inkling2_loop", "smollm3", "gemma4",       "gpt-oss", "minicpm3",
-        "qwen2vl",       "qwen3vl", "muse-glimmer", "flint",   "mellum",
-        "laguna",        "phi3",    "lfm2",         "lfm2moe", "spark2_5",
-        "lfm3",          "qwen2",   "mistral3",     "qwen3",   "qwen3moe",
-        "llama",         "gemma3"}) {
+       {"inkling2_loop",  "smollm3", "gemma4",       "gpt-oss", "minicpm3",
+        "qwen2vl",        "qwen3vl", "muse-glimmer", "flint",   "mellum",
+        "laguna",         "phi3",    "lfm2",         "lfm2moe", "spark2_5",
+        "lfm3",           "qwen2",   "mistral3",     "qwen3",   "qwen3moe",
+        "nemotron_h_moe", "llama",   "gemma3"}) {
     SCOPED_TRACE(family);
     const auto *assembly = SelectArchitecture(family);
     ASSERT_NE(assembly, nullptr);
     ASSERT_EQ(assembly->roots.size(), 10u);
-    const auto path = Fragment(
-        (std::string("lib/architectures/") + family).c_str(), "implementation");
+    const std::string package =
+        std::string("lib/architectures/") +
+        (std::string_view(family) == "nemotron_h_moe" ? "nemotron_h" : family);
+    const auto path = Fragment(package.c_str(), "implementation");
     loomc_module_t *raw = nullptr;
     loomc_result_t *diagnostics = nullptr;
     ASSERT_TRUE(Ok(loomc_module_deserialize_from_path(
@@ -2285,7 +2296,9 @@ TEST_P(LinkedConfigTest,
        CanonicalDescriptorsMaterializeNonDefaultShapesAndFormats) {
   for (const std::string family : {"qwen3", "mistral3", "qwen2vl", "qwen3vl"}) {
     const bool mistral = family == "mistral3";
-    for (const uint32_t tag : {12u, 13u}) {
+    const auto tags = family == "qwen3" ? std::vector<uint32_t>{10, 12, 13, 18}
+                                        : std::vector<uint32_t>{12, 13};
+    for (const uint32_t tag : tags) {
       SCOPED_TRACE(family);
       SCOPED_TRACE(tag);
       auto descriptor = hrx::loom_port::testing::Qwen3ModelFacts(
@@ -2501,6 +2514,476 @@ TEST_P(LinkedConfigTest, LlamaAndGemmaBucketsReduceActualEmbeddingRows) {
   }
 }
 
+TEST_P(LinkedConfigTest, NemotronExpertActivationCompilesOnGfx11) {
+  const auto module = Link(
+      R"loom(
+kernel.decl @nemotron.relu_squared(%rows: index, %width: index, %repeat: index) launch(%rows_arg: index, %width_arg: index, %repeat_arg: index, %count: buffer, %values: buffer)
+command.def public @proof.root() launch(%count: buffer, %values: buffer) {
+  %rows = index.constant 2048 : index
+  %width = index.constant 2048 : index
+  %repeat = index.constant 4 : index
+  kernel.launch @nemotron.relu_squared[%rows, %width, %repeat](%rows, %width, %repeat, %count, %values) : [index, index, index](index, index, index, buffer, buffer)
+  command.return
+}
+)loom",
+      {Fragment("lib/architectures/nemotron_h", "implementation"),
+       Product("lib/platforms/amdgpu/gfx11/targets.loombc")});
+  ASSERT_TRUE(module);
+  for (auto target : {"amdgpu:gfx1100", "amdgpu:gfx1151"}) {
+    SCOPED_TRACE(target);
+    Observe(module.get(), "nemotron-expert-activation", true, {}, "proof.root",
+            false, false, target);
+  }
+}
+
+TEST_P(LinkedConfigTest, MetadataSelectsRoutedLlamaAndCorrectedWideFanout) {
+  for (auto catalog : {hrx::loom_port::testing::LlamaRoutedCatalog(),
+                       hrx::loom_port::testing::LlamaRoutedCatalog(4096, 14336),
+                       hrx::loom_port::testing::laguna::Catalog(
+                           5, 48, 64, 512, false, 1, 8192, 512, 10)}) {
+    const auto &family = catalog.architecture;
+    SCOPED_TRACE(family);
+    hrx::model::ModelDescriptor descriptor;
+    std::string error;
+    ASSERT_TRUE(hrx::model::LoadModelDescriptor(catalog, &descriptor, &error))
+        << error;
+    ConfigurationFacts facts;
+    ASSERT_TRUE(
+        DeriveConfiguration(descriptor, "fixture", {17, 32768}, &facts, &error))
+        << error;
+    facts.source += hrx::loom_port::testing::StopFacts({});
+    const auto *platform = SelectPlatform("amdgpu:gfx11-generic");
+    ASSERT_NE(platform, nullptr);
+    std::vector<std::string> products{
+        Fragment(("lib/architectures/" + family).c_str(), "implementation"),
+        Product(platform->targets)};
+    for (const auto *provider : SelectArchitectureProducts(family, *platform))
+      products.push_back(Product(provider));
+    const auto root = "generated." + family + "_epoch";
+    loomc_module_t *raw = nullptr;
+    ASSERT_TRUE(LinkConfiguredProductsWithMma(
+        context.get(), workspace.get(), facts.source, products, {root.c_str()},
+        true, &raw, &error))
+        << error;
+    Module module(raw, loomc_module_release);
+    const auto text = Text(module.get());
+    EXPECT_NE(text.find(family == "llama"
+                            ? "kernel.launch @llm.routing.softmax_topk"
+                            : "kernel.launch @llm.routing.sigmoid_topk"),
+              std::string::npos);
+    EXPECT_NE(text.find("kernel.launch @llm.experts.indexed_"),
+              std::string::npos);
+  }
+}
+
+TEST_P(LinkedConfigTest, GeneralizedDecoderGeometryLinksBothPhases) {
+  const ConfigurationSettings settings{512, 2048};
+  struct Geometry {
+    const char *family;
+    int hidden, width, experts, fanout, q_heads, kv_heads, key, value;
+    int dense_layers;
+    const char *route;
+  };
+  for (const auto &g : {Geometry{"llama", 288, 768, 0, 0, 6, 6, 48, 48, 0,
+                                 "native_partition_compact_h64"},
+                        Geometry{"llama", 384, 640, 0, 0, 8, 4, 48, 48, 0,
+                                 "native_partition_compact_h64"},
+                        Geometry{"llama4", 2560, 1280, 32, 1, 20, 4, 128, 128,
+                                 0, "sigmoid_top1_preweight"},
+                        Geometry{"olmoe", 2048, 1024, 128, 6, 16, 16, 128, 128,
+                                 0, "softmax_topk"},
+                        Geometry{"mimo2", 3072, 3200, 96, 6, 16, 4, 192, 128, 2,
+                                 "sigmoid_topk"},
+                        Geometry{"step35", 3072, 1536, 288, 8, 16, 2, 128, 128,
+                                 0, "sigmoid_wide_corrected"},
+                        Geometry{"step35", 3072, 1536, 192, 6, 16, 2, 128, 128,
+                                 0, "sigmoid_topk"}}) {
+    SCOPED_TRACE(::testing::Message()
+                 << g.family << " E=" << g.hidden << " X=" << g.experts);
+    const std::string family = g.family;
+    auto m = hrx::loom_port::testing::LlamaModelFacts(
+        g.hidden, 4096, g.width, g.dense_layers + 1, g.q_heads, 8, false, true);
+    m.family = family;
+    m.training_context = 32768;
+    const bool olmoe = family == "olmoe";
+    const bool shared = family == "llama4" || family == "step35";
+    m.key_head_width = g.key;
+    m.value_head_width = g.value;
+    m.rope.width = (family == "step35" || family == "mimo2") ? 64 : g.key;
+    using Extents = std::array<int64_t, 4>;
+    const auto tensor = [](std::string role, std::string name, int rank,
+                           Extents extents, uint32_t tag = 0) {
+      hrx::model::TensorRecord t;
+      t.name = std::move(name);
+      t.rank = rank;
+      t.normalized_extents = extents;
+      t.storage_type = tag;
+      return hrx::model::TensorBinding{std::move(role), std::move(t)};
+    };
+    if (g.experts) {
+      hrx::model::RoutedExpertsDescriptor e;
+      e.expert_count = g.experts;
+      e.experts_per_token = g.fanout;
+      e.feed_forward_width = g.width;
+      if (shared) {
+        e.shared_feed_forward_width = g.width;
+        e.shared_expert_count = 1;
+      }
+      e.leading_dense_layers = g.dense_layers;
+      m.routed_experts = e;
+    }
+    if (family == "mimo2" || olmoe)
+      m.globals.erase(std::remove_if(m.globals.begin(), m.globals.end(),
+                                     [](const auto &b) {
+                                       return b.role == "rope_frequencies";
+                                     }),
+                      m.globals.end());
+    for (auto &binding : m.globals)
+      if (binding.role == "rope_frequencies")
+        binding.tensor.normalized_extents[0] = g.key / 2;
+    for (auto &layer : m.layers) {
+      layer.rope_width = m.rope.width;
+      layer.kv_heads = g.kv_heads;
+      if (family == "llama4")
+        layer.attention_window = 8192;
+      const auto prefix = "blk." + std::to_string(layer.index) + ".";
+      for (auto &binding : layer.tensors) {
+        auto &extent = binding.tensor.normalized_extents;
+        if (binding.role == "query")
+          extent[1] = g.q_heads * g.key;
+        if (binding.role == "key")
+          extent[1] = g.kv_heads * g.key;
+        if (binding.role == "value")
+          extent[1] = g.kv_heads * g.value;
+        if (binding.role == "attention_output")
+          extent[0] = g.q_heads * g.value;
+      }
+      if (family == "step35" || olmoe) {
+        const auto norm_width = olmoe ? g.hidden : g.key;
+        layer.tensors.push_back(tensor("query_norm",
+                                       prefix + "attn_q_norm.weight", 1,
+                                       {norm_width, 1, 1, 1}));
+        layer.tensors.push_back(tensor("key_norm",
+                                       prefix + "attn_k_norm.weight", 1,
+                                       {norm_width, 1, 1, 1}));
+        if (!olmoe)
+          layer.tensors.push_back(tensor("attention_gate",
+                                         prefix + "attn_gate.weight", 2,
+                                         {g.hidden, g.q_heads, 1, 1}));
+      }
+      if (!g.experts || layer.index < uint64_t(g.dense_layers))
+        continue;
+      for (auto &binding : layer.tensors) {
+        const auto role = binding.role;
+        if (role != "ffn_gate" && role != "ffn_up" && role != "ffn_down")
+          continue;
+        binding.role = "expert_" + role.substr(4);
+        binding.tensor.name.insert(binding.tensor.name.find(".weight"),
+                                   "_exps");
+        binding.tensor.rank = 3;
+        binding.tensor.normalized_extents[2] = g.experts;
+      }
+      layer.tensors.push_back(tensor("expert_router",
+                                     prefix + "ffn_gate_inp.weight", 2,
+                                     {g.hidden, g.experts, 1, 1}));
+      if (family != "llama4" && !olmoe)
+        layer.tensors.push_back(tensor("expert_correction_bias",
+                                       prefix + "exp_probs_b.bias", 1,
+                                       {g.experts, 1, 1, 1}));
+      if (!shared)
+        continue;
+      for (const std::string projection : {"gate", "up", "down"})
+        layer.tensors.push_back(
+            tensor("shared_" + projection,
+                   prefix + "ffn_" + projection + "_shexp.weight", 2,
+                   projection == "down" ? Extents{g.width, g.hidden, 1, 1}
+                                        : Extents{g.hidden, g.width, 1, 1},
+                   8));
+    }
+    uint64_t offset = 4096;
+    const auto assign_storage = [&](auto &bindings) {
+      for (auto &binding : bindings) {
+        auto &t = binding.tensor;
+        if (binding.role != "expert_router" &&
+            binding.role != "attention_gate" && t.rank >= 2)
+          t.storage_type = 8;
+        const auto &e = t.normalized_extents;
+        ASSERT_TRUE(hrx::model::EncodedTensorByteSize(
+            t.storage_type, e[0], e[1] * e[2], &t.byte_size))
+            << t.name;
+        t.absolute_offset = offset;
+        offset += (t.byte_size + 255) / 256 * 256;
+      }
+    };
+    ASSERT_NO_FATAL_FAILURE(assign_storage(m.globals));
+    for (auto &layer : m.layers)
+      ASSERT_NO_FATAL_FAILURE(assign_storage(layer.tensors));
+    ConfigurationFacts facts;
+    std::string error;
+    if (!DeriveConfiguration(m, "fixture", settings, &facts, &error)) {
+      ADD_FAILURE() << error;
+      continue;
+    }
+    facts.source += hrx::loom_port::testing::StopFacts({});
+    const auto *platform = SelectPlatform("amdgpu:gfx1151");
+    ASSERT_NE(platform, nullptr);
+    std::vector<std::string> products{
+        Fragment(("lib/architectures/" + family).c_str(), "implementation"),
+        Product(platform->targets)};
+    for (const auto *provider : SelectArchitectureProducts(family, *platform))
+      products.push_back(Product(provider));
+    const auto prefill = "generated." + family + "_epoch";
+    const auto decode = "generated." + family + "_decode_epoch";
+    loomc_module_t *raw = nullptr;
+    if (!LinkConfiguredProductsWithMma(
+            context.get(), workspace.get(), facts.source, products,
+            {prefill.c_str(), decode.c_str()}, true, &raw, &error)) {
+      ADD_FAILURE() << error;
+      continue;
+    }
+    Module module(raw, loomc_module_release);
+    const auto linked = Text(module.get());
+    const auto resolved =
+        family == "llama"
+            ? std::string(g.route)
+            : std::string("kernel.launch @llm.routing.") + g.route;
+    EXPECT_NE(linked.find(resolved), std::string::npos);
+
+    auto bad = m;
+    const auto preserved = facts.source;
+    if (family == "llama")
+      bad.key_head_width = bad.value_head_width = bad.rope.width = 47;
+    else if (family == "llama4")
+      bad.routed_experts->expert_count = 31;
+    else if (family == "mimo2")
+      bad.routed_experts->expert_count = 95;
+    else if (olmoe)
+      bad.routed_experts->expert_count = 129;
+    else
+      bad.routed_experts->experts_per_token = g.experts == 288 ? 7 : 17;
+    EXPECT_FALSE(DeriveConfiguration(bad, "fixture", settings, &facts, &error));
+    EXPECT_EQ(facts.source, preserved);
+    EXPECT_NE(error.find(g.experts ? "routing operation geometry"
+                                   : "decoder geometry"),
+              std::string::npos)
+        << error;
+    if (family == "mimo2") {
+      bad = m;
+      bad.routed_experts->feed_forward_width = 16512;
+      EXPECT_FALSE(
+          DeriveConfiguration(bad, "fixture", settings, &facts, &error));
+      EXPECT_EQ(facts.source, preserved);
+      EXPECT_NE(error.find("routing operation geometry"), std::string::npos)
+          << error;
+    }
+  }
+}
+
+TEST_P(LinkedConfigTest, ClassicDecoderUsesBoundedLearnedPositions) {
+  hrx::model::GgufCatalog catalog;
+  catalog.architecture = "gpt2";
+  for (const auto &[key, value] :
+       std::map<std::string, uint64_t>{{"block_count", 1},
+                                       {"embedding_length", 128},
+                                       {"context_length", 1024},
+                                       {"feed_forward_length", 512},
+                                       {"attention.head_count", 2},
+                                       {"vocab_size", 256}})
+    catalog.metadata.push_back({"gpt2." + key, 4, value});
+  catalog.metadata.push_back({"gpt2.attention.layer_norm_epsilon", 6, 1e-5});
+
+  uint64_t offset = 4096;
+  const auto append = [&](const char *name, int64_t width, int64_t rows = 1,
+                          uint32_t tag = 0) {
+    hrx::model::TensorRecord tensor;
+    tensor.name = name;
+    tensor.rank = rows == 1 ? 1 : 2;
+    tensor.normalized_extents = {width, rows, 1, 1};
+    tensor.storage_type = tag;
+    ASSERT_TRUE(
+        hrx::model::EncodedTensorByteSize(tag, width, rows, &tensor.byte_size));
+    tensor.absolute_offset = offset;
+    offset += (tensor.byte_size + 31) / 32 * 32;
+    catalog.tensors.push_back(tensor);
+  };
+  append("token_embd.weight", 128, 256, 8);
+  append("position_embd.weight", 128, 1024);
+  for (const char *name :
+       {"output_norm.weight", "output_norm.bias", "blk.0.attn_norm.weight",
+        "blk.0.attn_norm.bias", "blk.0.ffn_norm.weight", "blk.0.ffn_norm.bias",
+        "blk.0.attn_output.bias", "blk.0.ffn_down.bias"})
+    append(name, 128);
+  append("blk.0.attn_qkv.bias", 384);
+  append("blk.0.ffn_up.bias", 512);
+  append("blk.0.attn_qkv.weight", 128, 384, 8);
+  append("blk.0.attn_output.weight", 128, 128, 8);
+  append("blk.0.ffn_up.weight", 128, 512, 8);
+  append("blk.0.ffn_down.weight", 512, 128, 8);
+  catalog.file_size = offset;
+
+  hrx::model::ModelDescriptor descriptor;
+  std::string error;
+  ASSERT_TRUE(hrx::model::LoadModelDescriptor(catalog, &descriptor, &error))
+      << error;
+  EXPECT_EQ(descriptor.rope.width, 0u);
+  EXPECT_FALSE(descriptor.layers.front().rope_enabled);
+  EXPECT_TRUE(descriptor.output_tied_to_embedding);
+  ConfigurationFacts facts;
+  EXPECT_FALSE(
+      DeriveConfiguration(descriptor, "fixture", {512, 1025}, &facts, &error));
+  EXPECT_NE(error.find("learned position table"), std::string::npos);
+  ASSERT_TRUE(
+      DeriveConfiguration(descriptor, "fixture", {512, 1024}, &facts, &error))
+      << error;
+  facts.source += hrx::loom_port::testing::StopFacts({});
+  const auto *platform = SelectPlatform("amdgpu:gfx1151");
+  ASSERT_NE(platform, nullptr);
+  std::vector<std::string> products{
+      Fragment("lib/architectures/gpt2", "implementation"),
+      Product(platform->targets)};
+  for (const auto *provider : SelectArchitectureProducts("gpt2", *platform))
+    products.push_back(Product(provider));
+  loomc_module_t *raw = nullptr;
+  ASSERT_TRUE(LinkConfiguredProductsWithMma(
+      context.get(), workspace.get(), facts.source, products,
+      {"generated.gpt2_epoch", "generated.gpt2_decode_epoch"}, true, &raw,
+      &error))
+      << error;
+  Module module(raw, loomc_module_release);
+  const auto text = Text(module.get());
+  for (const char *required :
+       {"position_embd.weight", "@llm.decoder.add_position_embedding",
+        "@llm.normalization.affine_layernorm_f32", "@llm.decoder.activate_ffn",
+        "attn_qkv.bias"})
+    EXPECT_NE(text.find(required), std::string::npos) << required;
+}
+
+TEST_P(LinkedConfigTest, LlamaIndependentFfnAdmitsHalfKBlockWidthsForQ8Down) {
+  const auto *platform = SelectPlatform("amdgpu:gfx1151");
+  ASSERT_NE(platform, nullptr);
+  std::vector<std::string> products{
+      Fragment("lib/architectures/llama", "implementation"),
+      Product(platform->targets)};
+  for (const auto *provider : SelectArchitectureProducts("llama", *platform))
+    products.push_back(Product(provider));
+  for (const uint64_t width : {384, 5504}) {
+    auto descriptor = hrx::loom_port::testing::LlamaModelFacts(
+        2048, 64000, width, 1, 16, 12, false, false);
+    uint64_t offset = 0;
+    for (auto &binding : descriptor.layers.front().tensors) {
+      auto &tensor = binding.tensor;
+      if (binding.role == "ffn_down")
+        tensor.storage_type = 8;
+      ASSERT_TRUE(hrx::model::EncodedTensorByteSize(
+          tensor.storage_type, tensor.normalized_extents[0],
+          tensor.normalized_extents[1], &tensor.byte_size));
+      tensor.absolute_offset =
+          descriptor.globals.back().tensor.absolute_offset +
+          descriptor.globals.back().tensor.byte_size + offset;
+      offset += (tensor.byte_size + 255) / 256 * 256;
+    }
+    ConfigurationFacts facts;
+    std::string error;
+    ASSERT_TRUE(DeriveConfiguration(descriptor, "fixture", {512, 32768}, &facts,
+                                    &error))
+        << error;
+    facts.source += hrx::loom_port::testing::StopFacts({});
+    loomc_module_t *raw = nullptr;
+    ASSERT_TRUE(LinkConfiguredProductsWithMma(
+        context.get(), workspace.get(), facts.source, products,
+        {"generated.llama_epoch", "generated.llama_decode_epoch"}, true, &raw,
+        &error))
+        << error;
+    Module module(raw, loomc_module_release);
+    EXPECT_NE(Text(module.get()).find("ggml_linear_q8_0_q8_1_x4"),
+              std::string::npos);
+    for (auto &binding : descriptor.layers.front().tensors)
+      if (binding.role == "ffn_down")
+        binding.tensor.storage_type = 14;
+    EXPECT_FALSE(DeriveConfiguration(descriptor, "fixture", {512, 32768},
+                                     &facts, &error));
+  }
+}
+
+TEST_P(LinkedConfigTest, CompactLlamaHeadsUseGfx11PrefillAndDecode) {
+  const auto *platform = SelectPlatform("amdgpu:gfx11-generic");
+  ASSERT_NE(platform, nullptr);
+  std::vector<std::string> products{
+      Fragment("lib/architectures/llama", "implementation"),
+      Product(platform->targets)};
+  for (const auto *provider : SelectArchitectureProducts("llama", *platform))
+    products.push_back(Product(provider));
+
+  loomc_module_t *raw_provider = nullptr;
+  std::string error;
+  ASSERT_TRUE(hrx::loom::ReadLinkProduct(context.get(), workspace.get(),
+                                         products.front(), &raw_provider,
+                                         &error, nullptr, nullptr))
+      << error;
+  Module provider(raw_provider, loomc_module_release);
+  loomc_config_binding_t binding{
+      loomc_make_cstring_view("llm.platform.attention.compact_h64"),
+      loomc_make_cstring_view("1")};
+  loomc_module_config_options_t options{};
+  options.config.bindings = &binding;
+  options.config.binding_count = 1;
+  loomc_result_t *raw_result = nullptr;
+  ASSERT_TRUE(
+      Ok(loomc_module_apply_config(provider.get(), workspace.get(), &options,
+                                   loomc_allocator_system(), &raw_result)));
+  Owner<loomc_result_t, loomc_result_release> configured(raw_result,
+                                                         loomc_result_release);
+  ASSERT_TRUE(loomc_result_succeeded(configured.get()))
+      << Diagnostics(configured.get());
+
+  for (const int width : {32, 37, 48, 64}) {
+    for (const int rows : {1, 17, 512}) {
+      SCOPED_TRACE(::testing::Message() << "H=" << width << " rows=" << rows);
+      std::ostringstream source;
+      source
+          << "config.def @loom_port.model.query_heads = 6 : index\n"
+          << "config.def @loom_port.model.kv_heads = 2 : index\n"
+          << "config.def @loom_port.model.head_size = " << width << " : index\n"
+          << "config.def @loom_port.model.hidden_size = " << 6 * width
+          << " : index\n"
+          << "config.def @loom_port.model.layer_count = 1 : index\n"
+          << "config.def @loom_port.model.kv_size = " << 2 * width
+          << " : index\n"
+          << "config.def @loom_port.model.attention_scale = 0.125 : f32\n"
+          << "config.def @loom_port.attention.cache_capacity = 2560 : index\n"
+          << "config.def @loom_port.attention.pool_capacity = 2560 : index\n"
+          << R"loom(template.decl @loom_port.llama.attend_rows(%layer:index,%phase:index,%rows:index,%co:offset,%cb:offset,%mo:offset,%control:buffer,%map:buffer,%query:buffer,%cache:buffer,%out:buffer)
+command.def public @proof.root() launch(%control:buffer,%map:buffer,%query:buffer,%cache:buffer,%out:buffer){
+  %zero = index.constant 0 : index
+  %origin = index.constant 0 : offset
+)loom"
+          << "  %rows = index.constant " << rows << " : index\n"
+          << R"loom(  template.apply<@loom_port.llama.attend_rows>(%zero,%zero,%rows,%origin,%origin,%origin,%control,%map,%query,%cache,%out):(index,index,index,offset,offset,offset,buffer,buffer,buffer,buffer,buffer)
+  command.return
+}
+)loom";
+      loomc_module_t *raw = nullptr;
+      ASSERT_TRUE(LinkConfiguredProductsWithMma(
+          context.get(), workspace.get(), source.str(), products,
+          {"proof.root"}, true, &raw, &error, nullptr, nullptr, {},
+          provider.get()))
+          << error;
+      Module module(raw, loomc_module_release);
+      const auto linked = Text(module.get());
+      EXPECT_EQ(linked.find("nm.copy"), std::string::npos);
+      EXPECT_EQ(linked.find("kernel.launch @llama32_attention_rows["),
+                std::string::npos);
+      const std::string leaf =
+          rows == 1 ? (width == 64 ? "native_partition_h64"
+                                   : "native_partition_compact_h64")
+                    : "flash2_compact_h64";
+      EXPECT_NE(
+          linked.find("kernel.launch @llm.platform.attention." + leaf + "["),
+          std::string::npos);
+    }
+  }
+}
+
 // Actual generated model roots; synthetic admitted model facts, not checkpoint
 // fidelity.
 TEST_P(LinkedConfigTest, LlamaPrefillPreservesFreshPrecisionAndFallback) {
@@ -2509,6 +2992,7 @@ TEST_P(LinkedConfigTest, LlamaPrefillPreservesFreshPrecisionAndFallback) {
     bool bulk;
     int width = 128;
     bool flash2 = false;
+    size_t layers = 1;
   };
   for (const auto c : {Case{17, 0, 1024, 24, true},
                        {32, 0, 512, 24, true},
@@ -2525,13 +3009,16 @@ TEST_P(LinkedConfigTest, LlamaPrefillPreservesFreshPrecisionAndFallback) {
                        {32, 0, 512, 16, false},
                        {17, 0, 512, 32, true, 64},
                        {16, 0, 512, 32, false, 64},
-                       {32, 1, 512, 32, false, 64}}) {
+                       {32, 1, 512, 32, false, 64},
+                       {17, 0, 512, 32, false, 32},
+                       {17, 0, 512, 32, false, 96},
+                       {1, 0, 2048, 64, false, 128, false, 80}}) {
     SCOPED_TRACE(std::to_string(c.rows) + "/" + std::to_string(c.phase) + "/" +
                  std::to_string(c.capacity) + "/" + std::to_string(c.heads) +
                  "/h" + std::to_string(c.width));
     auto descriptor = hrx::loom_port::testing::LlamaModelFacts(
-        c.heads * c.width, 128256, 8192, 1, c.heads);
-    if (c.width == 64) {
+        c.heads * c.width, 128256, 8192, c.layers, c.heads);
+    if (c.width != 128) {
       descriptor.key_head_width = descriptor.value_head_width = c.width;
       descriptor.rope.width = c.width;
       uint64_t offset = 4096;
@@ -2572,8 +3059,8 @@ TEST_P(LinkedConfigTest, LlamaPrefillPreservesFreshPrecisionAndFallback) {
         << "template.decl @loom_port.llama.attend_rows(%layer:index,%phase:index,%rows:index,%co:offset,%cb:offset,%mo:offset,%control:buffer,%map:buffer,%query:buffer,%cache:buffer,%out:buffer)\n"
         << "command.def public @proof.root() launch(%control:buffer,%map:buffer,%query:buffer,%cache:buffer,%out:buffer){\n"
         << "%rows=index.constant " << c.rows << ":index\n%phase=index.constant "
-        << c.phase
-        << ":index\n%layer=index.constant 0:index\n%co=index.constant 12:offset\n%cb=index.constant 64:offset\n%mo=index.constant 16:offset\n"
+        << c.phase << ":index\n%layer=index.constant " << c.layers - 1
+        << ":index\n%co=index.constant 12:offset\n%cb=index.constant 64:offset\n%mo=index.constant 16:offset\n"
         << "template.apply<@loom_port.llama.attend_rows>(%layer,%phase,%rows,%co,%cb,%mo,%control,%map,%query,%cache,%out):(index,index,index,offset,offset,offset,buffer,buffer,buffer,buffer,buffer)\ncommand.return\n}\n";
     const auto *platform = SelectPlatform("amdgpu:gfx11-generic");
     ASSERT_NE(platform, nullptr);
@@ -2607,6 +3094,39 @@ TEST_P(LinkedConfigTest, LlamaPrefillPreservesFreshPrecisionAndFallback) {
                 "-qh" + std::to_string(c.heads) + "-h" +
                 std::to_string(c.width),
             false);
+  }
+}
+
+TEST_P(LinkedConfigTest, Qwen3H64PublishesNormalizedAttentionAtItsActualWidth) {
+  const auto descriptor =
+      hrx::loom_port::testing::Qwen3ModelFacts(768, 1, true, 12, 4, 2048, 64);
+  ConfigurationFacts facts;
+  std::string error;
+  ASSERT_TRUE(
+      DeriveConfiguration(descriptor, "fixture", {17, 4096}, &facts, &error))
+      << error;
+  facts.source += hrx::loom_port::testing::StopFacts({});
+  const auto *platform = SelectPlatform("amdgpu:gfx1151");
+  ASSERT_NE(platform, nullptr);
+  std::vector<std::string> products{
+      Fragment("lib/architectures/qwen3", "implementation"),
+      Product(platform->targets)};
+  for (const auto *provider : SelectArchitectureProducts("qwen3", *platform))
+    products.push_back(Product(provider));
+  for (const auto *root :
+       {"generated.qwen3_epoch", "generated.qwen3_decode_epoch"}) {
+    SCOPED_TRACE(root);
+    loomc_module_t *raw = nullptr;
+    ASSERT_TRUE(LinkConfiguredProductsWithMma(context.get(), workspace.get(),
+                                              facts.source, products, {root},
+                                              true, &raw, &error))
+        << error;
+    Module module(raw, loomc_module_release);
+    const auto text = Text(module.get());
+    EXPECT_NE(text.find("kernel.launch @llm.attention.qk_rope_store_h64["),
+              std::string::npos);
+    EXPECT_EQ(text.find("kernel.launch @llm.attention.qk_rope_store_h128["),
+              std::string::npos);
   }
 }
 
@@ -2832,6 +3352,67 @@ TEST_P(LinkedConfigTest, NativeSingletonUsesStructuralCapacityAndPool) {
   }
 }
 
+TEST_P(LinkedConfigTest, RepeatedStackReusesPhysicalWeightsWithLateKvPool) {
+  using Descriptor = hrx::model::ModelDescriptor;
+  auto descriptor = hrx::loom_port::testing::LlamaModelFacts(
+      3072, 256, 1024, 2, 24, 14, false, false);
+  descriptor.family = "nanbeige";
+  const auto *platform = SelectPlatform("amdgpu:gfx1151");
+  ASSERT_NE(platform, nullptr);
+  std::vector<std::string> products{
+      Fragment("lib/architectures/nanbeige", "implementation"),
+      Product(platform->targets)};
+  for (const auto *provider : SelectArchitectureProducts("nanbeige", *platform))
+    products.push_back(Product(provider));
+  ConfigurationSettings settings{8, 128};
+  settings.runtime_pool_keys = {"loom_port.attention.pool_capacity"};
+  for (const bool normalize_between : {true, false}) {
+    SCOPED_TRACE(normalize_between);
+    descriptor.repeated_stack =
+        Descriptor::RepeatedStack{3, normalize_between, 0.125};
+    ConfigurationFacts facts;
+    std::string error;
+    ASSERT_TRUE(
+        DeriveConfiguration(descriptor, "fixture", settings, &facts, &error))
+        << error;
+    EXPECT_NE(
+        facts.source.find("config.def @loom_port.serving.layer_count = 6"),
+        std::string::npos);
+    EXPECT_NE(facts.source.find("config.def @loom_port.model.layer_count = 2"),
+              std::string::npos);
+    facts.source += hrx::loom_port::testing::StopFacts({});
+    loomc_module_t *raw = nullptr;
+    ASSERT_TRUE(LinkConfiguredProductsWithMma(
+        context.get(), workspace.get(), facts.source, products,
+        {"generated.nanbeige_epoch", "generated.nanbeige_decode_epoch"}, true,
+        &raw, &error, nullptr, nullptr, facts.runtime_pool_defaults))
+        << error;
+    Module module(raw, loomc_module_release);
+    const auto text = Text(module.get());
+    EXPECT_EQ(text.find("kernel.launch @llm.rmsnorm.active_in_place[") !=
+                  std::string::npos,
+              normalize_between);
+    EXPECT_NE(text.find(R"("blk.{}.attn_q.weight")"), std::string::npos);
+    const auto is_query = [](const TensorRequirement &parameter) {
+      return parameter.role == "query";
+    };
+    EXPECT_EQ(std::count_if(facts.parameters.begin(), facts.parameters.end(),
+                            is_query),
+              2);
+    for (const auto &parameter : facts.parameters)
+      if (is_query(parameter)) {
+        ASSERT_TRUE(parameter.layer);
+        EXPECT_LT(*parameter.layer, 2u);
+      }
+    for (const char *pool : {"128", "256"}) {
+      ASSERT_TRUE(hrx::loom::ValidateLateConfiguration(
+          context.get(), workspace.get(), module.get(),
+          {{"loom_port.attention.pool_capacity", pool}}, &error))
+          << error;
+    }
+  }
+}
+
 TEST_P(LinkedConfigTest, InklingModelMaterializesNestedMmaProviders) {
   hrx::model::ModelDescriptor descriptor;
   std::string error;
@@ -2868,13 +3449,150 @@ TEST_P(LinkedConfigTest, InklingModelMaterializesNestedMmaProviders) {
   }
 }
 
+TEST_P(LinkedConfigTest, InklingVariableDepthMaterializesDistinctVisitSlots) {
+  auto catalog = hrx::model::testing::Inkling2Catalog(1024, 1025, 0, true);
+  for (auto &field : catalog.metadata)
+    if (field.key == "inkling2_loop.loop.varying")
+      field.scalar = true;
+  hrx::model::ModelDescriptor descriptor;
+  std::string error;
+  ASSERT_TRUE(hrx::model::LoadModelDescriptor(catalog, &descriptor, &error))
+      << error;
+  for (const auto passes : {1u, 6u}) {
+    descriptor.inkling2->loop_passes = passes;
+    ConfigurationFacts facts;
+    ASSERT_TRUE(
+        DeriveConfiguration(descriptor, "fixture", {8, 4096}, &facts, &error))
+        << error;
+    facts.source +=
+        "\nconfig.def @loom_port.publication.raw_first = 1000 : i32\n"
+        "config.def @loom_port.publication.terminal_id = 1000 : i32\n";
+    const char *root_name = "generated.inkling2_loop_epoch";
+    loomc_module_t *raw = nullptr;
+    ASSERT_TRUE(LinkConfiguredProductsWithMma(
+        context.get(), workspace.get(), facts.source,
+        {Fragment("lib/architectures/inkling2_loop", "implementation"),
+         Fragment("lib/platforms/amdgpu/gfx11/experts",
+                  "inkling2_implementation"),
+         Product("lib/platforms/amdgpu/gfx11/targets.loombc"),
+         Product(
+             "lib/platforms/amdgpu/gfx11/projection/implementation.loombc")},
+        {root_name}, true, &raw, &error))
+        << error;
+    Module module(raw, loomc_module_release);
+    Observe(module.get(), "inkling-variable-" + std::to_string(passes), false,
+            {}, root_name);
+  }
+}
+
+TEST_P(LinkedConfigTest, InklingMixedLowbitLayersSelectBothRoots) {
+  auto catalog =
+      hrx::model::testing::Inkling2Catalog(1024, 1025, 0, true, true);
+  for (auto &tensor : catalog.tensors) {
+    if (tensor.name == "blk.0.ffn_gate_up_exps.weight")
+      tensor.storage_type = 10;
+    else if (tensor.name == "blk.1.ffn_gate_up_exps.weight")
+      tensor.storage_type = 18;
+    else
+      continue;
+    ASSERT_TRUE(hrx::model::EncodedTensorByteSize(
+        tensor.storage_type, tensor.normalized_extents[0],
+        tensor.normalized_extents[1] * tensor.normalized_extents[2],
+        &tensor.byte_size));
+  }
+  hrx::model::ModelDescriptor descriptor;
+  std::string error;
+  ASSERT_TRUE(hrx::model::LoadModelDescriptor(catalog, &descriptor, &error))
+      << error;
+  ConfigurationFacts facts;
+  ASSERT_TRUE(
+      DeriveConfiguration(descriptor, "mixed", {17, 32768}, &facts, &error))
+      << error;
+  facts.source += "config.def @loom_port.publication.raw_first = 1 : i32\n"
+                  "config.def @loom_port.publication.terminal_id = 1 : i32\n";
+  for (const char *root : {"generated.inkling2_loop_epoch",
+                           "generated.inkling2_loop_decode_epoch"}) {
+    SCOPED_TRACE(root);
+    loomc_module_t *raw = nullptr;
+    ASSERT_TRUE(LinkConfiguredProductsWithMma(
+        context.get(), workspace.get(), facts.source,
+        {Fragment("lib/architectures/inkling2_loop", "implementation"),
+         Fragment("lib/platforms/amdgpu/gfx11/experts",
+                  "inkling2_implementation"),
+         Product("lib/platforms/amdgpu/gfx11/targets.loombc"),
+         Product(
+             "lib/platforms/amdgpu/gfx11/projection/implementation.loombc")},
+        {root}, true, &raw, &error))
+        << error;
+    Module module(raw, loomc_module_release);
+    const auto text = Text(module.get());
+    EXPECT_NE(
+        text.find("kernel.launch @llm.platform.experts.compressed_mixed_mma["),
+        std::string::npos);
+    EXPECT_NE(text.find("kernel.launch @llm.platform.experts.compressed_mma["),
+              std::string::npos);
+    EXPECT_NE(text.find("kernel.launch @llm.experts.situ_grouped["),
+              std::string::npos);
+    EXPECT_EQ(
+        text.find("kernel.launch @llm.platform.experts.situ_gate_up_decode("),
+        std::string::npos);
+  }
+}
+
+TEST_P(LinkedConfigTest, InklingMixedExpertsSelectEachCodecAtBothRoots) {
+  for (const uint32_t tag : {12u, 16u, 17u, 21u, 22u}) {
+    SCOPED_TRACE(tag);
+    hrx::model::ModelDescriptor descriptor;
+    std::string error;
+    ASSERT_TRUE(hrx::model::LoadModelDescriptor(
+        hrx::model::testing::Inkling2Catalog(1024, 1025, 0, true, true, tag),
+        &descriptor, &error))
+        << error;
+    ConfigurationFacts facts;
+    ASSERT_TRUE(
+        DeriveConfiguration(descriptor, "mixed", {17, 32768}, &facts, &error))
+        << error;
+    facts.source += "config.def @loom_port.publication.raw_first = 1 : i32\n"
+                    "config.def @loom_port.publication.terminal_id = 1 : i32\n";
+    for (const char *root : {"generated.inkling2_loop_epoch",
+                             "generated.inkling2_loop_decode_epoch"}) {
+      SCOPED_TRACE(root);
+      loomc_module_t *raw = nullptr;
+      ASSERT_TRUE(LinkConfiguredProductsWithMma(
+          context.get(), workspace.get(), facts.source,
+          {Fragment("lib/architectures/inkling2_loop", "implementation"),
+           Fragment("lib/platforms/amdgpu/gfx11/experts",
+                    "inkling2_implementation"),
+           Product("lib/platforms/amdgpu/gfx11/targets.loombc"),
+           Product(
+               "lib/platforms/amdgpu/gfx11/projection/implementation.loombc")},
+          {root}, true, &raw, &error))
+          << error;
+      Module module(raw, loomc_module_release);
+      const auto text = Text(module.get());
+      EXPECT_NE(
+          text.find(
+              "kernel.launch @llm.platform.experts.compressed_mixed_mma["),
+          std::string::npos);
+      EXPECT_NE(
+          text.find("kernel.launch @llm.platform.experts.compressed_mma["),
+          std::string::npos);
+      EXPECT_NE(text.find("kernel.launch @llm.experts.situ_grouped["),
+                std::string::npos);
+      EXPECT_EQ(
+          text.find("kernel.launch @llm.platform.experts.situ_gate_up_decode("),
+          std::string::npos);
+    }
+  }
+}
+
 TEST_P(LinkedConfigTest, InklingServingPoolRemainsLateForBothStageRoots) {
   hrx::model::ModelDescriptor descriptor;
   std::string error;
   ASSERT_TRUE(hrx::model::LoadModelDescriptor(
       hrx::model::testing::Inkling2Catalog(), &descriptor, &error))
       << error;
-  ConfigurationSettings settings{128, 4096};
+  ConfigurationSettings settings{512, 32768};
   settings.runtime_pool_keys = {"loom_port.attention.pool_capacity"};
   ConfigurationFacts facts;
   ASSERT_TRUE(
@@ -2882,7 +3600,7 @@ TEST_P(LinkedConfigTest, InklingServingPoolRemainsLateForBothStageRoots) {
       << error;
   EXPECT_EQ(facts.runtime_pool_defaults,
             (hrx::loom::LateConfiguration{
-                {"loom_port.attention.pool_capacity", "4096"}}));
+                {"loom_port.attention.pool_capacity", "32768"}}));
   facts.source +=
       "\nconfig.def @loom_port.publication.raw_first = 200006 : i32\n"
       "config.def @loom_port.publication.terminal_id = 200006 : i32\n";
@@ -2904,11 +3622,14 @@ TEST_P(LinkedConfigTest, InklingServingPoolRemainsLateForBothStageRoots) {
     EXPECT_NE(Text(module.get())
                   .find("config.get @loom_port.attention.pool_capacity"),
               std::string::npos);
-    for (const auto *capacity : {"4096", "74880"})
+    for (const auto *capacity : {"32768", "74880"})
       ASSERT_TRUE(hrx::loom::ValidateLateConfiguration(
           context.get(), workspace.get(), module.get(),
           {{"loom_port.attention.pool_capacity", capacity}}, &error))
           << error;
+    EXPECT_FALSE(hrx::loom::ValidateLateConfiguration(
+        context.get(), workspace.get(), module.get(),
+        {{"loom_port.attention.pool_capacity", "4194368"}}, &error));
   }
 }
 
@@ -2954,7 +3675,8 @@ TEST_P(LinkedConfigTest,
     hrx::model::ModelDescriptor descriptor;
     std::string error;
     ASSERT_TRUE(hrx::model::LoadModelDescriptor(
-        hrx::model::testing::Inkling2Catalog(V - 1, V, V == 1025 ? 24 : 0),
+        hrx::model::testing::Inkling2Catalog(V - 1, V, V == 1025 ? 24 : 0,
+                                             V == 1025),
         &descriptor, &error))
         << error;
     ConfigurationFacts facts;
@@ -2977,7 +3699,14 @@ TEST_P(LinkedConfigTest,
           {root}, true, &raw, &error))
           << V << ": " << error;
       Module module(raw, loomc_module_release);
-      EXPECT_EQ(Text(module.get()).find("template.apply"), std::string::npos);
+      const auto text = Text(module.get());
+      EXPECT_EQ(text.find("template.apply"), std::string::npos);
+      if (V == 1025) {
+        EXPECT_NE(text.find("kernel.launch @llm.embedding.ordinary_f32_kernel"),
+                  std::string::npos);
+        EXPECT_NE(text.find("kernel.launch @ggml_linear_q6k_q8_1_x4"),
+                  std::string::npos);
+      }
       Observe(module.get(), "inkling-v" + std::to_string(V), false, {}, root);
     }
   }
@@ -3088,7 +3817,52 @@ TEST_P(LinkedConfigTest, SelectedMatrixTileLegalityRemainsStrict) {
                                          kAlignment + " = 32 : index\n");
   ASSERT_FALSE(row_variant.empty()) << parse_error;
   Link(MatrixRoot(17), MatrixProducts(row_variant), false);
-  Link(MatrixRoot(17, 32), MatrixProducts(), false);
+}
+TEST_P(LinkedConfigTest, RegularMatrixUsesTiledProjectionForTails) {
+  for (const auto &[width, columns, tag] :
+       {std::array{288, 288, 8}, std::array{288, 768, 8},
+        std::array{768, 288, 8}, std::array{288, 2112, 8},
+        std::array{288, 272, 8}, std::array{288, 300, 8},
+        std::array{4096, 2880, 12}, std::array{32, 17, 8}, std::array{32, 1, 2},
+        std::array{288, 511, 2}, std::array{288, 511, 8},
+        std::array{256, 63, 13}, std::array{768, 511, 13},
+        std::array{256, 127, 23}, std::array{768, 255, 23},
+        std::array{768, 511, 23}}) {
+    SCOPED_TRACE(std::to_string(width) + "x" + std::to_string(columns));
+    auto module = Link(MatrixRoot(17, columns, width, tag), MatrixProducts());
+    ASSERT_NE(module, nullptr);
+    const auto text = Text(module.get());
+    EXPECT_NE(text.find("kernel.launch @llm.platform.regular_projection.codec" +
+                        std::to_string(tag) + "["),
+              std::string::npos);
+    EXPECT_EQ(FirstAllocation(module.get()), 64 * columns * 4);
+    Observe(module.get(),
+            "matrix-t17-k" + std::to_string(width) + "-n" +
+                std::to_string(columns),
+            false, {static_cast<uint32_t>((columns + 63) / 64), 1u, 1u});
+  }
+}
+TEST_P(LinkedConfigTest, LowBitPrefillUsesSharedTiledProjection) {
+  for (int tag : {10, 11, 16, 17, 18, 19, 21, 22, 29, 42}) {
+    SCOPED_TRACE(tag);
+    const auto module =
+        Link(MatrixRoot(17, 65, tag == 42 ? 192 : 768, tag), MatrixProducts());
+    ASSERT_NE(module, nullptr);
+    const auto text = Text(module.get());
+    const char *codec = tag == 11                ? "codec11"
+                        : tag == 16 || tag == 17 ? "codec_iq2"
+                        : tag == 21              ? "codec21"
+                        : tag == 22              ? "codec22"
+                                                 : "codec_lowbit";
+    EXPECT_NE(text.find(std::string(
+                            "kernel.launch @llm.platform.regular_projection.") +
+                        codec + "["),
+              std::string::npos);
+    EXPECT_NE(text.find("kernel.launch @llm.projection.prepare_scaled_f16["),
+              std::string::npos);
+    EXPECT_EQ(text.find("kernel.launch @nm.copy"), std::string::npos);
+    EXPECT_EQ(FirstAllocation(module.get()), 64u * 65u * 4u);
+  }
 }
 TEST_P(LinkedConfigTest, MixedQkvMatrixFallbackSharesOnlyCanonicalPackets) {
   for (const int rows : {1, 17}) {
@@ -3316,6 +4090,103 @@ std::vector<bool> LinkedConfigFormats() {
 
 INSTANTIATE_TEST_SUITE_P(SourceAndBytecode, LinkedConfigTest,
                          ::testing::ValuesIn(LinkedConfigFormats()));
+TEST_P(LinkedConfigTest, Qwen35FusedGdnRowsKeepOnePhysicalWeightPerPair) {
+  auto products = AttentionProducts();
+  products.push_back(Product(
+      "lib/platforms/amdgpu/gfx11/attention_decode_implementation.loombc"));
+  products.push_back(Product("lib/platforms/amdgpu/gfx11/wmma_abi.loombc"));
+  const auto descriptor = hrx::loom_port::testing::WithFusedGdnInputs(
+      hrx::loom_port::testing::QwenModelFacts(), true, true);
+  ConfigurationFacts facts;
+  std::string error;
+  ASSERT_TRUE(
+      DeriveConfiguration(descriptor, "fixture", {1, 32768}, &facts, &error))
+      << error;
+  loomc_module_t *raw = nullptr;
+  ASSERT_TRUE(LinkConfiguredProducts(
+      context.get(), workspace.get(),
+      facts.source + hrx::loom_port::testing::StopFacts({}), products,
+      {"generated.qwen_epoch"}, true, &raw, &error))
+      << error;
+  Module module(raw, loomc_module_release);
+  ASSERT_NE(module, nullptr);
+  const auto count = [&](std::string_view name) {
+    return std::count_if(facts.parameters.begin(), facts.parameters.end(),
+                         [&](const auto &p) { return p.tensor.name == name; });
+  };
+  EXPECT_EQ(count("blk.0.attn_qkv_gate.weight"), 1);
+  EXPECT_EQ(count("blk.0.ssm_beta_alpha.weight"), 1);
+  EXPECT_EQ(count("blk.0.attn_qkv.weight"), 0);
+  EXPECT_EQ(count("blk.0.attn_gate.weight"), 0);
+  EXPECT_EQ(count("blk.0.ssm_beta.weight"), 0);
+  EXPECT_EQ(count("blk.0.ssm_alpha.weight"), 0);
+}
+
+TEST_P(LinkedConfigTest, Qwen35OutputEncodingsSelectHeadProjection) {
+  auto products = AttentionProducts();
+  products.push_back(Product(
+      "lib/platforms/amdgpu/gfx11/attention_decode_implementation.loombc"));
+  products.push_back(Product("lib/platforms/amdgpu/gfx11/wmma_abi.loombc"));
+  for (const auto &[tag, kernel] :
+       std::initializer_list<std::pair<uint32_t, const char *>>{
+           {8, "ggml_linear_q8_0"},
+           {12, "ggml_linear_q4k"},
+           {13, "ggml_linear_q5k"},
+           {14, "ggml_linear_q6k"},
+           {30, "llm.projection.bf16_rows_kernel"},
+           {41, "llm.projection.q1_0_rows2"},
+           {42, "ggml_ultralow_q8_1_x4"},
+           {1, nullptr}}) {
+    SCOPED_TRACE(tag);
+    auto descriptor = hrx::loom_port::testing::QwenModelFacts();
+    for (auto &binding : descriptor.globals) {
+      if (binding.role != "output" && binding.role != "token_embedding")
+        continue;
+      binding.tensor.storage_type = tag;
+      ASSERT_TRUE(hrx::model::EncodedTensorByteSize(
+          tag, descriptor.embedding_width, descriptor.vocabulary_size,
+          &binding.tensor.byte_size));
+    }
+    ConfigurationFacts facts;
+    std::string error;
+    ASSERT_TRUE(
+        DeriveConfiguration(descriptor, "fixture", {1, 512}, &facts, &error))
+        << error;
+    loomc_module_t *raw = nullptr;
+    const bool linked = LinkConfiguredProducts(
+        context.get(), workspace.get(),
+        facts.source + hrx::loom_port::testing::StopFacts({}), products,
+        {"generated.qwen_epoch"}, true, &raw, &error);
+    Module module(raw, loomc_module_release);
+    EXPECT_EQ(linked, kernel != nullptr) << error;
+    if (!kernel) {
+      EXPECT_NE(error.find("loom_port.qwen.output_encoding"), std::string::npos)
+          << error;
+      continue;
+    }
+    ASSERT_NE(module, nullptr);
+    const auto text = Text(module.get());
+    if (tag == 42)
+      EXPECT_NE(text.find("kernel.launch @llm.embedding.gather_f32_kernel"),
+                std::string::npos);
+    const std::string launch_prefix = std::string("kernel.launch @") + kernel;
+    std::istringstream lines(text);
+    std::string line;
+    bool writes_logits = false;
+    while (std::getline(lines, line)) {
+      if (line.find(launch_prefix) != std::string::npos &&
+          line.find("%logits") != std::string::npos) {
+        writes_logits = true;
+        break;
+      }
+    }
+    EXPECT_TRUE(writes_logits) << launch_prefix;
+    EXPECT_EQ(text.find("kernel.launch @qwen38_output_normalize_q8") ==
+                  std::string::npos,
+              tag == 30);
+  }
+}
+
 TEST(ArchitectureRegistry, GatedDeltaRetainsCustomHostManagedStateBoundary) {
   for (const char *family : {"qwen35", "qwen35moe"}) {
     const auto *entry = SelectArchitecture(family);
@@ -3591,10 +4462,520 @@ TEST_P(LinkedConfigTest, DirectFlash2UsesTargetAndExistingGeometry) {
             "kernel.launch @llm.platform.attention.loomfun_flash2_h128_gqa6[") !=
             std::string::npos;
     EXPECT_EQ(direct, c.direct);
+    if (c.model == &qwen3 && c.direct) {
+      EXPECT_NE(text.find("kernel.launch "
+                          "@llm.platform.attention.flash2_h128_residual_gqa4["),
+                std::string::npos);
+    }
     EXPECT_EQ(
         text.find("kernel.launch @llm.attention.qwen2_donor_rope_store[") !=
             std::string::npos,
         c.donor_preparation);
+  }
+}
+
+TEST_P(LinkedConfigTest, Mxfp4DecodeResidualGeneralizesAlignedWidths) {
+  const std::vector<std::string> products = {
+      Fragment("lib/architectures/gpt-oss", "implementation"),
+      Product("lib/platforms/amdgpu/gfx11/targets.loombc"),
+  };
+  const std::string source = R"loom(
+template.decl @llm.ffn.mxfp4_decode_residual(%C: index, %D: index, %F: index, %X: index, %GU: index, %DB: index, %count: view<3xi32>, %ids: view<[%C]x4xi32>, %weights: view<[%C]x4xf32>, %input: view<[%C]x[%D]xf32>, %gate: view<[%GU]xi8>, %up: view<[%GU]xi8>, %down: view<[%DB]xi8>, %bg: view<[%X]x[%F]xf32>, %bu: view<[%X]x[%F]xf32>, %bd: view<[%X]x[%D]xf32>, %residual: view<[%C]x[%D]xf32>)
+command.def public @proof.root() launch(%count: buffer, %ids: buffer, %weights: buffer, %input: buffer, %gate: buffer, %up: buffer, %down: buffer, %bg: buffer, %bu: buffer, %bd: buffer, %residual: buffer) {
+  %C = index.constant 1 : index
+  %D = index.constant 128 : index
+  %F = index.constant 96 : index
+  %X = index.constant 4 : index
+  %B = index.constant 26112 : index
+  %zero = index.constant 0 : offset
+  %cv = buffer.view %count[%zero] : buffer -> view<3xi32>
+  %iv = buffer.view %ids[%zero] : buffer -> view<1x4xi32>
+  %wv = buffer.view %weights[%zero] : buffer -> view<1x4xf32>
+  %xv = buffer.view %input[%zero] : buffer -> view<1x128xf32>
+  %gv = buffer.view %gate[%zero] : buffer -> view<26112xi8>
+  %uv = buffer.view %up[%zero] : buffer -> view<26112xi8>
+  %dv = buffer.view %down[%zero] : buffer -> view<26112xi8>
+  %bgv = buffer.view %bg[%zero] : buffer -> view<4x96xf32>
+  %buv = buffer.view %bu[%zero] : buffer -> view<4x96xf32>
+  %bdv = buffer.view %bd[%zero] : buffer -> view<4x128xf32>
+  %sv = buffer.view %residual[%zero] : buffer -> view<1x128xf32>
+  template.apply<@llm.ffn.mxfp4_decode_residual>(%C, %D, %F, %X, %B, %B, %cv, %iv, %wv, %xv, %gv, %uv, %dv, %bgv, %buv, %bdv, %sv) : (index, index, index, index, index, index, view<3xi32>, view<1x4xi32>, view<1x4xf32>, view<1x128xf32>, view<26112xi8>, view<26112xi8>, view<26112xi8>, view<4x96xf32>, view<4x96xf32>, view<4x128xf32>, view<1x128xf32>)
+  command.return
+}
+)loom";
+  const auto module = Link(source, products);
+  ASSERT_TRUE(module);
+  const auto text = Text(module.get());
+  EXPECT_NE(text.find("kernel.launch @llm.experts.mxfp4_gate_up_decode"),
+            std::string::npos);
+  EXPECT_NE(text.find("kernel.launch @llm.experts.mxfp4_down_residual"),
+            std::string::npos);
+  EXPECT_EQ(text.find("kernel.launch @llm.routing.weighted_topk"),
+            std::string::npos);
+}
+
+TEST_P(LinkedConfigTest, BailingMoe3MixedLayerExecutionAndRouting) {
+  for (bool wide : {false, true}) {
+    SCOPED_TRACE(wide);
+    hrx::model::ModelDescriptor model;
+    std::string error;
+    ASSERT_TRUE(hrx::model::LoadModelDescriptor(
+        hrx::loom_port::testing::BailingMoe3Catalog(wide), &model, &error))
+        << error;
+    ASSERT_TRUE(model.vector_decay);
+    EXPECT_EQ(model.vector_decay->width, 64);
+    EXPECT_EQ(model.vector_decay->taps, 3);
+    EXPECT_EQ(model.layers[0].kind, hrx::model::LayerKind::kVectorDecay);
+    EXPECT_EQ(model.layers[0].recurrent_ordinal, 0u);
+    EXPECT_EQ(model.layers[1].attention_ordinal, 0u);
+    EXPECT_EQ(model.routed_experts->leading_dense_layers, 1u);
+    EXPECT_EQ(model.routed_experts->weight_scale, 2.5f);
+    EXPECT_FLOAT_EQ(model.low_rank_attention->score_scale, 1 / std::sqrt(96.f));
+    EXPECT_FLOAT_EQ(model.layers[1].routed_swiglu_limit, wide ? 1.25f : 0);
+    ConfigurationFacts facts;
+    ASSERT_TRUE(DeriveConfiguration(model, "fixture", {4, 512}, &facts, &error))
+        << error;
+    const auto module = Link(
+        facts.source + R"loom(
+command.decl @loom_port.decoder.layer(%layer: index, %phase: index, %rows: index, %control_origin: offset) launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %map: buffer, %cache: buffer, %count: buffer)
+command.def public @proof.root() launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %map: buffer, %cache: buffer, %count: buffer) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %four = index.constant 4 : index
+  %offset = index.constant 12 : offset
+  command.launch @loom_port.decoder.layer[%zero, %zero, %four, %offset](%parameters, %residual, %epoch, %map, %cache, %count) : [index, index, index, offset](buffer, buffer, buffer, buffer, buffer, buffer)
+  command.launch @loom_port.decoder.layer[%one, %one, %one, %offset](%parameters, %residual, %epoch, %map, %cache, %count) : [index, index, index, offset](buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+)loom",
+        {Fragment("lib/architectures/bailingmoe3", "implementation"),
+         Product("lib/platforms/amdgpu/gfx11/targets_gfx1151.loombc"),
+         Fragment("lib/platforms/amdgpu/gfx11/projection", "implementation")});
+    ASSERT_TRUE(module);
+    const auto text = Text(module.get());
+    EXPECT_NE(text.find("kernel.launch @llm.decoder.kda_rows"),
+              std::string::npos);
+    EXPECT_NE(text.find("kernel.launch @llm.attention.prepare_latent_qk"),
+              std::string::npos);
+    EXPECT_NE(text.find("kernel.launch @llm.projection.per_head_rows"),
+              std::string::npos);
+    if (wide) {
+      EXPECT_NE(text.find("kernel.launch @llm.routing.wide_singleton_logits"),
+                std::string::npos);
+      EXPECT_NE(
+          text.find("kernel.launch @llm.routing.select_wide_singleton_logits"),
+          std::string::npos);
+    } else {
+      EXPECT_NE(text.find("kernel.launch @llm.routing.probability_topk_policy"),
+                std::string::npos);
+    }
+    EXPECT_EQ(text.find("nm.copy"), std::string::npos);
+  }
+}
+
+TEST_P(LinkedConfigTest, MiniCpm5MoeDenseAndTop16RoutedLayers) {
+  hrx::model::ModelDescriptor model;
+  std::string error;
+  ASSERT_TRUE(hrx::model::LoadModelDescriptor(
+      hrx::loom_port::testing::minicpm5_moe::Catalog(), &model, &error))
+      << error;
+  ConfigurationFacts facts;
+  ASSERT_TRUE(
+      DeriveConfiguration(model, "fixture", {512, 32768}, &facts, &error))
+      << error;
+  const auto module = Link(
+      facts.source + R"loom(
+command.decl @loom_port.decoder.layer(%layer: index, %phase: index, %rows: index, %control_origin: offset) launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %map: buffer, %cache: buffer, %count: buffer)
+command.def public @proof.root() launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %map: buffer, %cache: buffer, %count: buffer) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %full = index.constant 512 : index
+  %origin = index.constant 12 : offset
+  command.launch @loom_port.decoder.layer[%zero, %zero, %full, %origin](%parameters, %residual, %epoch, %map, %cache, %count) : [index, index, index, offset](buffer, buffer, buffer, buffer, buffer, buffer)
+  command.launch @loom_port.decoder.layer[%one, %one, %one, %origin](%parameters, %residual, %epoch, %map, %cache, %count) : [index, index, index, offset](buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+)loom",
+      {Fragment("lib/architectures/minicpm5_moe", "implementation"),
+       Product("lib/platforms/amdgpu/gfx11/targets_gfx1151.loombc"),
+       Fragment("lib/platforms/amdgpu/gfx11/projection", "implementation")});
+  ASSERT_TRUE(module);
+  const auto text = Text(module.get());
+  EXPECT_NE(text.find("kernel.launch @minicpm5_moe.sigmoid"),
+            std::string::npos);
+  EXPECT_EQ(text.find("nm.copy"), std::string::npos);
+}
+
+TEST_P(LinkedConfigTest, QwenRoutedGdnMixedExpertAndSharedCodecs) {
+  for (const bool grouped : {false, true}) {
+    for (const uint32_t tag :
+         {8u, 10u, 13u, 16u, 17u, 18u, 21u, 22u, 23u, 30u}) {
+      SCOPED_TRACE(::testing::Message() << grouped << '/' << tag);
+      const bool expert_only =
+          tag == 10 || tag == 18 || (tag >= 21 && tag <= 23);
+      const auto base = expert_only || tag == 30 ? 8u : tag;
+      auto catalog = hrx::loom_port::testing::QwenRoutedGdnCatalog(
+          2048, 512, 4, base, base, grouped);
+      const uint32_t router_tag = !grouped || tag == 8 ? 0 : tag == 13 ? 30 : 1;
+      for (auto &tensor : catalog.tensors) {
+        if (tensor.name == "blk.0.ffn_gate_inp_shexp.weight")
+          tensor.storage_type = router_tag;
+        if (tensor.name.find("ffn_gate_exps.weight") != std::string::npos ||
+            tensor.name.find("ffn_up_exps.weight") != std::string::npos ||
+            tensor.name.find("ffn_down_exps.weight") != std::string::npos)
+          tensor.storage_type =
+              expert_only || (tag >= 16 && tag <= 17) ? tag : base;
+        if (tensor.name.find("ffn_gate_shexp.weight") != std::string::npos ||
+            tensor.name.find("ffn_up_shexp.weight") != std::string::npos ||
+            tensor.name.find("ffn_down_shexp.weight") != std::string::npos)
+          tensor.storage_type = tag == 10 || tag == 18 ? base : tag;
+      }
+      hrx::loom_port::testing::RelayoutQwenRoutedGdn(catalog);
+      hrx::model::ModelDescriptor model;
+      std::string error;
+      ASSERT_TRUE(hrx::model::LoadModelDescriptor(catalog, &model, &error))
+          << error;
+      const char *family = grouped ? "qwen3next" : "qwen35moe";
+      const auto *platform = SelectPlatform("amdgpu:gfx11-generic");
+      ASSERT_NE(platform, nullptr);
+      const std::vector<std::string> products{
+          Fragment(grouped ? "lib/architectures/qwen3next"
+                           : "lib/architectures/qwen35moe",
+                   "implementation"),
+          Product(platform->targets),
+          Fragment("lib/platforms/amdgpu/gfx11/projection", "implementation")};
+      ConfigurationFacts facts;
+      ASSERT_TRUE(
+          DeriveConfiguration(model, "fixture", {512, 1024}, &facts, &error))
+          << family << ' ' << error;
+      const auto module = Link(facts.source + R"loom(
+command.decl @loom_port.qwen35moe.ffn_body(%rows: index, %schedule: index, %layer: index, %verification: index, %spans: index, %post_add: index) launch(%parameters: buffer, %residual: buffer, %count: buffer, %addend: buffer)
+command.def public @proof.root() launch(%parameters: buffer, %residual: buffer, %count: buffer) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %prefill = index.constant 512 : index
+  command.launch @loom_port.qwen35moe.ffn_body[%one, %one, %zero, %zero, %zero, %zero](%parameters, %residual, %count, %residual) : [index, index, index, index, index, index](buffer, buffer, buffer, buffer)
+  command.launch @loom_port.qwen35moe.ffn_body[%prefill, %prefill, %zero, %zero, %zero, %zero](%parameters, %residual, %count, %residual) : [index, index, index, index, index, index](buffer, buffer, buffer, buffer)
+  command.return
+}
+)loom",
+                               products);
+      ASSERT_TRUE(module);
+      const auto text = Text(module.get());
+      EXPECT_NE(text.find("kernel.launch @llm.experts.indexed_"),
+                std::string::npos);
+      const char *router_kernel =
+          router_tag == 0   ? "loom_port.qwen35moe.shared_gate_h2048"
+          : router_tag == 1 ? "llm.projection.f16_rows_kernel"
+                            : "llm.projection.bf16_rows_kernel";
+      EXPECT_NE(text.find(std::string("kernel.launch @") + router_kernel),
+                std::string::npos);
+      const char *shared_projection =
+          grouped ? (tag == 13 || tag == 30
+                         ? "kernel.launch @llm.projection.bf16_rows_kernel"
+                         : "kernel.launch @llm.platform.paired_projection")
+                  : "kernel.launch @loom_port.qwen35moe.shared_gate_h2048";
+      EXPECT_NE(text.find(shared_projection), std::string::npos);
+    }
+  }
+}
+
+TEST_P(LinkedConfigTest, Gemma4RoutedAndLayerInputCodecs) {
+  for (const uint32_t tag : {2u, 7u, 8u, 20u, 23u}) {
+    SCOPED_TRACE(tag);
+    const bool routed = tag == 2 || tag == 7 || tag == 8;
+    auto catalog = routed ? hrx::loom_port::testing::Gemma4Catalog()
+                          : hrx::loom_port::testing::Gemma4LayerInputCatalog();
+    uint64_t offset = 4096;
+    for (auto &tensor : catalog.tensors) {
+      if (routed && tensor.name == "blk.0.ffn_gate_up_exps.weight")
+        tensor.storage_type = tag == 7 ? 13 : tag;
+      if (routed && tensor.name == "blk.0.ffn_down_exps.weight")
+        tensor.storage_type = tag;
+      if (tag == 2 && tensor.name == "blk.0.ffn_down.weight")
+        tensor.storage_type = tag;
+      if (!routed && tensor.name == "per_layer_token_embd.weight")
+        tensor.storage_type = tag;
+      ASSERT_TRUE(hrx::model::EncodedTensorByteSize(
+          tensor.storage_type, tensor.normalized_extents[0],
+          tensor.normalized_extents[1] * tensor.normalized_extents[2],
+          &tensor.byte_size));
+      tensor.absolute_offset = offset;
+      offset += (tensor.byte_size + 31) / 32 * 32;
+    }
+    catalog.file_size = offset;
+    hrx::model::ModelDescriptor model;
+    std::string error;
+    ASSERT_TRUE(hrx::model::LoadModelDescriptor(catalog, &model, &error))
+        << error;
+    ASSERT_TRUE(SelectArchitecture("gemma4")->source_facts_reader(
+        nullptr, catalog.file_size, &model, &error))
+        << error;
+    const auto *platform = SelectPlatform("amdgpu:gfx11-generic");
+    ASSERT_NE(platform, nullptr);
+    std::vector<std::string> products{
+        Fragment("lib/architectures/gemma4", "implementation"),
+        Product(platform->targets)};
+    for (const auto *provider : SelectArchitectureProducts("gemma4", *platform))
+      products.push_back(Product(provider));
+    ConfigurationFacts facts;
+    ASSERT_TRUE(
+        DeriveConfiguration(model, "fixture", {17, 1088}, &facts, &error))
+        << error;
+    const auto module = Link(facts.source + (routed ? R"loom(
+command.decl @loom_port.gemma4.ffn(%layer: index, %C: index) launch(%parameters: buffer, %residual: buffer, %count: buffer)
+command.def public @proof.root() launch(%parameters: buffer, %residual: buffer, %count: buffer) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %prefill = index.constant 17 : index
+  command.launch @loom_port.gemma4.ffn[%zero, %one](%parameters, %residual, %count) : [index, index](buffer, buffer, buffer)
+  command.launch @loom_port.gemma4.ffn[%zero, %prefill](%parameters, %residual, %count) : [index, index](buffer, buffer, buffer)
+  command.return
+}
+)loom"
+                                                    : R"loom(
+command.decl @loom_port.gemma4.ple_prepare(%C: index, %origin: offset) launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %count: buffer, %ids: buffer, %ple: buffer)
+command.def public @proof.root() launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %count: buffer, %ids: buffer, %ple: buffer) {
+  %rows = index.constant 17 : index
+  %origin = index.constant 0 : offset
+  command.launch @loom_port.gemma4.ple_prepare[%rows, %origin](%parameters, %residual, %epoch, %count, %ids, %ple) : [index, offset](buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+)loom"),
+                             products);
+    ASSERT_TRUE(module);
+    const char *launch = tag == 2   ? "gemma4_dense_down_q4_0.selected"
+                         : tag == 7 ? "gemma4_expert_down_q5_small"
+                         : tag == 8 ? "gemma4_expert_geglu_small"
+                                    : "llm.embedding.ordinary_f32_kernel";
+    EXPECT_NE(Text(module.get()).find(std::string("kernel.launch @") + launch),
+              std::string::npos);
+  }
+}
+
+TEST_P(LinkedConfigTest, Qwen4ExpEndpointStorage) {
+  struct StorageCase {
+    const char *kernel;
+    const char *config;
+    int tag;
+  };
+  const StorageCase cases[] = {
+      {"qwen4exp_embedding", "embedding_tag", 12},
+      {"qwen4exp_embedding", "embedding_tag", 13},
+      {"qwen4exp_embedding", "embedding_tag", 14},
+      {"qwen4exp_embedding", "embedding_tag", 20},
+      {"qwen4exp_embedding", "embedding_tag", 1},
+      {"qwen4exp_embedding", "embedding_tag", 21},
+      {"qwen4exp_embedding", "embedding_tag", 22},
+      {"qwen4exp_embedding", "embedding_tag", 39},
+      {"qwen4exp_vocabulary", "output_tag", 12},
+      {"qwen4exp_vocabulary", "output_tag", 14},
+      {"qwen4exp_hc_normalize", "output_norm_tag", 30},
+      {"qwen4exp_output_hc_down", "output_down_tag", 12},
+      {"qwen4exp_output_hc_down", "output_down_tag", 13},
+      {"qwen4exp_output_hc_down", "output_down_tag", 30},
+      {"qwen4exp_hc_up_mix", "output_up_tag", 12},
+      {"qwen4exp_hc_up_mix", "output_up_tag", 13},
+      {"qwen4exp_hc_up_mix", "output_up_tag", 30},
+      {"qwen4exp_ple_lookup", "ple_embedding_tag", 2},
+      {"qwen4exp_ple_lookup", "ple_embedding_tag", 6},
+      {"qwen4exp_ple_lookup", "ple_embedding_tag", 7},
+      {"qwen4exp_ple_lookup", "ple_embedding_tag", 42},
+  };
+  const std::vector<std::string> products = {
+      Fragment("lib/architectures/qwen4exp", "implementation"),
+      Product("lib/platforms/amdgpu/gfx11/targets.loombc"),
+  };
+  for (const auto &test : cases) {
+    SCOPED_TRACE(std::string(test.kernel) + " tag " + std::to_string(test.tag));
+    std::ostringstream source;
+    source << R"loom(
+config.def @loom_port.model.hidden_size = 2048 : index
+config.def @loom_port.model.vocabulary_size = 256 : index
+config.def @loom_port.model.token_capacity = 1 : index
+config.def @qwen4exp.model.hyperconnection_rank = 256 : index
+config.def @qwen4exp.model.ple_width = 128 : index
+config.def @qwen4exp.model.ple_table_rows = 2 : index
+)loom";
+    source << "config.def @qwen4exp.model.ple_block_bytes = "
+           << (test.tag == 42  ? 9
+               : test.tag == 2 ? 18
+               : test.tag == 7 ? 24
+                               : 22)
+           << " : index\n";
+    source << "config.def @qwen4exp.model." << test.config << " = " << test.tag
+           << " : index\n";
+    if (std::string_view(test.config) == "output_up_tag") {
+      source << R"loom(
+kernel.decl @qwen4exp_hc_up_mix(%enabled: i1, %rows: index, %tag: index) launch(%capacity: index, %weight_tag: index, %count: buffer, %normalized: buffer, %lowrank: buffer, %weight: buffer, %mixed: buffer)
+command.def public @proof.root() launch(%count: buffer, %normalized: buffer, %lowrank: buffer, %weight: buffer, %mixed: buffer) {
+  %yes = scalar.constant true : i1
+  %one = index.constant 1 : index
+  %tag = config.get @qwen4exp.model.output_up_tag : index
+  kernel.launch @qwen4exp_hc_up_mix[%yes, %one, %tag](%one, %tag, %count, %normalized, %lowrank, %weight, %mixed) : [i1, index, index](index, index, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+)loom";
+    } else if (std::string_view(test.config) == "output_norm_tag") {
+      source << R"loom(
+kernel.decl @qwen4exp_hc_normalize(%enabled: i1, %rows: index, %bf16: i1) launch(%bf16: i1, %capacity: index, %count: buffer, %a: buffer, %b: buffer, %c: buffer)
+command.def public @proof.root() launch(%count: buffer, %a: buffer, %b: buffer, %c: buffer) {
+  %yes = scalar.constant true : i1
+  %one = index.constant 1 : index
+  %tag = config.get @qwen4exp.model.output_norm_tag : index
+  %bf16 = index.constant 30 : index
+  %packed_gamma = index.cmp eq, %tag, %bf16 : index
+  kernel.launch @qwen4exp_hc_normalize[%yes, %one, %packed_gamma](%packed_gamma, %one, %count, %a, %b, %c) : [i1, index, i1](i1, index, buffer, buffer, buffer, buffer)
+  command.return
+}
+)loom";
+    } else if (std::string_view(test.config) == "output_down_tag") {
+      source << R"loom(
+kernel.decl @qwen4exp_output_hc_down(%tag: index) launch(%tag: index, %a: buffer, %b: buffer, %c: buffer, %d: buffer)
+command.def public @proof.root() launch(%a: buffer, %b: buffer, %c: buffer, %d: buffer) {
+  %tag = config.get @qwen4exp.model.output_down_tag : index
+  kernel.launch @qwen4exp_output_hc_down[%tag](%tag, %a, %b, %c, %d) : [index](index, buffer, buffer, buffer, buffer)
+  command.return
+}
+)loom";
+    } else {
+      source << "kernel.decl @" << test.kernel
+             << "() launch(%a: buffer, %b: buffer, %c: buffer, %d: buffer)\n"
+             << "command.def public @proof.root() launch(%a: buffer, "
+                "%b: buffer, %c: buffer, %d: buffer) {\n"
+             << "  kernel.launch @" << test.kernel
+             << "(%a, %b, %c, %d) : (buffer, buffer, buffer, buffer)\n"
+             << "  command.return\n}\n";
+    }
+    const auto module = Link(source.str(), products);
+    ASSERT_TRUE(module);
+    EXPECT_NE(
+        Text(module.get()).find("kernel.launch @" + std::string(test.kernel)),
+        std::string::npos);
+  }
+}
+
+TEST_P(LinkedConfigTest, Qwen4ExpPackedCoefficientStorage) {
+  const std::vector<std::string> products = {
+      Fragment("lib/architectures/qwen4exp", "implementation"),
+      Product("lib/platforms/amdgpu/gfx11/targets.loombc"),
+  };
+  for (int tag : {0, 12, 13}) {
+    SCOPED_TRACE(tag);
+    std::ostringstream source;
+    source << "config.def @fixture.coefficient_tag = " << tag << " : index\n";
+    source << R"loom(
+config.def @loom_port.model.hidden_size = 2048 : index
+config.def @loom_port.model.token_capacity = 1 : index
+config.def @qwen4exp.model.ssm_value_heads = 32 : index
+kernel.decl @qwen4exp_gdn_coefficients(%rows: index, %layout: index) launch(%tag: index, %packed: i1, %count: buffer, %input: buffer, %aw: buffer, %bw: buffer, %alpha: buffer, %beta: buffer)
+command.def public @proof.root() launch(%count: buffer, %input: buffer, %weight: buffer, %alpha: buffer, %beta: buffer) {
+  %one = index.constant 1 : index
+  %tag = config.get @fixture.coefficient_tag : index
+  %packed = scalar.constant true : i1
+  kernel.launch @qwen4exp_gdn_coefficients[%one, %tag](%tag, %packed, %count, %input, %weight, %weight, %alpha, %beta) : [index, index](index, i1, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+)loom";
+    const auto module = Link(source.str(), products);
+    ASSERT_TRUE(module);
+    EXPECT_NE(
+        Text(module.get()).find("kernel.launch @qwen4exp_gdn_coefficients"),
+        std::string::npos);
+  }
+}
+
+TEST_P(LinkedConfigTest, Qwen4ExpRoutedExpertStorage) {
+  const std::vector<std::string> products = {
+      Fragment("lib/architectures/qwen4exp", "implementation"),
+      Product("lib/platforms/amdgpu/gfx11/targets.loombc"),
+      Product("lib/platforms/amdgpu/gfx11/experts/bucket_q8.loom"),
+  };
+  for (int capacity : {1, 17}) {
+    for (const auto &tags :
+         {std::array<int, 3>{23, 12, 12}, std::array<int, 3>{13, 23, 13},
+          std::array<int, 3>{23, 23, 14}, std::array<int, 3>{10, 18, 10},
+          std::array<int, 3>{18, 10, 18}, std::array<int, 3>{16, 17, 16},
+          std::array<int, 3>{17, 16, 17}, std::array<int, 3>{19, 29, 42},
+          std::array<int, 3>{21, 22, 21}, std::array<int, 3>{22, 21, 22},
+          std::array<int, 3>{42, 42, 42}, std::array<int, 3>{12, 14, 12},
+          std::array<int, 3>{14, 14, 12}, std::array<int, 3>{2, 2, 2},
+          std::array<int, 3>{39, 39, 39}}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "capacity " << capacity << " tags " << tags[0] << '/'
+                   << tags[1] << '/' << tags[2]);
+      constexpr uint64_t E = 2048, F = 512, N = 256;
+      uint64_t g = 0, u = 0, d = 0;
+      ASSERT_TRUE(hrx::model::EncodedTensorByteSize(tags[0], E, N * F, &g));
+      ASSERT_TRUE(hrx::model::EncodedTensorByteSize(tags[1], E, N * F, &u));
+      ASSERT_TRUE(hrx::model::EncodedTensorByteSize(tags[2], F, N * E, &d));
+      std::ostringstream source;
+      source << R"loom(
+config.def @llm.experts.bf16.hidden_size = 2048 : index
+config.def @llm.experts.bf16.expert_width = 512 : index
+config.def @llm.experts.bf16.expert_count = 256 : index
+config.def @llm.experts.bf16.active_experts = 8 : index
+template.decl @llm.ffn.bf16_routed_mixed(%prefill: i1, %C: index, %E: index, %F: index, %N: index, %EB: index, %FB: index, %GT: index, %UT: index, %DT: index, %G: index, %U: index, %D: index, %SG: index, %SU: index, %SD: index, %count: view<3xi32>, %input: view<[%C]x[%E]xbf16>, %router: view<[%N]x[%E]xf32>, %shared_gate: view<[%E]xf32>, %gate: view<[%G]xi8>, %up: view<[%U]xi8>, %down: view<[%D]xi8>, %sg: buffer, %su: buffer, %sd: buffer, %output: view<[%C]x[%E]xbf16>)
+command.def public @proof.root() launch(%count: buffer, %input: buffer, %router: buffer, %shared_gate: buffer, %gate: buffer, %up: buffer, %down: buffer, %sg: buffer, %su: buffer, %sd: buffer, %output: buffer) {
+  %zero = index.constant 0 : offset
+  %E = index.constant 2048 : index
+  %F = index.constant 512 : index
+  %N = index.constant 256 : index
+  %EB = index.constant 64 : index
+  %FB = index.constant 16 : index
+  %SG = index.constant 12 : index
+  %SU = index.constant 13 : index
+  %SD = index.constant 14 : index
+)loom";
+      source << "  %prefill = scalar.constant "
+             << (capacity == 1 ? "false" : "true") << " : i1\n";
+      for (const auto &[name, value] :
+           std::vector<std::pair<const char *, uint64_t>>{
+               {"C", static_cast<uint64_t>(capacity)},
+               {"GT", static_cast<uint64_t>(tags[0])},
+               {"UT", static_cast<uint64_t>(tags[1])},
+               {"DT", static_cast<uint64_t>(tags[2])},
+               {"G", g},
+               {"U", u},
+               {"D", d}}) {
+        source << "  %" << name << " = index.constant " << value
+               << " : index\n";
+      }
+      const std::vector<std::pair<const char *, std::string>> views = {
+          {"count", "3xi32"},
+          {"input", "[%C]x2048xbf16"},
+          {"router", "256x2048xf32"},
+          {"shared_gate", "2048xf32"},
+          {"gate", "[%G]xi8"},
+          {"up", "[%U]xi8"},
+          {"down", "[%D]xi8"},
+          {"sg", "buffer"},
+          {"su", "buffer"},
+          {"sd", "buffer"},
+          {"output", "[%C]x2048xbf16"},
+      };
+      for (const auto &[name, type] : views) {
+        if (type == "buffer")
+          continue;
+        source << "  %v_" << name << " = buffer.view %" << name
+               << "[%zero] : buffer -> view<" << type << ">\n";
+      }
+      source
+          << "  template.apply<@llm.ffn.bf16_routed_mixed>(%prefill, %C, %E, %F, "
+             "%N, %EB, %FB, %GT, %UT, %DT, %G, %U, %D, %SG, %SU, %SD";
+      for (const auto &[name, type] : views)
+        source << (type == "buffer" ? ", %" : ", %v_") << name;
+      source << ") : (i1, index, index, index, index, index, index, index, "
+                "index, index, index, index, index, index, index, index";
+      for (const auto &[name, type] : views)
+        source << (type == "buffer" ? ", buffer" : ", view<" + type + ">");
+      source << ")\n  command.return\n}\n";
+      const auto module = Link(source.str(), products);
+      ASSERT_TRUE(module);
+      EXPECT_NE(
+          Text(module.get()).find("kernel.launch @llm.experts.bf16_project"),
+          std::string::npos);
+    }
   }
 }
 
@@ -3708,6 +5089,60 @@ TEST_P(LinkedConfigTest, LlamaFusedRopeUsesTargetGeometryAndBulkRows) {
   }
 }
 
+TEST_P(LinkedConfigTest, DenseGqaNormOrderAndPlacement) {
+  const auto *platform = SelectPlatform("amdgpu:gfx1151");
+  ASSERT_NE(platform, nullptr);
+  for (bool grouped : {false, true}) {
+    auto descriptor =
+        hrx::loom_port::testing::Qwen3ModelFacts(512, 1, !grouped, 4, 2, 768);
+    descriptor.family = grouped ? "k2-horizon" : "hunyuan-dense";
+    SCOPED_TRACE(descriptor.family);
+    if (grouped) {
+      descriptor.rms_norm_groups = 4;
+      auto &tensors = descriptor.layers.front().tensors;
+      tensors.erase(std::remove_if(tensors.begin(), tensors.end(),
+                                   [](const auto &binding) {
+                                     return binding.role == "query_norm" ||
+                                            binding.role == "key_norm";
+                                   }),
+                    tensors.end());
+    }
+
+    const auto *architecture = SelectArchitecture(descriptor.family);
+    ASSERT_NE(architecture, nullptr);
+    ConfigurationFacts facts;
+    std::string error;
+    ASSERT_TRUE(
+        DeriveConfiguration(descriptor, "fixture", {16, 32768}, &facts, &error))
+        << error;
+    const auto policy = grouped ? "loom_port.model.rms_norm_groups = 4"
+                                : "loom_port.model.qk_prep_mode = 6";
+    EXPECT_NE(facts.source.find(policy), std::string::npos);
+    facts.source += hrx::loom_port::testing::StopFacts({});
+    std::vector<std::string> products{
+        Fragment(("lib/architectures/" + descriptor.family).c_str(),
+                 "implementation"),
+        Product(platform->targets)};
+    for (const auto *provider :
+         SelectArchitectureProducts(descriptor.family, *platform))
+      products.push_back(Product(provider));
+    const auto root = "generated." + descriptor.family + "_epoch";
+    loomc_module_t *raw = nullptr;
+    ASSERT_TRUE(LinkConfiguredProductsWithMma(
+        context.get(), workspace.get(), facts.source, products, {root.c_str()},
+        true, &raw, &error, nullptr, nullptr, facts.runtime_pool_defaults))
+        << error;
+    Module module(raw, loomc_module_release);
+    const auto text = Text(module.get());
+    EXPECT_EQ(text.find("kernel.launch @llm.normalization.grouped_rmsnorm[") !=
+                  std::string::npos,
+              grouped);
+    EXPECT_EQ(text.find("kernel.launch @llm.attention.qk_rope_store_h128[") !=
+                  std::string::npos,
+              !grouped);
+  }
+}
+
 TEST_P(LinkedConfigTest, CheckedSwiGLUPrefillUsesSameGateAcrossQwenFamilies) {
   const auto *platform = SelectPlatform("amdgpu:gfx1151");
   ASSERT_NE(platform, nullptr);
@@ -3781,6 +5216,48 @@ TEST_P(LinkedConfigTest, Qwen3P256K2560UsesQualifiedQ6Donor) {
   }
 }
 
+TEST_P(LinkedConfigTest, Q1DecodePacksAtBothNormsAndFusesQkv) {
+  auto descriptor =
+      hrx::loom_port::testing::Qwen3ModelFacts(1024, 1, true, 16, 2, 3072);
+  for (auto &binding : descriptor.layers[0].tensors) {
+    auto &tensor = binding.tensor;
+    if (tensor.rank != 2)
+      continue;
+    tensor.storage_type = 41;
+    ASSERT_TRUE(hrx::model::EncodedTensorByteSize(
+        tensor.storage_type, tensor.normalized_extents[0],
+        tensor.normalized_extents[1], &tensor.byte_size));
+  }
+  const auto *architecture = SelectArchitecture(descriptor.family);
+  const auto *platform = SelectPlatform("amdgpu:gfx1151");
+  ASSERT_NE(architecture, nullptr);
+  ASSERT_NE(platform, nullptr);
+  std::string error;
+  ConfigurationFacts facts;
+  ASSERT_TRUE(
+      DeriveConfiguration(descriptor, "fixture", {128, 2048}, &facts, &error))
+      << error;
+  facts.source += hrx::loom_port::testing::StopFacts({});
+  loomc_module_t *raw = nullptr;
+  ASSERT_TRUE(LinkNumericalProducts(context.get(), workspace.get(),
+                                    root.string(), facts.source, *architecture,
+                                    *platform, &raw, &error, false, nullptr,
+                                    nullptr, facts.runtime_pool_defaults, 128))
+      << error;
+  Module module(raw, loomc_module_release);
+  const auto text = Text(module.get());
+  for (const std::string launch : {
+           "kernel.launch @llm.rmsnorm.pack_canonical_q8_1_x4_singleton[",
+           "kernel.launch @llm.projection.q1_0_qkv_decode[",
+           "kernel.launch @llm.rmsnorm.post_add_canonical_q8[",
+           "kernel.launch @llm.projection.q1_0_swiglu_decode[",
+       }) {
+    const auto position = text.find(launch);
+    ASSERT_NE(position, std::string::npos) << launch;
+    EXPECT_EQ(text.find(launch, position + 1), std::string::npos) << launch;
+  }
+}
+
 TEST_P(LinkedConfigTest, P256K2048UsesQualifiedQ4Donors) {
   auto descriptor =
       hrx::loom_port::testing::Qwen3ModelFacts(2048, 1, true, 16, 2, 4096);
@@ -3820,7 +5297,86 @@ TEST_P(LinkedConfigTest, P256K2048UsesQualifiedQ4Donors) {
   }
 }
 
-TEST_P(LinkedConfigTest, Q4M256RequiresCompleteOutputTiles) {
+TEST_P(LinkedConfigTest, CanonicalSingletonStagesAlignedSyntheticProjection) {
+  const auto source = R"loom(
+config.def @ggml.linear_q8_0_q8_1_x4.token_capacity = 1 : index
+config.def @ggml.linear_q8_0_q8_1_x4.output_capacity = 3328 : index
+kernel.decl @llm.rmsnorm.pack_canonical_q8_1_x4_singleton(%K: index) launch(%width: index, %epsilon: f32, %count: buffer, %input: buffer, %gamma: buffer, %packed: buffer)
+kernel.decl @ggml_linear_q8_0_q8_1_x4(%T: index, %K: index, %N: index) launch(%rows: index, %width: index, %columns: index, %packed: buffer, %weight: buffer, %output: buffer)
+command.def public @proof.root() launch(%count: buffer, %input: buffer, %gamma: buffer, %weight: buffer, %output: buffer) {
+  %one = index.constant 1 : index
+  %width = index.constant 896 : index
+  %columns = index.constant 3328 : index
+  %groups = index.constant 7 : index
+  %packet = index.constant 144 : offset
+  %bytes = index.scale %groups, %packet : index, offset -> offset
+  %packed = buffer.alloca<global> align(256) %bytes : buffer
+  %epsilon = scalar.constant 0.000001 : f32
+  kernel.launch @llm.rmsnorm.pack_canonical_q8_1_x4_singleton[%width](%width, %epsilon, %count, %input, %gamma, %packed) : [index](index, f32, buffer, buffer, buffer, buffer)
+  kernel.launch @ggml_linear_q8_0_q8_1_x4[%one, %width, %columns](%one, %width, %columns, %packed, %weight, %output) : [index, index, index](index, index, index, buffer, buffer, buffer)
+  command.return
+}
+)loom";
+  auto module =
+      Link(source, {
+                       Fragment("lib/architectures/gemma3", "implementation"),
+                       Product("lib/platforms/amdgpu/gfx11/targets.loombc"),
+                   });
+  ASSERT_TRUE(module);
+  const auto text = Text(module.get());
+  EXPECT_NE(
+      text.find("kernel.launch @llm.rmsnorm.pack_canonical_q8_1_x4_singleton"),
+      std::string::npos);
+  EXPECT_NE(text.find("kernel.launch @ggml_linear_q8_0_q8_1_x4"),
+            std::string::npos);
+  EXPECT_EQ(text.find("kernel.launch @ggml_quantize_q8_1_x4"),
+            std::string::npos);
+}
+
+TEST_P(LinkedConfigTest, Q8ScaledM256UsesSharedTileGeometry) {
+  auto product = Read(root / "lib/programs/projection/matrix_text.loom");
+  const std::string disabled =
+      "config.def @llm.platform.projection.m256 = 0 : ";
+  const auto position = product.find(disabled);
+  ASSERT_NE(position, std::string::npos);
+  product.replace(position, disabled.size(),
+                  "config.def @llm.platform.projection.m256 = 1 : ");
+  const auto enabled = SaveVariant(product, "q8-scaled-m256-tiled");
+  ASSERT_FALSE(enabled.empty()) << parse_error;
+  for (const auto &[rows, width, columns, tuned, tiled] :
+       std::vector<std::tuple<int, int, int, bool, bool>>{
+           {256, 768, 384, true, true},
+           {512, 768, 384, true, true},
+           {256, 1024, 384, true, true},
+           {256, 640, 384, true, false},
+           {256, 768, 320, true, false},
+           {128, 768, 384, true, false},
+           {256, 768, 384, false, false}}) {
+    SCOPED_TRACE(std::to_string(rows) + "/" + std::to_string(width) + "/" +
+                 std::to_string(columns) + "/" + std::to_string(tuned));
+    auto products = MatrixProducts();
+    if (tuned)
+      products[2] = enabled;
+    const auto module = Link(MatrixRoot(rows, columns, width, 8), products);
+    ASSERT_NE(module, nullptr);
+    const auto text = Text(module.get());
+    EXPECT_EQ(text.find("kernel.launch @llm.platform.q8_scaled_m256[") !=
+                  std::string::npos,
+              tiled);
+    if (tiled) {
+      EXPECT_NE(
+          text.find(
+              "kernel.launch @llm.projection.prepare_scaled_f16_vector4["),
+          std::string::npos);
+      EXPECT_NE(
+          text.find("kernel.launch @llm.platform.regular_projection.codec8["),
+          std::string::npos);
+    }
+    EXPECT_EQ(text.find("nm.copy"), std::string::npos);
+  }
+}
+
+TEST_P(LinkedConfigTest, Q4M256SupportsHalfOutputTiles) {
   auto product = Read(root / "lib/programs/projection/matrix_text.loom");
   const std::string disabled =
       "config.def @llm.platform.projection.donor_q4_prefill_shapes = 0 : ";
@@ -3829,23 +5385,49 @@ TEST_P(LinkedConfigTest, Q4M256RequiresCompleteOutputTiles) {
   product.replace(
       position, disabled.size(),
       "config.def @llm.platform.projection.donor_q4_prefill_shapes = 1 : ");
-  const auto variant = SaveVariant(product, "q4-m256-complete-output-tiles");
+  const std::string disabled_m256 =
+      "config.def @llm.platform.projection.m256 = 0 : ";
+  const auto m256_position = product.find(disabled_m256);
+  ASSERT_NE(m256_position, std::string::npos);
+  product.replace(m256_position, disabled_m256.size(),
+                  "config.def @llm.platform.projection.m256 = 1 : ");
+  const auto variant = SaveVariant(product, "q4-m256-half-output-tiles");
   ASSERT_FALSE(variant.empty()) << parse_error;
   auto products = MatrixProducts();
   products[2] = variant;
-  for (const auto &[columns, donor] :
-       std::vector<std::pair<int, bool>>{{2880, false}, {4096, true}}) {
+  for (const auto &[columns, donor] : std::vector<std::pair<int, bool>>{
+           {2112, true}, {2880, true}, {2881, false}, {4096, true}}) {
     SCOPED_TRACE(columns);
-    auto module = Link(MatrixRoot(512, columns, 4096, 12), products);
-    ASSERT_NE(module, nullptr);
-    const auto text = Text(module.get());
-    EXPECT_EQ(text.find("kernel.launch @llm.platform.q4k_donor_m256[") !=
-                  std::string::npos,
-              donor);
-    if (!donor)
-      EXPECT_NE(
-          text.find("kernel.launch @llm.platform.regular_projection.codec12["),
-          std::string::npos);
+    for (const auto residual : {false, true}) {
+      // The public residual template requires a four-column alignment.
+      if (residual && !donor)
+        continue;
+      SCOPED_TRACE(residual);
+      auto module =
+          Link(MatrixRoot(512, columns, 4096, 12, residual), products);
+      ASSERT_NE(module, nullptr);
+      const auto text = Text(module.get());
+      const auto *launch =
+          residual ? "kernel.launch @llm.platform.q4k_donor_m256_residual["
+                   : "kernel.launch @llm.platform.q4k_donor_m256[";
+      EXPECT_EQ(text.find(launch) != std::string::npos,
+                donor && columns % 128 == 0);
+      EXPECT_EQ(text.find("kernel.launch @llm.platform.q4k_donor_m256_tail[") !=
+                    std::string::npos,
+                columns % 128 == 64);
+      EXPECT_EQ(text.find("nm.copy"), std::string::npos);
+      if (donor) {
+        const auto *stage = "kernel.launch @llm.projection.prepare_scaled_f16";
+        const auto first = text.find(stage);
+        ASSERT_NE(first, std::string::npos);
+        EXPECT_EQ(text.find(stage, first + 1), std::string::npos);
+      } else {
+        EXPECT_NE(
+            text.find(
+                "kernel.launch @llm.platform.regular_projection.codec12["),
+            std::string::npos);
+      }
+    }
   }
 }
 
@@ -4292,11 +5874,13 @@ TEST_P(LinkedConfigTest, Phi3G3PrefillPreservesPartialFactorsAndLatePool) {
   hrx::model::ModelDescriptor descriptor;
   std::string error;
   ASSERT_TRUE(hrx::model::LoadModelDescriptor(
-      hrx::loom_port::testing::Phi3Catalog(), &descriptor, &error))
+      hrx::loom_port::testing::Phi3CatalogWithoutAmplitude(), &descriptor,
+      &error))
       << error;
   ASSERT_EQ(descriptor.family, "phi3");
   ASSERT_EQ(descriptor.key_head_width, 128u);
   ASSERT_EQ(descriptor.rope.width, 96u);
+  EXPECT_FLOAT_EQ(descriptor.rope.longrope_amplitude, 1.0f);
   for (const auto &layer : descriptor.layers) {
     ASSERT_EQ(layer.query_heads, 24u);
     ASSERT_EQ(layer.kv_heads, 8u);
@@ -4378,35 +5962,41 @@ TEST_P(LinkedConfigTest, Phi3G3PrefillPreservesPartialFactorsAndLatePool) {
 TEST_P(LinkedConfigTest, Phi3NonG3PrefillKeepsNativeOwner) {
   // GQA2 is an admitted custom shape whose prior fallback is raw F32 rows,
   // rather than the ordinary decoder's paired GQA2 arithmetic policy.
-  auto descriptor =
-      hrx::loom_port::testing::Phi3ModelFacts(2, 2048, 8192, 16, 8);
-  ConfigurationFacts facts;
-  std::string error;
-  ASSERT_TRUE(
-      DeriveConfiguration(descriptor, "fixture", {32, 512}, &facts, &error))
-      << error;
-  facts.source += hrx::loom_port::testing::StopFacts({});
-  const auto *platform = SelectPlatform("amdgpu:gfx11-generic");
-  ASSERT_NE(platform, nullptr);
-  std::vector<std::string> products{
-      Fragment("lib/architectures/phi3", "implementation"),
-      Product(platform->targets)};
-  for (const auto *provider : SelectArchitectureProducts("phi3", *platform))
-    products.push_back(Product(provider));
-  loomc_module_t *raw = nullptr;
-  ASSERT_TRUE(LinkConfiguredProductsWithMma(
-      context.get(), workspace.get(), facts.source, products,
-      {"generated.phi3_epoch"}, true, &raw, &error))
-      << error;
-  Module module(raw, loomc_module_release);
-  const auto text = Text(module.get());
-  EXPECT_NE(text.find("kernel.launch @llm.decoder.attention_rows_h128["),
-            std::string::npos);
-  EXPECT_EQ(text.find("kernel.launch @llm.platform.attention.flash_prefill_"),
-            std::string::npos);
-  EXPECT_EQ(
-      text.find("kernel.launch @llm.platform.attention.h128_gqa2_rows_pair["),
-      std::string::npos);
-  Observe(module.get(), "phi-native-nong3-prefill-gqa2", false, {},
-          "generated.phi3_epoch");
+  for (uint64_t head : {96, 128}) {
+    SCOPED_TRACE(head);
+    auto descriptor = hrx::loom_port::testing::Phi3ModelFacts(2, 2048, 8192, 16,
+                                                              8, 200064, head);
+    ConfigurationFacts facts;
+    std::string error;
+    ASSERT_TRUE(
+        DeriveConfiguration(descriptor, "fixture", {32, 512}, &facts, &error))
+        << error;
+    facts.source += hrx::loom_port::testing::StopFacts({});
+    const auto *platform = SelectPlatform("amdgpu:gfx11-generic");
+    ASSERT_NE(platform, nullptr);
+    std::vector<std::string> products{
+        Fragment("lib/architectures/phi3", "implementation"),
+        Product(platform->targets)};
+    for (const auto *provider : SelectArchitectureProducts("phi3", *platform))
+      products.push_back(Product(provider));
+    loomc_module_t *raw = nullptr;
+    ASSERT_TRUE(LinkConfiguredProductsWithMma(
+        context.get(), workspace.get(), facts.source, products,
+        {"generated.phi3_epoch"}, true, &raw, &error))
+        << error;
+    Module module(raw, loomc_module_release);
+    const auto text = Text(module.get());
+    const char *entry = head == 128 ? "llm.decoder.attention_rows_h128"
+                                    : "llm.decoder.attention_rows_compact";
+    EXPECT_NE(text.find(std::string("kernel.launch @") + entry + "["),
+              std::string::npos);
+    EXPECT_EQ(text.find("kernel.launch @llm.platform.attention.flash_prefill_"),
+              std::string::npos);
+    EXPECT_EQ(
+        text.find("kernel.launch @llm.platform.attention.h128_gqa2_rows_pair["),
+        std::string::npos);
+    Observe(module.get(),
+            "phi-native-nong3-prefill-gqa2-h" + std::to_string(head), false, {},
+            "generated.phi3_epoch");
+  }
 }

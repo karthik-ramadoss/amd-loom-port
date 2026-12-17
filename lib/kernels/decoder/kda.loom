@@ -1,0 +1,277 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+target.decl @llm.platform.target.wave32
+
+func.def inline @llm_kda_sigmoid(%x: f32) -> (f32) {
+  %one = scalar.constant 1.0 : f32
+  %negative = scalar.negf %x : f32
+  %exp = scalar.expf %negative : f32
+  %denominator = scalar.addf %one, %exp : f32
+  %result = scalar.divf %one, %denominator : f32
+  func.return %result : f32
+}
+
+// The convolution weights and history run from oldest to newest. Save raw
+// projected samples, then apply SiLU to the convolutions, including V.
+func.def inline @llm_kda_convolve(%heads: index, %width: index, %taps: index, %head: index, %channel: index, %plane: index, %current: f32, %reset: i1, %weights: buffer, %weights_origin: offset, %history: buffer, %history_origin: offset) -> (f32) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %empty = scalar.constant 0.0 : f32
+  %last = index.sub %taps, %one : index
+  %w = buffer.view %weights[%weights_origin] : buffer -> view<[%heads]x[%width]x[%taps]xf32>
+  %h = buffer.view %history[%history_origin] : buffer -> view<3x[%heads]x[%width]x[%last]xf32>
+  %prior_sum = scf.for %tap = [%zero to %last step %one](%sum = %empty : f32) -> (f32) {
+    %sample = scf.if %reset -> (f32) {
+      scf.yield %empty : f32
+    } else {
+      %old = view.load %h[%plane, %head, %channel, %tap] : view<3x[%heads]x[%width]x[%last]xf32> -> f32
+      scf.yield %old : f32
+    }
+    %shift = index.cmp ne, %tap, %zero : index
+    scf.if %shift {
+      %previous = index.sub %tap, %one : index
+      %dst = index.assume %previous [lt(%previous, %last)] : index
+      view.store %sample, %h[%plane, %head, %channel, %dst] : f32, view<3x[%heads]x[%width]x[%last]xf32>
+    }
+    %coefficient = view.load %w[%head, %channel, %tap] : view<[%heads]x[%width]x[%taps]xf32> -> f32
+    %product = scalar.mulf %coefficient, %sample : f32
+    %next = scalar.addf %sum, %product : f32
+    scf.yield %next : f32
+  }
+  %history_tail = index.sub %last, %one : index
+  %tail = index.assume %history_tail [lt(%history_tail, %last)] : index
+  view.store %current, %h[%plane, %head, %channel, %tail] : f32, view<3x[%heads]x[%width]x[%last]xf32>
+  %coefficient = view.load %w[%head, %channel, %last] : view<[%heads]x[%width]x[%taps]xf32> -> f32
+  %product = scalar.mulf %coefficient, %current : f32
+  %sum = scalar.addf %prior_sum, %product : f32
+  %sigmoid = func.call @llm_kda_sigmoid(%sum) : (f32) -> (f32)
+  %result = scalar.mulf %sum, %sigmoid : f32
+  func.return %result : f32
+}
+
+// A workgroup owns one head. Each live lane owns a state row [value, key].
+// Q/K normalization and feature-wise decay are shared across the state rows.
+func.def inline @llm_kda_run(%pitch: index, %rows: index, %heads: index, %width: index, %taps: index, %epsilon: f32, %lower: f32, %control: buffer, %q_input: buffer, %k_input: buffer, %v_input: buffer, %decay_input: buffer, %beta_input: buffer, %gate_input: buffer, %conv_q: buffer, %conv_k: buffer, %conv_v: buffer, %conv_k_origin: offset, %conv_v_origin: offset, %control_origin: offset, %history_origin: offset, %decay_scale: buffer, %decay_bias: buffer, %norm: buffer, %history: buffer, %states: view<[%width]x[%pitch]xf32>, %output: buffer) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %origin = index.constant 0 : offset
+  %word = index.constant 4 : offset
+  %empty = scalar.constant 0.0 : f32
+  %zero32 = scalar.constant 0 : i32
+  %lane = kernel.workitem.id<x> : index
+  %group = kernel.workgroup.id<x> : index
+  %head = index.assume %group [lt(%group, %heads)] : index
+  %live = index.cmp ult, %lane, %width : index
+  %width32 = index.cast %width : index to i32
+  %widthf = scalar.uitofp %width32 : i32 to f32
+  %query_scale = scalar.rsqrtf %widthf : f32
+  %bytes = index.scale %width, %word : index, offset -> offset
+  %shared_q = buffer.alloca<workgroup> align(16) %bytes : buffer
+  %shared_k = buffer.alloca<workgroup> align(16) %bytes : buffer
+  %shared_decay = buffer.alloca<workgroup> align(16) %bytes : buffer
+  %q = buffer.view %shared_q[%origin] : buffer -> view<[%width]xf32>
+  %k = buffer.view %shared_k[%origin] : buffer -> view<[%width]xf32>
+  %decay = buffer.view %shared_decay[%origin] : buffer -> view<[%width]xf32>
+  %descriptor = buffer.view %control[%control_origin] : buffer -> view<2xi32>
+  %count32 = view.load %descriptor[0] : view<2xi32> -> i32
+  %position = view.load %descriptor[1] : view<2xi32> -> i32
+  %count = index.cast %count32 : i32 to index
+  %positive = scalar.cmpi sgt, %count32, %zero32 : i32
+  %fits = index.cmp ule, %count, %rows : index
+  %valid_position = scalar.cmpi sge, %position, %zero32 : i32
+  %count_ok = scalar.andi %positive, %fits : i1
+  %valid = scalar.andi %count_ok, %valid_position : i1
+  %fresh = scalar.cmpi eq, %position, %zero32 : i32
+  %destination = buffer.view %output[%origin] : buffer -> view<[%rows]x[%heads]x[%width]xf32>
+  scf.for %row = [%zero to %rows step %one] {
+    %inside = index.cmp ult, %row, %count : index
+    %active = scalar.andi %valid, %inside : i1
+    scf.if %active {
+      %first = index.cmp eq, %row, %zero : index
+      %reset = scalar.andi %fresh, %first : i1
+      %raw_q, %raw_k, %v = scf.if %live -> (f32, f32, f32) {
+        %channel = index.assume %lane [lt(%lane, %width)] : index
+        %qi = buffer.view %q_input[%origin] : buffer -> view<[%rows]x[%heads]x[%width]xf32>
+        %ki = buffer.view %k_input[%origin] : buffer -> view<[%rows]x[%heads]x[%width]xf32>
+        %vi = buffer.view %v_input[%origin] : buffer -> view<[%rows]x[%heads]x[%width]xf32>
+        %qv = view.load %qi[%row, %head, %channel] : view<[%rows]x[%heads]x[%width]xf32> -> f32
+        %kv = view.load %ki[%row, %head, %channel] : view<[%rows]x[%heads]x[%width]xf32> -> f32
+        %vv = view.load %vi[%row, %head, %channel] : view<[%rows]x[%heads]x[%width]xf32> -> f32
+        %qc = func.call @llm_kda_convolve(%heads, %width, %taps, %head, %channel, %zero, %qv, %reset, %conv_q, %origin, %history, %history_origin) : (index, index, index, index, index, index, f32, i1, buffer, offset, buffer, offset) -> (f32)
+        %kc = func.call @llm_kda_convolve(%heads, %width, %taps, %head, %channel, %one, %kv, %reset, %conv_k, %conv_k_origin, %history, %history_origin) : (index, index, index, index, index, index, f32, i1, buffer, offset, buffer, offset) -> (f32)
+        %vc = func.call @llm_kda_convolve(%heads, %width, %taps, %head, %channel, %two, %vv, %reset, %conv_v, %conv_v_origin, %history, %history_origin) : (index, index, index, index, index, index, f32, i1, buffer, offset, buffer, offset) -> (f32)
+        %inputs = buffer.view %decay_input[%origin] : buffer -> view<[%rows]x[%heads]x[%width]xf32>
+        %biases = buffer.view %decay_bias[%origin] : buffer -> view<[%heads]x[%width]xf32>
+        %scales = buffer.view %decay_scale[%origin] : buffer -> view<[%heads]xf32>
+        %input = view.load %inputs[%row, %head, %channel] : view<[%rows]x[%heads]x[%width]xf32> -> f32
+        %bias = view.load %biases[%head, %channel] : view<[%heads]x[%width]xf32> -> f32
+        %scale = view.load %scales[%head] : view<[%heads]xf32> -> f32
+        %biased = scalar.addf %input, %bias : f32
+        %logit = scalar.mulf %biased, %scale : f32
+        %gate = func.call @llm_kda_sigmoid(%logit) : (f32) -> (f32)
+        %log_decay = scalar.mulf %lower, %gate : f32
+        %d = scalar.expf %log_decay : f32
+        view.store %d, %decay[%channel] : f32, view<[%width]xf32>
+        scf.yield %qc, %kc, %vc : f32, f32, f32
+      } else {
+        scf.yield %empty, %empty, %empty : f32, f32, f32
+      }
+      %q2 = scalar.mulf %raw_q, %raw_q : f32
+      %k2 = scalar.mulf %raw_k, %raw_k : f32
+      %qsum = kernel.workgroup.reduce<addf> %q2 : f32
+      %ksum = kernel.workgroup.reduce<addf> %k2 : f32
+      %qepsilon = scalar.addf %qsum, %epsilon : f32
+      %kepsilon = scalar.addf %ksum, %epsilon : f32
+      %qinverse = scalar.rsqrtf %qepsilon : f32
+      %kinverse = scalar.rsqrtf %kepsilon : f32
+      scf.if %live {
+        %channel = index.assume %lane [lt(%lane, %width)] : index
+        %qn = scalar.mulf %raw_q, %qinverse : f32
+        %kn = scalar.mulf %raw_k, %kinverse : f32
+        view.store %qn, %q[%channel] : f32, view<[%width]xf32>
+        view.store %kn, %k[%channel] : f32, view<[%width]xf32>
+      }
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      %raw = scf.if %live -> (f32) {
+        %channel = index.assume %lane [lt(%lane, %width)] : index
+        %betas = buffer.view %beta_input[%origin] : buffer -> view<[%rows]x[%heads]xf32>
+        %beta_logit = view.load %betas[%row, %head] : view<[%rows]x[%heads]xf32> -> f32
+        %beta = func.call @llm_kda_sigmoid(%beta_logit) : (f32) -> (f32)
+        %prediction = scf.if %reset -> (f32) {
+          scf.yield %empty : f32
+        } else {
+          %predicted = scf.for %j = [%zero to %width step %one](%sum = %empty : f32) -> (f32) {
+            %old = view.load %states[%channel, %j] : view<[%width]x[%pitch]xf32> -> f32
+            %d = view.load %decay[%j] : view<[%width]xf32> -> f32
+            %key = view.load %k[%j] : view<[%width]xf32> -> f32
+            %decayed = scalar.mulf %old, %d : f32
+            %product = scalar.mulf %decayed, %key : f32
+            %next = scalar.addf %sum, %product : f32
+            scf.yield %next : f32
+          }
+          scf.yield %predicted : f32
+        }
+        %residual = scalar.subf %v, %prediction : f32
+        %delta = scalar.mulf %beta, %residual : f32
+        %answer = scf.for %j = [%zero to %width step %one](%sum = %empty : f32) -> (f32) {
+          %prior = scf.if %reset -> (f32) {
+            scf.yield %empty : f32
+          } else {
+            %old = view.load %states[%channel, %j] : view<[%width]x[%pitch]xf32> -> f32
+            %d = view.load %decay[%j] : view<[%width]xf32> -> f32
+            %decayed = scalar.mulf %old, %d : f32
+            scf.yield %decayed : f32
+          }
+          %key = view.load %k[%j] : view<[%width]xf32> -> f32
+          %query = view.load %q[%j] : view<[%width]xf32> -> f32
+          %correction = scalar.mulf %key, %delta : f32
+          %updated = scalar.addf %prior, %correction : f32
+          view.store %updated, %states[%channel, %j] : f32, view<[%width]x[%pitch]xf32>
+          %product = scalar.mulf %updated, %query : f32
+          %next = scalar.addf %sum, %product : f32
+          scf.yield %next : f32
+        }
+        %scaled_answer = scalar.mulf %answer, %query_scale : f32
+        scf.yield %scaled_answer : f32
+      } else {
+        scf.yield %empty : f32
+      }
+      %raw2 = scalar.mulf %raw, %raw : f32
+      %sum = kernel.workgroup.reduce<addf> %raw2 : f32
+      %mean = scalar.divf %sum, %widthf : f32
+      %regularized = scalar.addf %mean, %epsilon : f32
+      %inverse = scalar.rsqrtf %regularized : f32
+      scf.if %live {
+        %channel = index.assume %lane [lt(%lane, %width)] : index
+        %gates = buffer.view %gate_input[%origin] : buffer -> view<[%rows]x[%heads]x[%width]xf32>
+        %weights = buffer.view %norm[%origin] : buffer -> view<[%width]xf32>
+        %logit = view.load %gates[%row, %head, %channel] : view<[%rows]x[%heads]x[%width]xf32> -> f32
+        %weight = view.load %weights[%channel] : view<[%width]xf32> -> f32
+        %gate = func.call @llm_kda_sigmoid(%logit) : (f32) -> (f32)
+        %unit = scalar.mulf %raw, %inverse : f32
+        %scaled = scalar.mulf %unit, %weight : f32
+        %result = scalar.mulf %scaled, %gate : f32
+        view.store %result, %destination[%row, %head, %channel] : f32, view<[%rows]x[%heads]x[%width]xf32>
+      }
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    } else {
+      scf.if %live {
+        %channel = index.assume %lane [lt(%lane, %width)] : index
+        view.store %empty, %destination[%row, %head, %channel] : f32, view<[%rows]x[%heads]x[%width]xf32>
+      }
+    }
+  }
+  func.return
+}
+
+kernel.def target(@llm.platform.target.wave32) @llm.decoder.kda_rows(%heads: index) {
+  %threads = index.constant 128 : index
+  %one = index.constant 1 : index
+  kernel.launch.config workgroups(%heads, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%rows: index, %heads: index, %width: index, %taps: index, %epsilon: f32, %lower: f32, %control: buffer, %q_input: buffer, %k_input: buffer, %v_input: buffer, %decay_input: buffer, %beta_input: buffer, %gate_input: buffer, %conv_q: buffer, %conv_k: buffer, %conv_v: buffer, %conv_k_origin: offset, %conv_v_origin: offset, %control_origin: offset, %history_origin: offset, %state_origin: offset, %decay_scale: buffer, %decay_bias: buffer, %norm: buffer, %history: buffer, %state: buffer, %output: buffer) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %origin = index.constant 0 : offset
+  %word = index.constant 4 : offset
+  %group0 = kernel.workgroup.id<x> : index
+  %group = index.assume %group0 [lt(%group0, %heads)] : index
+  %cells = index.mul %width, %width : index
+  %head_bytes = index.scale %cells, %word : index, offset -> offset
+  %head_delta = index.scale %group, %head_bytes : index, offset -> offset
+  %head_origin = index.add %state_origin, %head_delta : offset
+  %global = buffer.view %state[%head_origin] : buffer -> view<[%width]x[%width]xf32>
+  %small = index.constant 64 : index
+  %fits_lds = index.cmp ule, %width, %small : index
+  %multirow = index.cmp ugt, %rows, %one : index
+  %stage = scalar.andi %fits_lds, %multirow : i1
+  scf.if %stage {
+    // Keep one head of recurrent state resident across rows. A one-word pad
+    // prevents every value lane from accessing the same LDS bank per key.
+    %padded = index.constant 65 : index
+    %scratch_bytes = index.constant 16640 : offset
+    %scratch = buffer.alloca<workgroup> align(16) %scratch_bytes : buffer
+    %shared = buffer.view %scratch[%origin] : buffer -> view<[%width]x[%padded]xf32>
+    %lane = kernel.workitem.id<x> : index
+    %threads = index.constant 128 : index
+    %descriptor = buffer.view %control[%control_origin] : buffer -> view<2xi32>
+    %count = view.load %descriptor[0] : view<2xi32> -> i32
+    %position = view.load %descriptor[1] : view<2xi32> -> i32
+    %zero32 = scalar.constant 0 : i32
+    %positive = scalar.cmpi sgt, %count, %zero32 : i32
+    %nonnegative = scalar.cmpi sge, %position, %zero32 : i32
+    %after_start = scalar.cmpi sgt, %position, %zero32 : i32
+    %count_index = index.cast %count : i32 to index
+    %fits = index.cmp ule, %count_index, %rows : index
+    %count_ok = scalar.andi %positive, %fits : i1
+    %valid = scalar.andi %count_ok, %nonnegative : i1
+    %resume = scalar.andi %valid, %after_start : i1
+    scf.if %resume {
+      scf.for %cell = [%lane to %cells step %threads] {
+        %channel0 = index.div %cell, %width : index
+        %key0 = index.rem %cell, %width : index
+        %channel = index.assume %channel0 [lt(%channel0, %width)] : index
+        %key = index.assume %key0 [lt(%key0, %width), lt(%key0, %padded)] : index
+        %initial = view.load %global[%channel, %key] : view<[%width]x[%width]xf32> -> f32
+        view.store %initial, %shared[%channel, %key] : f32, view<[%width]x[%padded]xf32>
+      }
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    func.call @llm_kda_run(%padded, %rows, %heads, %width, %taps, %epsilon, %lower, %control, %q_input, %k_input, %v_input, %decay_input, %beta_input, %gate_input, %conv_q, %conv_k, %conv_v, %conv_k_origin, %conv_v_origin, %control_origin, %history_origin, %decay_scale, %decay_bias, %norm, %history, %shared, %output) : (index, index, index, index, index, f32, f32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, offset, offset, offset, offset, buffer, buffer, buffer, buffer, view<[%width]x[%padded]xf32>, buffer)
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    scf.if %valid {
+      scf.for %cell = [%lane to %cells step %threads] {
+        %channel0 = index.div %cell, %width : index
+        %key0 = index.rem %cell, %width : index
+        %channel = index.assume %channel0 [lt(%channel0, %width)] : index
+        %key = index.assume %key0 [lt(%key0, %width), lt(%key0, %padded)] : index
+        %final = view.load %shared[%channel, %key] : view<[%width]x[%padded]xf32> -> f32
+        view.store %final, %global[%channel, %key] : f32, view<[%width]x[%width]xf32>
+      }
+    }
+  } else {
+    func.call @llm_kda_run(%width, %rows, %heads, %width, %taps, %epsilon, %lower, %control, %q_input, %k_input, %v_input, %decay_input, %beta_input, %gate_input, %conv_q, %conv_k, %conv_v, %conv_k_origin, %conv_v_origin, %control_origin, %history_origin, %decay_scale, %decay_bias, %norm, %history, %global, %output) : (index, index, index, index, index, f32, f32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, offset, offset, offset, offset, buffer, buffer, buffer, buffer, view<[%width]x[%width]xf32>, buffer)
+  }
+  kernel.return
+}

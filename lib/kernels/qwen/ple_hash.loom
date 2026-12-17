@@ -240,20 +240,16 @@ kernel.def @qwen4exp_ple_hash(%span_capacity: index) {
 
 config.decl @qwen4exp.model.ple_width : %width: index where [range(%width, 128, 160), multiple_of(%width, 32)]
 
-config.decl @qwen4exp.model.ple_embedding_tag : index
+config.decl @qwen4exp.model.ple_block_bytes : index
 
 // Keep the table byte coordinate in the 64-bit offset domain.
 func.def public pure inline @qwen4exp_ple_row_origin(%row: index) -> (offset) {
   %head_width = config.get @qwen4exp.model.ple_width : index
-  %format = config.get @qwen4exp.model.ple_embedding_tag : index
   %c32 = index.constant 32 : index
-  %q8 = index.constant 8 : index
-  %is_q8 = index.cmp eq, %format, %q8 : index
   %blocks = index.div %head_width, %c32 : index
-  %iq4_bytes = index.constant 18 : offset
-  %q8_bytes = index.constant 34 : offset
-  %block_bytes = scf.select %is_q8, %q8_bytes, %iq4_bytes : offset
-  %bytes = index.scale %blocks, %block_bytes : index, offset -> offset
+  %packed = config.get @qwen4exp.model.ple_block_bytes : index
+  %packed_bytes = index.cast %packed : index to offset
+  %bytes = index.scale %blocks, %packed_bytes : index, offset -> offset
   %origin = index.scale %row, %bytes : index, offset -> offset
   func.return %origin : offset
 }

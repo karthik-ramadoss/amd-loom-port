@@ -1,0 +1,31 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+func.decl @ggml_q3_k_values(%weight: buffer, %origin: offset, %group: index) -> (vector<32xf32>)
+
+template.decl @llm.token_embedding_q3k_f32.row(%hidden: index, %token: i32, %output_origin: offset, %weight: buffer, %output: buffer)
+
+template.def<@llm.token_embedding_q3k_f32.row> device @llm_token_embedding_q3k_f32_row(%hidden: index, %token: i32, %output_origin: offset, %weight: buffer, %output: buffer) where [range(%hidden, 256, 32768), multiple_of(%hidden, 256)] {
+  %block_width = index.constant 256 : index
+  %block_bytes = index.constant 110 : offset
+  %group_width = index.constant 32 : index
+  %groups_per_block = index.constant 8 : index
+  %threads = index.constant 256 : index
+  %blocks = index.div %hidden, %block_width : index
+  %stride = index.scale %blocks, %block_bytes : index, offset -> offset
+  %id = index.cast %token : i32 to index
+  %row = index.scale %id, %stride : index, offset -> offset
+  %groups = index.div %hidden, %group_width : index
+  %thread = kernel.workitem.id<x> : index
+  %weight_noalias, %output_noalias = buffer.assume.noalias %weight, %output : buffer, buffer
+  %destination = buffer.view %output_noalias[%output_origin] : buffer -> view<[%hidden]xf32>
+  scf.for %chunk = [%thread to %groups step %threads] {
+    %block = index.div %chunk, %groups_per_block : index
+    %group = index.rem %chunk, %groups_per_block : index
+    %delta = index.scale %block, %block_bytes : index, offset -> offset
+    %origin = index.add %row, %delta : offset
+    %values = func.call @ggml_q3_k_values(%weight_noalias, %origin, %group) : (buffer, offset, index) -> (vector<32xf32>)
+    %column = index.mul %chunk, %group_width : index
+    vector.store %values, %destination[%column] : vector<32xf32>, view<[%hidden]xf32>
+  }
+  template.return
+}

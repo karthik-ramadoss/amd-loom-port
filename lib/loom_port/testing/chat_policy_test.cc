@@ -35,6 +35,24 @@ TEST(ChatTemplateSource, SelectsOwnedActualTextWithoutRendererRecognition) {
   metadata.templates.clear();
   EXPECT_EQ(selected.source_text, "named source");
 }
+TEST(ChatTemplateSource, SelectsPlainChatMlWhenGgufHasNoTemplates) {
+  model::TextMetadata metadata;
+  ChatTemplateSelection selected;
+  std::string error = "stale";
+  ASSERT_TRUE(SelectChatTemplateSource(metadata, {}, &selected, &error))
+      << error;
+  EXPECT_TRUE(error.empty());
+  EXPECT_EQ(selected.source_key, kBuiltinChatMlSourceKey);
+  EXPECT_FALSE(selected.template_name);
+  EXPECT_NE(selected.source_text.find("<|im_start|>assistant"),
+            std::string::npos);
+  EXPECT_NE(selected.source_text.find("<|im_end|>"), std::string::npos);
+
+  metadata.templates = {Candidate("")};
+  ASSERT_TRUE(SelectChatTemplateSource(metadata, {}, &selected, &error));
+  EXPECT_EQ(selected.source_key, "tokenizer.chat_template");
+  EXPECT_TRUE(selected.source_text.empty());
+}
 TEST(ChatTemplateSource, PreservesSelectionOnMetadataAndNameFailures) {
   ChatTemplateSelection selected{"sentinel-key", "sentinel-name",
                                  "sentinel-source"};
@@ -48,7 +66,10 @@ TEST(ChatTemplateSource, PreservesSelectionOnMetadataAndNameFailures) {
     EXPECT_EQ(selected.source_text, "sentinel-source");
   };
   model::TextMetadata metadata;
+  check(metadata, "missing");
+  metadata.named_template_order = {"dangling"};
   check(metadata, {});
+  metadata.named_template_order.clear();
   metadata.templates = {Candidate("a", "a"), Candidate("b", "b")};
   check(metadata, {});
   check(metadata, "missing");
@@ -60,6 +81,8 @@ TEST(ChatTemplateSource, PreservesSelectionOnMetadataAndNameFailures) {
   metadata.templates = {Candidate("a", "a")};
   metadata.templates.front().listed = false;
   check(metadata, "a");
+  check(metadata, {});
+  metadata.templates.clear();
   metadata.template_issues.push_back(
       {"tokenizer.chat_template", "malformed source metadata"});
   check(metadata, {});
@@ -82,6 +105,59 @@ TEST(ChatTemplateSource, SelectsLocalFileWithoutEmbeddedTemplate) {
       std::filesystem::path(path).parent_path().string()));
   EXPECT_EQ(selected.source_text, source);
 }
+constexpr std::string_view kCompletionTail =
+    "{%- for row in history -%}"
+    "{{- '<turn>' + row.role + ':' + row.content + '</turn>' -}}"
+    "{%- endfor -%}"
+    "{%- if add_generation_prompt -%}{{- '<turn>assistant:' -}}{%- endif -%}";
+
+TEST(ChatTemplateSource, ProvesOwnedPrefixCountWithoutSkippingTarget) {
+  const std::string prefix =
+      "{%- set head = namespace(count=0, stopped=false) -%}"
+      "{%- for message in messages -%}"
+      "{%- set prelude = message.role in ['system', 'developer'] -%}"
+      "{%- if prelude and not head.stopped -%}"
+      "{%- set head.count = head.count + 1 -%}"
+      "{%- else -%}{%- set head.stopped = true -%}{%- endif -%}"
+      "{%- endfor -%}";
+  const std::string tail = "{%- set history = messages[head.count:] -%}" +
+                           std::string(kCompletionTail);
+  jinja::GeneratedTemplate product;
+  std::string error;
+  ASSERT_TRUE(testing::BuildTextComponents(prefix + tail, "history.jinja", {},
+                                           "</turn>", &product, &error))
+      << error;
+  EXPECT_NE(product.source.find("@complete_text"), std::string::npos);
+
+  auto unsafe = prefix;
+  unsafe.replace(unsafe.find("'system'"), std::string_view("'system'").size(),
+                 "'assistant'");
+  hrx::text::analysis::TextFormatAnalysis analysis;
+  jinja::Diagnostic diagnostic;
+  EXPECT_FALSE(hrx::text::analysis::AnalyzeTextFormat(
+      unsafe + tail, "unsafe-history.jinja", {}, &analysis, &diagnostic));
+  EXPECT_NE(
+      jinja::FormatDiagnostic(diagnostic).find("analysis.history-sequence"),
+      std::string::npos);
+}
+
+TEST(ChatTemplateSource, FailsWithinBudgetOnGrowingExpandedPayloads) {
+  std::string source = "{% for m in messages %}"
+                       "{% if m.role == 'assistant' %}"
+                       "{% set value=m.content %}";
+  for (size_t i = 0; i < 22; ++i)
+    source += "{% set value=value ~ value %}";
+  source += "{{ '<turn>assistant:' ~ value ~ '</turn>' }}"
+            "{% endif %}{% endfor %}"
+            "{% if add_generation_prompt %}<turn>assistant:{% endif %}";
+  hrx::text::analysis::TextFormatAnalysis analysis;
+  jinja::Diagnostic diagnostic;
+  EXPECT_FALSE(hrx::text::analysis::AnalyzeTextFormat(
+      source, "growing-expansion.jinja", {}, &analysis, &diagnostic));
+  EXPECT_NE(jinja::FormatDiagnostic(diagnostic).find("analysis.route-budget"),
+            std::string::npos);
+}
+
 struct SourceFixture {
   const char *name;
   const char *path;

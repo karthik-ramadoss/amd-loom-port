@@ -27,8 +27,8 @@ void RejectHeadNorms(const Loader &l, std::string_view architecture) {
 void ReadDecoderGeometry(const Loader &l, ModelDescriptor &m,
                          bool allow_zero_kv, bool allow_auxiliary_tail,
                          const char *ffn_key, bool allow_unequal_head_widths,
-                         DecoderCausality causality,
-                         bool allow_attention_scale) {
+                         DecoderCausality causality, bool allow_attention_scale,
+                         bool allow_zero_ffn) {
   const auto auxiliary = l.Int("nextn_predict_layers", 0, false);
   if (auxiliary && !allow_auxiliary_tail)
     l.Fail("unsupported MoE/MTP feature: " + l.prefix + "nextn_predict_layers");
@@ -47,7 +47,7 @@ void ReadDecoderGeometry(const Loader &l, ModelDescriptor &m,
   } else if (causality == DecoderCausality::kNoncausal)
     l.Fail("D1 requires declared noncausal attention");
   ReadDecoderShape(l, m, allow_zero_kv, auxiliary, ffn_key,
-                   allow_unequal_head_widths);
+                   allow_unequal_head_widths, allow_zero_ffn);
   m.rope.width = l.Int("rope.dimension_count", m.key_head_width);
   if (m.rope.width > m.key_head_width || m.rope.width % 2)
     l.Fail("invalid RoPE width");
@@ -63,6 +63,12 @@ void ReadModelDimensions(const Loader &l, ModelDescriptor &m) {
                                   spec->layout.norm.affine_layer_norm)
                              ? "attention.layer_norm_epsilon"
                              : "attention.layer_norm_rms_epsilon");
+  if (spec && spec->layout.norm.grouped_rms) {
+    const auto groups = l.Int("attention.group_norm_groups", 0, false);
+    m.rms_norm_groups = groups == 0 ? 1 : groups;
+    if (m.embedding_width % m.rms_norm_groups != 0)
+      l.Fail("attention.group_norm_groups must divide embedding_length");
+  }
 }
 bool IsAuxiliaryLayerTensor(const ModelDescriptor &m, std::string_view name) {
   for (auto i = m.layers.size(); i < m.stored_layer_count; ++i)
@@ -72,12 +78,12 @@ bool IsAuxiliaryLayerTensor(const ModelDescriptor &m, std::string_view name) {
 }
 void ReadDecoderShape(const Loader &l, ModelDescriptor &m, bool allow_zero_kv,
                       uint64_t auxiliary, const char *ffn_key,
-                      bool allow_unequal_head_widths) {
+                      bool allow_unequal_head_widths, bool allow_zero_ffn) {
   ReadModelDimensions(l, m);
   const auto layers = m.stored_layer_count;
   if (auxiliary >= layers)
     l.Fail("nextn_predict_layers must leave at least one ordinary layer");
-  auto ff = l.Dimensions(ffn_key, layers);
+  auto ff = l.Dimensions(ffn_key, layers, {}, allow_zero_ffn);
   auto heads = l.Dimensions("attention.head_count", layers);
   auto kv =
       l.Dimensions("attention.head_count_kv", layers, heads, allow_zero_kv);
@@ -115,13 +121,14 @@ void ReadDecoderShape(const Loader &l, ModelDescriptor &m, bool allow_zero_kv,
 void ReadDecoderDimensions(const Loader &l, ModelDescriptor &m,
                            bool allow_zero_kv, bool allow_auxiliary_tail,
                            DecoderCausality causality,
-                           bool allow_unequal_head_widths) {
+                           bool allow_unequal_head_widths,
+                           bool allow_attention_scale) {
   for (const char *key : {"expert_count", "expert_used_count"})
     if (l.Int(key, 0, false) != 0)
       l.Fail(std::string("unsupported MoE/MTP feature: ") + l.prefix + key);
   ReadDecoderGeometry(l, m, allow_zero_kv, allow_auxiliary_tail,
                       "feed_forward_length", allow_unequal_head_widths,
-                      causality);
+                      causality, allow_attention_scale);
 }
 void ReadGemma3nDescriptor(const Loader &l, ModelDescriptor &m) {
   ReadDecoderDimensions(l, m);
@@ -251,7 +258,19 @@ void ReadVisionLanguageTextFacts(const Loader &l, ModelDescriptor &m,
     l.Fail("unsupported text-only deepstack metadata");
   m.vision_language = facts;
 }
-void ReadRope(const Loader &l, ModelDescriptor &m, double base) {
+void ReadRope(const Loader &l, ModelDescriptor &m, double base, bool xdrope) {
+  if (xdrope) {
+    const auto alpha = l.Real("rope.scaling.alpha", 0, false);
+    if (alpha > 0) {
+      if (m.key_head_width <= 2)
+        l.Fail("XDRoPE requires a head width greater than two");
+      const auto width = static_cast<float>(m.key_head_width);
+      base = static_cast<float>(base) *
+             std::pow(static_cast<float>(alpha), width / (width - 2));
+    }
+  } else {
+    l.Unsupported("rope.scaling.alpha");
+  }
   m.rope.base = base;
   m.rope.scaling_kind = l.String("rope.scaling.type", "linear");
   const bool yarn = m.rope.scaling_kind == "yarn";
@@ -336,8 +355,7 @@ void ReadRope(const Loader &l, ModelDescriptor &m, double base) {
       d.rope_base = base;
     return;
   }
-  for (const char *key : {"rope.scaling.attn_factor", "rope.scaling.alpha",
-                          "rope.scaling.finetuned"})
+  for (const char *key : {"rope.scaling.attn_factor", "rope.scaling.finetuned"})
     l.Unsupported(key);
   for (auto &d : m.layers)
     d.rope_base = base;
@@ -378,7 +396,8 @@ void BindRoutedExpertWeights(const Loader &l, const ModelDescriptor &m,
   l.BindExpert(m, d.tensors, "expert_down", f, e, x, d.index);
 }
 void BindAttention(const Loader &l, const ModelDescriptor &m,
-                   LayerDescriptor &d, uint64_t query_width, bool alias_value) {
+                   LayerDescriptor &d, uint64_t query_width, bool alias_value,
+                   bool optional_kv, bool optional_value) {
   const auto prefix = "blk." + std::to_string(d.index) + ".";
   if (FindTensor(l.catalog, prefix + "attn_qkv.weight"))
     l.Fail("unsupported fused attention QKV layout: " + prefix);
@@ -387,9 +406,11 @@ void BindAttention(const Loader &l, const ModelDescriptor &m,
   const auto key = d.key_head_width ? d.key_head_width : m.key_head_width;
   const auto value =
       d.value_head_width ? d.value_head_width : m.value_head_width;
-  l.Bind(m, d.tensors, "key", {e, Product(key, d.kv_heads)}, d.index);
+  l.Bind(m, d.tensors, "key", {e, Product(key, d.kv_heads)}, d.index,
+         optional_kv);
   if (!alias_value)
-    l.Bind(m, d.tensors, "value", {e, Product(value, d.kv_heads)}, d.index);
+    l.Bind(m, d.tensors, "value", {e, Product(value, d.kv_heads)}, d.index,
+           optional_value || optional_kv);
   l.Bind(m, d.tensors, "attention_output",
          {Product(d.value_head_width ? d.value_head_width : m.key_head_width,
                   d.query_heads),
@@ -397,10 +418,10 @@ void BindAttention(const Loader &l, const ModelDescriptor &m,
          d.index);
 }
 void BindHeadNorms(const Loader &l, const ModelDescriptor &m,
-                   LayerDescriptor &d) {
+                   LayerDescriptor &d, bool optional_key) {
   const auto head = d.key_head_width ? d.key_head_width : m.key_head_width;
   l.Bind(m, d.tensors, "query_norm", {head}, d.index);
-  l.Bind(m, d.tensors, "key_norm", {head}, d.index);
+  l.Bind(m, d.tensors, "key_norm", {head}, d.index, optional_key);
 }
 const char *HeadNormTensorSuffix(std::string_view role) {
   if (role == "query_norm")
@@ -413,9 +434,12 @@ const char *HeadNormTensorSuffix(std::string_view role) {
 namespace hrx::model {
 bool ExpectedTensorName(const ModelDescriptor &m, std::string_view role,
                         std::optional<uint32_t> layer, std::string *name) {
-  const auto *spec = FindArchitectureSpec(m.family);
-  if (!name || !spec)
+  const auto *base = FindArchitectureSpec(m.family);
+  if (!name || !base)
     return false;
+  const auto resolved =
+      DecoderSpecForExperts(*base, m.routed_experts.has_value());
+  const auto *spec = &resolved;
   const char *suffix = nullptr;
   if (!layer) {
     if (role == "token_embedding")
@@ -471,6 +495,8 @@ bool ExpectedTensorName(const ModelDescriptor &m, std::string_view role,
           suffix = value;
     }
   }
+  if (!suffix && m.inkling2 && m.inkling2->legacy_loop_layout)
+    suffix = internal::LoopTensorSuffix(role, layer.has_value(), true);
   if (!suffix)
     suffix = internal::DecoderTensorSuffix(role, layer.has_value(),
                                            spec->attention, spec);
@@ -494,7 +520,10 @@ bool LoadModelDescriptor(const GgufCatalog &catalog, ModelDescriptor *output,
     ModelDescriptor m;
     m.family = catalog.architecture;
     m.name = catalog.name;
-    if (m.family == "gemma3n")
+    if (m.family == "inkling2") {
+      m.family = "inkling2_loop";
+      internal::ReadLegacyInklingLoop(l, m);
+    } else if (m.family == "gemma3n")
       internal::ReadGemma3nDescriptor(l, m);
     else if (const auto *spec = FindArchitectureSpec(m.family))
       internal::ReadArchitecture(l, m, *spec);

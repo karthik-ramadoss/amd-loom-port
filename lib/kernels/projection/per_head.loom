@@ -1,0 +1,364 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+// Raw GGUF [input, output, heads] matrices act on strided F32 head rows.
+// A workgroup owns a single output channel of a single token/head.
+
+target.decl @llm.platform.target.wave32
+
+func.decl @llm.decoder.active_row(%row: index, %rows: index, %count: buffer) -> (i1)
+
+func.decl @llm.attention.descriptor_position(%row: index, %rows: index, %capacity: index, %origin: offset, %epoch: buffer) -> (i1, index)
+
+template.decl @ggml.block32.word(%tag: index, %weight: buffer, %row_origin: offset, %block: index, %word: index) -> (vector<4xi8>, f32, f32)
+
+func.decl @ggml_q4k_chunk(%weight: buffer, %row_byte_base: offset, %block: index, %group: index, %half: index) -> (vector<16xi8>, f32, f32)
+
+template.decl @ggml.q5k.chunk(%weight: buffer, %row_byte_base: offset, %block: index, %group: index, %half: index) -> (vector<16xi8>, f32, f32)
+
+template.decl @ggml.q6k.f32_vector4(%weight: buffer, %row_byte_base: offset, %block: index, %group: index, %packet: index) -> (vector<4xf32>)
+
+func.decl @ggml.iq4_nl.codes32(%weight: buffer, %origin: offset) -> (vector<32xi8>, f32)
+
+template.decl @llm.projection.head_weight4(%tag: index, %weight: buffer, %base: offset, %column: index, %input: index) -> (vector<4xf32>)
+
+template.def<@llm.projection.head_weight4> device @llm_head_weight_f32(%tag: index, %weight: buffer, %base: offset, %column: index, %input: index) -> (vector<4xf32>) where [eq(%tag, 0)] {
+  %weights = buffer.view %weight[%base] : buffer -> view<[%input]xf32>
+  %values = vector.load %weights[%column] : view<[%input]xf32> -> vector<4xf32>
+  template.return %values : vector<4xf32>
+}
+
+template.def<@llm.projection.head_weight4> device @llm_head_weight_f16(%tag: index, %weight: buffer, %base: offset, %column: index, %input: index) -> (vector<4xf32>) where [eq(%tag, 1)] {
+  %weights = buffer.view %weight[%base] : buffer -> view<[%input]xf16>
+  %half = vector.load %weights[%column] : view<[%input]xf16> -> vector<4xf16>
+  %values = vector.extf %half : vector<4xf16> to vector<4xf32>
+  template.return %values : vector<4xf32>
+}
+
+template.def<@llm.projection.head_weight4> device @llm_head_weight_bf16(%tag: index, %weight: buffer, %base: offset, %column: index, %input: index) -> (vector<4xf32>) where [eq(%tag, 30)] {
+  %weights = buffer.view %weight[%base] : buffer -> view<[%input]xbf16>
+  %half = vector.load %weights[%column] : view<[%input]xbf16> -> vector<4xbf16>
+  %values = vector.extf %half : vector<4xbf16> to vector<4xf32>
+  template.return %values : vector<4xf32>
+}
+
+template.def<@llm.projection.head_weight4> device @llm_head_weight_block32(%tag: index, %weight: buffer, %base: offset, %column: index, %input: index) -> (vector<4xf32>) where [range(%tag, 2, 8)] {
+  %four = index.constant 4 : index
+  %eight = index.constant 8 : index
+  %thirty_two = index.constant 32 : index
+  %block = index.div %column, %thirty_two : index
+  %word0 = index.div %column, %four : index
+  %word = index.rem %word0, %eight : index
+  %codes, %d, %m = template.apply<@ggml.block32.word>(%tag, %weight, %base, %block, %word) : (index, buffer, offset, index, index) -> (vector<4xi8>, f32, f32)
+  %floats = vector.sitofp %codes : vector<4xi8> to vector<4xf32>
+  %scale = vector.splat %d : vector<4xf32>
+  %offset = vector.splat %m : vector<4xf32>
+  %product = vector.mulf %floats, %scale : vector<4xf32>
+  %values = vector.addf %product, %offset : vector<4xf32>
+  template.return %values : vector<4xf32>
+}
+
+template.def<@llm.projection.head_weight4> device @llm_head_weight_q4k_q5k(%tag: index, %weight: buffer, %base: offset, %column: index, %input: index) -> (vector<4xf32>) where [range(%tag, 12, 13)] {
+  %four = index.constant 4 : index
+  %sixteen = index.constant 16 : index
+  %thirty_two = index.constant 32 : index
+  %block_size = index.constant 256 : index
+  %block = index.div %column, %block_size : index
+  %local = index.rem %column, %block_size : index
+  %group = index.div %local, %thirty_two : index
+  %within = index.rem %local, %thirty_two : index
+  %half = index.div %within, %sixteen : index
+  %element = index.rem %within, %sixteen : index
+  %q4_tag = index.constant 12 : index
+  %q4 = index.cmp eq, %tag, %q4_tag : index
+  %codes, %d, %m = scf.if %q4 -> (vector<16xi8>, f32, f32) {
+    %quants, %scale, %min = func.call @ggml_q4k_chunk(%weight, %base, %block, %group, %half) : (buffer, offset, index, index, index) -> (vector<16xi8>, f32, f32)
+    scf.yield %quants, %scale, %min : vector<16xi8>, f32, f32
+  } else {
+    %quants, %scale, %min = template.apply<@ggml.q5k.chunk>(%weight, %base, %block, %group, %half) : (buffer, offset, index, index, index) -> (vector<16xi8>, f32, f32)
+    scf.yield %quants, %scale, %min : vector<16xi8>, f32, f32
+  }
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %empty = vector.splatf 0.0 : vector<4xf32>
+  %values = scf.for %i = [%zero to %four step %one](%prior = %empty : vector<4xf32>) -> (vector<4xf32>) unroll {
+    %at = index.add %element, %i : index
+    %code = vector.extract %codes[%at] : vector<16xi8> -> i8
+    %float = scalar.uitofp %code : i8 to f32
+    %scaled = scalar.mulf %float, %d : f32
+    %value = scalar.subf %scaled, %m : f32
+    %next = vector.insert %value into %prior[%i] : f32, vector<4xf32>
+    scf.yield %next : vector<4xf32>
+  }
+  template.return %values : vector<4xf32>
+}
+
+template.def<@llm.projection.head_weight4> device @llm_head_weight_q6k(%tag: index, %weight: buffer, %base: offset, %column: index, %input: index) -> (vector<4xf32>) where [eq(%tag, 14)] {
+  %four = index.constant 4 : index
+  %thirty_two = index.constant 32 : index
+  %block_size = index.constant 256 : index
+  %block = index.div %column, %block_size : index
+  %local = index.rem %column, %block_size : index
+  %group = index.div %local, %thirty_two : index
+  %within = index.rem %local, %thirty_two : index
+  %packet = index.div %within, %four : index
+  %values = template.apply<@ggml.q6k.f32_vector4>(%weight, %base, %block, %group, %packet) : (buffer, offset, index, index, index) -> (vector<4xf32>)
+  template.return %values : vector<4xf32>
+}
+
+template.def<@llm.projection.head_weight4> device @llm_head_weight_iq4_nl(%tag: index, %weight: buffer, %base: offset, %column: index, %input: index) -> (vector<4xf32>) where [eq(%tag, 20)] {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %four = index.constant 4 : index
+  %thirty_two = index.constant 32 : index
+  %wire = index.constant 18 : offset
+  %block = index.div %column, %thirty_two : index
+  %relative = index.scale %block, %wire : index, offset -> offset
+  %origin = index.add %base, %relative : offset
+  %codes, %d = func.call @ggml.iq4_nl.codes32(%weight, %origin) : (buffer, offset) -> (vector<32xi8>, f32)
+  %local = index.rem %column, %thirty_two : index
+  %empty = vector.splatf 0.0 : vector<4xf32>
+  %values = scf.for %i = [%zero to %four step %one](%prior = %empty : vector<4xf32>) -> (vector<4xf32>) unroll {
+    %at = index.add %local, %i : index
+    %code = vector.extract %codes[%at] : vector<32xi8> -> i8
+    %float = scalar.sitofp %code : i8 to f32
+    %value = scalar.mulf %float, %d : f32
+    %next = vector.insert %value into %prior[%i] : f32, vector<4xf32>
+    scf.yield %next : vector<4xf32>
+  }
+  template.return %values : vector<4xf32>
+}
+
+// Literal case tags keep device template selection local to each codec.
+func.def inline @llm_head_weight4_dispatch(%tag: index, %weight: buffer, %base: offset, %column: index, %input: index) -> (vector<4xf32>) {
+  %values = scf.switch %tag -> (vector<4xf32>) {
+    case 0 {
+      %codec = index.constant 0 : index
+      %decoded = template.apply<@llm.projection.head_weight4>(%codec, %weight, %base, %column, %input) : (index, buffer, offset, index, index) -> (vector<4xf32>)
+      scf.yield %decoded : vector<4xf32>
+    }
+    case 1 {
+      %codec = index.constant 1 : index
+      %decoded = template.apply<@llm.projection.head_weight4>(%codec, %weight, %base, %column, %input) : (index, buffer, offset, index, index) -> (vector<4xf32>)
+      scf.yield %decoded : vector<4xf32>
+    }
+    case 2 {
+      %codec = index.constant 2 : index
+      %decoded = template.apply<@llm.projection.head_weight4>(%codec, %weight, %base, %column, %input) : (index, buffer, offset, index, index) -> (vector<4xf32>)
+      scf.yield %decoded : vector<4xf32>
+    }
+    case 3 {
+      %codec = index.constant 3 : index
+      %decoded = template.apply<@llm.projection.head_weight4>(%codec, %weight, %base, %column, %input) : (index, buffer, offset, index, index) -> (vector<4xf32>)
+      scf.yield %decoded : vector<4xf32>
+    }
+    case 6 {
+      %codec = index.constant 6 : index
+      %decoded = template.apply<@llm.projection.head_weight4>(%codec, %weight, %base, %column, %input) : (index, buffer, offset, index, index) -> (vector<4xf32>)
+      scf.yield %decoded : vector<4xf32>
+    }
+    case 7 {
+      %codec = index.constant 7 : index
+      %decoded = template.apply<@llm.projection.head_weight4>(%codec, %weight, %base, %column, %input) : (index, buffer, offset, index, index) -> (vector<4xf32>)
+      scf.yield %decoded : vector<4xf32>
+    }
+    case 8 {
+      %codec = index.constant 8 : index
+      %decoded = template.apply<@llm.projection.head_weight4>(%codec, %weight, %base, %column, %input) : (index, buffer, offset, index, index) -> (vector<4xf32>)
+      scf.yield %decoded : vector<4xf32>
+    }
+    case 12 {
+      %codec = index.constant 12 : index
+      %decoded = template.apply<@llm.projection.head_weight4>(%codec, %weight, %base, %column, %input) : (index, buffer, offset, index, index) -> (vector<4xf32>)
+      scf.yield %decoded : vector<4xf32>
+    }
+    case 13 {
+      %codec = index.constant 13 : index
+      %decoded = template.apply<@llm.projection.head_weight4>(%codec, %weight, %base, %column, %input) : (index, buffer, offset, index, index) -> (vector<4xf32>)
+      scf.yield %decoded : vector<4xf32>
+    }
+    case 14 {
+      %codec = index.constant 14 : index
+      %decoded = template.apply<@llm.projection.head_weight4>(%codec, %weight, %base, %column, %input) : (index, buffer, offset, index, index) -> (vector<4xf32>)
+      scf.yield %decoded : vector<4xf32>
+    }
+    case 20 {
+      %codec = index.constant 20 : index
+      %decoded = template.apply<@llm.projection.head_weight4>(%codec, %weight, %base, %column, %input) : (index, buffer, offset, index, index) -> (vector<4xf32>)
+      scf.yield %decoded : vector<4xf32>
+    }
+    case 30 {
+      %codec = index.constant 30 : index
+      %decoded = template.apply<@llm.projection.head_weight4>(%codec, %weight, %base, %column, %input) : (index, buffer, offset, index, index) -> (vector<4xf32>)
+      scf.yield %decoded : vector<4xf32>
+    }
+    default {
+      %zero = vector.splatf 0.0 : vector<4xf32>
+      scf.yield %zero : vector<4xf32>
+    }
+  }
+  func.return %values : vector<4xf32>
+}
+
+kernel.def target(@llm.platform.target.wave32) @llm.projection.per_head_rows(%rows: index, %heads: index, %output_width: index, %tag: index, %input_width: index, %gate_mode: i1) {
+  %one = index.constant 1 : index
+  %wave = index.constant 32 : index
+  kernel.launch.config workgroups(%output_width, %heads, %rows) workgroup_size(%wave, %one, %one) : index
+} launch(%rows: index, %heads: index, %input_width: index, %output_width: index, %input_stride: index, %output_stride: index, %tag: index, %weight_stride: offset, %gated: i1, %capacity: index, %control_origin: offset, %count: buffer, %input: buffer, %weight: buffer, %gate: buffer, %output: buffer) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %four = index.constant 4 : index
+  %word_stride = index.constant 128 : index
+  %origin = index.constant 0 : offset
+  %empty = scalar.constant 0.0 : f32
+  %channel0 = kernel.workgroup.id<x> : index
+  %head0 = kernel.workgroup.id<y> : index
+  %row0 = kernel.workgroup.id<z> : index
+  %channel = index.assume %channel0 [lt(%channel0, %output_width), lt(%channel0, %output_stride)] : index
+  %head = index.assume %head0 [lt(%head0, %heads)] : index
+  %row = index.assume %row0 [lt(%row0, %rows)] : index
+  %lane0 = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 31)] : index
+  %active = scf.if %gated -> (i1) {
+    %live, %position = func.call @llm.attention.descriptor_position(%row, %rows, %capacity, %control_origin, %count) : (index, index, index, offset, buffer) -> (i1, index)
+    scf.yield %live : i1
+  } else {
+    %live = func.call @llm.decoder.active_row(%row, %rows, %count) : (index, index, buffer) -> (i1)
+    scf.yield %live : i1
+  }
+  %result = scf.if %active -> (f32) {
+    %source = buffer.view %input[%origin] : buffer -> view<[%rows]x[%heads]x[%input_stride]xf32>
+    %weight_row = index.madd %head, %output_width, %channel : index
+    %base = index.scale %weight_row, %weight_stride : index, offset -> offset
+    %first = index.mul %lane, %four : index
+    %last = index.sub %input_width, %four : index
+    %last_input = index.sub %input_stride, %four : index
+    %partial = scf.for %column0 = [%first to %input_width step %word_stride](%prior = %empty : f32) -> (f32) {
+      %column = index.assume %column0 [le(%column0, %last), le(%column0, %last_input), multiple_of(%column0, 4)] : index
+      %x = vector.load %source[%row, %head, %column] : view<[%rows]x[%heads]x[%input_stride]xf32> -> vector<4xf32>
+      %w = func.call @llm_head_weight4_dispatch(%tag, %weight, %base, %column, %input_width) : (index, buffer, offset, index, index) -> (vector<4xf32>)
+      %products = vector.mulf %x, %w : vector<4xf32>
+      %next = scf.for %i = [%zero to %four step %one](%sum = %prior : f32) -> (f32) unroll {
+        %product = vector.extract %products[%i] : vector<4xf32> -> f32
+        %acc = scalar.addf %sum, %product : f32
+        scf.yield %acc : f32
+      }
+      scf.yield %next : f32
+    }
+    %sum = kernel.workgroup.reduce<addf> %partial : f32
+    scf.yield %sum : f32
+  } else {
+    scf.yield %empty : f32
+  }
+  %leader = index.cmp eq, %lane, %zero : index
+  scf.if %leader {
+    %destination = buffer.view %output[%origin] : buffer -> view<[%rows]x[%heads]x[%output_stride]xf32>
+    %apply_gate = scalar.andi %gated, %active : i1
+    %value = scf.if %apply_gate -> (f32) {
+      %gates = buffer.view %gate[%origin] : buffer -> view<[%rows]x[%heads]xf32>
+      %logit = view.load %gates[%row, %head] : view<[%rows]x[%heads]xf32> -> f32
+      %unit = scalar.constant 1.0 : f32
+      %negative = scalar.negf %logit : f32
+      %exp = scalar.expf %negative : f32
+      %denominator = scalar.addf %unit, %exp : f32
+      %sigmoid = scalar.divf %unit, %denominator : f32
+      %weighted = scalar.mulf %result, %sigmoid : f32
+      scf.yield %weighted : f32
+    } else {
+      scf.yield %result : f32
+    }
+    view.store %value, %destination[%row, %head, %channel] : f32, view<[%rows]x[%heads]x[%output_stride]xf32>
+  }
+  kernel.return
+}
+
+// Reuse a decoded Q8_0 packet across four strided token rows. Each wave
+// still owns one output channel and retains the scalar dot product order.
+kernel.def target(@llm.platform.target.wave32) @llm.projection.per_head_q8_tile(%rows: index, %heads: index, %output_width: index) {
+  %one = index.constant 1 : index
+  %four = index.constant 4 : index
+  %pad = index.constant 3 : index
+  %threads = index.constant 128 : index
+  %rounded_channels = index.add %output_width, %pad : index
+  %rounded_rows = index.add %rows, %pad : index
+  %channel_groups = index.div %rounded_channels, %four : index
+  %row_groups = index.div %rounded_rows, %four : index
+  kernel.launch.config workgroups(%channel_groups, %heads, %row_groups) workgroup_size(%threads, %one, %one) : index
+} launch(%rows: index, %heads: index, %input_width: index, %output_width: index, %input_stride: index, %output_stride: index, %weight_stride: offset, %count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %four = index.constant 4 : index
+  %q8 = index.constant 8 : index
+  %word_stride = index.constant 128 : index
+  %origin = index.constant 0 : offset
+  %empty = vector.splatf 0.0 : vector<4xf32>
+  %group = kernel.workgroup.id<x> : index
+  %wave = kernel.subgroup.id : index
+  %channel0 = index.madd %group, %four, %wave : index
+  %present = index.cmp ult, %channel0, %output_width : index
+  scf.if %present {
+    %channel = index.assume %channel0 [lt(%channel0, %output_width), lt(%channel0, %output_stride)] : index
+    %head0 = kernel.workgroup.id<y> : index
+    %head = index.assume %head0 [lt(%head0, %heads)] : index
+    %row_group = kernel.workgroup.id<z> : index
+    %row_base = index.mul %row_group, %four : index
+    %lane0 = kernel.subgroup.lane.id : index
+    %lane = index.assume %lane0 [range(%lane0, 0, 31)] : index
+    %first = index.mul %lane, %four : index
+    %last = index.sub %input_width, %four : index
+    %last_input = index.sub %input_stride, %four : index
+    %source = buffer.view %input[%origin] : buffer -> view<[%rows]x[%heads]x[%input_stride]xf32>
+    %destination = buffer.view %output[%origin] : buffer -> view<[%rows]x[%heads]x[%output_stride]xf32>
+    %weight_row = index.madd %head, %output_width, %channel : index
+    %base = index.scale %weight_row, %weight_stride : index, offset -> offset
+    %zero_mask = vector.splati 0 : vector<4xi32>
+    %mask = scf.for %slot = [%zero to %four step %one](%prior = %zero_mask : vector<4xi32>) -> (vector<4xi32>) unroll {
+      %row = index.add %row_base, %slot : index
+      %active = func.call @llm.decoder.active_row(%row, %rows, %count) : (index, index, buffer) -> (i1)
+      %bit = scalar.extui %active : i1 to i32
+      %next = vector.insert %bit into %prior[%slot] : i32, vector<4xi32>
+      scf.yield %next : vector<4xi32>
+    }
+    %first_bit = vector.extract %mask[0] : vector<4xi32> -> i32
+    %tile_active = scalar.trunci %first_bit : i32 to i1
+    %limit = scf.select %tile_active, %input_width, %first : index
+    %partial = scf.for %column0 = [%first to %limit step %word_stride](%prior = %empty : vector<4xf32>) -> (vector<4xf32>) {
+      %column = index.assume %column0 [le(%column0, %last), le(%column0, %last_input), multiple_of(%column0, 4)] : index
+      %w = template.apply<@llm.projection.head_weight4>(%q8, %weight, %base, %column, %input_width) : (index, buffer, offset, index, index) -> (vector<4xf32>)
+      %next = scf.for %slot = [%zero to %four step %one](%acc = %prior : vector<4xf32>) -> (vector<4xf32>) unroll {
+        %bit = vector.extract %mask[%slot] : vector<4xi32> -> i32
+        %active = scalar.trunci %bit : i32 to i1
+        %updated = scf.if %active -> (vector<4xf32>) {
+          %row0 = index.add %row_base, %slot : index
+          %row = index.assume %row0 [lt(%row0, %rows)] : index
+          %x = vector.load %source[%row, %head, %column] : view<[%rows]x[%heads]x[%input_stride]xf32> -> vector<4xf32>
+          %products = vector.mulf %x, %w : vector<4xf32>
+          %previous = vector.extract %acc[%slot] : vector<4xf32> -> f32
+          %sum = scf.for %i = [%zero to %four step %one](%prior_sum = %previous : f32) -> (f32) unroll {
+            %product = vector.extract %products[%i] : vector<4xf32> -> f32
+            %next_sum = scalar.addf %prior_sum, %product : f32
+            scf.yield %next_sum : f32
+          }
+          %packet = vector.insert %sum into %acc[%slot] : f32, vector<4xf32>
+          scf.yield %packet : vector<4xf32>
+        } else {
+          scf.yield %acc : vector<4xf32>
+        }
+        scf.yield %updated : vector<4xf32>
+      }
+      scf.yield %next : vector<4xf32>
+    }
+    %leader = index.cmp eq, %lane, %zero : index
+    scf.for %slot = [%zero to %four step %one] unroll {
+      %value = vector.extract %partial[%slot] : vector<4xf32> -> f32
+      %sum = kernel.subgroup.reduce<addf> %value : f32
+      %row0 = index.add %row_base, %slot : index
+      %within = index.cmp ult, %row0, %rows : index
+      %write = scalar.andi %leader, %within : i1
+      scf.if %write {
+        %row = index.assume %row0 [lt(%row0, %rows)] : index
+        view.store %sum, %destination[%row, %head, %channel] : f32, view<[%rows]x[%heads]x[%output_stride]xf32>
+      }
+    }
+  }
+  kernel.return
+}

@@ -12,6 +12,9 @@ filegroup(
         exclude = [
             "epoch_f32.loom",
             "storage.loom",
+            "lowbit_values.loom",
+            "iq4_rows.loom",
+            "q3k_rows.loom",
             "ordinary_f32.loom",
             "gather_f32.loom",
             "q4k_epoch.loom",
@@ -20,7 +23,19 @@ filegroup(
     ),
 )
 
+filegroup(
+    name = "lowbit_values_sources",
+    srcs = [
+        "lowbit_values.loom",
+        "//lib/kernels/experts:mxfp4.loom",
+        "//lib/kernels/projection:iq2_s.loom",
+        "//lib/kernels/projection:iq3_s.loom",
+        "//lib/kernels/projection:ultralow_codec.loom",
+    ],
+)
+
 _ROW_CODECS = [
+    ":lowbit_values_sources",
     "k_block_rows.loom",
     "bf16_rows.loom",
     "f16_rows.loom",
@@ -30,7 +45,14 @@ _ROW_CODECS = [
     "q6k_rows.loom",
     "q8_0_rows.loom",
     "q1_0_rows.loom",
+    "iq4_rows.loom",
+    "q3k_rows.loom",
+    "//lib/kernels/projection:classic_q4_codec.loom",
+    "//lib/kernels/projection:q3k_codec.loom",
+    "//lib/kernels/projection:iq4_nl.loom",
+    "//lib/kernels/projection:iq4_xs.loom",
     "//lib/kernels/projection:q1_0_codec.loom",
+    "//lib/kernels/quantization:q8_1_x4.loom",
     "storage.loom",
 ]
 

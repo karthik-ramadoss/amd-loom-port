@@ -150,8 +150,11 @@ def emit_case(
 """)
     out.append(" func.return\n}\n")
     if rows2 or wave_tile:
-        kernel = "q1_0_rows2_wave_tile" if wave_tile else "q1_0_rows2"
-        launch = f"kernel.launch @llm.projection.{kernel}[%K,%N](%K,%N,%packed,%weight,%output) : [index,index](index,index,buffer,buffer,buffer)"
+        if wave_tile:
+            suffix = "_wide" if wave_tile == 16 else ""
+            launch = f"kernel.launch @llm.projection.q1_0_rows2_wave_tile{suffix}[%K,%N](%K,%N,%packed,%weight,%output) : [index,index](index,index,buffer,buffer,buffer)"
+        else:
+            launch = "kernel.launch @llm.projection.q1_0_rows2[%K,%N](%K,%N,%packed,%weight,%output) : [index,index](index,index,buffer,buffer,buffer)"
     elif cohort is None:
         launch = "kernel.launch @ggml_linear_q1_0_q8_1_x4[%R,%K,%N](%C,%K,%N,%packed,%weight,%output) : [index,index,index](index,index,index,buffer,buffer,buffer)"
     else:
@@ -275,6 +278,7 @@ if __name__ == "__main__":
     kernel.decl @ggml_linear_q1_0_q8_1_x4(%R:index,%K:index,%N:index) launch(%rows:index,%width:index,%columns:index,%packed:buffer,%weight:buffer,%output:buffer)
     kernel.decl @llm.projection.q1_0_rows2(%K:index,%N:index) launch(%width:index,%columns:index,%packed:buffer,%weight:buffer,%output:buffer)
     kernel.decl @llm.projection.q1_0_rows2_wave_tile(%K:index,%N:index) launch(%width:index,%columns:index,%packed:buffer,%weight:buffer,%output:buffer)
+    kernel.decl @llm.projection.q1_0_rows2_wave_tile_wide(%K:index,%N:index) launch(%width:index,%columns:index,%packed:buffer,%weight:buffer,%output:buffer)
     kernel.decl @llm.projection.q1_0_cohort(%cohort:index,%R:index,%K:index,%N:index) launch(%cohort:index,%capacity:index,%rows:index,%width:index,%columns:index,%packed:buffer,%weight:buffer,%output:buffer)
     """
     # Cover subgroup channel tails and the actual K-loop maximum before outputs exist.
@@ -296,12 +300,12 @@ if __name__ == "__main__":
     for width, columns in [(128, 1025), (256, 1026)]:
         text += emit_case(1, width, columns, "general", rows2=True)
     # Cover one full wave tile, a lone final pair, and a partial wave tail.
-    for width, columns, kind in [
-        (2048, 16, "exact"),
-        (2048, 17, "exact"),
-        (2048, 31, "general"),
+    for width, columns, kind, tile in [
+        (2048, 16, "exact", 16),
+        (2048, 17, "exact", 16),
+        (2560, 31, "general", 8),
     ]:
-        text += emit_case(1, width, columns, kind, wave_tile=True)
+        text += emit_case(1, width, columns, kind, wave_tile=tile)
     for cohort in (2, 4):
         for rows, width, columns, kind, capacity in [
             (1, 128, 1, "exact", 1),

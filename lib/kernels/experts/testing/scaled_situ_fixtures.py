@@ -27,24 +27,70 @@ def main():
     raw = load(paths["real_weight_fixtures.py"], "situ_raw")
     nv = load(paths["nvfp4_fixtures.py"], "situ_nv")
     baseline = load(paths["baseline_fixtures.py"], "situ_setup")
+    lowbit = load(paths["lowbit256_fixtures.py"], "situ_lowbit")
+    sys.path.insert(0, str(Path(paths["ultralow_fixtures.py"]).parent))
+    ultralow = load(paths["ultralow_fixtures.py"], "situ_lowbit")
+    iq2_s = load(paths["iq2_s_fixtures.py"], "situ_iq2_s")
+    iq3_s = load(paths["iq3_s_fixtures.py"], "situ_iq3_s")
+    anchors = iq3_s.helpers(paths["canonical_fixtures.py"])
     out = h.Emit(model_width=2304)
     out.add(baseline.rows_kernel())
     out.add(
         "template.decl @llm.ffn.scaled_situ_experts(%T:index,%nv:i1,%G:index,%D:index,%count:buffer,%input:buffer,%ids:buffer,%weights:buffer,%gate_up:view<[%G]xi8>,%down:view<[%D]xi8>,%gate_up_scale:buffer,%down_scale:buffer,%output:buffer)"
     )
-    for tag, invalid in ((40, False), (8, False), (40, True)):
-        name = f"scaled_situ_tag{tag}_c17_a2" + ("_invalid_ids" if invalid else "")
-        capacity, active, E, F = 17, 2, 2304, 1152
-        block, stride = (64, 36) if tag == 40 else (32, 34)
-        gate_up_bytes = 128 * E * E // block * stride
-        down_bytes = 128 * E * F // block * stride
+    out.add(
+        "template.decl @llm.ffn.mixed_situ_experts(%T:index,%gt:index,%dt:index,%G:index,%D:index,%count:buffer,%input:buffer,%ids:buffer,%weights:buffer,%gate_up:view<[%G]xi8>,%down:view<[%D]xi8>,%output:buffer)"
+    )
+    layouts = {
+        40: (64, 36),
+        8: (32, 34),
+        12: (256, 144),
+        6: (32, 22),
+        7: (32, 24),
+        19: (256, 50),
+        20: (32, 18),
+        21: (256, 110),
+        22: (256, 82),
+        29: (256, 56),
+        42: (64, 18),
+        **lowbit.BLOCKS,
+    }
+    for gt, dt, capacity, invalid in (
+        (40, 40, 17, False),
+        (8, 8, 17, False),
+        (40, 40, 17, True),
+        (12, 6, 1, False),
+        (12, 8, 1, False),
+        (12, 6, 17, True),
+        (12, 8, 17, False),
+        (20, 7, 17, False),
+        (10, 6, 1, False),
+        (18, 8, 17, False),
+        (19, 42, 1, False),
+        (29, 42, 17, False),
+        (21, 20, 1, False),
+        (22, 20, 17, False),
+    ):
+        active, E, F = min(capacity, 2), 2304, 1152
+        name = (
+            f"scaled_situ_tag{gt}_c{capacity}_a{active}"
+            if gt == dt
+            else f"scaled_situ_g{gt}_d{dt}_c{capacity}_a{active}"
+        )
+        if invalid:
+            name += "_invalid_ids"
+        g_block, g_stride = layouts[gt]
+        d_block, d_stride = layouts[dt]
+        gate_up_bytes = 128 * E * E // g_block * g_stride
+        down_bytes = 128 * E * F // d_block * d_stride
         selected = [127, 17, 0, 17, 127, 0, 17, 0]
         if invalid:
             selected[:2] = [-1, 128]
         outer_g = {0: 0.75, 17: 1.5, 127: 0.5}
         outer_d = {0: 0.25, 17: 2.0, 127: 0.75}
         logical, setups = {}, []
-        for stage, width in (("gate_up", E), ("down", F)):
+        for stage, width, tag in (("gate_up", E, gt), ("down", F, dt)):
+            block, stride = layouts[tag]
             encoded = {}
             for expert in (0, 17, 127):
                 for pattern in range(8 if stage == "gate_up" else 4):
@@ -61,6 +107,88 @@ def main():
                                 )[0]
                                 for c in [low] * 8 + [high] * 8
                             )
+                    elif tag in lowbit.BLOCKS:
+                        wire, values = {10: lowbit.q2_k, 18: lowbit.iq3_xxs}[tag](
+                            expert + pattern * 11
+                        )
+                        values = list(map(h.H, values))
+                    elif tag == 12:
+                        scale, minimum = 2**-10, 2**-12
+                        low, high = code, code + 6
+                        # One nonzero scale/minimum pair for each of the
+                        # eight 32-value groups, including packed groups 4–7.
+                        metadata = bytes([1] * 8 + [0x11] * 4)
+                        wire = packed([scale, minimum], "e") + metadata
+                        wire += bytes([low | (high << 4)]) * 128
+                        values = [
+                            h.H(c * scale - minimum)
+                            for c in ([low] * 32 + [high] * 32) * 4
+                        ]
+                    elif tag == 6:
+                        scale = 2**-9
+                        codes = [code + 16] * 16 + [15 - code] * 16
+                        high = sum((c >> 4) << j for j, c in enumerate(codes))
+                        nibbles = bytes(
+                            (lo & 15) | ((hi & 15) << 4)
+                            for lo, hi in zip(codes[:16], codes[16:])
+                        )
+                        wire = packed([scale], "e") + packed([high], "I") + nibbles
+                        values = [h.H((c - 16) * scale) for c in codes]
+                    elif tag == 7:
+                        scale = 2**-9
+                        minimum = -(1 + (expert + pattern) % 3) * 2**-10
+                        codes = [code] * 16 + [code + 9] * 16
+                        high = sum((c >> 4) << j for j, c in enumerate(codes))
+                        nibbles = bytes(
+                            (lo & 15) | ((hi & 15) << 4)
+                            for lo, hi in zip(codes[:16], codes[16:])
+                        )
+                        wire = (
+                            packed([scale, minimum], "e")
+                            + packed([high], "I")
+                            + nibbles
+                        )
+                        values = [h.H(c * scale + minimum) for c in codes]
+                    elif tag in (19, 29):
+                        wire, decoded = ultralow.iq1_block(
+                            expert + pattern, 0, tag == 29, 1 / 64
+                        )
+                        values = [h.H(value) for value in decoded]
+                    elif tag == 20:
+                        scale = 1 / 512
+                        low, high = code, code + 8
+                        codebook = (
+                            -127,
+                            -104,
+                            -83,
+                            -65,
+                            -49,
+                            -35,
+                            -22,
+                            -10,
+                            1,
+                            13,
+                            25,
+                            38,
+                            53,
+                            69,
+                            89,
+                            113,
+                        )
+                        wire = packed([scale], "e") + bytes([low | (high << 4)]) * 16
+                        values = [codebook[low] * scale] * 16 + [
+                            codebook[high] * scale
+                        ] * 16
+                    elif tag in (21, 22):
+                        encoder = iq3_s.weights if tag == 21 else iq2_s.weights
+                        row = (expert + pattern) % 5
+                        all_wire, all_values = encoder(anchors, 256, row + 1)
+                        wire, values = all_wire[row * stride :], list(
+                            map(h.H, all_values[row])
+                        )
+                    elif tag == 42:
+                        wire, decoded = ultralow.q2_block(expert + pattern, 0)
+                        values = [h.H(value) for value in decoded]
                     else:
                         scale = h.H(0.00137 if stage == "gate_up" else 0.00219)
                         codes = [code if j < 16 else -code - 1 for j in range(32)]
@@ -104,7 +232,7 @@ def main():
                             inputs[row * E + c] * logical["gate_up", expert, p][c]
                             for c in range(E)
                         )
-                        * (outer_g[expert] if tag == 40 else 1)
+                        * (outer_g[expert] if gt == 40 else 1)
                     )
                     for p in range(8)
                 ]
@@ -121,7 +249,7 @@ def main():
                         math.fsum(
                             situ[c] * logical["down", expert, p][c] for c in range(F)
                         )
-                        * (outer_d[expert] if tag == 40 else 1)
+                        * (outer_d[expert] if dt == 40 else 1)
                     )
                     for p in range(4)
                 ]
@@ -164,12 +292,21 @@ def main():
         for key in args[:-1]:
             if key not in ("gate_up", "down"):
                 out.add(f"  func.call @{name}.{key}(%{key}):(buffer)")
+        out.add(f"""  %bits = scalar.constant 2143289344 : i32
+  %nan = scalar.bitcast %bits : i32 to f32
+  %length = index.constant {capacity * E * 4} : offset
+  buffer.fill %nan, %output[%origin], %length : f32""")
         out.end()
         out.func(name + ".expected", args)
         for setup in setups:
             out.add(setup.expected)
         out.add(f"  func.call @{name}.reference(%output):(buffer)")
         out.end()
+        launch = (
+            "  template.apply<@llm.ffn.mixed_situ_experts>(%T,%gt,%dt,%G,%D,%count,%input,%ids,%weights,%g,%d,%output):(index,index,index,index,index,buffer,buffer,buffer,buffer,view<[%G]xi8>,view<[%D]xi8>,buffer)"
+            if gt != dt
+            else "  template.apply<@llm.ffn.scaled_situ_experts>(%T,%nv,%G,%D,%count,%input,%ids,%weights,%g,%d,%gate_up_scale,%down_scale,%output):(index,i1,index,index,buffer,buffer,buffer,buffer,view<[%G]xi8>,view<[%D]xi8>,buffer,buffer,buffer)"
+        )
         out.command(
             name + ".actual",
             args,
@@ -177,17 +314,15 @@ def main():
             + f"""  %T=index.constant {capacity}:index
   %G=index.constant {gate_up_bytes}:index
   %D=index.constant {down_bytes}:index
-  %nv=scalar.constant {str(tag==40).lower()}:i1
+  %nv=scalar.constant {str(gt == 40).lower()}:i1
+  %gt=index.constant {gt}:index
+  %dt=index.constant {dt}:index
   %origin=index.constant 0:offset
   %g=buffer.view %gate_up[%origin]:buffer -> view<[%G]xi8>
   %d=buffer.view %down[%origin]:buffer -> view<[%D]xi8>
-  template.apply<@llm.ffn.scaled_situ_experts>(%T,%nv,%G,%D,%count,%input,%ids,%weights,%g,%d,%gate_up_scale,%down_scale,%output):(index,i1,index,index,buffer,buffer,buffer,buffer,view<[%G]xi8>,view<[%D]xi8>,buffer,buffer,buffer)""",
+"""
+            + launch,
         )
-        tensors = [
-            (key, len(data[key]), "i8", 99)
-            for key in args[:-1]
-            if key not in ("gate_up", "down")
-        ]
         tensors = [
             (
                 key,

@@ -38,19 +38,69 @@ template.decl @llm.projection.policy_rows(%profile: index, %rows: index, %input_
 
 template.decl @llm.projection.matrix(%rows: index, %input_width: index, %output_width: index, %tag: index, %weight_bytes: index, %count: buffer, %input: buffer, %weight: view<[%weight_bytes]xi8>, %output: buffer)
 
-kernel.decl @llm.decoder.residual(%rows: index, %width$30: index) launch(%width$31: index, %count: buffer, %source: buffer, %residual: buffer)
+template.decl @llm.projection.matrix_scaled_residual(%rows: index, %k: index, %n: index, %tag: index, %weight_bytes: index, %factor: f32, %count: buffer, %input: buffer, %weight: view<[%weight_bytes]xi8>, %residual: buffer)
 
-kernel.decl @llm.decoder.publish_kv_h128(%rows: index, %heads: index) launch(%layer: index, %layers: index, %capacity: index, %pool: index, %cache_base: offset, %control_origin: offset, %map_origin: offset, %epoch: buffer, %map: buffer, %key: buffer, %value: buffer, %cache: buffer)
+template.decl @llm.projection.matrix_pair(%rows: index, %k: index, %ln: index, %rn: index, %lt: index, %rt: index, %lb: index, %rb: index, %count: buffer, %input: buffer, %left: view<[%lb]xi8>, %right: view<[%rb]xi8>, %out_left: buffer, %out_right: buffer)
+
+kernel.decl @llm.decoder.publish_kv_padded_value_h128(%rows: index, %heads: index) launch(%value_prefix: index, %value_columns: index, %layer: index, %layers: index, %capacity: index, %pool: index, %cache_base: offset, %control_origin: offset, %map_origin: offset, %epoch: buffer, %map: buffer, %key: buffer, %value: buffer, %count: buffer, %cache: buffer)
 
 template.decl @llm.attention.decode_padded_h128(%key_columns: index, %value_columns: index, %rows: index, %qh: index, %kh: index, %layer: index, %layers: index, %capacity: index, %pool: index, %scale: f32, %cache_base: offset, %control_origin: offset, %map_origin: offset, %epoch: buffer, %map: buffer, %query: buffer, %cache: buffer, %output: buffer)
 
 kernel.decl @llm.decoder.rmsnorm_active(%rows$68: index, %width$69: index) launch(%rows$70: index, %width$71: index, %epsilon: f32, %count: buffer, %input: buffer, %gamma: buffer, %output: buffer)
 
-kernel.decl @llm.decoder.scale_rows(%rows: index) launch(%width: index, %count_capacity: index, %factor: f32, %count: buffer, %input: buffer, %output: buffer)
-
 kernel.decl @minicpm3.split_latent(%rows: index) launch(%count: buffer, %input: buffer, %latent: buffer, %positional: buffer)
 
-kernel.decl @minicpm3.pad_value(%rows: index) launch(%count: buffer, %input: buffer, %output: buffer)
+kernel.decl @llm.rmsnorm.pack_canonical_q8_1_x4_singleton(%width: index) launch(%width_arg: index, %epsilon: f32, %count: buffer, %input: buffer, %gamma: buffer, %output: buffer)
+
+func.decl pure @ggml.q8_1_x4.groups_per_row(%width: index) -> (index)
+
+template.decl @llm.projection.project_packed(%policy: index, %tag: index, %launch_rows: index, %capacity: index, %k: index, %n: index, %bytes: index, %row_origin: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %packed: buffer, %weight: view<[%bytes]xi8>, %output: buffer)
+
+func.def pure inline @llm.projection.canonical_k_codec(%tag: index) -> (i1) {
+  %q4 = index.constant 12 : index
+  %q6 = index.constant 14 : index
+  %is_q4 = index.cmp eq, %tag, %q4 : index
+  %is_q6 = index.cmp eq, %tag, %q6 : index
+  %canonical = scalar.ori %is_q4, %is_q6 : i1
+  func.return %canonical : i1
+}
+
+template.decl @llm.projection.normalized_latent_matrix(%rows: index, %k: index, %n: index, %tag: index, %bytes: index, %epsilon: f32, %count: buffer, %input: buffer, %gamma: view<[%k]xf32>, %weight: view<[%bytes]xi8>, %output: buffer)
+
+template.def<@llm.projection.normalized_latent_matrix> @llm_projection_normalized_latent_matrix(%rows: index, %k: index, %n: index, %tag: index, %bytes: index, %epsilon: f32, %count: buffer, %input: buffer, %gamma: view<[%k]xf32>, %weight: view<[%bytes]xi8>, %output: buffer) {
+  %one = index.constant 1 : index
+  %zero = index.constant 0 : index
+  %minimum = index.constant 256 : index
+  %maximum = index.constant 8192 : index
+  %singleton = index.cmp eq, %rows, %one : index
+  %large_enough = index.cmp uge, %k, %minimum : index
+  %small_enough = index.cmp ule, %k, %maximum : index
+  %remainder = index.rem %k, %minimum : index
+  %aligned = index.cmp eq, %remainder, %zero : index
+  %bounded = scalar.andi %large_enough, %small_enough : i1
+  %valid_k = scalar.andi %bounded, %aligned : i1
+  %codec = func.call pure @llm.projection.canonical_k_codec(%tag) : (index) -> (i1)
+  %shape = scalar.andi %singleton, %valid_k : i1
+  %fused = scalar.andi %shape, %codec : i1
+  scf.if %fused {
+    %groups = func.call pure @ggml.q8_1_x4.groups_per_row(%k) : (index) -> (index)
+    %packet = index.constant 144 : offset
+    %storage_bytes = index.scale %groups, %packet : index, offset -> offset
+    %packed = buffer.alloca<global> align(256) %storage_bytes : buffer
+    %origin = index.constant 0 : offset
+    %dynamic = scalar.constant -1 : i32
+    kernel.launch @llm.rmsnorm.pack_canonical_q8_1_x4_singleton[%k](%k, %epsilon, %count, %input, %gamma, %packed) : [index](index, f32, buffer, buffer, view<[%k]xf32>, buffer)
+    template.apply<@llm.projection.project_packed>(%one, %tag, %rows, %rows, %k, %n, %bytes, %zero, %dynamic, %origin, %count, %packed, %weight, %output) : (index, index, index, index, index, index, index, index, i32, offset, buffer, buffer, view<[%bytes]xi8>, buffer)
+  } else {
+    %word = index.constant 4 : offset
+    %elements = index.mul %rows, %k : index
+    %storage_bytes = index.scale %elements, %word : index, offset -> offset
+    %normal = buffer.alloca<global> align(256) %storage_bytes : buffer
+    kernel.launch @llm.decoder.rmsnorm_active[%rows, %k](%rows, %k, %epsilon, %count, %input, %gamma, %normal) : [index, index](index, index, f32, buffer, buffer, view<[%k]xf32>, buffer)
+    template.apply<@llm.projection.matrix>(%rows, %k, %n, %tag, %bytes, %count, %normal, %weight, %output) : (index, index, index, index, index, buffer, buffer, view<[%bytes]xi8>, buffer)
+  }
+  template.return
+}
 
 kernel.decl @minicpm3.compact_value(%rows: index) launch(%count: buffer, %input: buffer, %output: buffer)
 
@@ -97,9 +147,6 @@ command.def @loom_port.decoder.attention(%layer: index, %phase: index, %rows: in
   %qa_n = index.mul %physical_rows, %qa_width : index
   %qa_bytes = index.scale %qa_n, %word : index, offset -> offset
   %qa = buffer.alloca<global> align(256) %qa_bytes : buffer
-  %qn_n = index.mul %rows, %qa_width : index
-  %qn_bytes = index.scale %qn_n, %word : index, offset -> offset
-  %qn = buffer.alloca<global> align(256) %qn_bytes : buffer
   %qb_n = index.mul %physical_rows, %qb_width : index
   %qb_bytes = index.scale %qb_n, %word : index, offset -> offset
   %qb = buffer.alloca<global> align(256) %qb_bytes : buffer
@@ -109,9 +156,6 @@ command.def @loom_port.decoder.attention(%layer: index, %phase: index, %rows: in
   %latent_n = index.mul %rows, %latent_width : index
   %latent_bytes = index.scale %latent_n, %word : index, offset -> offset
   %latent = buffer.alloca<global> align(256) %latent_bytes : buffer
-  %kn_n = index.mul %rows, %latent_width : index
-  %kn_bytes = index.scale %kn_n, %word : index, offset -> offset
-  %kn = buffer.alloca<global> align(256) %kn_bytes : buffer
   %positional_n = index.mul %rows, %positional_width : index
   %positional_bytes = index.scale %positional_n, %word : index, offset -> offset
   %positional = buffer.alloca<global> align(256) %positional_bytes : buffer
@@ -124,18 +168,12 @@ command.def @loom_port.decoder.attention(%layer: index, %phase: index, %rows: in
   %key_n = index.mul %rows, %packed_width : index
   %key_bytes = index.scale %key_n, %word : index, offset -> offset
   %key = buffer.alloca<global> align(256) %key_bytes : buffer
-  %value_n = index.mul %rows, %packed_width : index
-  %value_bytes = index.scale %value_n, %word : index, offset -> offset
-  %value = buffer.alloca<global> align(256) %value_bytes : buffer
   %attended_n = index.mul %rows, %packed_width : index
   %attended_bytes = index.scale %attended_n, %word : index, offset -> offset
   %attended = buffer.alloca<global> align(256) %attended_bytes : buffer
   %compact_n = index.mul %rows, %compact_width : index
   %compact_bytes = index.scale %compact_n, %word : index, offset -> offset
   %compact = buffer.alloca<global> align(256) %compact_bytes : buffer
-  %projected_n = index.mul %physical_rows, %hidden : index
-  %projected_bytes = index.scale %projected_n, %word : index, offset -> offset
-  %projected = buffer.alloca<global> align(256) %projected_bytes : buffer
   %qa_w = command.parameter %parameters, "blk.{}.attn_q_a.weight"[%layer] : view<[%qa_b]xi8>
   %qb_w = command.parameter %parameters, "blk.{}.attn_q_b.weight"[%layer] : view<[%qb_b]xi8>
   %ka_w = command.parameter %parameters, "blk.{}.attn_kv_a_mqa.weight"[%layer] : view<[%ka_b]xi8>
@@ -144,15 +182,28 @@ command.def @loom_port.decoder.attention(%layer: index, %phase: index, %rows: in
   %qgamma = command.parameter %parameters, "blk.{}.attn_q_a_norm.weight"[%layer] : view<[%qa_width]xf32>
   %kgamma = command.parameter %parameters, "blk.{}.attn_kv_a_norm.weight"[%layer] : view<[%latent_width]xf32>
   %factors = command.parameter %parameters, "rope_factors_short.weight" : view<[%factor_count]xf32>
-  template.apply<@llm.projection.matrix>(%rows, %hidden, %qa_width, %qa_t, %qa_b, %count, %normalized, %qa_w, %qa) : (index, index, index, index, index, buffer, buffer, view<[%qa_b]xi8>, buffer)
-  kernel.launch @llm.decoder.rmsnorm_active[%rows, %qa_width](%rows, %qa_width, %epsilon, %count, %qa, %qgamma, %qn) : [index, index](index, index, f32, buffer, buffer, view<[%qa_width]xf32>, buffer)
-  template.apply<@llm.projection.matrix>(%rows, %qa_width, %qb_width, %qb_t, %qb_b, %count, %qn, %qb_w, %qb) : (index, index, index, index, index, buffer, buffer, view<[%qb_b]xi8>, buffer)
-  // KV-a may have an unaligned output width; keep the canonical projection.
-  %canonical = index.constant 1 : index
-  template.apply<@llm.projection.policy_rows>(%canonical, %rows, %hidden, %ka_width, %ka_t, %ka_b, %count, %normalized, %ka_w, %ka) : (index, index, index, index, index, index, buffer, buffer, view<[%ka_b]xi8>, buffer)
+  // In a singleton, the two canonical projections share the same Q8 packet.
+  // Keep the original per-role policy on other codecs and prefill capacities.
+  %one_row = index.constant 1 : index
+  %singleton = index.cmp eq, %rows, %one_row : index
+  %query_canonical = func.call pure @llm.projection.canonical_k_codec(%qa_t) : (index) -> (i1)
+  %key_canonical = func.call pure @llm.projection.canonical_k_codec(%ka_t) : (index) -> (i1)
+  %both_canonical = scalar.andi %query_canonical, %key_canonical : i1
+  %share = scalar.andi %singleton, %both_canonical : i1
+  scf.if %share {
+    template.apply<@llm.projection.matrix_pair>(%rows, %hidden, %qa_width, %ka_width, %qa_t, %ka_t, %qa_b, %ka_b, %count, %normalized, %qa_w, %ka_w, %qa, %ka) : (index, index, index, index, index, index, index, index, buffer, buffer, view<[%qa_b]xi8>, view<[%ka_b]xi8>, buffer, buffer)
+  } else {
+    template.apply<@llm.projection.matrix>(%rows, %hidden, %qa_width, %qa_t, %qa_b, %count, %normalized, %qa_w, %qa) : (index, index, index, index, index, buffer, buffer, view<[%qa_b]xi8>, buffer)
+  }
+  template.apply<@llm.projection.normalized_latent_matrix>(%rows, %qa_width, %qb_width, %qb_t, %qb_b, %epsilon, %count, %qa, %qgamma, %qb_w, %qb) : (index, index, index, index, index, f32, buffer, buffer, view<[%qa_width]xf32>, view<[%qb_b]xi8>, buffer)
+  %yes = scalar.constant true : i1
+  %separate = scalar.xori %share, %yes : i1
+  scf.if %separate {
+    %canonical = index.constant 1 : index
+    template.apply<@llm.projection.policy_rows>(%canonical, %rows, %hidden, %ka_width, %ka_t, %ka_b, %count, %normalized, %ka_w, %ka) : (index, index, index, index, index, index, buffer, buffer, view<[%ka_b]xi8>, buffer)
+  }
   kernel.launch @minicpm3.split_latent[%rows](%count, %ka, %latent, %positional) : [index](buffer, buffer, buffer, buffer)
-  kernel.launch @llm.decoder.rmsnorm_active[%rows, %latent_width](%rows, %latent_width, %epsilon, %count, %latent, %kgamma, %kn) : [index, index](index, index, f32, buffer, buffer, view<[%latent_width]xf32>, buffer)
-  template.apply<@llm.projection.matrix>(%rows, %latent_width, %kb_width, %kb_t, %kb_b, %count, %kn, %kb_w, %kb) : (index, index, index, index, index, buffer, buffer, view<[%kb_b]xi8>, buffer)
+  template.apply<@llm.projection.normalized_latent_matrix>(%rows, %latent_width, %kb_width, %kb_t, %kb_b, %epsilon, %count, %latent, %kgamma, %kb_w, %kb) : (index, index, index, index, index, f32, buffer, buffer, view<[%latent_width]xf32>, view<[%kb_b]xi8>, buffer)
   %minimum_rows = index.constant 64 : index
   %minimum_heads = index.constant 4 : index
   %wide_rows = index.cmp uge, %rows, %minimum_rows : index
@@ -167,12 +218,9 @@ command.def @loom_port.decoder.attention(%layer: index, %phase: index, %rows: in
     kernel.launch @minicpm3.prepare_query[%rows](%capacity, %step, %control_origin, %epoch, %qb, %positional, %factors, %query) : [index](index, f32, offset, buffer, buffer, buffer, view<[%factor_count]xf32>, buffer)
     kernel.launch @minicpm3.prepare_key[%rows](%capacity, %step, %control_origin, %epoch, %kb, %positional, %factors, %key) : [index](index, f32, offset, buffer, buffer, buffer, view<[%factor_count]xf32>, buffer)
   }
-  kernel.launch @minicpm3.pad_value[%rows](%count, %kb, %value) : [index](buffer, buffer, buffer)
-  kernel.launch @llm.decoder.publish_kv_h128[%rows, %heads](%layer, %layers, %capacity, %pool, %cache_base, %control_origin, %map_origin, %epoch, %map, %key, %value, %cache) : [index, index](index, index, index, index, offset, offset, offset, buffer, buffer, buffer, buffer, buffer)
+  kernel.launch @llm.decoder.publish_kv_padded_value_h128[%rows, %heads](%nonrot, %value_head, %layer, %layers, %capacity, %pool, %cache_base, %control_origin, %map_origin, %epoch, %map, %key, %kb, %count, %cache) : [index, index](index, index, index, index, index, index, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer)
   template.apply<@llm.attention.decode_padded_h128>(%query_head, %value_head, %rows, %heads, %heads, %layer, %layers, %capacity, %pool, %scale, %cache_base, %control_origin, %map_origin, %epoch, %map, %query, %cache, %attended) : (index, index, index, index, index, index, index, index, index, f32, offset, offset, offset, buffer, buffer, buffer, buffer, buffer)
   kernel.launch @minicpm3.compact_value[%rows](%count, %attended, %compact) : [index](buffer, buffer, buffer)
-  template.apply<@llm.projection.matrix>(%rows, %compact_width, %hidden, %o_t, %o_b, %count, %compact, %o_w, %projected) : (index, index, index, index, index, buffer, buffer, view<[%o_b]xi8>, buffer)
-  kernel.launch @llm.decoder.scale_rows[%rows](%hidden, %rows, %res_scale, %count, %projected, %projected) : [index](index, index, f32, buffer, buffer, buffer)
-  kernel.launch @llm.decoder.residual[%rows, %hidden](%hidden, %count, %projected, %residual) : [index, index](index, buffer, buffer, buffer)
+  template.apply<@llm.projection.matrix_scaled_residual>(%rows, %compact_width, %hidden, %o_t, %o_b, %res_scale, %count, %compact, %o_w, %residual) : (index, index, index, index, index, f32, buffer, buffer, view<[%o_b]xi8>, buffer)
   command.return
 }

@@ -9,7 +9,7 @@
 // A zero combine grid proves no combine workgroups, not no physical submission.
 func.decl @llm.decoder.position(%row: index, %rows: index, %capacity: index, %origin: offset, %epoch: buffer) -> (i1, index)
 
-template.decl @llm.attention.h128_split_body(%rows0: index, %kv_heads0: index, %layer0: index, %layers: index, %capacity0: index, %pool0: index, %scale: f32, %cache_base: offset, %control_origin: offset, %map_origin: offset, %epoch: buffer, %map: buffer, %query: buffer, %cache: buffer, %workspace: buffer, %heads0: index, %head0: index, %split0: index, %lane0: index, %slots0: index, %query_origin: offset, %state_origin: offset) -> (i1, f32, f32, f32)
+template.decl @llm.attention.h128_split_body(%rows0: index, %kv_heads0: index, %layer0: index, %layers: index, %capacity0: index, %pool0: index, %scale: f32, %cache_base: offset, %control_origin: offset, %map_origin: offset, %epoch: buffer, %map: buffer, %query: buffer, %cache: buffer, %workspace: buffer, %heads0: index, %head0: index, %split0: index, %lane0: index, %packet: index, %slots0: index, %query_origin: offset, %state_origin: offset) -> (i1, f32, f32, f32)
 
 template.decl @llm.attention.h128_combine_body(%capacity0: index, %control_origin: offset, %epoch: buffer, %workspace: buffer, %output: buffer, %rows0: index, %heads0: index, %head0: index, %row0: index, %lane0: index, %slots0: index, %active0: index, %state_origin: offset, %output_origin: offset)
 
@@ -58,7 +58,7 @@ kernel.def @llm.attention.decode_state_h128(%heads0: index, %parts0: index) {
   %part = kernel.workgroup.id<y> : index
   %lane = kernel.workitem.id<x> : index
   %one = index.constant 1 : index
-  %valid, %maximum, %denominator, %numerator = template.apply<@llm.attention.h128_split_body>(%one, %kv_heads, %layer, %layers, %capacity, %pool, %scale, %cache_base, %control_origin, %map_origin, %epoch, %map, %query, %cache, %state, %heads, %head, %part, %lane, %slots, %query_origin, %state_origin) : (index, index, index, index, index, index, f32, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, index, index, index, index, index, offset, offset) -> (i1, f32, f32, f32)
+  %valid, %maximum, %denominator, %numerator = template.apply<@llm.attention.h128_split_body>(%one, %kv_heads, %layer, %layers, %capacity, %pool, %scale, %cache_base, %control_origin, %map_origin, %epoch, %map, %query, %cache, %state, %heads, %head, %part, %lane, %one, %slots, %query_origin, %state_origin) : (index, index, index, index, index, index, f32, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, index, index, index, index, index, index, offset, offset) -> (i1, f32, f32, f32)
   %single = index.cmp eq, %parts, %one : index
   scf.if %single {
     %value = scf.if %valid -> (f32) {

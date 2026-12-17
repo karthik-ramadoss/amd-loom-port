@@ -8,17 +8,27 @@ config.decl @qwen4exp.model.hyperconnection_rank : index
 
 config.decl @qwen4exp.model.verification_width : %v: index where [range(%v, 0, 8)]
 
+config.decl @qwen4exp.model.output_norm_tag : index
+
+config.decl @qwen4exp.model.output_down_tag : index
+
+config.decl @qwen4exp.model.output_up_tag : index
+
+config.decl @qwen4exp.model.output_tag : index
+
 kernel.decl @qwen4exp_select_head_row() launch(%epoch: buffer, %residual: buffer, %count: buffer, %selected: buffer)
 
 kernel.decl @qwen4exp_select_verify_head_row() launch(%step: index, %epoch: buffer, %residual: buffer, %count: buffer, %selected: buffer)
 
 kernel.decl @qwen4exp_publish_verify_head() launch(%step: index, %count: buffer, %id: buffer, %predictions: buffer)
 
-kernel.decl @qwen4exp_hc_normalize(%enabled: i1, %rows: index) launch(%capacity: index, %count: buffer, %residual: buffer, %gamma: buffer, %normalized: buffer)
+kernel.decl @qwen4exp_hc_normalize(%enabled: i1, %rows: index, %bf16_gamma$23: i1) launch(%bf16_gamma$24: i1, %capacity: index, %count: buffer, %residual: buffer, %gamma: buffer, %normalized: buffer)
 
-kernel.decl @qwen4exp_hc_down(%rows: index) launch(%capacity: index, %count: buffer, %input: buffer, %weight: buffer, %lowrank: buffer)
+kernel.decl @qwen4exp_hc_down(%rows: index, %tag$28: index) launch(%tag$29: index, %capacity: index, %count: buffer, %input: buffer, %weight: buffer, %lowrank: buffer)
 
-kernel.decl @qwen4exp_hc_up_mix(%enabled: i1, %rows: index) launch(%capacity: index, %count: buffer, %normalized: buffer, %lowrank: buffer, %weight: buffer, %mixed: buffer)
+kernel.decl @qwen4exp_output_hc_down(%tag$35: index) launch(%tag$36: index, %count: buffer, %input: buffer, %weight: buffer, %lowrank: buffer)
+
+kernel.decl @qwen4exp_hc_up_mix(%enabled: i1, %rows: index, %tag: index) launch(%capacity: index, %weight_tag: index, %count: buffer, %normalized: buffer, %lowrank: buffer, %weight: buffer, %mixed: buffer)
 
 kernel.decl @qwen4exp_vocabulary() launch(%count: buffer, %mixed: buffer, %weight: buffer, %logits: buffer)
 
@@ -27,6 +37,13 @@ kernel.decl @qwen4exp_verify_vocabulary_pair() launch(%count0: buffer, %count1: 
 kernel.decl @qwen4exp_greedy() launch(%count: buffer, %logits: buffer, %ids: buffer)
 
 command.def public @qwen4exp_head() launch(%epoch: buffer, %residual: buffer, %gamma: buffer, %down: buffer, %up: buffer, %weight: buffer, %ids: buffer) {
+  %down_tag = config.get @qwen4exp.model.output_down_tag : index
+  %up_tag = config.get @qwen4exp.model.output_up_tag : index
+  command.launch @qwen4exp_head_typed[%down_tag, %up_tag](%epoch, %residual, %gamma, %down, %up, %weight, %ids) : [index, index](buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+command.def @qwen4exp_head_typed(%down_tag: index, %up_tag: index) launch(%epoch: buffer, %residual: buffer, %gamma: buffer, %down: buffer, %up: buffer, %weight: buffer, %ids: buffer) {
   %E = config.get @loom_port.model.hidden_size : index
   %stream_bytes = index.constant 8 : offset
   %wide = index.scale %E, %stream_bytes : index, offset -> offset
@@ -34,14 +51,18 @@ command.def public @qwen4exp_head() launch(%epoch: buffer, %residual: buffer, %g
   %count_size = index.constant 12 : offset
   %count = buffer.alloca<global> align(256) %count_size : buffer
   kernel.launch @qwen4exp_select_head_row(%epoch, %residual, %count, %selected) : (buffer, buffer, buffer, buffer)
-  command.launch @qwen4exp_head_selected(%count, %selected, %gamma, %down, %up, %weight, %ids) : (buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.launch @qwen4exp_head_selected_typed[%down_tag, %up_tag](%count, %selected, %gamma, %down, %up, %weight, %ids) : [index, index](buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   command.return
 }
 
 command.def public @qwen4exp_verify_head() launch(%epoch: buffer, %residual: buffer, %gamma: buffer, %down: buffer, %up: buffer, %weight: buffer, %predictions: buffer) {
   %width = config.get @qwen4exp.model.verification_width : index
   %two = index.constant 2 : index
-  %paired = index.cmp eq, %width, %two : index
+  %output_tag = config.get @qwen4exp.model.output_tag : index
+  %q8 = index.constant 8 : index
+  %is_q8 = index.cmp eq, %output_tag, %q8 : index
+  %two_rows = index.cmp eq, %width, %two : index
+  %paired = scalar.andi %is_q8, %two_rows : i1
   scf.if %paired {
     command.launch @qwen4exp_verify_head_pair(%epoch, %residual, %gamma, %down, %up, %weight, %predictions) : (buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   } else {
@@ -103,6 +124,13 @@ command.def @qwen4exp_verify_head_serial() launch(%epoch: buffer, %residual: buf
 }
 
 command.def @qwen4exp_head_mix() launch(%count: buffer, %selected: buffer, %gamma: buffer, %down: buffer, %up: buffer, %mixed: buffer) {
+  %down_tag = config.get @qwen4exp.model.output_down_tag : index
+  %up_tag = config.get @qwen4exp.model.output_up_tag : index
+  command.launch @qwen4exp_head_mix_typed[%down_tag, %up_tag](%count, %selected, %gamma, %down, %up, %mixed) : [index, index](buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+command.def @qwen4exp_head_mix_typed(%down_tag: index, %up_tag: index) launch(%count: buffer, %selected: buffer, %gamma: buffer, %down: buffer, %up: buffer, %mixed: buffer) {
   %E = config.get @loom_port.model.hidden_size : index
   %R = config.get @qwen4exp.model.hyperconnection_rank : index
   %stream_bytes = index.constant 8 : offset
@@ -113,13 +141,29 @@ command.def @qwen4exp_head_mix() launch(%count: buffer, %selected: buffer, %gamm
   %lowrank = buffer.alloca<global> align(256) %rank : buffer
   %one = index.constant 1 : index
   %yes = scalar.constant true : i1
-  kernel.launch @qwen4exp_hc_normalize[%yes, %one](%one, %count, %selected, %gamma, %normalized) : [i1, index](index, buffer, buffer, buffer, buffer)
-  kernel.launch @qwen4exp_hc_down[%one](%one, %count, %normalized, %down, %lowrank) : [index](index, buffer, buffer, buffer, buffer)
-  kernel.launch @qwen4exp_hc_up_mix[%yes, %one](%one, %count, %normalized, %lowrank, %up, %mixed) : [i1, index](index, buffer, buffer, buffer, buffer, buffer)
+  %norm_tag = config.get @qwen4exp.model.output_norm_tag : index
+  %bf16 = index.constant 30 : index
+  %bf16_gamma = index.cmp eq, %norm_tag, %bf16 : index
+  kernel.launch @qwen4exp_hc_normalize[%yes, %one, %bf16_gamma](%bf16_gamma, %one, %count, %selected, %gamma, %normalized) : [i1, index, i1](i1, index, buffer, buffer, buffer, buffer)
+  %q8 = index.constant 8 : index
+  %is_q8 = index.cmp eq, %down_tag, %q8 : index
+  scf.if %is_q8 {
+    kernel.launch @qwen4exp_hc_down[%one, %q8](%q8, %one, %count, %normalized, %down, %lowrank) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  } else {
+    kernel.launch @qwen4exp_output_hc_down[%down_tag](%down_tag, %count, %normalized, %down, %lowrank) : [index](index, buffer, buffer, buffer, buffer)
+  }
+  kernel.launch @qwen4exp_hc_up_mix[%yes, %one, %up_tag](%one, %up_tag, %count, %normalized, %lowrank, %up, %mixed) : [i1, index, index](index, index, buffer, buffer, buffer, buffer, buffer)
   command.return
 }
 
 command.def @qwen4exp_head_selected() launch(%count: buffer, %selected: buffer, %gamma: buffer, %down: buffer, %up: buffer, %weight: buffer, %ids: buffer) {
+  %down_tag = config.get @qwen4exp.model.output_down_tag : index
+  %up_tag = config.get @qwen4exp.model.output_up_tag : index
+  command.launch @qwen4exp_head_selected_typed[%down_tag, %up_tag](%count, %selected, %gamma, %down, %up, %weight, %ids) : [index, index](buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+command.def @qwen4exp_head_selected_typed(%down_tag: index, %up_tag: index) launch(%count: buffer, %selected: buffer, %gamma: buffer, %down: buffer, %up: buffer, %weight: buffer, %ids: buffer) {
   %E = config.get @loom_port.model.hidden_size : index
   %V = config.get @loom_port.model.vocabulary_size : index
   %bf16_bytes = index.constant 2 : offset
@@ -128,7 +172,7 @@ command.def @qwen4exp_head_selected() launch(%count: buffer, %selected: buffer, 
   %logits_size = index.scale %V, %word_bytes : index, offset -> offset
   %mixed = buffer.alloca<global> align(256) %narrow : buffer
   %logits = buffer.alloca<global> align(256) %logits_size : buffer
-  command.launch @qwen4exp_head_mix(%count, %selected, %gamma, %down, %up, %mixed) : (buffer, buffer, buffer, buffer, buffer, buffer)
+  command.launch @qwen4exp_head_mix_typed[%down_tag, %up_tag](%count, %selected, %gamma, %down, %up, %mixed) : [index, index](buffer, buffer, buffer, buffer, buffer, buffer)
   kernel.launch @qwen4exp_vocabulary(%count, %mixed, %weight, %logits) : (buffer, buffer, buffer, buffer)
   kernel.launch @qwen4exp_greedy(%count, %logits, %ids) : (buffer, buffer, buffer)
   command.return

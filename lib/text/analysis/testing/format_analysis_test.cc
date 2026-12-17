@@ -2915,18 +2915,24 @@ TEST(TextFormatAnalysisTest, OnlyCanonicalFutureReasoningDefinesCapture) {
 }
 
 TEST(TextFormatAnalysisTest,
-     GeneratedFunctionRecordUsesOriginalAbsentFieldFallback) {
-  const std::string source = Frame(
-      "{{ m.content }}{% if m.tool_calls %}{% for c in m.tool_calls %}"
-      "{{ c.function.content_type if c.function.content_type is defined else 'json' }}"
-      "{{ '<call>{\"name\":' }}{{ c.function.name|tojson }}"
-      "{{ ',\"arguments\":' }}{{ c.function.arguments|tojson }}{{ '}</call>' }}"
-      "{% endfor %}{% endif %}");
-  TextFormatAnalysis result;
-  Diagnostic diagnostic;
-  ASSERT_TRUE(AnalyzeTextFormat(source, "function-shape.jinja", {}, &result,
-                                &diagnostic))
-      << diagnostic.message;
+     GeneratedToolRecordsUseOriginalAbsentFieldFallback) {
+  for (const std::string_view field : {"c.function.content_type", "c.id"}) {
+    SCOPED_TRACE(field);
+    const std::string access(field);
+    const std::string source = Frame(
+        "{{ m.content }}{% if m.tool_calls %}{% for c in m.tool_calls %}"
+        "{{ " +
+        access + " if " + access +
+        " is defined else 'json' }}"
+        "{{ '<call>{\"name\":' }}{{ c.function.name|tojson }}"
+        "{{ ',\"arguments\":' }}{{ c.function.arguments|tojson }}{{ '}</call>' }}"
+        "{% endfor %}{% endif %}");
+    TextFormatAnalysis result;
+    Diagnostic diagnostic;
+    ASSERT_TRUE(
+        AnalyzeTextFormat(source, "call-shape.jinja", {}, &result, &diagnostic))
+        << diagnostic.message;
+  }
 }
 
 TEST(TextFormatAnalysisTest, GeneratedFunctionShapeNeedsAnExistingCall) {
@@ -3613,6 +3619,72 @@ std::string LeadingPrefixSource(std::string_view second_role = "developer",
                          : std::string("{{ '</turn>' }}")) +
          "{% endif %}{% endfor %}{% if add_generation_prompt %}{{ '<A>' }}"
          "{% endif %}";
+}
+
+TEST(TextFormatAnalysisTest, GuardedLeadingRecordAliasesExcludeAssistant) {
+  for (auto role : {"developer", "assistant"}) {
+    SCOPED_TRACE(role);
+    auto source = LeadingPrefixSource(role, false);
+    const auto declaration = source.find("{% set num_sys");
+    ASSERT_NE(declaration, std::string::npos);
+    const std::string aliases =
+        "{% set first = messages[0] if messages | length > 0 else none %}"
+        "{% set second = messages[1] if messages | length > 1 else none %}";
+    source.insert(declaration, aliases);
+    for (const auto &[indexed, guarded] :
+         {std::pair{"messages[0].role", "first.role"},
+          std::pair{"messages[1].role", "second.role"}}) {
+      size_t offset = 0;
+      while ((offset = source.find(indexed, offset)) != std::string::npos) {
+        source.replace(offset, std::string_view(indexed).size(), guarded);
+        offset += std::string_view(guarded).size();
+      }
+    }
+    const auto first = source.find("{% if first.role");
+    ASSERT_NE(first, std::string::npos);
+    source.insert(first + std::string_view("{% if ").size(), "first and (");
+    const auto end = source.find(" %}", first);
+    ASSERT_NE(end, std::string::npos);
+    source.insert(end, ")");
+    const auto second = source.find("messages | length > 1 and");
+    ASSERT_NE(second, std::string::npos);
+    source.replace(second, std::string_view("messages | length > 1").size(),
+                   "second");
+    Diagnostic diagnostic;
+    TextFormatAnalysis result;
+    const bool accepted = AnalyzeTextFormat(source, "leading-alias.jinja", {},
+                                            &result, &diagnostic);
+    EXPECT_EQ(accepted, std::string_view(role) == "developer")
+        << diagnostic.message;
+  }
+}
+
+TEST(TextFormatAnalysisTest, ToolResultReorderRequiresAppendPreservation) {
+  constexpr auto body =
+      "{% set ns = namespace(out=[], pending=[]) %}"
+      "{% for m in messages + [none] %}"
+      "{% if m is none or m.role != 'tool' %}"
+      "{% if ns.pending %}{% set ns.pending = ns.pending | sort(attribute='key') %}{% endif %}"
+      "{% for item in ns.pending %}{% set ns.out = ns.out + [item.message] %}{% endfor %}"
+      "{% set ns.pending = [] %}"
+      "{% if not (m is none) %}{% set ns.out = ns.out + [m] %}{% endif %}"
+      "{% else %}{% set ns.pending = ns.pending + [{'key': m.name, 'message': m}] %}"
+      "{% endif %}{% endfor %}{% set history = ns.out %}"
+      "{% for row in history %}{{ '<' + row.role + '>' + row.content + '</turn>' }}"
+      "{% endfor %}{% if add_generation_prompt %}{{ '<assistant>' }}{% endif %}";
+  for (bool keep_tail : {false, true}) {
+    SCOPED_TRACE(keep_tail);
+    const std::string source =
+        std::string(keep_tail ? "{% set messages = messages %}"
+                              : "{% set messages = messages[:-1] %}") +
+        body;
+    Diagnostic diagnostic;
+    TextFormatAnalysis result;
+    EXPECT_EQ(AnalyzeTextFormat(source, "tool-reorder.jinja", {}, &result,
+                                &diagnostic),
+              keep_tail)
+        << diagnostic.message;
+  }
 }
 
 TEST(TextFormatAnalysisTest, EmptyTargetRoutesRemainNonAdmitted) {
@@ -6049,85 +6121,157 @@ TEST(TextFormatAnalysisTest, RecordProofCannotHideReachableMediaLoops) {
 }
 
 TEST(TextFormatAnalysisTest, FutureNullLoopKeepsGuardedNativeFailure) {
-  const auto source =
+  const std::string loop = "{% for piece in value %}{% set media.n=media.n+1 %}"
+                           "{{ piece.text }}{% endfor %}";
+  const auto direct =
       std::string("{% set media=namespace(n=0) %}") +
       Frame("{% if m.content is string %}{{ m.content }}{% else %}"
             "{% for piece in m.content %}{% set media.n=media.n+1 %}"
             "{{ piece.text }}{% endfor %}{% endif %}");
+  const auto private_macro =
+      "{% macro collect(value) %}{% if value is string %}{{ value }}"
+      "{% else %}{% set media=namespace(n=0) %}" +
+      loop + "{% endif %}{% endmacro %}" + Frame("{{ collect(m.content) }}");
+  const auto literal_reset =
+      std::string("{% set media=namespace(buffer='') %}") +
+      Frame("{% if m.content is string %}{{ m.content }}{% else %}"
+            "{% set media.buffer='' %}"
+            "{% for piece in m.content %}{{ piece.text }}{% endfor %}"
+            "{{ media.buffer }}{% endif %}");
+  for (const auto &source : {direct, private_macro, literal_reset}) {
+    SCOPED_TRACE(source);
+    TextFormatAnalysis analysis;
+    Diagnostic diagnostic;
+    ASSERT_TRUE(AnalyzeTextFormat(source, "null-content-loop.jinja", {},
+                                  &analysis, &diagnostic))
+        << diagnostic.message;
+    ASSERT_FALSE(analysis.alternatives.empty());
+    const TextFormatPart *choice = nullptr;
+    for (const auto &part : analysis.alternatives.front().assistant_pattern)
+      if (!part.otherwise_error_statements.body.empty())
+        choice = &part;
+    ASSERT_NE(choice, nullptr);
+    ASSERT_EQ(choice->otherwise_error_statements.body.size(), 1u);
+    const auto &header = choice->otherwise_error_statements.body.front();
+    EXPECT_EQ(header.kind, Node::Kind::For);
+    EXPECT_EQ(header.text, "piece");
+    EXPECT_TRUE(header.body.empty());
+    EXPECT_TRUE(header.otherwise.empty());
+    EXPECT_EQ(header.expression.kind, Expr::Kind::Name);
+    EXPECT_EQ(analysis.predicate_bindings.at(header.expression.text),
+              TextCapture::Content);
+    EXPECT_EQ(header.offset, source.find("{% for piece") + 2);
+
+    hrx::text::serve::internal::RecipeBuilder builder(analysis, source);
+    Template recipe;
+    std::string error;
+    ASSERT_TRUE(builder.BuildTurn(
+        analysis.alternatives.front().assistant_pattern, {}, &recipe, &error))
+        << error;
+    GeneratedTemplate turn, original;
+    ASSERT_TRUE(CompileTemplateRenderer(source, "null-content-recipe.jinja",
+                                        recipe, &turn, &diagnostic))
+        << diagnostic.message;
+    EXPECT_EQ(std::find(turn.external_bindings.begin(),
+                        turn.external_bindings.end(), "media"),
+              turn.external_bindings.end());
+    ASSERT_TRUE(CompileTemplate(source, "null-content-original.jinja",
+                                &original, &diagnostic))
+        << diagnostic.message;
+    {
+      constexpr bool bytecode = false;
+      auto native = PrepareProduct(turn, bytecode);
+      auto renderer = PrepareProduct(original, bytecode);
+      auto adaptation = PrepareSelection(
+          source, analysis.adaptation_selector_template, bytecode, &analysis);
+      ASSERT_NE(native, nullptr);
+      ASSERT_NE(renderer, nullptr);
+      ASSERT_NE(adaptation, nullptr);
+      std::string actual;
+      ASSERT_TRUE(native->Render("{" + Quote(builder.assistant_binding()) +
+                                     R"(:{"content":"PAYLOAD"}})",
+                                 &actual, &error))
+          << error;
+      EXPECT_EQ(actual, "<turn>assistant:PAYLOAD</turn>");
+      actual = "preserved";
+      EXPECT_FALSE(native->Render("{" + Quote(builder.assistant_binding()) +
+                                      R"(:{"content":null}})",
+                                  &actual, &error));
+      EXPECT_EQ(actual, "preserved");
+      EXPECT_FALSE(error.empty());
+
+      const std::string message =
+          R"({"role":"assistant","content":[{"text":"A"},{"text":"B"}]})";
+      const auto environment =
+          "{\"messages\":[" + message + "],\"add_generation_prompt\":false}";
+      ASSERT_TRUE(renderer->Render(environment, &actual, &error)) << error;
+      EXPECT_EQ(actual, "<turn>assistant:AB</turn>");
+      int64_t bits = -1, mode = -1;
+      ASSERT_TRUE(Select(
+          *adaptation,
+          WorkerEnvironment(analysis, environment, message, 0, "null", 0),
+          &bits, &mode));
+      TextAdaptation facts;
+      ASSERT_TRUE(DecodeTextAdaptation(bits, &facts));
+      EXPECT_TRUE(facts.content_observes_representation);
+    }
+  }
+}
+
+TEST(TextFormatAnalysisTest, FailedContentArmDoesNotExportLocalBinding) {
+  const auto source =
+      Frame("{% if m.content is string %}{% set body=m.content %}{% else %}"
+            "{% set body=namespace(text='') %}"
+            "{% for part in m.content %}"
+            "{% set body.text=body.text~part.text %}{% endfor %}"
+            "{% set body=body.text %}{% endif %}{{ body }}");
   TextFormatAnalysis analysis;
   Diagnostic diagnostic;
-  ASSERT_TRUE(AnalyzeTextFormat(source, "null-content-loop.jinja", {},
-                                &analysis, &diagnostic))
+  ASSERT_TRUE(AnalyzeTextFormat(source, "content-join.jinja", {}, &analysis,
+                                &diagnostic))
       << diagnostic.message;
   ASSERT_FALSE(analysis.alternatives.empty());
-  const TextFormatPart *choice = nullptr;
-  for (const auto &part : analysis.alternatives.front().assistant_pattern)
-    if (!part.otherwise_error_statements.body.empty())
-      choice = &part;
-  ASSERT_NE(choice, nullptr);
-  ASSERT_EQ(choice->otherwise_error_statements.body.size(), 1u);
-  const auto &header = choice->otherwise_error_statements.body.front();
-  EXPECT_EQ(header.kind, Node::Kind::For);
-  EXPECT_EQ(header.text, "piece");
-  EXPECT_TRUE(header.body.empty());
-  EXPECT_TRUE(header.otherwise.empty());
-  EXPECT_EQ(header.expression.kind, Expr::Kind::Name);
-  EXPECT_EQ(analysis.predicate_bindings.at(header.expression.text),
-            TextCapture::Content);
-  EXPECT_EQ(header.offset, source.find("{% for piece") + 2);
-
   hrx::text::serve::internal::RecipeBuilder builder(analysis, source);
   Template recipe;
   std::string error;
   ASSERT_TRUE(builder.BuildTurn(analysis.alternatives.front().assistant_pattern,
                                 {}, &recipe, &error))
       << error;
-  GeneratedTemplate turn, original;
-  ASSERT_TRUE(CompileTemplateRenderer(source, "null-content-recipe.jinja",
-                                      recipe, &turn, &diagnostic))
+  GeneratedTemplate completion, original;
+  ASSERT_TRUE(CompileTemplateRenderer(source, "content-join.jinja", recipe,
+                                      &completion, &diagnostic))
       << diagnostic.message;
-  EXPECT_EQ(std::find(turn.external_bindings.begin(),
-                      turn.external_bindings.end(), "media"),
-            turn.external_bindings.end());
-  ASSERT_TRUE(CompileTemplate(source, "null-content-original.jinja", &original,
-                              &diagnostic))
+  ASSERT_TRUE(
+      CompileTemplate(source, "content-join.jinja", &original, &diagnostic))
       << diagnostic.message;
-  {
-    constexpr bool bytecode = false;
-    auto native = PrepareProduct(turn, bytecode);
+  EXPECT_EQ(completion.external_bindings,
+            std::vector<std::string>{builder.assistant_binding()});
+  for (bool bytecode : {false, true}) {
+    SCOPED_TRACE(bytecode ? "bytecode" : "source");
+    auto native = PrepareProduct(completion, bytecode);
     auto renderer = PrepareProduct(original, bytecode);
-    auto adaptation = PrepareSelection(
-        source, analysis.adaptation_selector_template, bytecode, &analysis);
     ASSERT_NE(native, nullptr);
     ASSERT_NE(renderer, nullptr);
-    ASSERT_NE(adaptation, nullptr);
-    std::string actual;
-    ASSERT_TRUE(native->Render("{" + Quote(builder.assistant_binding()) +
-                                   R"(:{"content":"PAYLOAD"}})",
-                               &actual, &error))
+    const std::string prefix = "{" + Quote(builder.assistant_binding()) + ":";
+    const std::string rows = R"({"messages":[{"role":"assistant","content":)";
+    std::string actual, expected;
+    ASSERT_TRUE(renderer->Render(rows + R"("answer"}]})", &expected, &error))
         << error;
-    EXPECT_EQ(actual, "<turn>assistant:PAYLOAD</turn>");
-    actual = "preserved";
-    EXPECT_FALSE(native->Render("{" + Quote(builder.assistant_binding()) +
-                                    R"(:{"content":null}})",
-                                &actual, &error));
-    EXPECT_EQ(actual, "preserved");
-    EXPECT_FALSE(error.empty());
-
-    const std::string message =
-        R"({"role":"assistant","content":[{"text":"A"},{"text":"B"}]})";
-    const auto environment =
-        "{\"messages\":[" + message + "],\"add_generation_prompt\":false}";
-    ASSERT_TRUE(renderer->Render(environment, &actual, &error)) << error;
-    EXPECT_EQ(actual, "<turn>assistant:AB</turn>");
-    int64_t bits = -1, mode = -1;
     ASSERT_TRUE(
-        Select(*adaptation,
-               WorkerEnvironment(analysis, environment, message, 0, "null", 0),
-               &bits, &mode));
-    TextAdaptation facts;
-    ASSERT_TRUE(DecodeTextAdaptation(bits, &facts));
-    EXPECT_TRUE(facts.content_observes_representation);
+        native->Render(prefix + R"({"content":"answer"}})", &actual, &error))
+        << error;
+    EXPECT_EQ(actual, expected);
+    EXPECT_EQ(actual, "<turn>assistant:answer</turn>");
+    ASSERT_TRUE(renderer->Render(rows + R"([{"text":"A"},{"text":"B"}]}]})",
+                                 &actual, &error))
+        << error;
+    EXPECT_EQ(actual, "<turn>assistant:AB</turn>");
+    actual = "unchanged";
+    EXPECT_FALSE(renderer->Render(rows + "null}]}", &actual, &error));
+    EXPECT_EQ(actual, "unchanged");
+    EXPECT_FALSE(
+        native->Render(prefix + R"({"content":null}})", &actual, &error));
+    EXPECT_EQ(actual, "unchanged");
   }
 }
 
@@ -6135,6 +6279,7 @@ TEST(TextFormatAnalysisTest,
      NullLoopFailureKeepsTrailingSourceErrorsUnreachable) {
   const auto source =
       Frame("{% if m.content is string %}{{ m.content }}{% else %}"
+            "{% set scratch='' %}"
             "{% for piece in m.content %}{{ piece.text }}{% endfor %}"
             "UNREACHABLE_LITERAL{{ raise_exception('unreachable tail') }}"
             "{% set unused=strftime_now('%Y') %}{% endif %}");
@@ -6262,8 +6407,7 @@ TEST(TextFormatAnalysisTest,
     EXPECT_FALSE(diagnostic.message.empty());
   }
   for (const auto &body :
-       {std::string("{{ collect(m.content) }}"),
-        std::string("{% set unused %}{% if m.content is string %}") +
+       {std::string("{% set unused %}{% if m.content is string %}") +
             "{{ m.content }}{% else %}" + loop +
             "{% endif %}{% endset %}{{ m.content }}",
         std::string("{% for c in m.tool_calls %}") +
@@ -6432,6 +6576,31 @@ TEST(TextFormatAnalysisTest,
     }
   }
 }
+TEST(TextFormatAnalysisTest, RecursiveArgumentCodecRetainsSourceNullSpelling) {
+  for (const auto &[spelling, python_none] :
+       std::vector<std::pair<std::string, bool>>{
+           {"{{- 'null' -}}", false},
+           {"{{- 'None' -}}", true},
+           {"{{- argument -}}", true},
+       }) {
+    SCOPED_TRACE(spelling);
+    auto macro = kRecursiveArgumentMacro;
+    ReplaceRecursiveFixture(&macro, "{{- 'null' -}}", spelling);
+    TextFormatAnalysis result;
+    Diagnostic diagnostic;
+    ASSERT_TRUE(AnalyzeTextFormat(
+        RecursiveArgumentSource(macro, "format_argument(v, escape_keys=False)"),
+        "recursive-null-spelling.jinja", {}, &result, &diagnostic))
+        << FormatDiagnostic(diagnostic);
+    const auto selected = std::find_if(
+        result.alternatives.begin(), result.alternatives.end(),
+        [](const auto &format) {
+          return format.tools.kind == TextToolKind::JsonLikeMapping;
+        });
+    ASSERT_NE(selected, result.alternatives.end());
+    EXPECT_EQ(selected->tools.tagged.value_codec.python_none, python_none);
+  }
+}
 TEST(TextFormatAnalysisTest, RecursiveArgumentCodecRejectsUnprovedSource) {
   for (const auto &[before, after] :
        std::vector<std::pair<std::string, std::string>>{
@@ -6444,7 +6613,7 @@ TEST(TextFormatAnalysisTest, RecursiveArgumentCodecRejectsUnprovedSource) {
            {"format_argument(value, escape_keys=escape_keys)",
             "format_argument(value)"},
            {"'<|\"|>' + key + '<|\"|>'", "'<|\"|>' + external_key + '<|\"|>'"},
-           {"{{- 'null' -}}", "{{- 'None' -}}"},
+           {"{{- 'null' -}}", "{{- 'Unknown' -}}"},
            {"{{- argument -}}", "{{- '' + argument -}}"},
            {":{{- format_argument(value", ";{{- format_argument(value"},
            {"elif argument is mapping", "elif argument is sequence"},

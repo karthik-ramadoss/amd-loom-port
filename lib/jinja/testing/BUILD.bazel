@@ -22,14 +22,32 @@ exports_files([
     "cases_j8.json",
 ])
 
+filegroup(
+    name = "guarded_chat_templates",
+    testonly = True,
+    srcs = [
+        "fixtures/guarded_head_slice.jinja",
+        "fixtures/guarded_iterable_codec.jinja",
+        "fixtures/guarded_positive_length.jinja",
+    ],
+)
+
 cc_test(
     name = "ast_tools_test",
     srcs = ["ast_tools_test.cc"],
     copts = ["-std=c++17"],
+    data = [
+        ":guarded_chat_templates",
+        "fixtures/hy4-flash-c50d4dd3.jinja",
+        "fixtures/wave6c_large_literal.jinja",
+        "fixtures/wave6c_namespace_demotion.jinja",
+    ],
     deps = [
         "//lib/jinja:analysis",
         "//lib/jinja:ast_tools",
+        "//lib/jinja:compiler",
         "//lib/jinja:parser",
+        "//lib/jinja:source",
         "@googletest//:gtest_main",
     ],
 )

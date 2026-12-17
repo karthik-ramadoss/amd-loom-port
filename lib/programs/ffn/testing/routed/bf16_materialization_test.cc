@@ -29,7 +29,12 @@ std::string Runfile(const std::string &path) {
 }
 int64_t Bytes(int tag, int width, int rows) {
   const int block = tag == 7 || tag == 8 ? 32 : 256;
-  const int bytes = tag == 7 ? 24 : tag == 8 ? 34 : tag == 13 ? 176 : 144;
+  const int bytes = tag == 7    ? 24
+                    : tag == 8  ? 34
+                    : tag == 10 ? 84
+                    : tag == 13 ? 176
+                    : tag == 18 ? 98
+                                : 144;
   return int64_t{512} * rows * (width / block) * bytes;
 }
 struct Case {
@@ -44,6 +49,11 @@ std::vector<Case> Cases() {
     for (int u : {8, 12, 13})
       for (int d : {7, 8})
         result.push_back({1, g, u, d});
+  result.push_back({1, 10, 18, 7});
+  result.push_back({17, 18, 10, 8});
+  Case partial_block{1, 10, 18, 18};
+  partial_block.accepted = false;
+  result.push_back(partial_block);
   for (int c : {17, 512, 513, 2048}) {
     Case x;
     x.capacity = c;
@@ -100,12 +110,12 @@ std::string Probe(const Case &c) {
       "[%G]xi8",
       "[%U]xi8",
       "[%D]xi8",
-      std::string(c.bad_shared ? "639" : "640") + "x80x34xi8",
-      "640x80x34xi8",
-      "2560x20x34xi8",
+      c.bad_shared ? "639x80x34xi8" : "",
+      "",
+      "",
       capacity + "x2560xbf16"};
   std::ostringstream s;
-  s << "template.decl @llm.ffn.bf16_routed(%allow_grouped:i1,%C:index,%E:index,%F:index,%N:index,%EB:index,%FB:index,%GT:index,%UT:index,%DT:index,%G:index,%U:index,%D:index,%count:view<3xi32>,%input:view<[%C]x[%E]xbf16>,%router:view<[%N]x[%E]xf32>,%shared_gate:view<[%E]xf32>,%gate:view<[%G]xi8>,%up:view<[%U]xi8>,%down:view<[%D]xi8>,%sg:view<[%F]x[%EB]x34xi8>,%su:view<[%F]x[%EB]x34xi8>,%sd:view<[%E]x[%FB]x34xi8>,%output:view<[%C]x[%E]xbf16>)\ncommand.def public @probe.root() launch(";
+  s << "template.decl @llm.ffn.bf16_routed(%allow_grouped:i1,%C:index,%E:index,%F:index,%N:index,%EB:index,%FB:index,%GT:index,%UT:index,%DT:index,%G:index,%U:index,%D:index,%count:view<3xi32>,%input:view<[%C]x[%E]xbf16>,%router:view<[%N]x[%E]xf32>,%shared_gate:view<[%E]xf32>,%gate:view<[%G]xi8>,%up:view<[%U]xi8>,%down:view<[%D]xi8>,%sg:buffer,%su:buffer,%sd:buffer,%output:view<[%C]x[%E]xbf16>)\ncommand.def public @probe.root() launch(";
   for (size_t i = 0; i < names.size(); ++i)
     s << (i ? "," : "") << '%' << names[i] << ":buffer";
   s << ") {\n%C=index.constant " << c.capacity << ":index\n%GT=index.constant "
@@ -115,14 +125,15 @@ std::string Probe(const Case &c) {
     << ":index\n%D=index.constant " << sizes[2]
     << ":index\n%E=index.constant 2560:index\n%F=index.constant 640:index\n%N=index.constant 512:index\n%EB=index.constant 80:index\n%FB=index.constant 20:index\n%origin=index.constant 0:offset\n%grouped=scalar.constant true:i1\n";
   for (size_t i = 0; i < names.size(); ++i)
-    s << "%v" << i << "=buffer.view %" << names[i]
-      << "[%origin]:buffer -> view<" << types[i] << ">\n";
+    if (!types[i].empty())
+      s << "%v" << i << "=buffer.view %" << names[i]
+        << "[%origin]:buffer -> view<" << types[i] << ">\n";
   s << "template.apply<@llm.ffn.bf16_routed>(%grouped,%C,%E,%F,%N,%EB,%FB,%GT,%UT,%DT,%G,%U,%D";
   for (size_t i = 0; i < names.size(); ++i)
-    s << ",%v" << i;
+    s << (types[i].empty() ? ",%" + names[i] : ",%v" + std::to_string(i));
   s << "):(i1,index,index,index,index,index,index,index,index,index,index,index,index";
   for (const auto &type : types)
-    s << ",view<" << type << '>';
+    s << (type.empty() ? ",buffer" : ",view<" + type + ">");
   s << ")\ncommand.return\n}\n";
   return s.str();
 }

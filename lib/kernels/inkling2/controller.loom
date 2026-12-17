@@ -49,14 +49,16 @@ kernel.def @llm.inkling2.controller_prepare(%tokens: index) {
 }
 
 // Four output rows per wave; eight lanes cooperate on each F32 dot. The two
-// exact controller shapes use coalesced vector4 weight/input reads.
+// Exact controller shapes use coalesced vector4 weight/input reads.
+template.decl @ggml.block32.word(%tag: index, %weight: buffer, %row_origin: offset, %block: index, %word: index) -> (vector<4xi8>, f32, f32)
+
 kernel.def target(@llm.platform.target.wave32) @llm.inkling2.controller_project(%tokens: index, %width: index, %columns: index) {
   %one = index.constant 1 : index
   %sixteen = index.constant 16 : index
   %threads = index.constant 128 : index
   %groups = index.div %columns, %sixteen : index
   kernel.launch.config workgroups(%groups, %tokens, %one) workgroup_size(%threads, %one, %one) : index
-} launch(%tokens_arg: index, %width_arg: index, %columns_arg: index, %count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+} launch(%tokens_arg: index, %width_arg: index, %columns_arg: index, %tag: index, %count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
   %tokens = index.assume %tokens_arg [range(%tokens_arg, 1, 512)] : index
   %width = index.assume %width_arg [range(%width_arg, 64, 4608), multiple_of(%width_arg, 32)] : index
   %columns = index.assume %columns_arg [range(%columns_arg, 64, 2304), multiple_of(%columns_arg, 16)] : index
@@ -79,15 +81,42 @@ kernel.def target(@llm.platform.target.wave32) @llm.inkling2.controller_project(
   %active = func.call @llm.experts.active(%tokens, %one, %token, %count) : (index, index, index, buffer) -> (i1)
   %zero = index.constant 0 : index
   %writer = index.cmp eq, %lane, %zero : index
+  %q5_tag = index.constant 6 : index
+  %q8_tag = index.constant 8 : index
+  %f32_weight = index.cmp eq, %tag, %zero : index
+  %q5_weight = index.cmp eq, %tag, %q5_tag : index
+  %q5_bytes = index.constant 22 : offset
+  %q8_bytes = index.constant 34 : offset
+  %block_bytes = scf.select %q5_weight, %q5_bytes, %q8_bytes : offset
+  %blocks = index.div %width, %step : index
+  %row_bytes = index.scale %blocks, %block_bytes : index, offset -> offset
+  %row_origin = index.scale %column, %row_bytes : index, offset -> offset
   %value = scf.if %active -> (f32) {
     %groups = index.div %width, %four : index
     %source = buffer.view %input[%origin] : buffer -> view<[%tokens]x[%groups]x4xf32>
-    %matrix = buffer.view %weight[%origin] : buffer -> view<[%columns]x[%groups]x4xf32>
     %z = vector.splatf 0.0 : vector<4xf32>
     %sum = scf.for %k0 = [%lane to %groups step %eight](%acc = %z : vector<4xf32>) -> (vector<4xf32>) {
       %k = index.assume %k0 [range(%k0, 0, 1151), lt(%k0, %groups)] : index
       %x = vector.load %source[%token, %k, 0] : view<[%tokens]x[%groups]x4xf32> -> vector<4xf32>
-      %w = vector.load %matrix[%column, %k, 0] : view<[%columns]x[%groups]x4xf32> -> vector<4xf32>
+      %w = scf.if %f32_weight -> (vector<4xf32>) {
+        %matrix = buffer.view %weight[%origin] : buffer -> view<[%columns]x[%groups]x4xf32>
+        %value = vector.load %matrix[%column, %k, 0] : view<[%columns]x[%groups]x4xf32> -> vector<4xf32>
+        scf.yield %value : vector<4xf32>
+      } else {
+        %block = index.div %k, %eight : index
+        %word = index.rem %k, %eight : index
+        %codes, %scale = scf.if %q5_weight -> (vector<4xi8>, f32) {
+          %q, %d, %unused = template.apply<@ggml.block32.word>(%q5_tag, %weight, %row_origin, %block, %word) : (index, buffer, offset, index, index) -> (vector<4xi8>, f32, f32)
+          scf.yield %q, %d : vector<4xi8>, f32
+        } else {
+          %q, %d, %unused = template.apply<@ggml.block32.word>(%q8_tag, %weight, %row_origin, %block, %word) : (index, buffer, offset, index, index) -> (vector<4xi8>, f32, f32)
+          scf.yield %q, %d : vector<4xi8>, f32
+        }
+        %f = vector.sitofp %codes : vector<4xi8> to vector<4xf32>
+        %d4 = vector.splat %scale : vector<4xf32>
+        %value = vector.mulf %f, %d4 : vector<4xf32>
+        scf.yield %value : vector<4xf32>
+      }
       %next = vector.fmaf %x, %w, %acc : vector<4xf32>
       scf.yield %next : vector<4xf32>
     }

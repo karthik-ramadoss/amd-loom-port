@@ -5,6 +5,7 @@
 
 #include <charconv>
 #include <map>
+#include <set>
 #include <utility>
 
 namespace hrx::jinja {
@@ -255,6 +256,80 @@ void SpecializeIntegerTables(Template *ast) {
   }
 }
 
+bool Positional(const Expr &expression) {
+  for (const auto &keyword : expression.keywords)
+    if (!keyword.empty())
+      return false;
+  return true;
+}
+
+bool Filter(const Expr &expression, std::string_view name, size_t arity) {
+  return expression.kind == Expr::Kind::Filter && expression.text == name &&
+         expression.args.size() == arity && Positional(expression);
+}
+
+// A guarded split/join removal has an identity arm for a trimmed string.
+// Elide the branch so consecutive removals do not replicate the entire prior
+// expression into the guard, transformed arm, and identity arm.
+bool CollapseGuardedRemoval(Node *node, const std::set<std::string> &trimmed) {
+  if (node->kind != Node::Kind::If || node->body.size() != 1 ||
+      !node->otherwise.empty())
+    return false;
+  const auto &guard = node->expression;
+  if (guard.kind != Expr::Kind::Binary || guard.text != "in" ||
+      guard.args.size() != 2 || guard.args[0].kind != Expr::Kind::String ||
+      guard.args[0].text.empty() || guard.args[1].kind != Expr::Kind::Name ||
+      !trimmed.count(guard.args[1].text))
+    return false;
+  const auto &assignment = node->body.front();
+  const auto &trim = assignment.expression;
+  if (assignment.kind != Node::Kind::Set ||
+      assignment.text != guard.args[1].text || !Filter(trim, "trim", 1))
+    return false;
+  const auto &join = trim.args[0];
+  if (!Filter(join, "join", 2) || join.args[1].kind != Expr::Kind::String ||
+      !join.args[1].text.empty())
+    return false;
+  const auto &split = join.args[0];
+  if (split.kind != Expr::Kind::Call || split.args.size() != 2 ||
+      !Positional(split) ||
+      !SameExpressionIgnoringLocations(split.args[1], guard.args[0]))
+    return false;
+  const auto &method = split.args[0];
+  if (method.kind != Expr::Kind::GetAttr || method.text != "split" ||
+      method.args.size() != 1 ||
+      !SameExpressionIgnoringLocations(method.args[0], guard.args[1]))
+    return false;
+
+  Node replacement = assignment;
+  Expr &remove = replacement.expression.args[0];
+  remove.text = "replace";
+  remove.args = {guard.args[1], guard.args[0], MakeString("")};
+  remove.keywords.clear();
+  *node = std::move(replacement);
+  return true;
+}
+
+void CollapseGuardedRemovals(std::vector<Node> &nodes,
+                             std::set<std::string> trimmed = {}) {
+  for (auto &node : nodes) {
+    CollapseGuardedRemoval(&node, trimmed);
+    if (node.kind == Node::Kind::Set) {
+      trimmed.erase(node.text);
+      if (node.text.find('.') == std::string::npos &&
+          Filter(node.expression, "trim", 1))
+        trimmed.insert(node.text);
+    } else {
+      const auto incoming =
+          node.kind == Node::Kind::If ? trimmed : std::set<std::string>{};
+      CollapseGuardedRemovals(node.body, incoming);
+      CollapseGuardedRemovals(node.otherwise, incoming);
+      if (node.kind != Node::Kind::Text && node.kind != Node::Kind::Output)
+        trimmed.clear();
+    }
+  }
+}
+
 } // namespace
 
 bool SourceTemplate::Parse(std::string_view source,
@@ -270,6 +345,7 @@ bool SourceTemplate::Parse(std::string_view source,
     parsed->source_name_ = std::string(source_name);
     if (ParseTemplate(parsed->source_, &parsed->ast_, &error)) {
       SpecializeIntegerTables(&parsed->ast_);
+      CollapseGuardedRemovals(parsed->ast_.body);
       parsed->macro_analysis_ = AnalyzeMacros(parsed->ast_.body);
       parsed->source_names_ = SourceNames(parsed->ast_.body);
       *out = std::move(parsed);

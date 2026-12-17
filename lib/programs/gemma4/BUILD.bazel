@@ -31,6 +31,7 @@ filegroup(
         "//lib/programs/ffn:grouped_half_selection_sources",
         "//lib/kernels/experts:common.loom",
         "//lib/kernels/experts:formats.loom",
+        "//lib/kernels/projection:lowbit256_codec.loom",
         "//lib/kernels/routing:softmax_top8.loom",
         "//lib/kernels/routing:project_f32.loom",
         "//lib/kernels/routing:selected_weights.loom",

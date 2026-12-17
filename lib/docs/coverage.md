@@ -18,6 +18,76 @@ missing pieces. Inspect uncertain matches at their owning source; different
 dimensions or weight tags alone do not require a new model-specific operation.
 Keep the architecture's layer loop and operation order in maintained Loom.
 
+## GGUF export coverage
+
+The [assembly registry](../architectures/assemblies.bzl) lists the export
+families. The [descriptor rules](../../tools/model/architecture_spec.cc) and
+[numerical binder](../loom_port/architectures/ordinary_decoder.cc) check each
+checkpoint's metadata, geometry, tensor roles and encodings. A registered
+family can still reject a checkpoint variant, tokenizer, or stock chat template.
+
+| Family group | Registered GGUF architecture keys |
+| --- | --- |
+| Qwen and related decoder layouts | `qwen2`, `qwen2moe`, `qwen2vl`, `qwen3`, `qwen3moe`, `qwen3vl`, `qwen3vlmoe`, `qwen35`, `qwen35moe`, `qwen3next`, `qwen4exp`, `hunyuan-dense`, `hunyuan-moe`, `k2-horizon` |
+| Llama, Gemma and other dense or mixed decoders | `llama`, `llama4`, `gemma`, `gemma2`, `gemma3`, `gemma3n`, `gemma4`, `mistral3`, `gpt2`, `falcon`, `phi2`, `phi3`, `starcoder2`, `nemotron`, `granite`, `internlm2`, `smollm3`, `olmo2`, `olmoe`, `command-r`, `cohere2`, `exaone`, `exaone4`, `seed_oss`, `nanbeige` |
+| Routed, latent-attention and hybrid layouts | `gpt-oss`, `deepseek`, `deepseek2`, `glm4`, `glm4moe`, `bailingmoe`, `bailingmoe2`, `bailingmoe3`, `minicpm3`, `minicpm5_moe`, `minimax-m2`, `nemotron_h_moe`, `mimo2`, `ernie4_5`, `ernie4_5-moe`, `dots1`, `step35`, `inkling2_loop` |
+| Short-convolution and other maintained layouts | `lfm2`, `lfm2moe`, `lfm3`, `lfm3-d1`, `flint`, `laguna`, `mellum`, `muse-glimmer`, `spark2_5` |
+
+Mixtral uses the routed `llama` layout when GGUF declares experts. The same
+`llama` family handles compatible small dense layouts such as SmolLM2-135M
+and Yi-Coder. Granite-3B uses `granite`; Phi-3.5 uses the `phi3` LongRoPE
+path with checked factor geometry. GPT-2 uses learned positions. The Qwen VL
+assemblies and other multimodal backbones cover the registered text paths;
+vision encoders and projectors require separate support.
+
+DeepSeek2 covers absorbed MLA and routed experts. Nemotron H MoE combines
+Mamba2, attention and routed experts; Ling 3.x maps to `bailingmoe3`.
+MiniCPM5 MoE links under `minicpm5_moe`. Nanbeige binds repeated decoder
+stacks. Inkling binds the declared loop pass count, including varying loops.
+LFM2.5 uses `lfm2` or `lfm2moe` with the shared three-tap short-convolution
+component. Gemma4 includes shared-KV readers that use the producer layer's
+cache. The relevant tensor roles and context limits still apply to each
+assembly.
+
+### GGML encodings and tensor roles
+
+| Storage class | Catalogued formats |
+| --- | --- |
+| Raw | F32, F16, BF16 |
+| Classic and small-block | Q1_0, Q2_0, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL |
+| K-block | Q2_K, Q3_K, Q4_K, Q5_K, Q6_K |
+| Importance-weighted | IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS |
+| FP4 | MXFP4, NVFP4 |
+
+Q2_K, IQ3_XXS, IQ2_XS, IQ2_XXS, IQ1_M, IQ1_S and Q2_0 have numerical
+providers for admitted projection and expert roles. Mixed-codec binding uses
+the individual tensor tags, so a weight in the output head, an embedding,
+a dense projection or a rank-3 expert bank can have a different format
+from its neighbors. Some roles impose tighter block alignment, scale, and
+shape requirements. The [GGUF catalog](../../tools/model/gguf_catalog.cc)
+describes storage; [FFN binding](../loom_port/architectures/ffn_binding.cc)
+and the [projection programs](../programs/projection/matrix.loom) enforce
+operation-specific requirements. Consult the operation contract for a specific role or schedule.
+
+### Tokenizer and chat-template coverage
+
+The [tokenizer materializer](../loom_port/tokenizer_materialization.cc)
+validates token IDs, merge tables and the metadata profile. See the
+[exact reconstruction keys](gguf-export.md#token-compatibility-conventions)
+for Qwen4, Granite Docling, MiniCPM5, Tekken, Llama 4, compatible GPT-4o-style
+BPE metadata, Gemma4, legacy GPT-2 and HybridDNA. Check the metadata profile for
+model variants such as Phi-4-mini, and use a matching tokenizer override
+where reconstruction is unavailable.
+
+The [Jinja compiler](../jinja/BUILD.bazel) handles bounded history
+scans, count-guarded turns, complementary reasoning branches, singleton
+tests, stable namespace captures, conditional tool framing, and recursive
+argument nulls within their supported analysis domains. Unsupported features
+can be collected with source locations rather than hidden by the first
+failure. Package export can take an explicit
+[chat-template fallback](gguf-export.md#chat-template-selection); a fallback
+pass qualifies the supplied template separately from the stock template.
+
 ## Canonical ordinary configuration
 
 [ArchitectureSpec](../../tools/model/architecture_spec.h) supplies the semantic
@@ -87,16 +157,15 @@ See [GPU implementation contracts](hardware-support.md) for the distinction
 between linked schedule requirements, reusable algorithms and format facts,
 and the existing-tool qualification path for another physical device.
 
-The maintained generation recipe is `amdgpu:gfx11-generic`. Its concrete target
-requirements live in `lib/platforms/amdgpu/gfx11/targets.loom`; shared kernels
-reference abstract schedule targets and need the selected provider when linked.
-`lib/loom_port/platforms.cc` owns the ordered, unconditional provider list: scaled-F16
-projection, H256 attention, H512 attention, and H128 GQA2 attention. Every family
-loads the same list after its numerical implementation and the targets product.
-Adding a supported provider requires platform resource registration and a list
-entry; architecture declarations have no operation allowlists. Native selection
-preserves provider predicates and priorities, then materialization removes unused
-providers. Standalone component fixtures explicitly supply their provider closure.
+The generic and gfx1100 generation recipes use portable gfx11 resources.
+The gfx1151 recipe adds tuned products and early bindings.
+[Platform registration](../loom_port/platforms.cc) owns target resources and
+the shared provider inventory, including scaled-F16 projections, native
+decode attention, narrow and wide attention, paged attention and Inkling
+products. Additional capabilities are linked when the selected schedule
+requires them. Native selection preserves provider predicates and priorities,
+then materialization removes unused providers. Standalone component fixtures
+supply their provider closure explicitly.
 
 The scaled-F16 projection product under
 `lib/platforms/amdgpu/gfx11/projection` owns Q4_K store, Q6_K store, fused Q4_K
@@ -675,7 +744,7 @@ The [Gemma4 assembly](../architectures/gemma4/model.loom) composes local/global
 attention, a dense GeGLU branch and top-eight expert routing for the admitted
 30-layer E2816/F704/X128 profile. Its
 [family adapters](../kernels/experts/gemma4_routed.loom) reuse shared projection,
-expert format and routing helpers; fused Q4 gate/up and Q8_0/Q5_0 down support
+expert format and routing helpers; fused Q4_K or Q5_K gate/up and Q5_0, Q5_1 or Q8_0 down support
 this profile's block32 tails. Expert/router normalization consumes the same
 configured RMS epsilon as the other normalization stages. Count guards zero
 inactive rows; the [SOURCE/bytecode adapter fixtures](../architectures/gemma4/testing/BUILD.bazel)
@@ -683,11 +752,10 @@ cover those guards, strides, output canaries and alternate epsilon values.
 
 The [shared spec/reader](../../tools/model/architecture_spec.cc) owns common logical facts;
 [padded/PLE hooks](../../tools/model/semantic_hooks.cc) retain mixed geometry and tensor roles.
-The [source-facts adapter](../loom_port/architectures/semantic_hooks.cc) reads rotary payload
-facts from the borrowed input file without taking ownership. This payload path
-currently requires a single-member GGUF. Existing families retain their split
-input support. The [configuration tests](../loom_port/testing/gemma4_configuration_test.cc)
-cover transactional payload reads, malformed roles and the actual checkpoint.
+The [source-facts adapter](../loom_port/architectures/semantic_hooks.cc) derives
+the proportional rotary cutoff from the admitted profile and frequency tensor
+descriptor. The [configuration tests](../loom_port/testing/gemma4_configuration_test.cc)
+cover malformed roles and actual checkpoint facts.
 Full 30-layer numerical SOURCE/bytecode modules materialize at context64/4096.
 This is a compute-source checkpoint, not whole-model support: full-model state,
 original-template packages and Serve remain separate qualification. Recorded
@@ -706,7 +774,7 @@ plain result using generated configuration independently of layer-input support.
 
 The selected 12B Q4_K/Q6_K, BF16 and Q8_0 checkpoints and 31B Q4_K/Q6_K checkpoint
 reuse existing projection and embedding encodings. The generated head remains
-tied to stored token embeddings. Local/global head geometry and source-payload
+tied to stored token embeddings. Local/global head geometry and descriptor-derived
 rotary pairs determine the shared padded attention configuration. GeGLU accepts
 both routed and dense FFN widths; its runtime indexing must not assume the
 routed-only width. Both declared `<eos>` and `<turn|>` EOS variants resolve the
@@ -1231,6 +1299,10 @@ multiples256, subject to each projection's bounds. Its E2560/F9216/32-layer
 V/down tags and compact state ordinals; the
 [block emitter](../architectures/qwen35/testing/emit_block_validation.cc) exposes
 isolated GDN and attention roots with their actual per-layer weights.
+Each GDN layer can bind split QKV and gate weights or fused
+`attn_qkv_gate.weight`, and split beta/alpha or fused
+`ssm_beta_alpha.weight`. [Configuration and projection checks](../architectures/qwen35/testing/BUILD.bazel)
+cover the encoded slices and their consumers.
 GDN first-advance reads the caller-prepared clean anchor and writes the selected
 destination; subsequent advances read that destination. Position0 alone does
 not clear an aliased anchor. Reset tests keep the destination dirty while
@@ -1388,14 +1460,21 @@ facts, independently of ordinary serving-state declarations. Inkling retains
 24 physical weight layers and 48 chronological state slots, logical/padded
 vocabularies, relative/SITU/loop semantics, and its softcap/rank/finish-selected
 head. Its effective normalization epsilon remains fixed F32 `1e-6` even when
-positive finite source epsilon metadata differs. Vocabulary extents follow the
-selected gather/head bounds and paired NV40/Q8 expert codecs follow actual tags.
+positive finite source epsilon metadata differs. The embedding admits Q8_0 and
+Q4_K, the head Q8_0 and Q6_K, and the main attention projections Q8_0, Q4_K and
+Q6_K. SiTU experts admit matched Q8_0 or NV40 pairs and aligned Q4_K fused
+gate/up with Q5_0 or Q8_0 down. See the
+[configuration tests](../loom_port/testing/inkling2_configuration_test.cc).
 
-Standalone Qwen4Exp shares basic metadata, parameter storage checks, canonical
-base facts and transactional emission without ordinary output-policy admission.
-Its split bindings, logical header-derived vocabulary, four streams and
-GDN/QSA/PLE/hash/state contracts remain separate semantic facts. This reuse does
-not add public assembly or Serve selection or qualify a complete model.
+The [Qwen4Exp descriptor](../../tools/model/architectures/qwen4exp.cc) binds
+encodings per layer and tensor role. Its attention, GDN projection,
+hyperconnection, PLE projection and MTP roles admit Q8_0, Q4_K, Q5_K, Q6_K or
+BF16 where specified. Indexer projections use BF16. PLE convolution accepts
+F32, F16 or BF16, and shared expert projections accept Q8_0, Q4_K, Q5_K or Q6_K.
+Routed expert gate, up and down each have their own allowed encodings. The
+[Qwen4Exp assembly](../architectures/qwen4exp/BUILD.bazel) provides numerical and
+Serve products. Descriptor and linked configuration tests cover mixed encodings
+within the supported geometry.
 
 | Reusable piece | Owner and contract | Proof entrypoint |
 |---|---|---|
@@ -1405,9 +1484,9 @@ not add public assembly or Serve selection or qualify a complete model.
 | Explicit-encoding last-active greedy head | [Shared head](../programs/output/last_greedy.loom) takes encoding and packing policy. It owns normalized, packed, logit and reduction scratch derived from hidden/vocabulary dimensions; callers supply residual/gamma/weight/output and their authored norm hook. Llama selects its actual output tag and per-operand policy; Qwen2 selects its tied or independent physical output table and actual Q6_K/Q8_0 output encoding, independently of the embedding tag, using the existing per-operand policy; Qwen3 and Qwen3MoE select the actual output tag through the existing profile0 policy selector (compatible Q6_K, canonical Q8_0); LFM3/Spark select canonical policy1 and actual output tag. Gemma uses the same sequence through its stored-gamma norm hook. Numerical argmax remains separate from source stop publication. | [Q5 head checks](../programs/output/testing/q5_head_checks.loom), existing head/output checks; [Qwen2 configuration and SOURCE/BC head-consumption cases](../loom_port/testing/qwen2_configuration_test.cc) follow the final head operand to its physical table and packing policy. Exact-checkpoint Serve qualification remains separate. |
 | Seven-tap short convolution | [Operation](../kernels/convolution/shortconv.loom) reads B/C/X projections and channel-major F32 weights, writes output and updates only six selected history rows. Fresh absolute position0 never reads old history; append carries samples across chunks. It is not GDN convolution or SiLU preparation. Width256..32768 multiple256, rows1..512. | [Arithmetic/history/guard checks](../kernels/convolution/testing/checks.loom) and [programs](../kernels/convolution/testing/programs.loom). |
 | Factor-aware H128 Q/K preparation and gated window attention | [Row wrappers](../kernels/attention/factored_rows.loom) reuse head RMS, NeoX rotary and causal row/window attention. Global frequency divisors are a bound F32 tensor; local rows use factor1 and their own rotary base. R query/norms/factors/gate/map/cache; W rotated rows/attention and selected KV positions through publication. | [Focused SOURCE/BC checks](../kernels/attention/testing/lfm3/checks.loom). |
-| H256/H512 proportional rotary and padded F16 attention | [Typed composition](../programs/decoder/padded_attention.loom) combines stored-gamma Q/K RMS, unweighted V RMS, NeoX rotary with payload-derived cutoff, one F16 cache publication, and scale1 causal/window GQA. Seven finite geometry tuples cover the local/global head layouts of dense12B/31B, routed26B and the QH8/KH2 PLE profile; explicit byte strides preserve padded mixed-width planes. [Native facts](../loom_port/padded_attention.h) check cache extents and the actual frequency payload. | [Independent SOURCE/BC fixtures](../kernels/attention/testing/h512/fixtures.py) cover H512 high lanes, partial rotary tails, C1/17/512, paged ownership, padding, guards, invalid rows and window boundaries. [Native checks](../loom_port/testing/padded_attention_test.cc) verify all three actual metadata/frequency layouts and ordinary13word records. External actual quantized12B local/global QKV witnesses cover initial, chunked append, page crossing and dirty reset in SOURCE/BC. The query-only `llm.attention.padded_read` composition reuses Q preparation and attention while omitting K/V projection and cache publication. The [bounded H512 split evaluation](../programs/decoder/padded_split.loom) selects four context partitions for the 16:2 global geometry with logical capacity at least 1024, one active row and at least 512 visible keys; short, invalid and multirow calls retain serial evaluation. [Shared interval/merge kernels](../kernels/attention/padded_split.loom) keep F32 query, online state, unnormalized partial numerators and final output with existing F16 KV. Decode-shaped C128/C4096 fixtures, unequal partition maxima, empty merges, reused scratch/output transitions and explicit 16:1 component reuse retain the independent oracle budget and guards. Full model/chat and throughput qualification remain separate from these operation checks. |
-| gfx11 tiled padded H512 attention | [Provider](../platforms/amdgpu/gfx11/attention_h512.loom), [public selection](../programs/decoder/padded_attention.loom), [arithmetic contract](../kernels/attention/testing/h512_tiled/README.md). Sixteen queries share K/V tiles; F16 Q/probabilities with F32 QK/PV/online state. Bulk-capacity operations use mutually exclusive runtime-count wrappers: counts at most16 retain the original scalar body, larger counts use tiled attention. Static small capacities and H256 remain scalar. R query/cache/map/control, W disjoint output with exact inactive zeros; no persistent scratch or cache publication. Global H512 GQA8 with packed paged K/V and a full 16-aligned span of 128–512 queries uses four heads per workgroup to share K/V staging. Partial spans retain the one-head tiles. Gemma assembly selects the separately linked platform product. | [Independent staged-policy and paired-wrapper SOURCE/BC fixtures](../kernels/attention/testing/h512_tiled/BUILD.bazel) cover both GQA geometries, query/key tails, nonidentity pages, signed invalid descriptors, all QK fragments/cancellation, probability tails and input/guard preservation. Complete attention benchmarks include both selected dispatches; operation timing alone does not qualify model throughput. |
-| Gemma4 dense per-layer inputs and shared-cache consumers | [PLE composition](../programs/gemma4/ple.loom), [slice/normalization/GELU kernels](../programs/gemma4/elementwise.loom), [family layer](../programs/gemma4/layer.loom) | Reuses BF16 model projection, Q8 token gathering, canonical gate/output projection and RMS/residual operations. Prepares all layer slices once per chunk; applies tanh-GELU-gated PLE after dense FFN and before the single whole-residual scale. Native facts admit the 42-layer P256/shared18 Bolt/E4B geometry and 35-layer E2B geometry. E4B/Bolt consumers24–41 alias local22/global23; E2B consumers15–34 alias local13/global14. Consumers never publish cache. The PLE embedding uses its stored Q8 or Q5_K codec; F32 PLE gate/output weights use the shared raw-F32 matrix route. | [Independent C1/C17 scalar fixtures and cache preservation](../architectures/gemma4/testing/ple_fixtures.py), [actual-weight composition and producer sensitivity](../architectures/gemma4/testing/run_bolt_components.py), [native facts](../loom_port/testing/gemma4_configuration_test.cc), and the existing raw epoch runner. Independent raw-F32 projection checks preserve full F32 activations, exact extents, guarded counts and SOURCE/BC behavior. The real-weight component helper covers selected producer publication followed by consumer reads, page/window transitions and dirty-state reset. Ordinary-text full-model qualification is recorded per checkpoint; these checks do not establish throughput, media support or broad model accuracy. |
+| H256/H512 proportional rotary and padded F16 attention | [Typed composition](../programs/decoder/padded_attention.loom) combines stored-gamma Q/K RMS, unweighted V RMS, NeoX rotary with a descriptor-derived cutoff, one F16 cache publication, and scale1 causal/window GQA. Seven finite geometry tuples cover the local/global head layouts of dense12B/31B, routed26B and the QH8/KH2 PLE profile; explicit byte strides preserve padded mixed-width planes. [Native facts](../loom_port/padded_attention.h) check cache extents and frequency tensor metadata. | [Independent SOURCE/BC fixtures](../kernels/attention/testing/h512/fixtures.py) cover H512 high lanes, partial rotary tails, C1/17/512, paged ownership, padding, guards, invalid rows and window boundaries. [Native checks](../loom_port/testing/padded_attention_test.cc) verify all three actual metadata/frequency layouts and ordinary13word records. External actual quantized12B local/global QKV witnesses cover initial, chunked append, page crossing and dirty reset in SOURCE/BC. The query-only `llm.attention.padded_read` composition reuses Q preparation and attention while omitting K/V projection and cache publication. The [bounded H512 split evaluation](../programs/decoder/padded_split.loom) selects four context partitions for the 16:2 global geometry with logical capacity at least 1024, one active row and at least 512 visible keys; short, invalid and multirow calls retain serial evaluation. [Shared interval/merge kernels](../kernels/attention/padded_split.loom) keep F32 query, online state, unnormalized partial numerators and final output with existing F16 KV. Decode-shaped C128/C4096 fixtures, unequal partition maxima, empty merges, reused scratch/output transitions and explicit 16:1 component reuse retain the independent oracle budget and guards. Full model/chat and throughput qualification remain separate from these operation checks. |
+| gfx11 tiled padded H256/H512 attention | [Provider](../platforms/amdgpu/gfx11/attention_h512.loom), [public selection](../programs/decoder/padded_attention.loom), [arithmetic contract](../kernels/attention/testing/h512_tiled/README.md). Sixteen queries share K/V tiles; F16 Q/probabilities with F32 QK/PV/online state. Bulk-capacity operations use mutually exclusive runtime-count wrappers: counts at most16 retain the original scalar body, larger counts use tiled attention. Static small capacities remain scalar. H256 also tiles bulk prefill. Its windowed route shares tiles across four query heads when the queries per KV head divide into groups of four. Other bulk H256 geometries use one-head tiles. R query/cache/map/control, W disjoint output with exact inactive zeros; no persistent scratch or cache publication. Global H512 GQA8 with packed paged K/V and a full 16-aligned span of 128–512 queries uses four heads per workgroup to share K/V staging. Partial spans retain the one-head tiles. Gemma assembly selects the separately linked platform product. | [Independent staged-policy and paired-wrapper SOURCE/BC fixtures](../kernels/attention/testing/h512_tiled/BUILD.bazel) cover both GQA geometries, query/key tails, nonidentity pages, signed invalid descriptors, all QK fragments/cancellation, probability tails and input/guard preservation. Complete attention benchmarks include both selected dispatches; operation timing alone does not qualify model throughput. |
+| Gemma4 dense per-layer inputs and shared-cache consumers | [PLE composition](../programs/gemma4/ple.loom), [slice/normalization/GELU kernels](../programs/gemma4/elementwise.loom), [family layer](../programs/gemma4/layer.loom) | Reuses BF16 model projection, Q8 token gathering, canonical gate/output projection and RMS/residual operations. Prepares all layer slices once per chunk; applies tanh-GELU-gated PLE after dense FFN and before the single whole-residual scale. Native facts admit the 42-layer P256/shared18 Bolt/E4B geometry and 35-layer E2B geometry. E4B/Bolt consumers24–41 alias local22/global23; E2B consumers15–34 alias local13/global14. Consumers never publish cache. The PLE embedding also admits IQ4_NL and IQ4_XS alongside Q8_0 and Q5_K; F32 PLE gate/output weights use the shared raw-F32 matrix route. | [Independent C1/C17 scalar fixtures and cache preservation](../architectures/gemma4/testing/ple_fixtures.py), [actual-weight composition and producer sensitivity](../architectures/gemma4/testing/run_bolt_components.py), [native facts](../loom_port/testing/gemma4_configuration_test.cc), and the existing raw epoch runner. Independent raw-F32 projection checks preserve full F32 activations, exact extents, guarded counts and SOURCE/BC behavior. The real-weight component helper covers selected producer publication followed by consumer reads, page/window transitions and dirty-state reset. Ordinary-text full-model qualification is recorded per checkpoint; these checks do not establish throughput, media support or broad model accuracy. |
 | One/two-stop epoch publication | [Shared templates](../kernels/publication/epoch_two_stops.loom) use one packet-guard/slot-write body with selected one-stop or two-stop mapping. Qwen2/Qwen3/LFM3 retain two stops; Spark supplies a single source EOS mapped to the packet terminal, preserving nonstops and private winners. | Existing publication/epoch fixtures and generated model package tests. |
 
 Raw BF16/tag30 weights reuse the same [raw projection reduction](../kernels/projection/f32_rows.loom)
@@ -1724,10 +1803,14 @@ Source-owned separate reasoning messages can use a shared literal header and
 explicit reasoning, answer and tool recipient entries. Atomic streaming waits
 preserve partial headers; ordinary content keeps marker-looking payload bytes.
 The source proof admits one optional reasoning message, preserving the paired-tag
-path independently. Tagged calls can check repeated captures of the same function
-name and source-owned intermediate/final endings. Ordinal formatting owns the
+path independently. Complementary guards can select a reasoning closer whose literal prefix
+already appears in the generation prompt. Tagged calls can check repeated
+captures of the same function name and source-owned intermediate/final endings. Ordinal formatting owns the
 separator before each later call, while completion adds the last ending once.
-Only a suffix equal to the package's resolved terminal may be omitted at EOF.
+A bounded history-carried namespace flag can select the first and subsequent
+tool-call frames. The [completion tests](../text/serve/testing/completion_test.cc)
+compare that behavior with Jinja2. Only a suffix equal to the package's
+resolved terminal may be omitted at EOF.
 Requested names whose emitted recipient entry collides with reasoning or answer
 are rejected for this prospective inverse; original history rendering is unchanged.
 The [native output tests](../text/serve/testing/output_emitter_test.cc) cover
@@ -1807,7 +1890,7 @@ index; promote entries only with owned source, a real caller and relevant proof.
    replace a limit with an unqualified “generic” claim.
 4. **At integration:** land the index update with the corresponding source and
    validation. Keep machine-specific logs/hashes, Beads status and investigation
-   notes in the external workspace. The committed document describes its own
+   notes with the validation evidence. The committed document describes its own
    source tree, so it does not need an ever-changing checked-commit field.
 
 Do not maintain duplicate capability tables in onboarding plans or Beads. Link
@@ -2008,8 +2091,11 @@ availability are distinct from per-workload performance and checkpoint fidelity.
 ## Common regular projection prefill
 
 Ordinary `matrix` and arithmetic1 `dense` select the common gfx11 scaled-F16
-regular provider at logical capacity C17..512 when K/N tile bounds and the
-codec-owned wire-block constraint hold. `matrix_qkv` makes this decision per
+regular provider at logical capacity C17..512 within its width limits.
+Regular tiles handle a final partial K panel and mask the N tail. K still has
+to satisfy the storage codec's block alignment. The Q4_K M256 route also
+admits the supported 64-column output tail. Larger-tile routes keep their
+own row, alignment and count requirements. `matrix_qkv` makes this decision per
 operand: it shares one scaled-F16 packet among eligible products and one canonical
 Q8 packet among quantized fallbacks. Raw fallbacks need no Q8 packet. Existing
 small-row, arithmetic0/2, block32 and gated-base arithmetic remain distinct.
@@ -2040,6 +2126,17 @@ materialization rather than extrapolate direct generic tile tests.
 
 [Projection fixtures](../programs/projection/testing/BUILD.bazel) exercise
 ordinary matrix and mixed-codec QKV with independently encoded synthetic inputs.
+
+### Compact-head attention
+
+On the gfx11 compact provider, adjacent phase-zero attention with H up to 64
+and divisible GQA uses compact query and cache strides. Singleton decode uses
+the masked native route and multirow prefill uses masked Flash2 tiles.
+RoPE and cache publication retain the physical head width. Legacy phase-one
+packets, wider heads and calls outside provider admission keep their existing
+native or specialized paths. The
+[compact fixtures](../kernels/attention/testing/flash_h64_h128/BUILD.bazel)
+cover partial heads and paged cache access.
 
 ### Common nongated H64/H128 attention descriptor
 

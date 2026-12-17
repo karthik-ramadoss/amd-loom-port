@@ -1,6 +1,6 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
-command.decl @loom_port.qwen.ffn(%layer: index, %phase: index, %rows: index) launch(%parameters: buffer, %residual: buffer, %count: buffer) where [range(%layer, 0, 64), range(%phase, 0, 1), range(%rows, 1, 512)]
+command.decl @loom_port.qwen.ffn(%layer: index, %phase: index, %rows: index) launch(%parameters: buffer, %residual: buffer, %count: buffer) where [range(%layer, 0, 127), range(%phase, 0, 1), range(%rows, 1, 512)]
 
 command.def public @test.qwen.ffn.decode() launch(%parameters: buffer, %residual: buffer, %count: buffer) {
   %layer = index.constant 0 : index

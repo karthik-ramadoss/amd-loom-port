@@ -1,0 +1,43 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+config.decl @loom_port.model.hidden_size : index
+
+config.decl @loom_port.model.layer_count : index
+
+config.decl @loom_port.model.rms_epsilon : f32
+
+config.decl @loom_port.model.expert_width : index
+
+config.decl @loom_port.model.expert_count : index
+
+config.decl @loom_port.model.experts_per_token : index
+
+// Selected FFN provider for the ordinary RMS-routed decoder.
+func.decl pure @loom_port.config.layer_experts(%layer: index) -> (index, index, index, index, index, index)
+
+template.decl @llm.ffn.rms_routed(%rows: index, %hidden: index, %F: index, %X: index, %T: index, %epsilon: f32, %gt: index, %ut: index, %dt: index, %gb: index, %ub: index, %db: index, %residual: buffer, %count: buffer, %gamma: view<[%hidden]xf32>, %router: view<[%X]x[%hidden]xf32>, %gate: view<[%gb]xi8>, %up: view<[%ub]xi8>, %down: view<[%db]xi8>)
+
+template.decl @llm.ffn.rms_routed_next_norm(%rows: index, %hidden: index, %F: index, %X: index, %T: index, %epsilon: f32, %gt: index, %ut: index, %dt: index, %gb: index, %ub: index, %db: index, %residual: buffer, %count: buffer, %gamma: view<[%hidden]xf32>, %router: view<[%X]x[%hidden]xf32>, %gate: view<[%gb]xi8>, %up: view<[%ub]xi8>, %down: view<[%db]xi8>, %next_gamma: view<[%hidden]xf32>, %next_normalized: buffer)
+
+command.def @loom_port.decoder.routed_ffn(%layer: index, %phase: index, %rows: index, %publish_next: i1) launch(%parameters: buffer, %residual: buffer, %count: buffer, %next_normalized: buffer) where [range(%rows, 1, 512), range(%phase, 0, 1)] {
+  %hidden = config.get @loom_port.model.hidden_size : index
+  %F = config.get @loom_port.model.expert_width : index
+  %X = config.get @loom_port.model.expert_count : index
+  %T = config.get @loom_port.model.experts_per_token : index
+  %epsilon = config.get @loom_port.model.rms_epsilon : f32
+  %gt, %ut, %dt, %gb, %ub, %db = func.call pure @loom_port.config.layer_experts(%layer) : (index) -> (index, index, index, index, index, index)
+  %gamma = command.parameter %parameters, "blk.{}.ffn_norm.weight"[%layer] : view<[%hidden]xf32>
+  %router = command.parameter %parameters, "blk.{}.ffn_gate_inp.weight"[%layer] : view<[%X]x[%hidden]xf32>
+  %gate = command.parameter %parameters, "blk.{}.ffn_gate_exps.weight"[%layer] : view<[%gb]xi8>
+  %up = command.parameter %parameters, "blk.{}.ffn_up_exps.weight"[%layer] : view<[%ub]xi8>
+  %down = command.parameter %parameters, "blk.{}.ffn_down_exps.weight"[%layer] : view<[%db]xi8>
+  scf.if %publish_next {
+    %one = index.constant 1 : index
+    %next_layer = index.add %layer, %one : index
+    %next_gamma = command.parameter %parameters, "blk.{}.attn_norm.weight"[%next_layer] : view<[%hidden]xf32>
+    template.apply<@llm.ffn.rms_routed_next_norm>(%rows, %hidden, %F, %X, %T, %epsilon, %gt, %ut, %dt, %gb, %ub, %db, %residual, %count, %gamma, %router, %gate, %up, %down, %next_gamma, %next_normalized) : (index, index, index, index, index, f32, index, index, index, index, index, index, buffer, buffer, view<[%hidden]xf32>, view<[%X]x[%hidden]xf32>, view<[%gb]xi8>, view<[%ub]xi8>, view<[%db]xi8>, view<[%hidden]xf32>, buffer)
+  } else {
+    template.apply<@llm.ffn.rms_routed>(%rows, %hidden, %F, %X, %T, %epsilon, %gt, %ut, %dt, %gb, %ub, %db, %residual, %count, %gamma, %router, %gate, %up, %down) : (index, index, index, index, index, f32, index, index, index, index, index, index, buffer, buffer, view<[%hidden]xf32>, view<[%X]x[%hidden]xf32>, view<[%gb]xi8>, view<[%ub]xi8>, view<[%db]xi8>)
+  }
+  command.return
+}

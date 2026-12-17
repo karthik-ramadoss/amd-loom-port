@@ -70,9 +70,8 @@ template.def<@llm.platform.matrix.f16.panel_contract_bound> device @llm_scaled_f
   %M = index.assume %tile_rows_arg [range(%tile_rows_arg, 64, 256), multiple_of(%tile_rows_arg, 64)] : index
   %N = index.assume %tile_cols_arg [range(%tile_cols_arg, 64, 128), multiple_of(%tile_cols_arg, 64)] : index
   %rows = index.assume %rows_arg [range(%rows_arg, 64, 37376), multiple_of(%rows_arg, %M)] : index
-  %k = index.assume %k_arg [range(%k_arg, 64, 65536), multiple_of(%k_arg, 64)] : index
-  %n = index.assume %n_arg [range(%n_arg, 64, 262144), multiple_of(%n_arg, %N)] : index
-  template.apply<@llm.platform.matrix.f16.panel_tile_contract>(%products, %M, %N, %rows, %n) : (index, index, index, index, index)
+  %k = index.assume %k_arg [range(%k_arg, 32, 65536), multiple_of(%k_arg, 32)] : index
+  %n = index.assume %n_arg [range(%n_arg, 1, 262144)] : index
   %c_one_product = index.constant 1 : index
   %products2 = index.constant 2 : index
   %paired = index.cmp eq, %products, %products2 : index
@@ -89,7 +88,12 @@ template.def<@llm.platform.matrix.f16.panel_contract_bound> device @llm_scaled_f
   %stride = index.constant 72 : index
   %lds_row_bytes = index.constant 144 : offset
   %row_tiles = index.div %rows, %M : index
-  %out_tiles = index.div %n, %N : index
+  %round = index.sub %N, %c1 : index
+  %rounded = index.add %n, %round : index
+  %out_tiles = index.div %rounded, %N : index
+  %covered0 = index.mul %out_tiles, %N : index
+  %covered = index.assume %covered0 [multiple_of(%covered0, %N)] : index
+  template.apply<@llm.platform.matrix.f16.panel_tile_contract>(%products, %M, %N, %rows, %covered) : (index, index, index, index, index)
   %row_id = kernel.workgroup.id<y> : index
   %out_id = kernel.workgroup.id<x> : index
   %row_group = index.assume %row_id [lt(%row_id, %row_tiles)] : index
@@ -107,6 +111,7 @@ template.def<@llm.platform.matrix.f16.panel_contract_bound> device @llm_scaled_f
   %x_view = buffer.view %x[%origin] : buffer -> view<[%source_rows]x[%k]xf16>
   template.apply<@llm.platform.matrix.f16.input_contract>(%gathered, %M) : (index, index)
   %mapped = index.cmp ne, %gathered, %c0 : index
+  %direct_input = index.cmp eq, %gathered, %c0 : index
   %zero16 = vector.splatf 0.0 : vector<16xf16>
   // Natural global coordinates preserve the canonical late-expansion fix.
   %x_bytes = index.scale %M, %lds_row_bytes : index, offset -> offset
@@ -131,41 +136,55 @@ template.def<@llm.platform.matrix.f16.panel_contract_bound> device @llm_scaled_f
   %stage_row = index.div %workitem, %c4 : index
   %quarter = index.rem %workitem, %c4 : index
   %stage_col = index.mul %quarter, %c16 : index
-  %k_steps = index.div %k, %c64 : index
+  %k_round = index.constant 63 : index
+  %k_rounded = index.add %k, %k_round : index
+  %k_steps = index.div %k_rounded, %c64 : index
+  %last_packet = index.sub %k, %c16 : index
   %final = scf.for %step = [%c0 to %k_steps step %c1](%acc = %initial : vector<[%products]x[%rrep]x[%crep]x2x8xf32>) -> (vector<[%products]x[%rrep]x[%crep]x2x8xf32>) {
     %k_origin = index.mul %step, %c64 : index
     %column = index.add %k_origin, %stage_col : index
+    // Each vector is either wholly present or wholly outside a block-32 row.
+    %column_live = index.cmp ule, %column, %last_packet : index
+    %read_input = scalar.ori %source_live, %direct_input : i1
+    %input_live = scalar.andi %column_live, %read_input : i1
     scf.for %r = [%stage_row to %M step %c64] {
       %bounded = index.assume %r [lt(%r, %M)] : index
       %global0 = index.add %row_origin, %bounded : index
       %global = index.assume %global0 [lt(%global0, %rows)] : index
-      %half = scf.if %mapped -> (vector<16xf16>) {
-        %value = scf.if %source_live -> (vector<16xf16>) {
-          %source = index.assume %source_row [lt(%source_row, %source_rows)] : index
-          %v = vector.load %x_view[%source, %column] : view<[%source_rows]x[%k]xf16> -> vector<16xf16>
-          scf.yield %v : vector<16xf16>
-        } else {
-          scf.yield %zero16 : vector<16xf16>
-        }
-        scf.yield %value : vector<16xf16>
-      } else {
-        %v = vector.load %x_view[%global, %column] : view<[%source_rows]x[%k]xf16> -> vector<16xf16>
+      %half = scf.if %input_live -> (vector<16xf16>) {
+        %source0 = scf.select %mapped, %source_row, %global : index
+        %source = index.assume %source0 [lt(%source0, %source_rows)] : index
+        %packet = index.assume %column [le(%column, %last_packet)] : index
+        %v = vector.load %x_view[%source, %packet] : view<[%source_rows]x[%k]xf16> -> vector<16xf16>
         scf.yield %v : vector<16xf16>
+      } else {
+        scf.yield %zero16 : vector<16xf16>
       }
       vector.store %half, %x_lds[%bounded, %stage_col] : vector<16xf16>, view<[%M]x72xf16>
     }
     scf.for %c = [%stage_row to %N step %c64] {
       %bounded = index.assume %c [lt(%c, %N)] : index
-      %global0 = index.add %out_origin, %bounded : index
-      %global = index.assume %global0 [lt(%global0, %n)] : index
-      %weight_relative = index.scale %global, %row_bytes : index, offset -> offset
-      %weight_origin = index.add %weight_base, %weight_relative : offset
-      %half = template.apply<@llm.platform.matrix.f16.load_weight>(%codec_binding, %tag, %w, %weight_origin, %column) : (index, index, buffer, offset, index) -> (vector<16xf16>)
+      %global = index.add %out_origin, %bounded : index
+      %row_live = index.cmp ult, %global, %n : index
+      %load = scalar.andi %row_live, %column_live : i1
+      %half, %up_half = scf.if %load -> (vector<16xf16>, vector<16xf16>) {
+        %weight_relative = index.scale %global, %row_bytes : index, offset -> offset
+        %weight_origin = index.add %weight_base, %weight_relative : offset
+        %decoded = template.apply<@llm.platform.matrix.f16.load_weight>(%codec_binding, %tag, %w, %weight_origin, %column) : (index, index, buffer, offset, index) -> (vector<16xf16>)
+        %up_decoded = scf.if %paired -> (vector<16xf16>) {
+          %up_relative = index.scale %global, %up_row_bytes : index, offset -> offset
+          %up_origin = index.add %up_base, %up_relative : offset
+          %v = template.apply<@llm.platform.matrix.f16.load_weight>(%codec_binding, %up_tag, %up, %up_origin, %column) : (index, index, buffer, offset, index) -> (vector<16xf16>)
+          scf.yield %v : vector<16xf16>
+        } else {
+          scf.yield %zero16 : vector<16xf16>
+        }
+        scf.yield %decoded, %up_decoded : vector<16xf16>, vector<16xf16>
+      } else {
+        scf.yield %zero16, %zero16 : vector<16xf16>, vector<16xf16>
+      }
       vector.store %half, %w_lds[%bounded, %stage_col] : vector<16xf16>, view<[%N]x72xf16>
       scf.if %paired {
-        %up_relative = index.scale %global, %up_row_bytes : index, offset -> offset
-        %up_origin = index.add %up_base, %up_relative : offset
-        %up_half = template.apply<@llm.platform.matrix.f16.load_weight>(%codec_binding, %up_tag, %up, %up_origin, %column) : (index, index, buffer, offset, index) -> (vector<16xf16>)
         vector.store %up_half, %up_lds[%bounded, %stage_col] : vector<16xf16>, view<[%N]x72xf16>
       }
     }

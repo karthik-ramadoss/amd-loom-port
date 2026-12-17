@@ -39,7 +39,7 @@ std::optional<Mapping> Classify(const std::string &name,
   // projection/ggml_*.loom: (tokens, input_size, output_size).
   for (const char *codec :
        {"q1_0", "q3k", "q8_0", "q4_0", "q4_1", "q4k", "q5k", "iq4_xs", "q6k",
-        "q5_0", "iq4_nl", "iq3_s", "iq2_s", "q5_1"}) {
+        "q5_0", "iq4_nl", "iq3_s", "iq2_s", "q5_1", "lowbit256"}) {
     const std::string stem = std::string("ggml_linear_") + codec + "_q8_1_x4";
     if (name == stem ||
         ((std::string(codec) == "q4k" || std::string(codec) == "q6k") &&

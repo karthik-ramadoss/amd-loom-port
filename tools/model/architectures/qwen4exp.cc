@@ -57,6 +57,9 @@ struct Binder {
 };
 ModelDescriptor Read(const GgufCatalog &catalog) {
   Loader l{catalog, "qwen4exp."};
+  if (l.Int("hadamard.moe_mask", 0, false) ||
+      l.Int("hadamard.q2_sym", 0, false))
+    l.Fail("unsupported Qwen4Exp Hadamard expert rotation or symmetric Q2_0");
   if (catalog.architecture != "qwen4exp")
     l.Fail("expected qwen4exp architecture");
   ModelDescriptor m;
@@ -71,6 +74,10 @@ ModelDescriptor Read(const GgufCatalog &catalog) {
   if (auxiliary > 1 || auxiliary >= m.stored_layer_count)
     l.Fail("invalid Qwen4Exp next-token predictor tail");
   const auto active_layers = m.stored_layer_count - auxiliary;
+  const auto predictor_prefix = "blk." + std::to_string(active_layers) + ".";
+  const bool predictor_present =
+      auxiliary &&
+      FindTensor(catalog, predictor_prefix + "nextn.eh_proj.weight");
   for (const auto *key :
        {"attention.sliding_window", "attention.logit_softcap",
         "attention.scale", "rope.scaling.type", "expert_group_count",
@@ -192,19 +199,23 @@ ModelDescriptor Read(const GgufCatalog &catalog) {
   const auto E = m.embedding_width, R = Product(E, f.residual_streams),
              rank = f.hyperconnection_rank;
   b.Bind(m.globals, "token_embedding", "token_embd.weight",
-         {E, m.vocabulary_size}, {8});
-  b.Bind(m.globals, "output", "output.weight", {E, m.vocabulary_size}, {8});
-  b.Bind(m.globals, "output_hc_norm", "output_hc_norm.weight", {R}, {0});
-  b.Bind(m.globals, "output_hc_down", "output_hc_down.weight", {R, rank}, {8});
-  b.Bind(m.globals, "output_hc_up", "output_hc_up.weight", {rank, R}, {8});
+         {E, m.vocabulary_size}, {1, 8, 12, 13, 14, 20, 21, 22, 30, 39});
+  b.Bind(m.globals, "output", "output.weight", {E, m.vocabulary_size},
+         {8, 12, 14});
+  b.Bind(m.globals, "output_hc_norm", "output_hc_norm.weight", {R}, {0, 30});
+  b.Bind(m.globals, "output_hc_down", "output_hc_down.weight", {R, rank},
+         {8, 12, 13, 30});
+  b.Bind(m.globals, "output_hc_up", "output_hc_up.weight", {rank, R},
+         {8, 12, 13, 30});
   b.Bind(m.globals, "ple_embedding", "per_layer_token_embd.weight",
-         {f.ple_width, f.ple_table_rows}, {8, 20});
+         {f.ple_width, f.ple_table_rows}, {2, 6, 7, 8, 20, 42});
   const auto qh = l.Int("attention.head_count"),
              kh = l.Int("attention.head_count_kv");
   if (qh % kh)
     l.Fail("query heads not divisible by key heads");
   uint32_t recurrent = 0, attention = 0;
-  for (uint32_t i = 0; i < m.stored_layer_count; ++i) {
+  const auto bound_layers = active_layers + (predictor_present ? auxiliary : 0);
+  for (uint32_t i = 0; i < bound_layers; ++i) {
     LayerDescriptor d;
     d.index = i;
     d.query_heads = qh;
@@ -226,17 +237,20 @@ ModelDescriptor Read(const GgufCatalog &catalog) {
     bind("expert_router", "ffn_gate_inp.weight", {E, experts.expert_count},
          {0});
     bind("expert_gate", "ffn_gate_exps.weight",
-         {E, experts.feed_forward_width, experts.expert_count}, {8, 12, 13});
+         {E, experts.feed_forward_width, experts.expert_count},
+         {2, 8, 10, 12, 13, 14, 16, 17, 18, 19, 21, 22, 23, 29, 39, 42});
     bind("expert_up", "ffn_up_exps.weight",
-         {E, experts.feed_forward_width, experts.expert_count}, {8, 12, 13});
+         {E, experts.feed_forward_width, experts.expert_count},
+         {2, 8, 10, 12, 13, 14, 16, 17, 18, 19, 21, 22, 23, 29, 39, 42});
     bind("expert_down", "ffn_down_exps.weight",
-         {experts.feed_forward_width, E, experts.expert_count}, {7, 8});
+         {experts.feed_forward_width, E, experts.expert_count},
+         {2, 7, 8, 10, 12, 13, 14, 16, 17, 18, 19, 21, 22, 29, 39, 42});
     bind("shared_gate", "ffn_gate_shexp.weight",
-         {E, experts.shared_feed_forward_width}, {8});
+         {E, experts.shared_feed_forward_width}, {2, 8, 12, 13, 14});
     bind("shared_up", "ffn_up_shexp.weight",
-         {E, experts.shared_feed_forward_width}, {8});
+         {E, experts.shared_feed_forward_width}, {2, 8, 12, 13, 14});
     bind("shared_down", "ffn_down_shexp.weight",
-         {experts.shared_feed_forward_width, E}, {8});
+         {experts.shared_feed_forward_width, E}, {2, 8, 12, 13, 14});
     bind("shared_router", "ffn_gate_inp_shexp.weight", {E}, {0});
     for (const auto *branch : {"attn", "ffn"}) {
       const auto stem = std::string("hc_") + branch;
@@ -246,15 +260,15 @@ ModelDescriptor Read(const GgufCatalog &catalog) {
           "blk." + std::to_string(i) + "." + down_inject + ".weight";
       if (FindTensor(catalog, merged_name))
         bind(down_inject.c_str(), (down_inject + ".weight").c_str(),
-             {R, rank + f.residual_streams}, {8});
+             {R, rank + f.residual_streams}, {2, 8, 12, 13, 14, 30});
       else {
         bind((stem + "_down").c_str(), (stem + "_down.weight").c_str(),
-             {R, rank}, {8});
+             {R, rank}, {2, 8, 12, 13, 14, 30});
         bind((stem + "_inject").c_str(), (stem + "_inject.weight").c_str(),
              {R, f.residual_streams}, {0});
       }
       bind((stem + "_up").c_str(), (stem + "_up.weight").c_str(), {rank, R},
-           {8});
+           {2, 8, 12, 13, 14, 30});
     }
     const auto has = [&](const char *suffix) {
       return FindTensor(catalog, "blk." + std::to_string(i) + "." + suffix);
@@ -262,16 +276,18 @@ ModelDescriptor Read(const GgufCatalog &catalog) {
     if (sparse) {
       const auto Q = Product(qh, m.key_head_width),
                  K = Product(kh, m.key_head_width);
-      bind("query", "attn_q.weight", {E, Product(2, Q)}, {8});
-      bind("key", "attn_k.weight", {E, K}, {8});
-      bind("value", "attn_v.weight", {E, K}, {8});
-      bind("attention_output", "attn_output.weight", {Q, E}, {8});
+      bind("query", "attn_q.weight", {E, Product(2, Q)},
+           {2, 8, 12, 13, 14, 23, 30});
+      bind("key", "attn_k.weight", {E, K}, {2, 8, 12, 13, 14, 23, 30});
+      bind("value", "attn_v.weight", {E, K}, {2, 8, 12, 13, 14, 23, 30});
+      bind("attention_output", "attn_output.weight", {Q, E},
+           {2, 8, 12, 13, 14, 23, 30});
       bind("query_norm", "attn_q_norm.weight", {m.key_head_width}, {0});
       bind("key_norm", "attn_k_norm.weight", {m.key_head_width}, {0});
       bind("indexer_query", "indexer.q_proj.weight",
-           {E, Product(f.indexer_heads, f.indexer_key_width)}, {30});
+           {E, Product(f.indexer_heads, f.indexer_key_width)}, {8, 30});
       bind("indexer_key", "indexer.k_proj.weight", {E, f.indexer_key_width},
-           {30});
+           {8, 30});
       bind("indexer_query_norm", "indexer.q_norm.weight", {f.indexer_key_width},
            {0});
       bind("indexer_key_norm", "indexer.k_norm.weight", {f.indexer_key_width},
@@ -279,40 +295,46 @@ ModelDescriptor Read(const GgufCatalog &catalog) {
     } else {
       if (has("attn_qkv_gate.weight"))
         bind("recurrent_qkv_gate", "attn_qkv_gate.weight",
-             {E, conv_width + s.inner_width}, {8});
+             {E, conv_width + s.inner_width}, {8, 12, 13, 14, 23, 30});
       else {
-        bind("recurrent_qkv", "attn_qkv.weight", {E, conv_width}, {8});
-        bind("recurrent_gate", "attn_gate.weight", {E, s.inner_width}, {8});
+        bind("recurrent_qkv", "attn_qkv.weight", {E, conv_width},
+             {8, 12, 13, 14, 30});
+        bind("recurrent_gate", "attn_gate.weight", {E, s.inner_width},
+             {8, 12, 13, 14, 30});
       }
       bind("convolution", "ssm_conv1d.weight",
            {s.convolution_kernel, conv_width}, {0});
       bind("decay", "ssm_a", {s.value_heads}, {0});
       if (has("ssm_beta_alpha.weight"))
         bind("beta_alpha", "ssm_beta_alpha.weight",
-             {E, Product(2, s.value_heads)}, {8});
+             {E, Product(2, s.value_heads)}, {0, 8, 12, 13, 30});
       else {
         bind("alpha", "ssm_alpha.weight", {E, s.value_heads}, {0});
         bind("beta", "ssm_beta.weight", {E, s.value_heads}, {0});
       }
       bind("dt_bias", "ssm_dt.bias", {s.value_heads}, {0});
       bind("recurrent_norm", "ssm_norm.weight", {s.state_width}, {0});
-      bind("recurrent_output", "ssm_out.weight", {s.inner_width, E}, {8});
+      bind("recurrent_output", "ssm_out.weight", {s.inner_width, E},
+           {8, 12, 13, 14, 23, 30});
     }
     if (std::binary_search(f.ple_layers.begin(), f.ple_layers.end(), i)) {
-      bind("ple_key", "ple_key.weight", {E, R}, {8});
-      bind("ple_value", "ple_value.weight", {E, E}, {8});
+      bind("ple_key", "ple_key.weight", {E, R}, {8, 12, 13, 14, 30});
+      bind("ple_value", "ple_value.weight", {E, E}, {8, 12, 13, 14, 30});
       bind("ple_norm_conv", "ple_norm_conv.weight", {R}, {0});
       bind("ple_norm_key", "ple_norm_key.weight", {R}, {0});
       bind("ple_norm_query", "ple_norm_query.weight", {R}, {0});
       bind("ple_convolution", "ple_conv1d.weight", {f.ple_convolution, R},
-           {0, 1});
+           {0, 1, 30});
     }
     if (predictor) {
-      bind("nextn_projection", "nextn.eh_proj.weight", {Product(2, E), E}, {8});
+      bind("nextn_projection", "nextn.eh_proj.weight", {Product(2, E), E},
+           {2, 8, 12, 13, 14, 30});
       bind("nextn_embedding_norm", "nextn.enorm.weight", {E}, {0});
-      bind("nextn_head_down", "nextn.hc_head_down.weight", {R, rank}, {8});
+      bind("nextn_head_down", "nextn.hc_head_down.weight", {R, rank},
+           {2, 8, 12, 13, 14, 30});
       bind("nextn_head_norm", "nextn.hc_head_norm.weight", {R}, {0});
-      bind("nextn_head_up", "nextn.hc_head_up.weight", {rank, R}, {8});
+      bind("nextn_head_up", "nextn.hc_head_up.weight", {rank, R},
+           {2, 8, 12, 13, 14, 30});
       bind("nextn_hidden_norm", "nextn.hnorm.weight", {R}, {0});
       f.next_token_predictor = std::move(d);
     } else {
@@ -372,17 +394,20 @@ bool ResolveQwen4ExpVocabulary(FILE *file, const GgufCatalog &catalog,
     for (const auto *key :
          {"tokenizer.ggml.bos_token_id", "tokenizer.ggml.padding_token_id",
           "tokenizer.ggml.eos_token_id"}) {
-      if (std::string_view(key) == "tokenizer.ggml.bos_token_id" &&
-          !FindMetadata(catalog, key)) {
-        const auto *flag =
-            FindMetadata(catalog, "tokenizer.ggml.add_bos_token");
-        const auto *enabled = flag ? std::get_if<bool>(&flag->scalar) : nullptr;
-        if (enabled && !*enabled)
+      if (FindMetadata(catalog, key)) {
+        if (TokenId(l, key, out->vocabulary_size) >= logical)
+          l.Fail("declared special ID is padding");
+      } else {
+        const bool bos = std::string_view(key) == "tokenizer.ggml.bos_token_id";
+        if (!bos && std::string_view(key) == "tokenizer.ggml.padding_token_id")
           continue;
-      } else if (TokenId(l, key, out->vocabulary_size) < logical) {
-        continue;
+        const auto *flag =
+            FindMetadata(catalog, bos ? "tokenizer.ggml.add_bos_token"
+                                      : "tokenizer.ggml.add_eos_token");
+        const auto *enabled = flag ? std::get_if<bool>(&flag->scalar) : nullptr;
+        if ((enabled && *enabled) || (bos && !enabled))
+          l.Fail(std::string("missing token ID: ") + key);
       }
-      l.Fail("missing special ID or declared special ID is padding");
     }
     if (out->qwen4exp->ple_reset_id >= logical ||
         out->qwen4exp->ple_image_id >= logical)

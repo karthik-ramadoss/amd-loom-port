@@ -2,21 +2,49 @@
 // SPDX-License-Identifier: MIT
 // Curated from the legacy pipeline work on linear_q6k_q8_1_x4.loom at0aed77a.
 // Independently maintained ordinary canonical Qwen closure.
-template.decl @ggml.linear_q6k_q8_1_x4.body(%publish_output: i1, %token_count: index, %token0: index, %input_size: index, %output_size: index, %q8_input: buffer, %weight: buffer) -> (f32, index, index, i1, index, index)
+template.decl @ggml.linear_q6k_q8_1_x4.body(%publish_output: i1, %tile: index, %token_count: index, %token0: index, %input_size: index, %output_size: index, %q8_input: buffer, %weight: buffer) -> (f32, index, index, i1, index, index)
 
 func.decl @ggml_q6k_q8_1_x4_row_lane(%input_size: index, %weight: buffer, %weight_row_byte_base: offset, %q8_input: buffer, %q8_row_byte_base: offset, %lane: index) -> (f32)
 
+template.decl @ggml.linear_q6k_q8_1_x4.store(%tile: index, %token_count: index, %input_size: index, %output_size: index, %packed: buffer, %weight: buffer, %output: buffer)
+
 kernel.def export("ggml_linear_q6k_q8_1_x4") @ggml_linear_q6k_q8_1_x4(%token_count: index, %input_size: index, %output_size: index) {
-  %bounded_token_count = index.assume %token_count [range(%token_count, 1, 2048)] : index
-  %bounded_output_size = index.assume %output_size [range(%output_size, 1, 262208)] : index
-  %c8 = index.constant 8 : index
-  %c7 = index.constant 7 : index
-  %c1 = index.constant 1 : index
-  %workgroup_size = index.constant 256 : index
-  %padded_output_size = index.add %bounded_output_size, %c7 : index
-  %output_tiles = index.div %padded_output_size, %c8 : index
-  kernel.launch.config workgroups(%output_tiles, %bounded_token_count, %c1) workgroup_size(%workgroup_size, %c1, %c1) : index
+  %rows = index.assume %token_count [range(%token_count, 1, 2048)] : index
+  %columns = index.assume %output_size [range(%output_size, 1, 262208)] : index
+  %one = index.constant 1 : index
+  %eight = index.constant 8 : index
+  %seven = index.constant 7 : index
+  %threads = index.constant 256 : index
+  %rounded = index.add %columns, %seven : index
+  %groups = index.div %rounded, %eight : index
+  kernel.launch.config workgroups(%groups, %rows, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%token_count: index, %input_size: index, %output_size: index, %q8_input: buffer, %weight: buffer, %output: buffer) {
+  %eight = index.constant 8 : index
+  template.apply<@ggml.linear_q6k_q8_1_x4.store>(%eight, %token_count, %input_size, %output_size, %q8_input, %weight, %output) : (index, index, index, index, buffer, buffer, buffer)
+  kernel.return
+}
+
+// A smaller workgroup distributes wide singleton reads across more
+// independently scheduled groups while keeping one identical dot per wave.
+target.decl @llm.platform.target.tuned_wave32
+
+kernel.def target(@llm.platform.target.tuned_wave32) @llm.projection.q6k_wide_singleton(%output_size: index) {
+  %columns = index.assume %output_size [range(%output_size, 65536, 262208)] : index
+  %one = index.constant 1 : index
+  %four = index.constant 4 : index
+  %three = index.constant 3 : index
+  %threads = index.constant 128 : index
+  %rounded = index.add %columns, %three : index
+  %groups = index.div %rounded, %four : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%input_size: index, %output_size: index, %q8_input: buffer, %weight: buffer, %output: buffer) {
+  %one = index.constant 1 : index
+  %four = index.constant 4 : index
+  template.apply<@ggml.linear_q6k_q8_1_x4.store>(%four, %one, %input_size, %output_size, %q8_input, %weight, %output) : (index, index, index, index, buffer, buffer, buffer)
+  kernel.return
+}
+
+template.def<@ggml.linear_q6k_q8_1_x4.store> device @ggml_linear_q6k_q8_1_x4_store(%tile: index, %token_count: index, %input_size: index, %output_size: index, %q8_input: buffer, %weight: buffer, %output: buffer) {
   %q8_noalias, %weight_noalias, %output_noalias = buffer.assume.noalias %q8_input, %weight, %output : buffer, buffer, buffer
   %token_capacity = config.get @ggml.linear_q6k_q8_1_x4.token_capacity : index
   %output_capacity = config.get @ggml.linear_q6k_q8_1_x4.output_capacity : index
@@ -25,19 +53,17 @@ kernel.def export("ggml_linear_q6k_q8_1_x4") @ggml_linear_q6k_q8_1_x4(%token_cou
   %token0 = kernel.workgroup.id<y> : index
   %token = index.assume %token0 [lt(%token0, %bounded_token_count)] : index
   %publish_output = scalar.constant true : i1
-  %dot, %launch_token, %channel, %valid_channel, %launch_token_count, %output_bound = template.apply<@ggml.linear_q6k_q8_1_x4.body>(%publish_output, %bounded_token_count, %token, %input_size, %bounded_output_size, %q8_noalias, %weight_noalias) : (i1, index, index, index, index, buffer, buffer) -> (f32, index, index, i1, index, index)
-  %c0_i32 = scalar.constant 0 : i32
-  %c0_offset = index.constant 0 : offset
+  %dot, %launch_token, %channel, %valid_channel, %launch_token_count, %output_bound = template.apply<@ggml.linear_q6k_q8_1_x4.body>(%publish_output, %tile, %bounded_token_count, %token, %input_size, %bounded_output_size, %q8_noalias, %weight_noalias) : (i1, index, index, index, index, index, buffer, buffer) -> (f32, index, index, i1, index, index)
+  %zero = index.constant 0 : index
+  %origin = index.constant 0 : offset
   %lane = kernel.subgroup.lane.id : index
-  %lane_i32 = index.cast %lane : index to i32
-  %is_lane_zero = scalar.cmpi eq, %lane_i32, %c0_i32 : i32
-  scf.if %valid_channel {
-    scf.if %is_lane_zero {
-      %output_view = buffer.view %output_noalias[%c0_offset] : buffer -> view<[%launch_token_count]x[%output_bound]xf32>
-      view.store %dot, %output_view[%launch_token, %channel] : f32, view<[%launch_token_count]x[%output_bound]xf32>
-    }
+  %first = index.cmp eq, %lane, %zero : index
+  %write = scalar.andi %valid_channel, %first : i1
+  scf.if %write {
+    %output_view = buffer.view %output_noalias[%origin] : buffer -> view<[%launch_token_count]x[%output_bound]xf32>
+    view.store %dot, %output_view[%launch_token, %channel] : f32, view<[%launch_token_count]x[%output_bound]xf32>
   }
-  kernel.return
+  template.return
 }
 
 // Four-row target-verification schedule for wave32 targets. Eight subgroups
@@ -46,7 +72,7 @@ config.decl @ggml.linear_q6k_q8_1_x4.token_capacity : %value: index where [range
 
 config.decl @ggml.linear_q6k_q8_1_x4.output_capacity : %value: index where [range(%value, 1, 262208)]
 
-template.def<@ggml.linear_q6k_q8_1_x4.body> device @ggml_linear_q6k_q8_1_x4_body(%publish_output: i1, %token_count: index, %token0: index, %input_size: index, %output_size: index, %q8_input: buffer, %weight: buffer) -> (f32, index, index, i1, index, index) {
+template.def<@ggml.linear_q6k_q8_1_x4.body> device @ggml_linear_q6k_q8_1_x4_body(%publish_output: i1, %tile: index, %token_count: index, %token0: index, %input_size: index, %output_size: index, %q8_input: buffer, %weight: buffer) -> (f32, index, index, i1, index, index) {
   %bounded_token_count = index.assume %token_count [range(%token_count, 1, 2048)] : index
   %bounded_input_size = index.assume %input_size [range(%input_size, 256, 36864), multiple_of(%input_size, 256)] : index
   %bounded_output_size = index.assume %output_size [range(%output_size, 1, 262208)] : index
@@ -54,14 +80,13 @@ template.def<@ggml.linear_q6k_q8_1_x4.body> device @ggml_linear_q6k_q8_1_x4_body
   %subgroup0 = kernel.subgroup.id : index
   %lane = kernel.subgroup.lane.id : index
   %c0 = index.constant 0 : index
-  %c8 = index.constant 8 : index
   %c128 = index.constant 128 : index
   %c210_bytes = index.constant 210 : offset
   %c256 = index.constant 256 : index
   %c144_bytes = index.constant 144 : offset
   %token, %launch_token_count = index.assume %token0, %bounded_token_count [lt(%token0, %bounded_token_count)] : index, index
   %subgroup = index.assume %subgroup0 [range(%subgroup0, 0, 7)] : index
-  %channel_base = index.mul %channel_tile, %c8 : index
+  %channel_base = index.mul %channel_tile, %tile : index
   %channel = index.add %channel_base, %subgroup : index
   %valid_channel = index.cmp ult, %channel, %bounded_output_size : index
   %q6_block_count = index.div %bounded_input_size, %c256 : index

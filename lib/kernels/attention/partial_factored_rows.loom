@@ -1,17 +1,11 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
-// Raw H128 heads with partial96 factor rotary; amplitude leaves tails exact.
+// Raw NeoX heads with optional factors. Amplitude leaves unrotated tails exact.
 func.decl @llm.decoder.position(%row: index, %rows: index, %capacity: index, %origin: offset, %epoch: buffer) -> (i1, index)
 
 template.decl @llm.attention.rope_neox_factor_value(%head_size: index, %half: index, %rope_size: index, %log_step: f32, %position: i32, %lane: index, %factor: f32, %head: buffer) -> (f32)
 
-kernel.def @llm.attention.prepare_qk_partial_factored_h128(%rows0: index, %heads0: index) {
-  %rows = index.assume %rows0 [range(%rows0, 1, 512)] : index
-  %heads = index.assume %heads0 [range(%heads0, 1, 128)] : index
-  %h = index.constant 128 : index
-  %one = index.constant 1 : index
-  kernel.launch.config workgroups(%heads, %rows, %one) workgroup_size(%h, %one, %one) : index
-} launch(%logical_capacity: index, %rope_step: f32, %amplitude: f32, %control_origin: offset, %epoch: buffer, %projection: buffer, %factors: buffer, %output: buffer) {
+func.def inline @llm_prepare_raw_neox(%h: index, %rope_width: index, %with_factors: i1, %logical_capacity: index, %rope_step: f32, %amplitude: f32, %control_origin: offset, %epoch: buffer, %projection: buffer, %factors: buffer, %output: buffer) {
   %rows0 = kernel.workgroup.count<y> : index
   %heads0 = kernel.workgroup.count<x> : index
   %rows = index.assume %rows0 [range(%rows0, 1, 512)] : index
@@ -21,44 +15,73 @@ kernel.def @llm.attention.prepare_qk_partial_factored_h128(%rows0: index, %heads
   %lane0 = kernel.workitem.id<x> : index
   %row = index.assume %row0 [range(%row0, 0, 511), lt(%row0, %rows)] : index
   %head = index.assume %head0 [range(%head0, 0, 127), lt(%head0, %heads)] : index
-  %lane = index.assume %lane0 [range(%lane0, 0, 127)] : index
-  %h = index.constant 128 : index
-  %rope_width = index.constant 96 : index
+  %in_head = index.cmp ult, %lane0, %h : index
   %capacity = index.assume %logical_capacity [range(%logical_capacity, 1, 131072)] : index
   %valid, %position = func.call @llm.decoder.position(%row, %rows, %capacity, %control_origin, %epoch) : (index, index, index, offset, buffer) -> (i1, index)
   %origin = index.constant 0 : offset
   %width = index.mul %heads, %h : index
   %base = index.mul %head, %h : index
-  %element0 = index.add %base, %lane : index
-  %element = index.assume %element0 [range(%element0, 0, 32767), lt(%element0, %width)] : index
   %out = buffer.view %output[%origin] : buffer -> view<[%rows]x[%width]xf32>
   scf.if %valid {
     %input = buffer.view %projection[%origin] : buffer -> view<[%rows]x[%width]xf32>
-    %raw = view.load %input[%row, %element] : view<[%rows]x[%width]xf32> -> f32
     %scratch_bytes = index.constant 512 : offset
     %scratch = buffer.alloca<workgroup> align(16) %scratch_bytes : buffer
     %staged = buffer.view %scratch[%origin] : buffer -> view<128xf32>
-    view.store %raw, %staged[%lane] : f32, view<128xf32>
-    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-    %two = index.constant 2 : index
-    %half = index.div %rope_width, %two : index
-    %position32 = index.cast %position : index to i32
-    %rotates = index.cmp ult, %lane, %rope_width : index
-    %result = scf.if %rotates -> (f32) {
-      %pair0 = index.rem %lane, %half : index
-      %pair = index.assume %pair0 [range(%pair0, 0, 47)] : index
-      %divisors = buffer.view %factors[%origin] : buffer -> view<48xf32>
-      %factor = view.load %divisors[%pair] : view<48xf32> -> f32
-      %rotated = template.apply<@llm.attention.rope_neox_factor_value>(%h, %half, %rope_width, %rope_step, %position32, %lane, %factor, %scratch) : (index, index, index, f32, i32, index, f32, buffer) -> (f32)
-      %scaled = scalar.mulf %rotated, %amplitude : f32
-      scf.yield %scaled : f32
-    } else {
-      scf.yield %raw : f32
+    scf.if %in_head {
+      %lane = index.assume %lane0 [range(%lane0, 0, 127), lt(%lane0, %h)] : index
+      %element0 = index.add %base, %lane : index
+      %element = index.assume %element0 [lt(%element0, %width)] : index
+      %raw = view.load %input[%row, %element] : view<[%rows]x[%width]xf32> -> f32
+      view.store %raw, %staged[%lane] : f32, view<128xf32>
     }
-    view.store %result, %out[%row, %element] : f32, view<[%rows]x[%width]xf32>
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    scf.if %in_head {
+      %lane = index.assume %lane0 [range(%lane0, 0, 127), lt(%lane0, %h)] : index
+      %element0 = index.add %base, %lane : index
+      %element = index.assume %element0 [lt(%element0, %width)] : index
+      %raw = view.load %staged[%lane] : view<128xf32> -> f32
+      %two = index.constant 2 : index
+      %half = index.div %rope_width, %two : index
+      %position32 = index.cast %position : index to i32
+      %rotates = index.cmp ult, %lane, %rope_width : index
+      %result = scf.if %rotates -> (f32) {
+        %factor = scf.if %with_factors -> (f32) {
+          %pair0 = index.rem %lane, %half : index
+          %pair = index.assume %pair0 [lt(%pair0, %half)] : index
+          %divisors = buffer.view %factors[%origin] : buffer -> view<[%half]xf32>
+          %value = view.load %divisors[%pair] : view<[%half]xf32> -> f32
+          scf.yield %value : f32
+        } else {
+          %one = scalar.constant 1.0 : f32
+          scf.yield %one : f32
+        }
+        %rotated = template.apply<@llm.attention.rope_neox_factor_value>(%h, %half, %rope_width, %rope_step, %position32, %lane, %factor, %scratch) : (index, index, index, f32, i32, index, f32, buffer) -> (f32)
+        %scaled = scalar.mulf %rotated, %amplitude : f32
+        scf.yield %scaled : f32
+      } else {
+        scf.yield %raw : f32
+      }
+      view.store %result, %out[%row, %element] : f32, view<[%rows]x[%width]xf32>
+    }
   } else {
-    %zero = scalar.constant 0.0 : f32
-    view.store %zero, %out[%row, %element] : f32, view<[%rows]x[%width]xf32>
+    scf.if %in_head {
+      %element0 = index.add %base, %lane0 : index
+      %element = index.assume %element0 [lt(%element0, %width)] : index
+      %zero = scalar.constant 0.0 : f32
+      view.store %zero, %out[%row, %element] : f32, view<[%rows]x[%width]xf32>
+    }
   }
+  func.return
+}
+
+kernel.def @llm.attention.prepare_qk_factored_width(%rows0: index, %heads0: index) {
+  %rows = index.assume %rows0 [range(%rows0, 1, 512)] : index
+  %heads = index.assume %heads0 [range(%heads0, 1, 128)] : index
+  %threads = index.constant 128 : index
+  %one = index.constant 1 : index
+  kernel.launch.config workgroups(%heads, %rows, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%width: index, %rotary: index, %factored: i1, %logical_capacity: index, %rope_step: f32, %amplitude: f32, %control_origin: offset, %epoch: buffer, %projection: buffer, %factors: buffer, %output: buffer) {
+  %h, %r = index.assume %width, %rotary [range(%width, 64, 128), multiple_of(%width, 16), range(%rotary, 2, 128), multiple_of(%rotary, 2), le(%rotary, %width)] : index, index
+  func.call @llm_prepare_raw_neox(%h, %r, %factored, %logical_capacity, %rope_step, %amplitude, %control_origin, %epoch, %projection, %factors, %output) : (index, index, i1, index, f32, f32, offset, buffer, buffer, buffer, buffer)
   kernel.return
 }

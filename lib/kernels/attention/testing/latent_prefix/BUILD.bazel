@@ -1,0 +1,56 @@
+# Copyright 2026 AMD ROCm™ Software
+# SPDX-License-Identifier: MIT
+load("//build_tools:loom_testing.bzl", "AMD_GPU_HARDWARE_PROFILE", "loom_provider_checks")
+
+exports_files(
+    ["fixtures.py"],
+    visibility = ["//lib/kernels/decoder/testing:__pkg__"],
+)
+
+genrule(
+    name = "fixtures",
+    testonly = True,
+    srcs = [
+        "fixtures.py",
+        "//lib/programs/ffn/testing/routed:real_weight_generator",
+    ],
+    outs = ["latent_prefix_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location fixtures.py) $(locations //lib/programs/ffn/testing/routed:real_weight_generator) $@",
+)
+
+loom_provider_checks(
+    name = "latent_prefix",
+    args = ["--sanitizer=access"],
+    checks = [":fixtures"],
+    execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    parity = True,
+    provider_name = "latent_prefix_provider",
+    provider_srcs = [
+        "//lib/kernels/attention:core.loom",
+        "//lib/kernels/attention:descriptor.loom",
+        "//lib/kernels/attention:kv_position.loom",
+        "//lib/kernels/attention:latent_prefix.loom",
+        "//lib/kernels/attention:latent_prepare.loom",
+        "//lib/kernels/attention:rotary.loom",
+        "//lib/kernels/embedding:q6k_rows.loom",
+        "//lib/kernels/projection:block32.loom",
+        "//lib/kernels/projection:block32_launch_sources",
+        "//lib/kernels/projection:classic_q4.loom",
+        "//lib/kernels/quantization:q8_1_x4.loom",
+        "//lib/kernels/experts:common.loom",
+        "//lib/kernels/projection:iq4_nl.loom",
+        "//lib/kernels/projection:iq4_xs.loom",
+        "//lib/kernels/projection:per_head.loom",
+        "//lib/kernels/routing:project_f32.loom",
+        "//lib/kernels/routing:selected_weights.loom",
+        "//lib/kernels/routing:sigmoid_topk.loom",
+        "//lib/kernels/projection:q4k.loom",
+        "//lib/kernels/projection:q5k_codec.loom",
+        "//lib/kernels/projection:qk_common.loom",
+        "//lib/kernels/projection:storage_geometry.loom",
+        "//lib/platforms/amdgpu/gfx11:targets.loom",
+        "//lib/programs/attention:latent_prefix.loom",
+        "//lib/programs/attention:gated_latent_prefix.loom",
+        "//lib/programs/projection:per_head.loom",
+    ],
+)

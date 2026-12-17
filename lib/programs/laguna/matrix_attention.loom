@@ -9,6 +9,8 @@ template.decl @llm.projection.matrix_attention_inputs(%parameters: buffer, %laye
 
 template.decl @llm.projection.matrix(%rows: index, %input_width: index, %output_width: index, %tag: index, %weight_bytes: index, %count: buffer, %input: buffer, %weight: view<[%weight_bytes]xi8>, %output: buffer)
 
+template.decl @llm.projection.matrix_add_residual(%rows: index, %input_width: index, %output_width: index, %tag: index, %weight_bytes: index, %count: buffer, %input: buffer, %weight: view<[%weight_bytes]xi8>, %residual: buffer)
+
 template.decl @llm.projection.matrix_qkv(%capacity: index, %input_width: index, %query_width: index, %kv_width: index, %query_tag: index, %key_tag: index, %value_tag: index, %query_bytes: index, %key_bytes: index, %value_bytes: index, %count: buffer, %input: buffer, %query_weight: view<[%query_bytes]xi8>, %key_weight: view<[%key_bytes]xi8>, %value_weight: view<[%value_bytes]xi8>, %query: buffer, %key: buffer, %value: buffer)
 
 kernel.decl @llm.decoder.residual(%rows: index, %width$30: index) launch(%width$31: index, %count: buffer, %source: buffer, %residual: buffer)
@@ -25,9 +27,6 @@ template.def<@laguna.matrix_attention> @laguna_matrix_attention(%layer: index, %
   %word = index.constant 4 : offset
   %qt, %kt, %vt, %ot, %qb, %kb, %vb, %ob = func.call pure @loom_port.config.layer_attention(%layer) : (index) -> (index, index, index, index, index, index, index, index)
   %physical_rows, %q_bytes, %qw, %kw, %vw, %ow, %q, %k, %v = template.apply<@llm.projection.matrix_attention_inputs>(%parameters, %layer, %rows, %qwidth, %kv, %word, %qb, %kb, %vb, %ob) : (buffer, index, index, index, index, offset, index, index, index, index) -> (index, offset, view<[%qb]xi8>, view<[%kb]xi8>, view<[%vb]xi8>, view<[%ob]xi8>, buffer, buffer, buffer)
-  %projected_elements = index.mul %physical_rows, %hidden : index
-  %projected_bytes = index.scale %projected_elements, %word : index, offset -> offset
-  %projected = buffer.alloca<global> align(256) %projected_bytes : buffer
   %query_elements = index.mul %rows, %qwidth : index
   %query_bytes = index.scale %query_elements, %word : index, offset -> offset
   %query = buffer.alloca<global> align(256) %query_bytes : buffer
@@ -50,8 +49,17 @@ template.def<@laguna.matrix_attention> @laguna_matrix_attention(%layer: index, %
   %head = index.constant 128 : index
   %layer_qh, %layer_qwidth, %window, %local = func.call pure @loom_port.config.layer_info(%layer) : (index) -> (index, index, index, index)
   template.apply<@llm.attention.decode_gated_rows>(%kind, %head, %rows, %qh, %kh, %layer, %layers, %capacity, %window, %pool, %scale, %cache_base, %control_origin, %map_origin, %epoch, %map, %query, %gate_logits, %cache, %attended) : (index, index, index, index, index, index, index, index, index, index, f32, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer)
-  template.apply<@llm.projection.matrix>(%rows, %qwidth, %hidden, %ot, %ob, %count, %attended, %ow, %projected) : (index, index, index, index, index, buffer, buffer, view<[%ob]xi8>, buffer)
-  kernel.launch @llm.decoder.residual[%rows, %hidden](%hidden, %count, %projected, %residual) : [index, index](index, buffer, buffer, buffer)
+  %one = index.constant 1 : index
+  %singleton = index.cmp eq, %rows, %one : index
+  scf.if %singleton {
+    template.apply<@llm.projection.matrix_add_residual>(%rows, %qwidth, %hidden, %ot, %ob, %count, %attended, %ow, %residual) : (index, index, index, index, index, buffer, buffer, view<[%ob]xi8>, buffer)
+  } else {
+    %projected_elements = index.mul %physical_rows, %hidden : index
+    %projected_bytes = index.scale %projected_elements, %word : index, offset -> offset
+    %projected = buffer.alloca<global> align(256) %projected_bytes : buffer
+    template.apply<@llm.projection.matrix>(%rows, %qwidth, %hidden, %ot, %ob, %count, %attended, %ow, %projected) : (index, index, index, index, index, buffer, buffer, view<[%ob]xi8>, buffer)
+    kernel.launch @llm.decoder.residual[%rows, %hidden](%hidden, %count, %projected, %residual) : [index, index](index, buffer, buffer, buffer)
+  }
   template.return
 }
 

@@ -1,10 +1,12 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
+func.decl pure @ggml_ultralow_geometry(%tag: index) -> (index, offset)
+
 func.decl pure @loom_port.config.layer_attention(%p: index) -> (index, index, index, index, index, index, index, index)
 
 template.decl @llm.projection.dense(%arithmetic: index, %capacity: index, %input_width: index, %output_width: index, %tag: index, %weight_bytes: index, %count: buffer, %input: buffer, %weight: view<[%weight_bytes]xi8>, %output: buffer)
 
-template.decl @llm.projection.matrix(%T: index, %K: index, %N: index, %tag: index, %B: index, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer)
+template.decl @inkling2.narrow_projection(%T: index, %K: index, %N: index, %tag: index, %B: index, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer)
 
 template.decl @llm.projection.matrix_attention_inputs(%parameters: buffer, %layer: index, %rows: index, %qwidth: index, %kv: index, %word: offset, %qb: index, %kb: index, %vb: index, %ob: index) -> (index, offset, view<[%qb]xi8>, view<[%kb]xi8>, view<[%vb]xi8>, view<[%ob]xi8>, buffer, buffer, buffer)
 
@@ -16,7 +18,7 @@ kernel.decl @llm.inkling2.depth_mix(%T$36: index, %candidates$37: index, %querie
 
 kernel.decl @llm.inkling2.controller_prepare(%T$46: index) launch(%T$47: index, %count: buffer, %input: buffer, %message: buffer, %output: buffer)
 
-kernel.decl @llm.inkling2.controller_project(%T$52: index, %K$53: index, %N$54: index) launch(%T$55: index, %K$56: index, %N$57: index, %count: buffer, %input: buffer, %weight: buffer, %output: buffer)
+kernel.decl @llm.inkling2.controller_project(%T$52: index, %K$53: index, %N$54: index) launch(%T$55: index, %K$56: index, %N$57: index, %tag: index, %count: buffer, %input: buffer, %weight: buffer, %output: buffer)
 
 kernel.decl @llm.inkling2.controller_finish(%T$62: index) launch(%T$63: index, %count: buffer, %input: buffer, %message: buffer, %gain: buffer, %forget: buffer, %output: buffer)
 
@@ -35,6 +37,8 @@ kernel.decl @llm.inkling2.gate_attention(%T$138: index) launch(%T$139: index, %c
 kernel.decl @llm.routing.inkling2_top8_kernel(%T$144: index) launch(%T$145: index, %input: buffer, %router: buffer, %count: buffer, %bias: buffer, %ids: buffer, %weights: buffer)
 
 template.decl @llm.ffn.direct_situ_experts(%nv: i1, %G: index, %D: index, %count: buffer, %input: buffer, %ids: buffer, %weights: buffer, %gate_up: view<[%G]xi8>, %down: view<[%D]xi8>, %gs: buffer, %ds: buffer, %output: buffer)
+
+template.decl @llm.ffn.mixed_situ_experts(%T: index, %gt: index, %dt: index, %gate_up_bytes: index, %down_bytes: index, %count: buffer, %input: buffer, %ids: buffer, %weights: buffer, %gate_up_weight: view<[%gate_up_bytes]xi8>, %down_weight: view<[%down_bytes]xi8>, %output: buffer)
 
 template.decl @llm.ffn.scaled_situ_experts(%T: index, %nv: i1, %G: index, %D: index, %count: buffer, %input: buffer, %ids: buffer, %weights: buffer, %gate_up: view<[%G]xi8>, %down: view<[%D]xi8>, %gs: buffer, %ds: buffer, %output: buffer)
 
@@ -79,59 +83,139 @@ template.def<@loom_port.inkling2.controller_workspace> @loom_port_inkling2_contr
   template.return %E, %K, %R, %joined, %rank, %gain, %forget : index, index, index, buffer, buffer, buffer, buffer
 }
 
-command.def @loom_port.inkling2.control_q(%p: index, %T: index) launch(%parameters: buffer, %count: buffer, %input: buffer, %message: buffer, %output: buffer) {
-  %E, %K, %R, %joined, %rank, %gain, %forget = template.apply<@loom_port.inkling2.controller_workspace>(%T) : (index) -> (index, index, index, buffer, buffer, buffer, buffer)
+config.decl @inkling2.model.legacy_loop_layout : index
 
-  %wd = command.parameter %parameters, "blk.{}.loop_q_ctrl_down.weight"[%p] : view<64x4608xf32>
-  %wg = command.parameter %parameters, "blk.{}.loop_q_ctrl_gain.weight"[%p] : view<2304x64xf32>
-  %wf = command.parameter %parameters, "blk.{}.loop_q_ctrl_forget.weight"[%p] : view<2304x64xf32>
+config.decl @inkling2.model.loop_start : index
+
+config.decl @inkling2.model.loop_query_rows : index
+
+command.decl @loom_port.inkling2.legacy_messages(%T: index, %query_rows: index, %query_row: index, %two_rows: offset) launch(%count: buffer, %previous: buffer, %queries: view<[%query_rows]x2304xf32>, %kv_queries: view<[%query_rows]x2304xf32>, %messages: buffer)
+
+command.def @loom_port.inkling2.control(%T: index, %dt: index, %gt: index, %ft: index, %DB: index, %GB: index, %FB: index) launch(%count: buffer, %input: buffer, %message: buffer, %wd: view<[%DB]xi8>, %wg: view<[%GB]xi8>, %wf: view<[%FB]xi8>, %output: buffer) {
+  %E, %K, %R, %joined, %rank, %gain, %forget = template.apply<@loom_port.inkling2.controller_workspace>(%T) : (index) -> (index, index, index, buffer, buffer, buffer, buffer)
   kernel.launch @llm.inkling2.controller_prepare[%T](%T, %count, %input, %message, %joined) : [index](index, buffer, buffer, buffer, buffer)
-  kernel.launch @llm.inkling2.controller_project[%T, %K, %R](%T, %K, %R, %count, %joined, %wd, %rank) : [index, index, index](index, index, index, buffer, buffer, view<64x4608xf32>, buffer)
-  kernel.launch @llm.inkling2.controller_project[%T, %R, %E](%T, %R, %E, %count, %rank, %wg, %gain) : [index, index, index](index, index, index, buffer, buffer, view<2304x64xf32>, buffer)
-  kernel.launch @llm.inkling2.controller_project[%T, %R, %E](%T, %R, %E, %count, %rank, %wf, %forget) : [index, index, index](index, index, index, buffer, buffer, view<2304x64xf32>, buffer)
+  %q4 = index.constant 12 : index
+  %is_q4 = index.cmp eq, %dt, %q4 : index
+  scf.if %is_q4 {
+    template.apply<@inkling2.narrow_projection>(%T, %K, %R, %dt, %DB, %count, %joined, %wd, %rank) : (index, index, index, index, index, buffer, buffer, view<[%DB]xi8>, buffer)
+  } else {
+    kernel.launch @llm.inkling2.controller_project[%T, %K, %R](%T, %K, %R, %dt, %count, %joined, %wd, %rank) : [index, index, index](index, index, index, index, buffer, buffer, view<[%DB]xi8>, buffer)
+  }
+  kernel.launch @llm.inkling2.controller_project[%T, %R, %E](%T, %R, %E, %gt, %count, %rank, %wg, %gain) : [index, index, index](index, index, index, index, buffer, buffer, view<[%GB]xi8>, buffer)
+  kernel.launch @llm.inkling2.controller_project[%T, %R, %E](%T, %R, %E, %ft, %count, %rank, %wf, %forget) : [index, index, index](index, index, index, index, buffer, buffer, view<[%FB]xi8>, buffer)
   kernel.launch @llm.inkling2.controller_finish[%T](%T, %count, %input, %message, %gain, %forget, %output) : [index](index, buffer, buffer, buffer, buffer, buffer, buffer)
   command.return
 }
+
+func.decl pure @loom_port.config.inkling2_loop_q_down(%p: index) -> (index, index)
+
+func.decl pure @loom_port.config.inkling2_loop_q_gain(%p: index) -> (index, index)
+
+func.decl pure @loom_port.config.inkling2_loop_q_forget(%p: index) -> (index, index)
+
+command.def @loom_port.inkling2.control_q(%p: index, %T: index) launch(%parameters: buffer, %count: buffer, %input: buffer, %message: buffer, %output: buffer) {
+  %dt, %DB = func.call pure @loom_port.config.inkling2_loop_q_down(%p) : (index) -> (index, index)
+  %gt, %GB = func.call pure @loom_port.config.inkling2_loop_q_gain(%p) : (index) -> (index, index)
+  %ft, %FB = func.call pure @loom_port.config.inkling2_loop_q_forget(%p) : (index) -> (index, index)
+  %layout = config.get @inkling2.model.legacy_loop_layout : index
+  %zero = index.constant 0 : index
+  %legacy = index.cmp ne, %layout, %zero : index
+  %wd, %wg, %wf = scf.if %legacy -> (view<[%DB]xi8>, view<[%GB]xi8>, view<[%FB]xi8>) {
+    %down = command.parameter %parameters, "blk.{}.loop_attn_down.weight"[%p] : view<[%DB]xi8>
+    %gain = command.parameter %parameters, "blk.{}.loop_attn_gain.weight"[%p] : view<[%GB]xi8>
+    %forget = command.parameter %parameters, "blk.{}.loop_attn_forget.weight"[%p] : view<[%FB]xi8>
+    scf.yield %down, %gain, %forget : view<[%DB]xi8>, view<[%GB]xi8>, view<[%FB]xi8>
+  } else {
+    %down = command.parameter %parameters, "blk.{}.loop_q_ctrl_down.weight"[%p] : view<[%DB]xi8>
+    %gain = command.parameter %parameters, "blk.{}.loop_q_ctrl_gain.weight"[%p] : view<[%GB]xi8>
+    %forget = command.parameter %parameters, "blk.{}.loop_q_ctrl_forget.weight"[%p] : view<[%FB]xi8>
+    scf.yield %down, %gain, %forget : view<[%DB]xi8>, view<[%GB]xi8>, view<[%FB]xi8>
+  }
+  command.launch @loom_port.inkling2.control[%T, %dt, %gt, %ft, %DB, %GB, %FB](%count, %input, %message, %wd, %wg, %wf, %output) : [index, index, index, index, index, index, index](buffer, buffer, buffer, view<[%DB]xi8>, view<[%GB]xi8>, view<[%FB]xi8>, buffer)
+  command.return
+}
+
+func.decl pure @loom_port.config.inkling2_loop_k_down(%p: index) -> (index, index)
+
+func.decl pure @loom_port.config.inkling2_loop_k_gain(%p: index) -> (index, index)
+
+func.decl pure @loom_port.config.inkling2_loop_k_forget(%p: index) -> (index, index)
 
 command.def @loom_port.inkling2.control_k(%p: index, %T: index) launch(%parameters: buffer, %count: buffer, %input: buffer, %message: buffer, %output: buffer) {
-  %E, %K, %R, %joined, %rank, %gain, %forget = template.apply<@loom_port.inkling2.controller_workspace>(%T) : (index) -> (index, index, index, buffer, buffer, buffer, buffer)
-
-  %wd = command.parameter %parameters, "blk.{}.loop_k_ctrl_down.weight"[%p] : view<64x4608xf32>
-  %wg = command.parameter %parameters, "blk.{}.loop_k_ctrl_gain.weight"[%p] : view<2304x64xf32>
-  %wf = command.parameter %parameters, "blk.{}.loop_k_ctrl_forget.weight"[%p] : view<2304x64xf32>
-  kernel.launch @llm.inkling2.controller_prepare[%T](%T, %count, %input, %message, %joined) : [index](index, buffer, buffer, buffer, buffer)
-  kernel.launch @llm.inkling2.controller_project[%T, %K, %R](%T, %K, %R, %count, %joined, %wd, %rank) : [index, index, index](index, index, index, buffer, buffer, view<64x4608xf32>, buffer)
-  kernel.launch @llm.inkling2.controller_project[%T, %R, %E](%T, %R, %E, %count, %rank, %wg, %gain) : [index, index, index](index, index, index, buffer, buffer, view<2304x64xf32>, buffer)
-  kernel.launch @llm.inkling2.controller_project[%T, %R, %E](%T, %R, %E, %count, %rank, %wf, %forget) : [index, index, index](index, index, index, buffer, buffer, view<2304x64xf32>, buffer)
-  kernel.launch @llm.inkling2.controller_finish[%T](%T, %count, %input, %message, %gain, %forget, %output) : [index](index, buffer, buffer, buffer, buffer, buffer, buffer)
+  %dt, %DB = func.call pure @loom_port.config.inkling2_loop_k_down(%p) : (index) -> (index, index)
+  %gt, %GB = func.call pure @loom_port.config.inkling2_loop_k_gain(%p) : (index) -> (index, index)
+  %ft, %FB = func.call pure @loom_port.config.inkling2_loop_k_forget(%p) : (index) -> (index, index)
+  %layout = config.get @inkling2.model.legacy_loop_layout : index
+  %zero = index.constant 0 : index
+  %legacy = index.cmp ne, %layout, %zero : index
+  %wd, %wg, %wf = scf.if %legacy -> (view<[%DB]xi8>, view<[%GB]xi8>, view<[%FB]xi8>) {
+    %down = command.parameter %parameters, "blk.{}.loop_k_down.weight"[%p] : view<[%DB]xi8>
+    %gain = command.parameter %parameters, "blk.{}.loop_k_gain.weight"[%p] : view<[%GB]xi8>
+    %forget = command.parameter %parameters, "blk.{}.loop_k_forget.weight"[%p] : view<[%FB]xi8>
+    scf.yield %down, %gain, %forget : view<[%DB]xi8>, view<[%GB]xi8>, view<[%FB]xi8>
+  } else {
+    %down = command.parameter %parameters, "blk.{}.loop_k_ctrl_down.weight"[%p] : view<[%DB]xi8>
+    %gain = command.parameter %parameters, "blk.{}.loop_k_ctrl_gain.weight"[%p] : view<[%GB]xi8>
+    %forget = command.parameter %parameters, "blk.{}.loop_k_ctrl_forget.weight"[%p] : view<[%FB]xi8>
+    scf.yield %down, %gain, %forget : view<[%DB]xi8>, view<[%GB]xi8>, view<[%FB]xi8>
+  }
+  command.launch @loom_port.inkling2.control[%T, %dt, %gt, %ft, %DB, %GB, %FB](%count, %input, %message, %wd, %wg, %wf, %output) : [index, index, index, index, index, index, index](buffer, buffer, buffer, view<[%DB]xi8>, view<[%GB]xi8>, view<[%FB]xi8>, buffer)
   command.return
 }
+
+func.decl pure @loom_port.config.inkling2_loop_v_down(%p: index) -> (index, index)
+
+func.decl pure @loom_port.config.inkling2_loop_v_gain(%p: index) -> (index, index)
+
+func.decl pure @loom_port.config.inkling2_loop_v_forget(%p: index) -> (index, index)
 
 command.def @loom_port.inkling2.control_v(%p: index, %T: index) launch(%parameters: buffer, %count: buffer, %input: buffer, %message: buffer, %output: buffer) {
-  %E, %K, %R, %joined, %rank, %gain, %forget = template.apply<@loom_port.inkling2.controller_workspace>(%T) : (index) -> (index, index, index, buffer, buffer, buffer, buffer)
-
-  %wd = command.parameter %parameters, "blk.{}.loop_v_ctrl_down.weight"[%p] : view<64x4608xf32>
-  %wg = command.parameter %parameters, "blk.{}.loop_v_ctrl_gain.weight"[%p] : view<2304x64xf32>
-  %wf = command.parameter %parameters, "blk.{}.loop_v_ctrl_forget.weight"[%p] : view<2304x64xf32>
-  kernel.launch @llm.inkling2.controller_prepare[%T](%T, %count, %input, %message, %joined) : [index](index, buffer, buffer, buffer, buffer)
-  kernel.launch @llm.inkling2.controller_project[%T, %K, %R](%T, %K, %R, %count, %joined, %wd, %rank) : [index, index, index](index, index, index, buffer, buffer, view<64x4608xf32>, buffer)
-  kernel.launch @llm.inkling2.controller_project[%T, %R, %E](%T, %R, %E, %count, %rank, %wg, %gain) : [index, index, index](index, index, index, buffer, buffer, view<2304x64xf32>, buffer)
-  kernel.launch @llm.inkling2.controller_project[%T, %R, %E](%T, %R, %E, %count, %rank, %wf, %forget) : [index, index, index](index, index, index, buffer, buffer, view<2304x64xf32>, buffer)
-  kernel.launch @llm.inkling2.controller_finish[%T](%T, %count, %input, %message, %gain, %forget, %output) : [index](index, buffer, buffer, buffer, buffer, buffer, buffer)
+  %dt, %DB = func.call pure @loom_port.config.inkling2_loop_v_down(%p) : (index) -> (index, index)
+  %gt, %GB = func.call pure @loom_port.config.inkling2_loop_v_gain(%p) : (index) -> (index, index)
+  %ft, %FB = func.call pure @loom_port.config.inkling2_loop_v_forget(%p) : (index) -> (index, index)
+  %layout = config.get @inkling2.model.legacy_loop_layout : index
+  %zero = index.constant 0 : index
+  %legacy = index.cmp ne, %layout, %zero : index
+  %wd, %wg, %wf = scf.if %legacy -> (view<[%DB]xi8>, view<[%GB]xi8>, view<[%FB]xi8>) {
+    %down = command.parameter %parameters, "blk.{}.loop_v_down.weight"[%p] : view<[%DB]xi8>
+    %gain = command.parameter %parameters, "blk.{}.loop_v_gain.weight"[%p] : view<[%GB]xi8>
+    %forget = command.parameter %parameters, "blk.{}.loop_v_forget.weight"[%p] : view<[%FB]xi8>
+    scf.yield %down, %gain, %forget : view<[%DB]xi8>, view<[%GB]xi8>, view<[%FB]xi8>
+  } else {
+    %down = command.parameter %parameters, "blk.{}.loop_v_ctrl_down.weight"[%p] : view<[%DB]xi8>
+    %gain = command.parameter %parameters, "blk.{}.loop_v_ctrl_gain.weight"[%p] : view<[%GB]xi8>
+    %forget = command.parameter %parameters, "blk.{}.loop_v_ctrl_forget.weight"[%p] : view<[%FB]xi8>
+    scf.yield %down, %gain, %forget : view<[%DB]xi8>, view<[%GB]xi8>, view<[%FB]xi8>
+  }
+  command.launch @loom_port.inkling2.control[%T, %dt, %gt, %ft, %DB, %GB, %FB](%count, %input, %message, %wd, %wg, %wf, %output) : [index, index, index, index, index, index, index](buffer, buffer, buffer, view<[%DB]xi8>, view<[%GB]xi8>, view<[%FB]xi8>, buffer)
   command.return
 }
 
-command.def @loom_port.inkling2.control_ffn(%p: index, %T: index) launch(%parameters: buffer, %count: buffer, %input: buffer, %message: buffer, %output: buffer) {
-  %E, %K, %R, %joined, %rank, %gain, %forget = template.apply<@loom_port.inkling2.controller_workspace>(%T) : (index) -> (index, index, index, buffer, buffer, buffer, buffer)
+func.decl pure @loom_port.config.inkling2_loop_ffn_down(%p: index) -> (index, index)
 
-  %wd = command.parameter %parameters, "blk.{}.loop_ffn_ctrl_down.weight"[%p] : view<64x4608xf32>
-  %wg = command.parameter %parameters, "blk.{}.loop_ffn_ctrl_gain.weight"[%p] : view<2304x64xf32>
-  %wf = command.parameter %parameters, "blk.{}.loop_ffn_ctrl_forget.weight"[%p] : view<2304x64xf32>
-  kernel.launch @llm.inkling2.controller_prepare[%T](%T, %count, %input, %message, %joined) : [index](index, buffer, buffer, buffer, buffer)
-  kernel.launch @llm.inkling2.controller_project[%T, %K, %R](%T, %K, %R, %count, %joined, %wd, %rank) : [index, index, index](index, index, index, buffer, buffer, view<64x4608xf32>, buffer)
-  kernel.launch @llm.inkling2.controller_project[%T, %R, %E](%T, %R, %E, %count, %rank, %wg, %gain) : [index, index, index](index, index, index, buffer, buffer, view<2304x64xf32>, buffer)
-  kernel.launch @llm.inkling2.controller_project[%T, %R, %E](%T, %R, %E, %count, %rank, %wf, %forget) : [index, index, index](index, index, index, buffer, buffer, view<2304x64xf32>, buffer)
-  kernel.launch @llm.inkling2.controller_finish[%T](%T, %count, %input, %message, %gain, %forget, %output) : [index](index, buffer, buffer, buffer, buffer, buffer, buffer)
+func.decl pure @loom_port.config.inkling2_loop_ffn_gain(%p: index) -> (index, index)
+
+func.decl pure @loom_port.config.inkling2_loop_ffn_forget(%p: index) -> (index, index)
+
+command.def @loom_port.inkling2.control_ffn(%p: index, %T: index) launch(%parameters: buffer, %count: buffer, %input: buffer, %message: buffer, %output: buffer) {
+  %dt, %DB = func.call pure @loom_port.config.inkling2_loop_ffn_down(%p) : (index) -> (index, index)
+  %gt, %GB = func.call pure @loom_port.config.inkling2_loop_ffn_gain(%p) : (index) -> (index, index)
+  %ft, %FB = func.call pure @loom_port.config.inkling2_loop_ffn_forget(%p) : (index) -> (index, index)
+  %layout = config.get @inkling2.model.legacy_loop_layout : index
+  %zero = index.constant 0 : index
+  %legacy = index.cmp ne, %layout, %zero : index
+  %wd, %wg, %wf = scf.if %legacy -> (view<[%DB]xi8>, view<[%GB]xi8>, view<[%FB]xi8>) {
+    %down = command.parameter %parameters, "blk.{}.loop_mlp_down.weight"[%p] : view<[%DB]xi8>
+    %gain = command.parameter %parameters, "blk.{}.loop_mlp_gain.weight"[%p] : view<[%GB]xi8>
+    %forget = command.parameter %parameters, "blk.{}.loop_mlp_forget.weight"[%p] : view<[%FB]xi8>
+    scf.yield %down, %gain, %forget : view<[%DB]xi8>, view<[%GB]xi8>, view<[%FB]xi8>
+  } else {
+    %down = command.parameter %parameters, "blk.{}.loop_ffn_ctrl_down.weight"[%p] : view<[%DB]xi8>
+    %gain = command.parameter %parameters, "blk.{}.loop_ffn_ctrl_gain.weight"[%p] : view<[%GB]xi8>
+    %forget = command.parameter %parameters, "blk.{}.loop_ffn_ctrl_forget.weight"[%p] : view<[%FB]xi8>
+    scf.yield %down, %gain, %forget : view<[%DB]xi8>, view<[%GB]xi8>, view<[%FB]xi8>
+  }
+  command.launch @loom_port.inkling2.control[%T, %dt, %gt, %ft, %DB, %GB, %FB](%count, %input, %message, %wd, %wg, %wf, %output) : [index, index, index, index, index, index, index](buffer, buffer, buffer, view<[%DB]xi8>, view<[%GB]xi8>, view<[%FB]xi8>, buffer)
   command.return
 }
 
@@ -161,24 +245,35 @@ command.def @loom_port.inkling2.experts(%p: index, %T: index) launch(%parameters
   %dw = command.parameter %parameters, "blk.{}.ffn_down_exps.weight"[%p] : view<[%D]xi8>
   %one = index.constant 1 : index
   %decode = index.cmp eq, %T, %one : index
-  scf.if %nv {
-    %gs = command.parameter %parameters, "blk.{}.ffn_gate_up_exps.scale"[%p] : view<128xf32>
-    %ds = command.parameter %parameters, "blk.{}.ffn_down_exps.scale"[%p] : view<128xf32>
-    %gs_base = command.parameter.base %gs : view<128xf32> -> buffer
-    %ds_base = command.parameter.base %ds : view<128xf32> -> buffer
-    scf.if %decode {
-      template.apply<@llm.ffn.direct_situ_experts>(%nv, %G, %D, %count, %input, %ids, %weights, %gw, %dw, %gs_base, %ds_base, %output) : (i1, index, index, buffer, buffer, buffer, buffer, view<[%G]xi8>, view<[%D]xi8>, buffer, buffer, buffer)
+  %q8 = index.constant 8 : index
+  %is_q8 = index.cmp eq, %gt, %q8 : index
+  %paired = scalar.ori %is_q8, %nv : i1
+  %groups, %unused = func.call pure @ggml_ultralow_geometry(%dt) : (index) -> (index, offset)
+  %zero = index.constant 0 : index
+  %classic_down = index.cmp eq, %groups, %zero : index
+  %use_paired = scalar.andi %paired, %classic_down : i1
+  scf.if %use_paired {
+    scf.if %nv {
+      %gs = command.parameter %parameters, "blk.{}.ffn_gate_up_exps.scale"[%p] : view<128xf32>
+      %ds = command.parameter %parameters, "blk.{}.ffn_down_exps.scale"[%p] : view<128xf32>
+      %gs_base = command.parameter.base %gs : view<128xf32> -> buffer
+      %ds_base = command.parameter.base %ds : view<128xf32> -> buffer
+      scf.if %decode {
+        template.apply<@llm.ffn.direct_situ_experts>(%nv, %G, %D, %count, %input, %ids, %weights, %gw, %dw, %gs_base, %ds_base, %output) : (i1, index, index, buffer, buffer, buffer, buffer, view<[%G]xi8>, view<[%D]xi8>, buffer, buffer, buffer)
+      } else {
+        template.apply<@llm.ffn.scaled_situ_experts>(%T, %nv, %G, %D, %count, %input, %ids, %weights, %gw, %dw, %gs_base, %ds_base, %output) : (index, i1, index, index, buffer, buffer, buffer, buffer, view<[%G]xi8>, view<[%D]xi8>, buffer, buffer, buffer)
+      }
     } else {
-      template.apply<@llm.ffn.scaled_situ_experts>(%T, %nv, %G, %D, %count, %input, %ids, %weights, %gw, %dw, %gs_base, %ds_base, %output) : (index, i1, index, index, buffer, buffer, buffer, buffer, view<[%G]xi8>, view<[%D]xi8>, buffer, buffer, buffer)
+      // Q8 has no outer scale parameters. The false-NV implementations do not
+      // access their scale arguments; pass existing input storage, never dummy weights.
+      scf.if %decode {
+        template.apply<@llm.ffn.direct_situ_experts>(%nv, %G, %D, %count, %input, %ids, %weights, %gw, %dw, %input, %input, %output) : (i1, index, index, buffer, buffer, buffer, buffer, view<[%G]xi8>, view<[%D]xi8>, buffer, buffer, buffer)
+      } else {
+        template.apply<@llm.ffn.scaled_situ_experts>(%T, %nv, %G, %D, %count, %input, %ids, %weights, %gw, %dw, %input, %input, %output) : (index, i1, index, index, buffer, buffer, buffer, buffer, view<[%G]xi8>, view<[%D]xi8>, buffer, buffer, buffer)
+      }
     }
   } else {
-    // Q8 has no outer scale parameters. The false-NV implementations do not
-    // access their scale arguments; pass existing input storage, never dummy weights.
-    scf.if %decode {
-      template.apply<@llm.ffn.direct_situ_experts>(%nv, %G, %D, %count, %input, %ids, %weights, %gw, %dw, %input, %input, %output) : (i1, index, index, buffer, buffer, buffer, buffer, view<[%G]xi8>, view<[%D]xi8>, buffer, buffer, buffer)
-    } else {
-      template.apply<@llm.ffn.scaled_situ_experts>(%T, %nv, %G, %D, %count, %input, %ids, %weights, %gw, %dw, %input, %input, %output) : (index, i1, index, index, buffer, buffer, buffer, buffer, view<[%G]xi8>, view<[%D]xi8>, buffer, buffer, buffer)
-    }
+    template.apply<@llm.ffn.mixed_situ_experts>(%T, %gt, %dt, %G, %D, %count, %input, %ids, %weights, %gw, %dw, %output) : (index, index, index, index, index, buffer, buffer, buffer, buffer, view<[%G]xi8>, view<[%D]xi8>, buffer)
   }
   command.return
 }
@@ -214,6 +309,8 @@ command.def @loom_port.inkling2.layer(%p: index, %slot: index, %pass: index, %T:
   %within = index.rem %p, %six : index
   %local = index.cmp ne, %within, %five : index
   %later = index.cmp ne, %pass, %zero : index
+  %loop_layout = config.get @inkling2.model.legacy_loop_layout : index
+  %legacy_layout = index.cmp ne, %loop_layout, %zero : index
   %w_mixed = index.constant 6912 : index
   %n_mixed = index.mul %T, %w_mixed : index
   %b_mixed = index.scale %n_mixed, %word : index, offset -> offset
@@ -314,13 +411,26 @@ command.def @loom_port.inkling2.layer(%p: index, %slot: index, %pass: index, %T:
   %vmixed = buffer.view %mixed[%voffset] : buffer -> view<[%T]x2304xf32>
 
   scf.if %later {
-    %mq = command.parameter %parameters, "blk.{}.loop_msg_query.weight"[%p] : view<4x2304xf32>
-    kernel.launch @llm.inkling2.depth_mix[%T, %two, %four](%T, %two, %four, %count, %previous, %mq, %messages) : [index, index, index](index, index, index, buffer, buffer, view<4x2304xf32>, buffer)
+    scf.if %legacy_layout {
+      %start = config.get @inkling2.model.loop_start : index
+      %query_rows = config.get @inkling2.model.loop_query_rows : index
+      %relative_layer = index.sub %p, %start : index
+      %packed_row = index.mul %relative_layer, %two : index
+      %queries = command.parameter %parameters, "loop_res_query.weight" : view<[%query_rows]x2304xf32>
+      %kv_queries = command.parameter %parameters, "loop_kv_res_query.weight" : view<[%query_rows]x2304xf32>
+      command.launch @loom_port.inkling2.legacy_messages[%T, %query_rows, %packed_row, %two_rows](%count, %previous, %queries, %kv_queries, %messages) : [index, index, index, offset](buffer, buffer, view<[%query_rows]x2304xf32>, view<[%query_rows]x2304xf32>, buffer)
+    } else {
+      %mq = command.parameter %parameters, "blk.{}.loop_msg_query.weight"[%p] : view<4x2304xf32>
+      kernel.launch @llm.inkling2.depth_mix[%T, %two, %four](%T, %two, %four, %count, %previous, %mq, %messages) : [index, index, index](index, index, index, buffer, buffer, view<4x2304xf32>, buffer)
+    }
+    %three_rows = index.scale %three, %row_bytes : index, offset -> offset
+    %k_message_offset = scf.select %legacy_layout, %two_rows, %row_bytes : offset
+    %v_message_offset = scf.select %legacy_layout, %three_rows, %two_rows : offset
     %qmessage = buffer.view %messages[%origin] : buffer -> view<[%T]x2304xf32>
     command.launch @loom_port.inkling2.control_q[%p, %T](%parameters, %count, %qmixed, %qmessage, %qcontrolled) : [index, index](buffer, buffer, view<[%T]x2304xf32>, view<[%T]x2304xf32>, buffer)
-    %kmessage = buffer.view %messages[%row_bytes] : buffer -> view<[%T]x2304xf32>
+    %kmessage = buffer.view %messages[%k_message_offset] : buffer -> view<[%T]x2304xf32>
     command.launch @loom_port.inkling2.control_k[%p, %T](%parameters, %count, %kmixed, %kmessage, %kcontrolled) : [index, index](buffer, buffer, view<[%T]x2304xf32>, view<[%T]x2304xf32>, buffer)
-    %vmessage = buffer.view %messages[%two_rows] : buffer -> view<[%T]x2304xf32>
+    %vmessage = buffer.view %messages[%v_message_offset] : buffer -> view<[%T]x2304xf32>
     command.launch @loom_port.inkling2.control_v[%p, %T](%parameters, %count, %vmixed, %vmessage, %vcontrolled) : [index, index](buffer, buffer, view<[%T]x2304xf32>, view<[%T]x2304xf32>, buffer)
   } else {
     kernel.launch @llm.inkling2.copy_rows[%T](%T, %origin, %origin, %no, %count, %qmixed, %qcontrolled) : [index](index, offset, offset, i1, buffer, view<[%T]x2304xf32>, buffer)
@@ -351,16 +461,16 @@ command.def @loom_port.inkling2.layer(%p: index, %slot: index, %pass: index, %T:
   template.apply<@llm.projection.dense>(%arithmetic, %T, %E, %w_gate, %gate_tag, %gate_bytes, %count, %qin, %gate_weight, %gate) : (index, index, index, index, index, index, buffer, buffer, view<[%gate_bytes]xi8>, buffer)
   %sink_tag, %sink_bytes = func.call pure @loom_port.config.inkling2_sink_projection(%p) : (index) -> (index, index)
   %sink_weight = command.parameter %parameters, "blk.{}.attn_sink_proj.weight"[%p] : view<[%sink_bytes]xi8>
-  template.apply<@llm.projection.matrix>(%T, %E, %w_sink, %sink_tag, %sink_bytes, %count, %qin, %sink_weight, %sink) : (index, index, index, index, index, buffer, buffer, view<[%sink_bytes]xi8>, buffer)
+  template.apply<@inkling2.narrow_projection>(%T, %E, %w_sink, %sink_tag, %sink_bytes, %count, %qin, %sink_weight, %sink) : (index, index, index, index, index, buffer, buffer, view<[%sink_bytes]xi8>, buffer)
 
   %dynamic = scalar.xori %local, %yes : i1
   scf.if %dynamic {
     %ktaps_tag, %ktaps_bytes = func.call pure @loom_port.config.inkling2_key_dynamic_convolution(%p) : (index) -> (index, index)
     %ktaps_weight = command.parameter %parameters, "blk.{}.attn_k_conv_proj.weight"[%p] : view<[%ktaps_bytes]xi8>
-    template.apply<@llm.projection.matrix>(%T, %E, %w_ktaps, %ktaps_tag, %ktaps_bytes, %count, %kin, %ktaps_weight, %ktaps) : (index, index, index, index, index, buffer, buffer, view<[%ktaps_bytes]xi8>, buffer)
+    template.apply<@inkling2.narrow_projection>(%T, %E, %w_ktaps, %ktaps_tag, %ktaps_bytes, %count, %kin, %ktaps_weight, %ktaps) : (index, index, index, index, index, buffer, buffer, view<[%ktaps_bytes]xi8>, buffer)
     %vtaps_tag, %vtaps_bytes = func.call pure @loom_port.config.inkling2_value_dynamic_convolution(%p) : (index) -> (index, index)
     %vtaps_weight = command.parameter %parameters, "blk.{}.attn_v_conv_proj.weight"[%p] : view<[%vtaps_bytes]xi8>
-    template.apply<@llm.projection.matrix>(%T, %E, %w_vtaps, %vtaps_tag, %vtaps_bytes, %count, %vin, %vtaps_weight, %vtaps) : (index, index, index, index, index, buffer, buffer, view<[%vtaps_bytes]xi8>, buffer)
+    template.apply<@inkling2.narrow_projection>(%T, %E, %w_vtaps, %vtaps_tag, %vtaps_bytes, %count, %vin, %vtaps_weight, %vtaps) : (index, index, index, index, index, buffer, buffer, view<[%vtaps_bytes]xi8>, buffer)
   }
   %history_base = config.get @inkling2.convolution.history_base : offset
   %slot_bytes = config.get @inkling2.convolution.slot_bytes : offset
@@ -424,7 +534,8 @@ command.def @loom_port.inkling2.layer(%p: index, %slot: index, %pass: index, %T:
   kernel.launch @llm.inkling2.depth_mix[%T, %ffn_candidates, %one](%T, %ffn_candidates, %one, %count, %bank, %fq, %ffnmix) : [index, index, index](index, index, index, buffer, buffer, view<2304xf32>, buffer)
   scf.if %later {
     %fm_offset = index.scale %three, %row_bytes : index, offset -> offset
-    %ffnmessage = buffer.view %messages[%fm_offset] : buffer -> view<[%T]x2304xf32>
+    %ffn_message_offset = scf.select %legacy_layout, %row_bytes, %fm_offset : offset
+    %ffnmessage = buffer.view %messages[%ffn_message_offset] : buffer -> view<[%T]x2304xf32>
     command.launch @loom_port.inkling2.control_ffn[%p, %T](%parameters, %count, %ffnmix, %ffnmessage, %ffncontrol) : [index, index](buffer, buffer, buffer, view<[%T]x2304xf32>, buffer)
   } else {
     kernel.launch @llm.inkling2.copy_rows[%T](%T, %origin, %origin, %no, %count, %ffnmix, %ffncontrol) : [index](index, offset, offset, i1, buffer, buffer, buffer)

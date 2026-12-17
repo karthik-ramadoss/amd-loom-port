@@ -421,9 +421,86 @@ bool TurnCallDependent(const TextFormatPart &part,
       return true;
   return false;
 }
+// A call-dependent choice can share content-dependent bytes before either
+// call record. Remove those bytes from both arms without reordering output.
+TurnParts TakeCommonCallPrefix(TurnParts *yes, TurnParts *no) {
+  TurnParts shared;
+  while (!yes->empty() && !no->empty()) {
+    auto &a = yes->front();
+    auto &b = no->front();
+    if (TurnPartsSame({a}, {b})) {
+      shared.push_back(std::move(a));
+      yes->erase(yes->begin());
+      no->erase(no->begin());
+      continue;
+    }
+    if (a.capture == TextCapture::Literal &&
+        b.capture == TextCapture::Literal) {
+      const auto end = std::mismatch(a.literal.begin(), a.literal.end(),
+                                     b.literal.begin(), b.literal.end())
+                           .first;
+      const size_t size = end - a.literal.begin();
+      if (size) {
+        auto literal = a;
+        literal.literal.resize(size);
+        shared.push_back(std::move(literal));
+        a.literal.erase(0, size);
+        b.literal.erase(0, size);
+      }
+      if (a.literal.empty())
+        yes->erase(yes->begin());
+      if (b.literal.empty())
+        no->erase(no->begin());
+    } else if (a.capture == TextCapture::Choice &&
+               b.capture == TextCapture::Choice && !a.HasBodyError() &&
+               !a.HasOtherwiseError() && !b.HasBodyError() &&
+               !b.HasOtherwiseError() &&
+               SameExpressionIgnoringLocations(a.predicate, b.predicate)) {
+      auto choice = a;
+      choice.body = TakeCommonCallPrefix(&a.body, &b.body);
+      choice.otherwise = TakeCommonCallPrefix(&a.otherwise, &b.otherwise);
+      const bool retained = !choice.body.empty() || !choice.otherwise.empty();
+      if (retained)
+        shared.push_back(std::move(choice));
+      // The common prefix still evaluates this predicate. If its two residual
+      // arms emit the same thing, the formatter can emit it unconditionally.
+      const auto collapse = [&](TurnParts *parts) {
+        auto &leading = parts->front();
+        if (retained && TurnPartsSame(leading.body, leading.otherwise)) {
+          auto residual = std::move(leading.body);
+          parts->erase(parts->begin());
+          parts->insert(parts->begin(), residual.begin(), residual.end());
+        }
+      };
+      collapse(yes);
+      collapse(no);
+    }
+    break;
+  }
+  return shared;
+}
+
 // Factor only a source prefix independent of the current call record. Choice
 // arms can contribute different prefixes when their remaining call is
 // identical.
+bool TurnArgumentShapeTest(const Expr &expr,
+                           const TextFormatAnalysis &analysis) {
+  if (expr.kind == Expr::Kind::Unary && expr.text == "not" &&
+      expr.args.size() == 1)
+    return TurnArgumentShapeTest(expr.args[0], analysis);
+  if (expr.kind == Expr::Kind::Binary && expr.args.size() == 2 &&
+      (expr.text == "and" || expr.text == "or"))
+    return TurnArgumentShapeTest(expr.args[0], analysis) &&
+           TurnArgumentShapeTest(expr.args[1], analysis);
+  if (expr.kind != Expr::Kind::Test || expr.args.size() != 1 ||
+      expr.args[0].kind != Expr::Kind::Name ||
+      (expr.text != "mapping" && expr.text != "string" &&
+       expr.text != "iterable" && expr.text != "sequence"))
+    return false;
+  const auto binding = analysis.predicate_bindings.find(expr.args[0].text);
+  return binding != analysis.predicate_bindings.end() &&
+         binding->second == TextCapture::Arguments;
+}
 bool TurnSplitCall(const TurnParts &parts, const TextFormatAnalysis &analysis,
                    TurnParts *prefix, TurnParts *body) {
   for (size_t i = 0; i < parts.size(); ++i) {
@@ -432,19 +509,31 @@ bool TurnSplitCall(const TurnParts &parts, const TextFormatAnalysis &analysis,
       prefix->push_back(part);
       continue;
     }
-    if (part.capture == TextCapture::Choice &&
-        !TurnExprCapture(part.predicate, analysis, true) &&
-        !part.HasBodyError() && !part.HasOtherwiseError()) {
+    const bool call_predicate = TurnExprCapture(part.predicate, analysis, true);
+    if (part.capture == TextCapture::Choice && !part.HasBodyError() &&
+        !part.HasOtherwiseError() &&
+        (!call_predicate || TurnArgumentShapeTest(part.predicate, analysis))) {
       TurnParts yes_prefix, no_prefix, yes_body, no_body;
       if (!TurnSplitCall(part.body, analysis, &yes_prefix, &yes_body) ||
-          !TurnSplitCall(part.otherwise, analysis, &no_prefix, &no_body) ||
-          !TurnPartsSame(yes_body, no_body))
+          !TurnSplitCall(part.otherwise, analysis, &no_prefix, &no_body))
         return false;
       auto choice = part;
-      choice.body = std::move(yes_prefix);
-      choice.otherwise = std::move(no_prefix);
-      prefix->push_back(std::move(choice));
-      *body = std::move(yes_body);
+      if (call_predicate) {
+        auto common = TakeCommonCallPrefix(&yes_prefix, &no_prefix);
+        prefix->insert(prefix->end(), common.begin(), common.end());
+        yes_prefix.insert(yes_prefix.end(), yes_body.begin(), yes_body.end());
+        no_prefix.insert(no_prefix.end(), no_body.begin(), no_body.end());
+        choice.body = std::move(yes_prefix);
+        choice.otherwise = std::move(no_prefix);
+        body->push_back(std::move(choice));
+      } else {
+        if (!TurnPartsSame(yes_body, no_body))
+          return false;
+        choice.body = std::move(yes_prefix);
+        choice.otherwise = std::move(no_prefix);
+        prefix->push_back(std::move(choice));
+        *body = std::move(yes_body);
+      }
     } else {
       body->push_back(part);
     }
@@ -783,6 +872,28 @@ bool TurnTrailingWhitespaceRewrite(const Node &node) {
   const auto &no = node.otherwise.front().expression;
   return appends_whitespace(yes, no) || appends_whitespace(no, yes);
 }
+bool TurnOptionalLiteralRewrite(const Node &node) {
+  if (node.body.size() != 1 || node.otherwise.size() != 1)
+    return false;
+  const auto &yes = node.body.front(), &no = node.otherwise.front();
+  return yes.kind == Node::Kind::Output && no.kind == Node::Kind::Output &&
+         yes.expression.kind == Expr::Kind::String &&
+         no.expression.kind == Expr::Kind::String &&
+         (yes.expression.text.empty() || no.expression.text.empty());
+}
+
+const Expr *TurnLiteralSuffixChoice(const Expr &expression) {
+  const Expr *tail = &expression;
+  while (tail->kind == Expr::Kind::Binary && tail->args.size() == 2 &&
+         (tail->text == "+" || tail->text == "~"))
+    tail = &tail->args[1];
+  if (tail->kind != Expr::Kind::Conditional || tail->args.size() != 3 ||
+      tail->args[1].kind != Expr::Kind::String ||
+      tail->args[2].kind != Expr::Kind::String ||
+      (!tail->args[1].text.empty() && !tail->args[2].text.empty()))
+    return nullptr;
+  return tail;
+}
 bool TurnReasoningRewrite(const Node &node,
                           const TextFormatAnalysis &analysis) {
   if (TurnLiveWrite(node.body, analysis) ||
@@ -918,6 +1029,23 @@ std::vector<Node> TurnReflowSlice(const std::vector<Node> &nodes,
     if (node.kind == Node::Kind::Text)
       continue;
     if (node.kind == Node::Kind::Output) {
+      if (const auto *suffix = TurnLiteralSuffixChoice(node.expression);
+          suffix && analysis.completion_last_conditions.count(suffix->offset)) {
+        Node branch;
+        branch.kind = Node::Kind::If;
+        branch.offset = suffix->offset;
+        branch.expression = suffix->args[0];
+        Node emit;
+        emit.kind = Node::Kind::Output;
+        emit.expression = suffix->args[1];
+        branch.body = {emit};
+        emit.expression = suffix->args[2];
+        branch.otherwise = {std::move(emit)};
+        auto reflow = TurnReflowSlice({std::move(branch)}, flag, discard,
+                                      analysis, handled, errors, message);
+        result.insert(result.end(), std::make_move_iterator(reflow.begin()),
+                      std::make_move_iterator(reflow.end()));
+      }
       if (TurnDiscardedStringExtent(node.expression))
         continue;
       // Output expressions can invoke namespace-writing macros. Evaluate each
@@ -940,7 +1068,8 @@ std::vector<Node> TurnReflowSlice(const std::vector<Node> &nodes,
                         !TurnLiveWrite(node.otherwise, analysis);
       if (!dead && !TurnNodesSame(node.body, node.otherwise) &&
           (message.empty() || !(TurnReasoningRewrite(node, analysis) ||
-                                TurnTrailingWhitespaceRewrite(node))))
+                                TurnTrailingWhitespaceRewrite(node) ||
+                                TurnOptionalLiteralRewrite(node))))
         (*errors)[node.offset] =
             "a401 completion cannot qualify this source history rewrite";
       if (!dead && !TurnNodesSame(node.body, node.otherwise) &&
@@ -1048,11 +1177,16 @@ bool TurnAvailable(const GeneratedTemplate &product,
         omitted->insert(binding);
         continue;
       }
-      return Fail(
-          source, name, offset,
+      const auto message =
           "a401 turn hook requires unavailable original-request binding: " +
-              binding,
-          diagnostic);
+          binding;
+      Fail(source, name, offset, message, diagnostic);
+      if (diagnostic) {
+        diagnostic->unsupported = true;
+        AddMissingFeature(source, offset, "lowering.turn-request-binding",
+                          message, *diagnostic);
+      }
+      return false;
     }
   return true;
 }
@@ -1142,6 +1276,12 @@ bool internal::EmitTextTurnControls(
                   [](const auto &f) {
                     return f.tools.kind == TextToolKind::JsonEnvelope ||
                            f.tools.kind == TextToolKind::TaggedNamed;
+                  });
+  const bool fenced_calls =
+      std::all_of(analysis.alternatives.begin(), analysis.alternatives.end(),
+                  [](const auto &format) {
+                    return format.tools.kind == TextToolKind::None ||
+                           format.tools.kind == TextToolKind::FencedJson;
                   });
   std::string assistant_binding;
   std::string formatted_tools_binding, ordinal_binding;
@@ -1266,6 +1406,8 @@ bool internal::EmitTextTurnControls(
           diagnostic);
     TurnParts prefix, body;
     auto call_body = format.tools.call_body;
+    RecipeBuilder call_builder(analysis, source);
+    ordinal_binding = call_builder.ordinal_binding();
     const auto &message_calls = format.tools.tagged;
     if (!message_calls.restore_header.empty()) {
       // Analysis proved the terminal call-owned last choice. Move its final
@@ -1277,9 +1419,49 @@ bool internal::EmitTextTurnControls(
                     diagnostic);
       call_body.pop_back();
     }
-    if (!call_body.empty() &&
-        !TurnSplitCall(TurnSimplifyParts(call_body, analysis, guards), analysis,
-                       &prefix, &body))
+    if (format.tools.kind == TextToolKind::FencedJson) {
+      const auto without_content_prefix = [&](const auto &self,
+                                              TurnParts parts) -> TurnParts {
+        TurnParts result;
+        for (auto &part : parts) {
+          part.body = self(self, std::move(part.body));
+          part.otherwise = self(self, std::move(part.otherwise));
+          const bool content_body =
+              TurnContainsCapture(part.body, TextCapture::Content);
+          const bool content_other =
+              TurnContainsCapture(part.otherwise, TextCapture::Content);
+          const auto tool_shape = [](const TurnParts &arm) {
+            return TurnContainsCapture(arm, TextCapture::FunctionName) &&
+                   TurnContainsCapture(arm, TextCapture::Arguments);
+          };
+          if (part.capture == TextCapture::Choice &&
+              content_body != content_other && tool_shape(part.body) &&
+              tool_shape(part.otherwise)) {
+            auto selected =
+                content_body ? std::move(part.otherwise) : std::move(part.body);
+            result.insert(result.end(),
+                          std::make_move_iterator(selected.begin()),
+                          std::make_move_iterator(selected.end()));
+          } else {
+            result.push_back(std::move(part));
+          }
+        }
+        return result;
+      };
+      TextFormatPart ordinal;
+      ordinal.capture = TextCapture::Choice;
+      ordinal.predicate =
+          MakeBinary("==", MakeName(ordinal_binding), TurnInt(0));
+      ordinal.body = without_content_prefix(
+          without_content_prefix,
+          TurnSimplifyParts(call_body, analysis, guards, true));
+      ordinal.otherwise = without_content_prefix(
+          without_content_prefix,
+          TurnSimplifyParts(call_body, analysis, guards, false));
+      body = {std::move(ordinal)};
+    } else if (!call_body.empty() &&
+               !TurnSplitCall(TurnSimplifyParts(call_body, analysis, guards),
+                              analysis, &prefix, &body))
       return Fail(
           source, name, Offset(format),
           "a401 render_tool cannot factor source call arms with different records",
@@ -1364,8 +1546,6 @@ bool internal::EmitTextTurnControls(
             source, name, Offset(format),
             "a401 render_tool requires unavailable content/reasoning/call-count context",
             diagnostic);
-      RecipeBuilder call_builder(analysis, source);
-      ordinal_binding = call_builder.ordinal_binding();
       TextFormatPart separator;
       separator.capture = TextCapture::Choice;
       separator.predicate =
@@ -1414,7 +1594,7 @@ bool internal::EmitTextTurnControls(
         (candidate.product.source != formatter.source ||
          candidate.mapping != mapped_arguments ||
          candidate.factored_singleton != factored_formatter)) {
-      if (dialect_pair && !format.historical_single_call &&
+      if ((dialect_pair || fenced_calls) && !format.historical_single_call &&
           !singleton_formatter) {
         deferred_formatter = true;
       } else {

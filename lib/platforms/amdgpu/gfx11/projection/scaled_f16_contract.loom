@@ -1,7 +1,6 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 // Dense addressing/publication adapters over the shared matrix panel.
-template.decl @llm.platform.matrix.f16.panel_tile_contract(%products: index, %m: index, %n: index, %rows: index, %columns: index)
 
 template.decl @llm.platform.matrix.f16.panel_contract(%products: index, %tag: index, %up_tag: index, %depth: index, %factor: index, %accumulation: index, %tile_rows_arg: index, %tile_cols_arg: index, %rrep: index, %crep: index, %rows_arg: index, %k_arg: index, %n_arg: index, %row_bytes: offset, %up_row_bytes: offset, %x: buffer, %w: buffer, %up: buffer, %x_stage: buffer, %w_stage: buffer, %up_stage: buffer, %gathered: index, %source_rows: index, %source_row: index, %source_live: i1, %weight_base: offset, %up_base: offset) -> (vector<[%products]x[%rrep]x[%crep]x2x8xf32>)
 
@@ -78,9 +77,8 @@ template.def<@llm.platform.projection.scaled_f16.panel_epilogue_product_store_bo
   %M = index.assume %tile_rows_arg [range(%tile_rows_arg, 64, 256), multiple_of(%tile_rows_arg, 64)] : index
   %N = index.assume %tile_cols_arg [range(%tile_cols_arg, 64, 128), multiple_of(%tile_cols_arg, 64)] : index
   %rows = index.assume %rows_arg [range(%rows_arg, 64, 8192), multiple_of(%rows_arg, %M)] : index
-  %k = index.assume %k_arg [range(%k_arg, 64, 65536), multiple_of(%k_arg, 64)] : index
-  %n = index.assume %n_arg [range(%n_arg, 64, 262144), multiple_of(%n_arg, %N)] : index
-  template.apply<@llm.platform.matrix.f16.panel_tile_contract>(%products, %M, %N, %rows, %n) : (index, index, index, index, index)
+  %k = index.assume %k_arg [range(%k_arg, 32, 65536), multiple_of(%k_arg, 32)] : index
+  %n = index.assume %n_arg [range(%n_arg, 1, 262144)] : index
   %origin = index.constant 0 : offset
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
@@ -97,7 +95,9 @@ template.def<@llm.platform.projection.scaled_f16.panel_epilogue_product_store_bo
   %rrep = index.div %M, %c64 : index
   %crep = index.div %N, %c64 : index
   %row_tiles = index.div %rows, %M : index
-  %out_tiles = index.div %n, %N : index
+  %round = index.sub %N, %c1 : index
+  %rounded = index.add %n, %round : index
+  %out_tiles = index.div %rounded, %N : index
   %row_id = kernel.workgroup.id<y> : index
   %out_id = kernel.workgroup.id<x> : index
   %row_group = index.assume %row_id [lt(%row_id, %row_tiles)] : index
@@ -171,7 +171,18 @@ template.def<@llm.platform.projection.scaled_f16.panel_epilogue_product_store_bo
     %w_lds = buffer.view %w_stage[%origin] : buffer -> view<[%N]x72xf16>
     %zero8 = vector.splatf 0.0 : vector<8xf32>
     %init = vector.fragment<init> %zero8 shape [%c16, %c16] : vector<8xf32>
-    %final = template.apply<@llm.platform.projection.scaled_f16.panel_contract_bound>(%codec_binding, %products, %tag, %up_tag, %depth, %factor, %accumulation, %M, %N, %rrep, %crep, %rows, %k, %n, %row_bytes, %up_row_bytes, %x, %w, %up, %x_stage, %w_stage, %up_stage) : (index, index, index, index, index, index, index, index, index, index, index, index, index, index, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer) -> (vector<[%products]x[%rrep]x[%crep]x2x8xf32>)
+    // In a single panel, waves with no active rows still stage weights
+    // and join the barriers. The full prefill loop stays unpredicated.
+    %single_panel = index.cmp eq, %rows, %c64 : index
+    %final = scf.if %single_panel -> (vector<[%products]x[%rrep]x[%crep]x2x8xf32>) {
+      %wave_start = index.add %row_origin, %wave_row : index
+      %wave_live = index.cmp ult, %wave_start, %active : index
+      %masked = template.apply<@llm.platform.matrix.f16.panel_contract_bound>(%codec_binding, %products, %tag, %up_tag, %depth, %factor, %accumulation, %M, %N, %rrep, %crep, %rows, %k, %n, %row_bytes, %up_row_bytes, %x, %w, %up, %x_stage, %w_stage, %up_stage, %c0, %rows, %c0, %live, %origin, %origin, %wave_live) : (index, index, index, index, index, index, index, index, index, index, index, index, index, index, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, index, index, index, i1, offset, offset, i1) -> (vector<[%products]x[%rrep]x[%crep]x2x8xf32>)
+      scf.yield %masked : vector<[%products]x[%rrep]x[%crep]x2x8xf32>
+    } else {
+      %full = template.apply<@llm.platform.projection.scaled_f16.panel_contract_bound>(%codec_binding, %products, %tag, %up_tag, %depth, %factor, %accumulation, %M, %N, %rrep, %crep, %rows, %k, %n, %row_bytes, %up_row_bytes, %x, %w, %up, %x_stage, %w_stage, %up_stage) : (index, index, index, index, index, index, index, index, index, index, index, index, index, index, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer) -> (vector<[%products]x[%rrep]x[%crep]x2x8xf32>)
+      scf.yield %full : vector<[%products]x[%rrep]x[%crep]x2x8xf32>
+    }
     // The final K reuse barrier has retired every activation-stage reader.
     // M*16*4 bytes fits inside the retired M*72*2-byte activation allocation.
     %inv_view = buffer.view %x_stage[%origin] : buffer -> view<[%M]x16xf32>
@@ -234,14 +245,17 @@ template.def<@llm.platform.projection.scaled_f16.panel_epilogue_product_store_bo
         %c = index.assume %c0_value [lt(%c0_value, %N)] : index
         %global_row = index.add %row_origin, %r : index
         %global_col = index.add %out_origin, %c : index
-        scf.if %unit_f16 {
-          %y_half = buffer.view %y[%origin] : buffer -> view<[%rows]x[%n]xf16>
-          %zero_half = scalar.constant 0.0 : f16
-          view.store %zero_half, %y_half[%global_row, %global_col] : f16, view<[%rows]x[%n]xf16>
-        } else {
-          %y_float = buffer.view %y[%origin] : buffer -> view<[%rows]x[%n]xf32>
-          %zero_float = scalar.constant 0.0 : f32
-          view.store %zero_float, %y_float[%global_row, %global_col] : f32, view<[%rows]x[%n]xf32>
+        %column_live = index.cmp ult, %global_col, %n : index
+        scf.if %column_live {
+          scf.if %unit_f16 {
+            %y_half = buffer.view %y[%origin] : buffer -> view<[%rows]x[%n]xf16>
+            %zero_half = scalar.constant 0.0 : f16
+            view.store %zero_half, %y_half[%global_row, %global_col] : f16, view<[%rows]x[%n]xf16>
+          } else {
+            %y_float = buffer.view %y[%origin] : buffer -> view<[%rows]x[%n]xf32>
+            %zero_float = scalar.constant 0.0 : f32
+            view.store %zero_float, %y_float[%global_row, %global_col] : f32, view<[%rows]x[%n]xf32>
+          }
         }
       }
     }
@@ -258,15 +272,45 @@ template.def<@llm.platform.projection.scaled_f16.product_store> device @llm_scal
   template.return
 }
 
-template.def<@llm.platform.projection.scaled_f16.store_result> device @llm_scaled_f16_store_plain(%epilogue: index, %rows: index, %columns: index, %active: index, %row_origin: index, %column_origin: index, %wave_row: index, %wave_column: index, %value0: vector<8xf32>, %value1: vector<8xf32>, %scratch: buffer, %output: buffer) where [eq(%epilogue, 0)] {
+// Complete fragments keep their native vector stores. In the partial fragment
+// a wave32 lane owns one column and every other row of the RDNA3 result.
+func.def inline @llm.scaled_f16.store_plain_fragment(%rows: index, %columns: index, %row: index, %column: index, %value: vector<8xf32>, %output: buffer) {
   %origin = index.constant 0 : offset
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %eight = index.constant 8 : index
+  %sixteen = index.constant 16 : index
+  %end = index.add %column, %sixteen : index
+  %complete = index.cmp ule, %end, %columns : index
+  %view = buffer.view %output[%origin] : buffer -> view<[%rows]x[%columns]xf32>
+  scf.if %complete {
+    vector.fragment.store<result> %value, %view[%row, %column] shape [%sixteen, %sixteen] : vector<8xf32>, view<[%rows]x[%columns]xf32>
+  } else {
+    %lane = kernel.subgroup.lane.id : index
+    %lane_column = index.rem %lane, %sixteen : index
+    %global_column = index.add %column, %lane_column : index
+    %in_bounds = index.cmp ult, %global_column, %columns : index
+    scf.if %in_bounds {
+      %lane_group = index.div %lane, %sixteen : index
+      %lane_row = index.add %lane_group, %row : index
+      scf.for %i = [%zero to %eight step %one] unroll {
+        %global_row = index.madd %i, %two, %lane_row : index
+        %cell = vector.extract %value[%i] : vector<8xf32> -> f32
+        view.store %cell, %view[%global_row, %global_column] : f32, view<[%rows]x[%columns]xf32>
+      }
+    }
+  }
+  func.return
+}
+
+template.def<@llm.platform.projection.scaled_f16.store_result> device @llm_scaled_f16_store_plain(%epilogue: index, %rows: index, %columns: index, %active: index, %row_origin: index, %column_origin: index, %wave_row: index, %wave_column: index, %value0: vector<8xf32>, %value1: vector<8xf32>, %scratch: buffer, %output: buffer) where [eq(%epilogue, 0)] {
   %sixteen = index.constant 16 : index
   %row = index.add %row_origin, %wave_row : index
   %column0 = index.add %column_origin, %wave_column : index
   %column1 = index.add %column0, %sixteen : index
-  %view = buffer.view %output[%origin] : buffer -> view<[%rows]x[%columns]xf32>
-  vector.fragment.store<result> %value0, %view[%row, %column0] shape [%sixteen, %sixteen] : vector<8xf32>, view<[%rows]x[%columns]xf32>
-  vector.fragment.store<result> %value1, %view[%row, %column1] shape [%sixteen, %sixteen] : vector<8xf32>, view<[%rows]x[%columns]xf32>
+  func.call @llm.scaled_f16.store_plain_fragment(%rows, %columns, %row, %column0, %value0, %output) : (index, index, index, index, vector<8xf32>, buffer)
+  func.call @llm.scaled_f16.store_plain_fragment(%rows, %columns, %row, %column1, %value1, %output) : (index, index, index, index, vector<8xf32>, buffer)
   template.return
 }
 

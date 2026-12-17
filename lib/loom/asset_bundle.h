@@ -7,8 +7,8 @@
 #include <memory>
 
 namespace hrx::loom {
-// An immutable index and dictionary. Concurrent reads use independent
-// decompressors, and a read only inflates the requested frame.
+// Concurrent reads share an immutable index and decode each requested
+// shared frame once. Legacy per-entry frames are decoded independently.
 class AssetBundle final {
 public:
   static std::shared_ptr<const AssetBundle> Open(const std::string &path,
@@ -18,6 +18,12 @@ public:
   bool Contains(std::string_view name) const;
   bool Read(std::string_view name, std::string *bytes,
             asset_format::Format *format, std::string *error) const;
+
+  // The view remains valid while the bundle and legacy storage are alive and
+  // the caller leaves the legacy storage unchanged.
+  bool ReadView(std::string_view name, std::string *legacy_storage,
+                std::string_view *bytes, asset_format::Format *format,
+                std::string *error) const;
 
 private:
   AssetBundle();

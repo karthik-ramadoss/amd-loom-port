@@ -21,6 +21,9 @@ size_t Utf8PrefixLength(std::string_view text);
 size_t Utf8CodePoint(std::string_view text, size_t position, uint32_t *value);
 } // namespace internal
 
+// Inventories independently recognizable syntax in the original source.
+void CollectMissingSyntax(std::string_view source, Diagnostic &diagnostic);
+
 // Parses a complete template with HF chat whitespace settings. Failure leaves
 // output unchanged and records a source byte offset/message in diagnostic.
 bool ParseTemplate(std::string_view source, Template *out,

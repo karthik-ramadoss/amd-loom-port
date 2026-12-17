@@ -152,18 +152,6 @@ template.def<@llm.experts.group_dot32> device @llm_platform_projection_split_q8_
   template.return %result : f32
 }
 
-template.def<@llm.experts.group_dot32> device @llm_platform_projection_split_q8_iq4_xs(%tag: index, %weight: buffer, %row_origin: offset, %group32: index, %x: vector<32xi8>, %d: f32, %raw_sum: f32) -> (f32) where [eq(%tag, 23)] {
-  %eight = index.constant 8 : index
-  %block = index.div %group32, %eight : index
-  %group = index.rem %group32, %eight : index
-  %bytes = index.constant 136 : offset
-  %offset = index.scale %block, %bytes : index, offset -> offset
-  %origin = index.add %row_origin, %offset : offset
-  %w, %scale = func.call @ggml.iq4_xs.codes32(%weight, %origin, %group) : (buffer, offset, index) -> (vector<32xi8>, f32)
-  %result = func.call @llm.platform.projection.split_q8_scaled_dot(%w, %x, %scale, %d) : (vector<32xi8>, vector<32xi8>, f32, f32) -> (f32)
-  template.return %result : f32
-}
-
 template.def<@llm.experts.group_dot32> device @llm_platform_projection_split_q8_mxfp4(%tag: index, %weight: buffer, %row_origin: offset, %group32: index, %x: vector<32xi8>, %d: f32, %raw_sum: f32) -> (f32) where [eq(%tag, 39)] {
   %bytes = index.constant 17 : offset
   %offset = index.scale %group32, %bytes : index, offset -> offset

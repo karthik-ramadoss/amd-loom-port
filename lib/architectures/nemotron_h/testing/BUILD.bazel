@@ -1,0 +1,29 @@
+# Copyright 2026 AMD ROCm™ Software
+# SPDX-License-Identifier: MIT
+load("//build_tools:loom_testing.bzl", "AMD_GPU_HARDWARE_PROFILE", "loom_provider_checks")
+
+package(default_visibility = ["//visibility:public"])
+
+genrule(
+    name = "mamba_checks",
+    testonly = True,
+    srcs = ["mamba_fixtures.py"],
+    outs = ["mamba_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location mamba_fixtures.py) $@",
+)
+
+loom_provider_checks(
+    name = "mamba",
+    args = ["--sanitizer=access"],
+    checks = [":mamba_checks"],
+    execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    parity = True,
+    provider_name = "mamba_provider",
+    provider_srcs = [
+        "mamba_contracts.loom",
+        "//lib/architectures/nemotron_h:mamba.loom",
+        "//lib/kernels/elementwise:decoder_residual.loom",
+        "//lib/kernels/epoch:active_rows.loom",
+        "//lib/kernels/normalization:grouped_rmsnorm.loom",
+    ],
+)

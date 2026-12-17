@@ -1,0 +1,66 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+template.decl @llm.rmsnorm.row_inverse(%width: index, %divisor: f32, %rows: index, %row: index, %epsilon: f32, %input: view<[%rows]x[%width]xf32>) -> (f32)
+
+// / Assign one workgroup to each contiguous channel group. Gamma still spans the
+// / full hidden dimension. Last-only mode writes a compact single output row.
+kernel.def @llm.normalization.grouped_rmsnorm(%grid_rows: index, %groups: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%groups, %grid_rows, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%rows: index, %hidden: index, %groups: index, %begin: index, %control_origin: offset, %epsilon: f32, %last_only: i1, %control: buffer, %input: buffer, %gamma: buffer, %output: buffer) {
+  %one = index.constant 1 : index
+  %origin = index.constant 0 : offset
+  %word = index.constant 4 : offset
+  %group = kernel.workgroup.id<x> : index
+  %output_row = kernel.workgroup.id<y> : index
+  %count_view = buffer.view %control[%control_origin] : buffer -> view<1xi32>
+  %count32 = view.load %count_view[0] : view<1xi32> -> i32
+  %zero32 = scalar.constant 0 : i32
+  %positive = scalar.cmpi sgt, %count32, %zero32 : i32
+  %count = index.cast %count32 : i32 to index
+  %end = index.add %begin, %count : index
+  %fits = index.cmp ule, %end, %rows : index
+  %within, %input_row = scf.if %last_only -> (i1, index) {
+    %last = index.sub %end, %one : index
+    scf.yield %positive, %last : i1, index
+  } else {
+    %valid = index.cmp ult, %output_row, %count : index
+    %active_count = scalar.andi %positive, %valid : i1
+    scf.yield %active_count, %output_row : i1, index
+  }
+  %active = scalar.andi %within, %fits : i1
+  %width = index.div %hidden, %groups : index
+  %column = index.mul %group, %width : index
+  %row_start = index.mul %output_row, %hidden : index
+  %start = index.add %row_start, %column : index
+  %destination = index.scale %start, %word : index, offset -> offset
+  %out = buffer.view %output[%destination] : buffer -> view<[%width]xf32>
+  %lane = kernel.workitem.id<x> : index
+  %step = index.constant 256 : index
+  scf.if %active {
+    %packed_rows = index.mul %rows, %groups : index
+    %packed_base = index.mul %input_row, %groups : index
+    %packed_row0 = index.add %packed_base, %group : index
+    %packed_row = index.assume %packed_row0 [lt(%packed_row0, %packed_rows)] : index
+    %data = buffer.view %input[%origin] : buffer -> view<[%packed_rows]x[%width]xf32>
+    %gamma_origin = index.scale %column, %word : index, offset -> offset
+    %weight = buffer.view %gamma[%gamma_origin] : buffer -> view<[%width]xf32>
+    %width32 = index.cast %width : index to i32
+    %divisor = scalar.uitofp %width32 : i32 to f32
+    %inverse = template.apply<@llm.rmsnorm.row_inverse>(%width, %divisor, %packed_rows, %packed_row, %epsilon, %data) : (index, f32, index, index, f32, view<[%packed_rows]x[%width]xf32>) -> (f32)
+    scf.for %element = [%lane to %width step %step] {
+      %value = view.load %data[%packed_row, %element] : view<[%packed_rows]x[%width]xf32> -> f32
+      %factor = view.load %weight[%element] : view<[%width]xf32> -> f32
+      %normalized = scalar.mulf %value, %inverse : f32
+      %weighted = scalar.mulf %normalized, %factor : f32
+      view.store %weighted, %out[%element] : f32, view<[%width]xf32>
+    }
+  } else {
+    %clear = scalar.constant 0.0 : f32
+    scf.for %element = [%lane to %width step %step] {
+      view.store %clear, %out[%element] : f32, view<[%width]xf32>
+    }
+  }
+  kernel.return
+}

@@ -232,3 +232,42 @@ template.def<@ggml.qk.f16_fma16> device @ggml_staged_half_41(%tag: index, %weigh
   %half = vector.fptrunc %slice : vector<16xf32> to vector<16xf16>
   template.return %half : vector<16xf16>
 }
+
+func.decl @ggml_iq2_f16_values16(%tag: index, %weight: buffer, %row_origin: offset, %column: index) -> (vector<16xf16>)
+
+template.def<@ggml.qk.f16_fma16> device @ggml_iq2_staged_half(%tag: index, %weight: buffer, %row_origin: offset, %column: index) -> (vector<16xf16>) where [range(%tag, 16, 17)] {
+  %values = func.call @ggml_iq2_f16_values16(%tag, %weight, %row_origin, %column) : (index, buffer, offset, index) -> (vector<16xf16>)
+  template.return %values : vector<16xf16>
+}
+
+func.decl @ggml.lowbit256.row_group(%is_q2: i1, %weight: buffer, %row: offset, %group32: index) -> (vector<32xf32>)
+
+func.def public inline @ggml_lowbit256_f16_values16(%tag: index, %weight: buffer, %row_origin: offset, %column: index) -> (vector<16xf16>) {
+  %width = index.constant 32 : index
+  %zero = index.constant 0 : index
+  %q2 = index.constant 10 : index
+  %group = index.div %column, %width : index
+  %position = index.rem %column, %width : index
+  %first = index.cmp eq, %position, %zero : index
+  %is_q2 = index.cmp eq, %tag, %q2 : index
+  %values = func.call @ggml.lowbit256.row_group(%is_q2, %weight, %row_origin, %group) : (i1, buffer, offset, index) -> (vector<32xf32>)
+  %slice = scf.if %first -> (vector<16xf32>) {
+    %low = vector.slice %values[0] : vector<32xf32> -> vector<16xf32>
+    scf.yield %low : vector<16xf32>
+  } else {
+    %high = vector.slice %values[16] : vector<32xf32> -> vector<16xf32>
+    scf.yield %high : vector<16xf32>
+  }
+  %half = vector.fptrunc %slice : vector<16xf32> to vector<16xf16>
+  func.return %half : vector<16xf16>
+}
+
+template.def<@ggml.qk.f16_fma16> device @ggml_q2_k_staged_half(%tag: index, %weight: buffer, %row_origin: offset, %column: index) -> (vector<16xf16>) where [eq(%tag, 10)] {
+  %values = func.call @ggml_lowbit256_f16_values16(%tag, %weight, %row_origin, %column) : (index, buffer, offset, index) -> (vector<16xf16>)
+  template.return %values : vector<16xf16>
+}
+
+template.def<@ggml.qk.f16_fma16> device @ggml_iq3_xxs_staged_half(%tag: index, %weight: buffer, %row_origin: offset, %column: index) -> (vector<16xf16>) where [eq(%tag, 18)] {
+  %values = func.call @ggml_lowbit256_f16_values16(%tag, %weight, %row_origin, %column) : (index, buffer, offset, index) -> (vector<16xf16>)
+  template.return %values : vector<16xf16>
+}

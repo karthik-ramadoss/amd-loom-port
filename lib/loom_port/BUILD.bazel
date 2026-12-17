@@ -628,6 +628,7 @@ cc_test(
     linkstatic = True,
     deps = [
         ":chat_policy",
+        "//lib/text/analysis:format_analysis",
         "//lib/text/testing:selected_policy",
         "@googletest//:gtest",
         "@googletest//:gtest_main",
@@ -699,6 +700,22 @@ cc_test(
         ":configuration_fixture",
         ":configuration",
         "//lib/loom_port/testing:qwen2_fixture",
+        "//tools/model:model_descriptor",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "minicpm5_moe_configuration_test",
+    size = "small",
+    srcs = ["//lib/loom_port/testing:minicpm5_moe_configuration_test.cc"],
+    copts = _CXXOPTS,
+    linkstatic = True,
+    deps = [
+        "//lib/loom_port/testing:minicpm5_moe_fixture",
+        "//lib/loom_port/testing:platform_fixture",
+        ":configuration",
         "//tools/model:model_descriptor",
         "@googletest//:gtest",
         "@googletest//:gtest_main",
@@ -809,6 +826,7 @@ cc_test(
     shard_count = 8,
     deps = [
         "//lib/loom_port/testing:platform_fixture",
+        "//lib/loom_port/testing:qwen_routed_gdn_fixture",
         ":configuration_fixture",
         ":configuration",
         ":native_linking",
@@ -884,7 +902,7 @@ iree_cc_library(
     name = "padded_attention",
     srcs = ["padded_attention.cc"],
     hdrs = ["padded_attention.h"],
-    cxxopts = ["-std=c++17"],
+    cxxopts = _CXXOPTS,
     visibility = [
         "//lib/loom_port:__pkg__",
         "//lib/loom_port/testing:__pkg__",
@@ -1135,6 +1153,36 @@ cc_test(
     deps = [
         ":prefill_audit",
         "@hrx_system//loom/binding/c:loomc",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "deepseek2_configuration_test",
+    size = "small",
+    srcs = ["//lib/loom_port/testing:deepseek2_configuration_test.cc"],
+    copts = _CXXOPTS,
+    linkstatic = True,
+    deps = [
+        ":configuration",
+        "//lib/loom_port/testing:platform_fixture",
+        "//tools/model:gguf_catalog",
+        "//tools/model:model_descriptor",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "bailingmoe3_configuration_test",
+    size = "small",
+    srcs = ["//lib/loom_port/testing:bailingmoe3_configuration_test.cc"],
+    copts = _CXXOPTS,
+    linkstatic = True,
+    deps = [
+        ":configuration",
+        "//lib/loom_port/testing:bailingmoe3_fixture",
+        "//tools/model:model_descriptor",
         "@googletest//:gtest_main",
     ],
 )

@@ -13,7 +13,7 @@ import sys
 helper, mode, destination, *case_paths = sys.argv[1:]
 pilot_case = (
     json.loads(Path(case_paths[0]).read_text())["cases"][0]
-    if mode == "projection_pilot"
+    if mode in ("projection_pilot", "exact_ffn")
     else None
 )
 spec = importlib.util.spec_from_file_location("fixture_helpers", helper)
@@ -248,14 +248,26 @@ def gate_up(row, hidden, gt, ut, profile, active, normalized=False, epsilon=1e-6
 
 
 def final_values(
-    row, hidden, ffn, tags, profile, active, epsilon=1e-6, *, split_q8_gate=False
+    row,
+    hidden,
+    ffn,
+    tags,
+    profile,
+    active,
+    epsilon=1e-6,
+    *,
+    split_q8_gate=False,
+    ordinary_pair=False,
 ):
     gt, ut, dt = tags
     # With these uniform activation codes, the split-Q8 gate/up matches the
     # full F32 coefficient used by the canonical oracle. The compatible down
     # projection still quantizes under its original policy.
     gate_profile = 1 if split_q8_gate else profile
-    activated = gate_up(row, hidden, gt, ut, gate_profile, active, True, epsilon)
+    if ordinary_pair:
+        activated = ordinary_gate_up(row, hidden, gt, ut, True, epsilon)
+    else:
+        activated = gate_up(row, hidden, gt, ut, gate_profile, active, True, epsilon)
     if dt == 1:
         initial = (-1 if row % 2 else 1) * (row + 1)
         return [
@@ -366,9 +378,12 @@ def readonly_checks(buffers):
 
 def classic():
     hidden, ffn = (
-        (pilot_case["output_width"], pilot_case["input_width"])
+        (
+            pilot_case.get("hidden", pilot_case.get("output_width")),
+            pilot_case.get("ffn", pilot_case.get("input_width")),
+        )
         if pilot_case
-        else (1024, 256)
+        else (1024, 384 if mode == "block32_tail" else 256)
     )
     h.emit(
         f"config.def @loom_port.model.hidden_size = {hidden} : index\nconfig.def @loom_port.model.rms_epsilon = 0.000001 : f32\n"
@@ -379,10 +394,10 @@ def classic():
         "config.def @loom_port.ffn.profile = 0 : index\n"
         "func.def public pure inline @loom_port.config.layer_ffn(%layer:index) -> (index,index,index,index,index,index,index) {\n"
         f"  %F = index.constant {ffn} : index\n"
-        "  %q4 = index.constant 12 : index\n  %q6 = index.constant 14 : index\n"
+        f"  %q4 = index.constant 12 : index\n  %down = index.constant {8 if mode == 'block32_tail' else 14} : index\n"
         f"  %gb = index.constant {extent(12, hidden, ffn)} : index\n"
-        f"  %db = index.constant {extent(14, ffn, hidden)} : index\n"
-        "  func.return %F,%q4,%q4,%q6,%gb,%gb,%db : index,index,index,index,index,index,index\n}\n"
+        f"  %db = index.constant {extent(8 if mode == 'block32_tail' else 14, ffn, hidden)} : index\n"
+        "  func.return %F,%q4,%q4,%down,%gb,%gb,%db : index,index,index,index,index,index,index\n}\n"
     )
     h.emit(
         "template.decl @loom_port.ffn(%E:index,%F:index,%T:index,%phase:index,%profile:index,%epsilon:f32,%gt:index,%ut:index,%dt:index,%gb:index,%ub:index,%db:index,%residual:buffer,%count:buffer,%gamma:view<[%E]xf32>,%gate:view<[%gb]xi8>,%up:view<[%ub]xi8>,%down:view<[%db]xi8>)\n"
@@ -406,15 +421,29 @@ def classic():
             (1, (12, 13, 41)),
             (1, (41, 41, 41)),
         ]
+    if mode == "block32_tail":
+        tuples = [(0, (12, 12, 8))]
     if mode == "classic_q4":
         tuples = [(0, (2, 2, 2)), (0, (2, 2, 3)), (1, (3, 2, 3))]
     if pilot_case:
-        tuples = [(0, (12, 12, 14))]
-    if mode == "paired_ffn":
+        tuples = [
+            (
+                pilot_case.get("profile", 0),
+                tuple(pilot_case.get("tags", (12, 12, 14))),
+            )
+        ]
+    if mode in ("paired_ffn", "exact_ffn"):
         tuples = [
             (0, tags)
             for tags in ((2, 2, 3), (13, 13, 14), (14, 12, 14), (8, 8, 8), (1, 1, 1))
         ]
+        if pilot_case:
+            tuples = [
+                (
+                    pilot_case.get("profile", 0),
+                    tuple(pilot_case.get("tags", (12, 12, 14))),
+                )
+            ]
         h.emit(
             "template.decl @llm.ffn.matrix_swiglu(%T:index,%E:index,%F:index,%epsilon:f32,%gt:index,%ut:index,%dt:index,%gb:index,%ub:index,%db:index,%residual:buffer,%count:buffer,%gamma:view<[%E]xf32>,%gate:view<[%gb]xi8>,%up:view<[%ub]xi8>,%down:view<[%db]xi8>)\n"
         )
@@ -428,7 +457,11 @@ def classic():
             cases += [(rows, active) for rows in (8, 64) for active in (0, 1, rows)]
         if pilot_case:
             rows = pilot_case["rows"]
-            cases = [(rows, 0), (rows, 1), (rows, rows)]
+            cases = (
+                [(rows, rows)]
+                if mode == "exact_ffn"
+                else [(rows, 0), (rows, 1), (rows, rows)]
+            )
         if mode == "paired_ffn":
             cases = (
                 [(17, a) for a in (0, 1, 16, 17, 18, 64, 65, -1)]
@@ -471,10 +504,17 @@ def classic():
             init += weight_body(dt, ffn, "down", "down", "d")
             weights = init + "  }\n"
             state = f"  %gamma_v = buffer.view %gamma[%origin] : buffer -> view<{hidden}xf32>\n  %gamma_f = scalar.constant 3.96875 : f32\n  view.store %gamma_f,%gamma_v[%channel] : f32,view<{hidden}xf32>\n"
-            state += f"  %residual_v = buffer.view %residual[%origin] : buffer -> view<{rows}x{hidden}xf32>\n  %nanbits = scalar.constant 2143289344 : i32\n  %nan = scalar.bitcast %nanbits : i32 to f32\n"
-            for row in range(rows):
-                value = (-1 if row % 2 else 1) * (row + 1)
-                state += f"  %r{row} = scalar.constant {float(value)} : f32\n  view.store {'%r'+str(row) if row<safe_active else '%nan'},%residual_v[{row},%channel] : f32,view<{rows}x{hidden}xf32>\n"
+            if mode == "exact_ffn" and safe_active == rows:
+                state += (
+                    h.input_body(rows, hidden, True)
+                    .replace("%input", "%residual")
+                    .replace("scalar.constant 0.9921875", "scalar.constant 1.0")
+                )
+            else:
+                state += f"  %residual_v = buffer.view %residual[%origin] : buffer -> view<{rows}x{hidden}xf32>\n  %nanbits = scalar.constant 2143289344 : i32\n  %nan = scalar.bitcast %nanbits : i32 to f32\n"
+                for row in range(rows):
+                    value = (-1 if row % 2 else 1) * (row + 1)
+                    state += f"  %r{row} = scalar.constant {float(value)} : f32\n  view.store {'%r'+str(row) if row<safe_active else '%nan'},%residual_v[{row},%channel] : f32,view<{rows}x{hidden}xf32>\n"
             state += "  }\n"
             init += state
             h.kernel(
@@ -535,33 +575,58 @@ func.def @reference.{name}.init(%gate:buffer,%up:buffer,%down:buffer,%gamma:buff
                     hidden,
                     "%residual:buffer",
                     h.prefix()
-                    + h.store_pattern(
-                        safe_active,
-                        hidden,
-                        "residual",
-                        [
-                            (
-                                matrix_final_values(
-                                    r, hidden, ffn, tags, profile, active
+                    + (
+                        oracle_table(
+                            name,
+                            safe_active,
+                            hidden,
+                            "residual",
+                            [
+                                final_values(
+                                    r,
+                                    hidden,
+                                    ffn,
+                                    tags,
+                                    profile,
+                                    safe_active,
                                 )
-                                if pilot_case
-                                else (
-                                    paired_ffn_values(r, hidden, ffn, tags)
-                                    if mode == "paired_ffn"
-                                    else final_values(
-                                        r,
-                                        hidden,
-                                        ffn,
-                                        tags,
-                                        profile,
-                                        active,
-                                        split_q8_gate=split_q8_gate,
+                                for r in range(safe_active)
+                            ],
+                        )
+                        if mode == "exact_ffn"
+                        else h.store_pattern(
+                            safe_active,
+                            hidden,
+                            "residual",
+                            [
+                                (
+                                    matrix_final_values(
+                                        r, hidden, ffn, tags, profile, active
+                                    )
+                                    if mode == "projection_pilot"
+                                    else (
+                                        paired_ffn_values(r, hidden, ffn, tags)
+                                        if mode == "paired_ffn"
+                                        else final_values(
+                                            r,
+                                            hidden,
+                                            ffn,
+                                            tags,
+                                            profile,
+                                            active,
+                                            split_q8_gate=split_q8_gate,
+                                            # The paired F16 staging is chosen by
+                                            # capacity, even for one live row.
+                                            ordinary_pair=(
+                                                mode == "block32_tail" and rows > 16
+                                            ),
+                                        )
                                     )
                                 )
-                            )
-                            for r in range(safe_active)
-                        ],
-                        "expected",
+                                for r in range(safe_active)
+                            ],
+                            "expected",
+                        )
                     ),
                 )
                 if safe_active
@@ -629,8 +694,9 @@ check.scenario @{name}.witness {{
                     f"    %inactive = check.tensor.view %residual offset({active*hidden*4}) : tensor<{rows*hidden}xf32> -> tensor<{(rows-active)*hidden}xf32>\n"
                 )
             types = f"tensor<{gb}xi8>,tensor<{ub}xi8>,tensor<{db}xi8>,tensor<{hidden}xf32>,tensor<{rows*hidden}xf32>,tensor<3xi32>"
+            relative_tolerance = 0.0005 if mode == "exact_ffn" else 0.0001
             h.emit(
-                f"    check.compare<@{name}.actual,@reference.{name}>(%gate,%up,%down,%gamma,%residual,%count) : ({types}) -> () {{\n      check.expect.approximate actual(%residual_owner) expected(%residual_owner) atol(0.0001) rtol(0.0001) nan(same) : tensor<{rows*hidden+8}xf32>,tensor<{rows*hidden+8}xf32>\n      check.expect.bitwise actual(%prefix) expected(%prefix) : tensor<4xf32>\n      check.expect.bitwise actual(%suffix) expected(%suffix) : tensor<4xf32>\n      check.expect.bitwise actual(%count) expected(%count) : tensor<3xi32>\n"
+                f"    check.compare<@{name}.actual,@reference.{name}>(%gate,%up,%down,%gamma,%residual,%count) : ({types}) -> () {{\n      check.expect.approximate actual(%residual_owner) expected(%residual_owner) atol(0.0001) rtol({relative_tolerance}) nan(same) : tensor<{rows*hidden+8}xf32>,tensor<{rows*hidden+8}xf32>\n      check.expect.bitwise actual(%prefix) expected(%prefix) : tensor<4xf32>\n      check.expect.bitwise actual(%suffix) expected(%suffix) : tensor<4xf32>\n      check.expect.bitwise actual(%count) expected(%count) : tensor<3xi32>\n"
                 + readonly_checks(readonly)
             )
             if mode == "paired_ffn" and not 0 <= active <= rows:
@@ -642,6 +708,8 @@ check.scenario @{name}.witness {{
                     f"      check.expect.bitwise actual(%inactive) expected(%inactive) : tensor<{(rows-active)*hidden}xf32>\n"
                 )
             h.emit("    }\n  }\n  check.return\n}\n")
+            if mode == "exact_ffn":
+                h.emit(f"check.benchmark<@{name}.witness> @bench_{name}\n")
 
 
 def live_qwen(matrix=False, q5_pair=False):
@@ -1387,11 +1455,13 @@ def prefill_qkv():
         for c in json.loads(Path(descriptor).read_text())["cases"]
         if c["id"] == case_id
     )
-    assert arm in ("baseline", "candidate")
+    assert arm in ("baseline", "candidate", "policy")
     rows, hidden, query, kv = (case[k] for k in ("rows", "hidden", "query", "kv"))
+    profile = case.get("profile", 0)
     tags = case["qkv_tags"]
     epsilon = case["epsilon"]
-    assert rows in (128, 512) and tags == [12, 12, 14]
+    assert rows in (1, 128, 512)
+    assert len(tags) == 3 and all(tag in (1, 2, 3, 6, 8, 12, 13, 14) for tag in tags)
     name = f"prefill_{case_id}_norm_qkv_{arm}"
     prefill_configuration(case)
     h.emit(
@@ -1422,10 +1492,16 @@ def prefill_qkv():
     for role, tag, columns in roles:
         init += f"  %{role}N=index.constant {columns}:index\n  %{role}active=index.cmp ult,%channel,%{role}N:index\n  scf.if %{role}active {{\n"
         init += weight_body(tag, hidden, "gate", role + "w", role) + "  }\n"
-    init += f"  %H=index.constant {hidden}:index\n  %active=index.cmp ult,%channel,%H:index\n  scf.if %active {{\n  %gamma_v=buffer.view %gamma[%origin]:buffer -> view<{hidden}xf32>\n  %gamma_value=scalar.constant 3.96875:f32\n  view.store %gamma_value,%gamma_v[%channel]:f32,view<{hidden}xf32>\n  %input_v=buffer.view %input[%origin]:buffer -> view<{rows}x{hidden}xf32>\n"
-    for row in range(rows):
-        initial = (-1 if row % 2 else 1) * (row + 1)
-        init += f"  %value{row}=scalar.constant {h.fp(initial)}:f32\n  view.store %value{row},%input_v[{row},%channel]:f32,view<{rows}x{hidden}xf32>\n"
+    init += f"  %H=index.constant {hidden}:index\n  %active=index.cmp ult,%channel,%H:index\n  scf.if %active {{\n  %gamma_v=buffer.view %gamma[%origin]:buffer -> view<{hidden}xf32>\n  %gamma_value=scalar.constant 3.96875:f32\n  view.store %gamma_value,%gamma_v[%channel]:f32,view<{hidden}xf32>\n"
+    if rows >= 128:
+        init += h.input_body(rows, hidden, True).replace(
+            "scalar.constant 0.9921875", "scalar.constant 1.0"
+        )
+    else:
+        init += f"  %input_v=buffer.view %input[%origin]:buffer -> view<{rows}x{hidden}xf32>\n"
+        for row in range(rows):
+            initial = (-1 if row % 2 else 1) * (row + 1)
+            init += f"  %value{row}=scalar.constant {h.fp(initial)}:f32\n  view.store %value{row},%input_v[{row},%channel]:f32,view<{rows}x{hidden}xf32>\n"
     init += "  }\n"
     h.kernel(name + ".init", max(hidden, query), args, init)
     h.reference(
@@ -1442,7 +1518,17 @@ def prefill_qkv():
             normalized = h.f32(
                 initial / math.sqrt(initial * initial + epsilon) * (127 / 32)
             )
-            if arm == "candidate":
+            full_count_f16 = (
+                arm == "policy"
+                and profile == 1
+                and rows >= 256
+                and rows % 64 == 0
+                and hidden % 128 == 0
+                and query % 64 == 0
+                and kv % 64 == 0
+                and set(tags) <= {6, 8}
+            )
+            if arm == "candidate" or full_count_f16:
                 activation = h.f16(normalized)
                 weights = [staged_coefficient(tag, "gate", c) for c in range(4)]
             else:
@@ -1452,7 +1538,11 @@ def prefill_qkv():
             answers.append([h.f32(activation * hidden * w) for w in weights])
         expected += (
             f"  %{role}N=index.constant {columns}:index\n  %{role}active=index.cmp ult,%channel,%{role}N:index\n  scf.if %{role}active {{\n"
-            + h.store_pattern(rows, columns, role, answers, role)
+            + (
+                oracle_table(name + "." + role, rows, columns, role, answers)
+                if rows >= 128
+                else h.store_pattern(rows, columns, role, answers, role)
+            )
             + "  }\n"
         )
     h.kernel("test.expected." + name, query, args, expected)
@@ -1462,13 +1552,13 @@ def prefill_qkv():
         args,
         f"    func.call @test.expected.{name}.body(%channel,{values}):(index,{signatures}) -> ()",
     )
-    actual = f"command.def @{name}.actual() launch({args}) {{\n  %C=index.constant {rows}:index\n  %H=index.constant {hidden}:index\n  %Q=index.constant {query}:index\n  %KV=index.constant {kv}:index\n  %zero=index.constant 0:index\n  %origin=index.constant 0:offset\n  %bytes=index.constant {rows*hidden*4}:offset\n  %normalized=buffer.alloca<global> align(256) %bytes:buffer\n"
+    actual = f"command.def @{name}.actual() launch({args}) {{\n  %C=index.constant {rows}:index\n  %H=index.constant {hidden}:index\n  %Q=index.constant {query}:index\n  %KV=index.constant {kv}:index\n  %profile=index.constant {profile}:index\n  %zero=index.constant 0:index\n  %origin=index.constant 0:offset\n  %bytes=index.constant {rows*hidden*4}:offset\n  %normalized=buffer.alloca<global> align(256) %bytes:buffer\n"
     for role, tag, columns in roles:
         actual += f"  %{role}t=index.constant {tag}:index\n  %{role}B=index.constant {extent(tag,hidden,columns)}:index\n  %{role}weight=buffer.view %{role}w[%origin]:buffer -> view<[%{role}B]xi8>\n"
     actual += f"  kernel.launch @llama32_rmsnorm_active_f32[%C](%C,%zero,%origin,%count,%input,%gamma,%normalized):[index](index,index,offset,buffer,buffer,buffer,buffer)\n"
     target, prefix, prefix_types = (
-        ("policy_qkv", "%zero,", "index,")
-        if arm == "baseline"
+        ("policy_qkv", "%profile,", "index,")
+        if arm in ("baseline", "policy")
         else ("matrix_qkv", "", "")
     )
     actual += f"  template.apply<@llm.projection.{target}>({prefix}%C,%H,%Q,%KV,%qt,%kt,%vt,%qB,%kB,%vB,%count,%normalized,%qweight,%kweight,%vweight,%q,%k,%v):({prefix_types}index,index,index,index,index,index,index,index,index,index,buffer,buffer,view<[%qB]xi8>,view<[%kB]xi8>,view<[%vB]xi8>,buffer,buffer,buffer)\n  command.return\n}}\n"
@@ -1513,9 +1603,11 @@ def prefill_qkv():
 if mode in (
     "classic",
     "classic_q4",
+    "block32_tail",
     "paired_ffn",
     "q1",
     "projection_pilot",
+    "exact_ffn",
 ):
     classic()
 elif mode in ("live_qwen", "qwen_matrix", "qwen_pair"):

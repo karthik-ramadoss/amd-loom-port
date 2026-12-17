@@ -109,6 +109,10 @@ struct Token {
   size_t end = 0;
 };
 
+// Large literal mappings are common in localization templates. Keep the
+// expression parser strictly bounded while allowing those finite dictionaries.
+constexpr size_t kExpressionTokenLimit = 8192;
+
 class ExpressionParser {
 public:
   ExpressionParser(std::string_view source, size_t begin, size_t end,
@@ -193,11 +197,47 @@ public:
       }
       t.end = i;
       tokens_.push_back(std::move(t));
-      if (tokens_.size() > 1024)
+      if (tokens_.size() > kExpressionTokenLimit)
         return Error(i, "expression token count exceeds compiler limit");
     }
     tokens_.push_back({Token::End, "", end_, end_});
     return true;
+  }
+
+  void CollectMissingSyntax(Diagnostic &report) {
+    Lex();
+    constexpr std::string_view filters[]{
+        "abs",        "count",   "d",       "default", "dictsort", "first",
+        "float",      "int",     "items",   "join",    "last",     "length",
+        "list",       "lower",   "map",     "max",     "min",      "reject",
+        "rejectattr", "replace", "reverse", "round",   "safe",     "select",
+        "selectattr", "sort",    "string",  "title",   "tojson",   "trim",
+        "unique",     "upper"};
+    constexpr std::string_view tests[]{
+        "boolean",  "defined",  "divisibleby", "eq",     "equalto",
+        "even",     "false",    "float",       "in",     "integer",
+        "iterable", "mapping",  "none",        "number", "odd",
+        "sameas",   "sequence", "string",      "true",   "undefined"};
+    for (size_t i = 1; i < tokens_.size(); ++i) {
+      const auto &previous = tokens_[i - 1];
+      const auto &name = tokens_[i];
+      if (name.kind != Token::Name)
+        continue;
+      const bool filter =
+          previous.kind == Token::Symbol && previous.text == "|";
+      const size_t is = i - (previous.text == "not" && i >= 2 ? 2 : 1);
+      const bool test = is > 0 && tokens_[is].kind == Token::Name &&
+                        tokens_[is].text == "is" && tokens_[is - 1].text != ".";
+      if (filter && std::find(std::begin(filters), std::end(filters),
+                              name.text) == std::end(filters))
+        AddMissingFeature(source_, name.begin, "filter." + name.text,
+                          "unsupported filter: " + name.text, report);
+      if (test && name.text != "not" &&
+          std::find(std::begin(tests), std::end(tests), name.text) ==
+              std::end(tests))
+        AddMissingFeature(source_, name.begin, "test." + name.text,
+                          "unsupported value test: " + name.text, report);
+    }
   }
 
   bool Parse(Expr *out) {
@@ -666,9 +706,10 @@ private:
         } else if (At("is")) {
           return Error(Peek().begin, "cannot chain tests with is");
         } else if (test.text == "eq" || test.text == "equalto" ||
-                   test.text == "in" || test.text == "divisibleby" ||
-                   test.text == "integer" || test.text == "float" ||
-                   test.text == "even" || test.text == "odd") {
+                   test.text == "in" || test.text == "sameas" ||
+                   test.text == "divisibleby" || test.text == "integer" ||
+                   test.text == "float" || test.text == "even" ||
+                   test.text == "odd") {
           const auto kind = Peek().kind;
           const bool name =
               kind == Token::Name && !At("else") && !At("or") && !At("and");
@@ -781,6 +822,17 @@ struct Segment {
   std::string text;
   size_t begin = 0, end = 0;
 };
+constexpr std::string_view kUnsupportedStatements[]{
+    "autoescape", "block", "call",   "do",      "extends",
+    "filter",     "from",  "import", "include", "with"};
+constexpr std::pair<std::string_view, std::string_view> kUnsupportedSyntax[]{
+    {"explicit plus whitespace control is not supported",
+     "syntax.whitespace-plus"},
+    {"capture assignment filters are not supported", "syntax.capture-filter"},
+    {"namespace-field captures are not supported", "syntax.capture-field"},
+    {"continue with loop else is unsupported", "syntax.continue-else"},
+};
+
 class TemplateParser {
 public:
   TemplateParser(std::string_view source, Diagnostic *diagnostic)
@@ -796,10 +848,51 @@ public:
       return false;
     if (position_ != segments_.size())
       return Error(segments_[position_].begin, "unexpected closing block");
-    if (lowered_continue_ && !CheckContinuationDepth(parsed.body, 0))
+    if (lowered_loop_control_ && !CheckLoopControlDepth(parsed.body, 0))
       return false;
     *out = std::move(parsed);
     return true;
+  }
+
+  void CollectMissingSyntax(Diagnostic &report) {
+    constexpr size_t kSourceBudget = 256 * 1024;
+    if (source_.size() > kSourceBudget) {
+      report.missing_features_limited = true;
+      return;
+    }
+    inventory_ = &report;
+    Scan();
+    for (const auto &segment : segments_) {
+      if (report.missing_features_limited || segment.kind == Segment::Text)
+        continue;
+      const auto [keyword, after] = Keyword(segment);
+      if (segment.kind == Segment::Statement &&
+          std::find(std::begin(kUnsupportedStatements),
+                    std::end(kUnsupportedStatements),
+                    keyword) != std::end(kUnsupportedStatements))
+        AddMissingFeature(
+            source_, segment.begin, "statement." + std::string(keyword),
+            "unsupported statement: " + std::string(keyword), report);
+      Diagnostic token_error;
+      ExpressionParser(source_,
+                       segment.kind == Segment::Output ? segment.begin : after,
+                       segment.end, &token_error)
+          .CollectMissingSyntax(report);
+      if (token_error.message == "unsupported expression character")
+        AddMissingFeature(source_, token_error.offset, "syntax.character",
+                          token_error.message, report);
+      if (segment.kind == Segment::Statement && keyword == "set") {
+        Diagnostic set_error;
+        std::string target;
+        Expr expression;
+        bool capture;
+        ExpressionParser(source_, after, segment.end, &set_error)
+            .ParseSet(&target, &expression, &capture);
+        for (const auto &[message, tag] : kUnsupportedSyntax)
+          if (message == set_error.message)
+            AddMissingFeature(source_, set_error.offset, tag, message, report);
+      }
+    }
   }
 
 private:
@@ -924,11 +1017,17 @@ private:
           continue;
         }
       }
-      if (control == '+')
-        return Error(open + 2,
-                     "explicit plus whitespace control is not supported");
+      if (control == '+') {
+        constexpr auto message =
+            "explicit plus whitespace control is not supported";
+        if (!inventory_)
+          return Error(open + 2, message);
+        AddMissingFeature(source_, open + 2, "syntax.whitespace-plus", message,
+                          *inventory_);
+      }
       LiteralBeforeTag(cursor, open, kind, control);
-      const size_t content = open + 2 + (control == '-' ? 1 : 0);
+      const size_t content =
+          open + 2 + ((control == '-' || control == '+') ? 1 : 0);
       const std::string close = kind == '{' ? "}}" : kind == '%' ? "%}" : "#}";
       size_t at = content;
       char quote = 0;
@@ -968,10 +1067,16 @@ private:
       if (at + 1 >= source_.size())
         return Error(open, "unterminated template tag");
       bool trim_right = at > content && source_[at - 1] == '-';
-      if (at > content && source_[at - 1] == '+')
-        return Error(at - 1,
-                     "explicit plus whitespace control is not supported");
-      size_t finish = at - (trim_right ? 1 : 0);
+      const bool preserve_right = at > content && source_[at - 1] == '+';
+      if (preserve_right) {
+        constexpr auto message =
+            "explicit plus whitespace control is not supported";
+        if (!inventory_)
+          return Error(at - 1, message);
+        AddMissingFeature(source_, at - 1, "syntax.whitespace-plus", message,
+                          *inventory_);
+      }
+      size_t finish = at - (trim_right || preserve_right ? 1 : 0);
       if (kind != '#')
         segments_.push_back({kind == '{' ? Segment::Output : Segment::Statement,
                              "", content, finish});
@@ -997,32 +1102,36 @@ private:
       ++at;
     return at == s.end || Error(at, "unexpected block arguments");
   }
-  struct ContinueScope {
+  struct LoopControl {
     std::string flag;
+    std::string exit;
+    bool has_break = false;
+    bool has_continue = false;
     size_t count = 0;
   };
-  bool CheckContinuationDepth(const std::vector<Node> &nodes, size_t depth) {
+  bool CheckLoopControlDepth(const std::vector<Node> &nodes, size_t depth) {
     for (const auto &node : nodes) {
       if (depth > 256)
         return Error(node.offset,
                      "continued loop exceeds compiler nesting limit");
-      if (!CheckContinuationDepth(node.body, depth + 1) ||
-          !CheckContinuationDepth(node.otherwise, depth + 1))
+      if (!CheckLoopControlDepth(node.body, depth + 1) ||
+          !CheckLoopControlDepth(node.otherwise, depth + 1))
         return false;
     }
     return true;
   }
-  static bool GuardContinuedTail(std::vector<Node> *nodes,
-                                 const std::string &flag) {
+  static bool GuardLoopTail(std::vector<Node> *nodes,
+                            const LoopControl &control) {
     bool continued = false;
     // Process the tail first so every guard has only one physical copy of its
     // source statements and preserves the original evaluation order.
     for (size_t i = nodes->size(); i > 0; --i) {
       auto &node = (*nodes)[i - 1];
-      bool skips = node.kind == Node::Kind::Set && node.text == flag;
+      bool skips = node.kind == Node::Kind::Set &&
+                   (node.text == control.flag || node.text == control.exit);
       if (node.kind == Node::Kind::If || node.kind == Node::Kind::Generation) {
-        skips |= GuardContinuedTail(&node.body, flag);
-        skips |= GuardContinuedTail(&node.otherwise, flag);
+        skips |= GuardLoopTail(&node.body, control);
+        skips |= GuardLoopTail(&node.otherwise, control);
       }
       if (!skips)
         continue;
@@ -1037,7 +1146,17 @@ private:
       guard.expression.text = "not";
       Expr condition;
       condition.kind = Expr::Kind::Name;
-      condition.text = flag;
+      condition.text = control.flag;
+      if (control.has_break) {
+        Expr exited;
+        exited.kind = Expr::Kind::Name;
+        exited.text = control.exit;
+        Expr either;
+        either.kind = Expr::Kind::Binary;
+        either.text = "or";
+        either.args = {std::move(condition), std::move(exited)};
+        condition = std::move(either);
+      }
       guard.expression.args.push_back(std::move(condition));
       auto tail = nodes->begin() + i;
       guard.body.assign(std::make_move_iterator(tail),
@@ -1049,7 +1168,7 @@ private:
   }
   bool Nodes(std::initializer_list<std::string_view> stop,
              std::vector<Node> *out, size_t depth, size_t elif_depth,
-             ContinueScope *continuation = nullptr) {
+             LoopControl *continuation = nullptr) {
     if (depth > 64 || depth + elif_depth > 256)
       return Error(position_ < segments_.size() ? segments_[position_].begin
                                                 : source_.size(),
@@ -1096,18 +1215,21 @@ private:
       } else if (keyword.first == "if") {
         if (!If(&node, depth, elif_depth, continuation))
           return false;
-      } else if (keyword.first == "continue") {
+      } else if (keyword.first == "continue" || keyword.first == "break") {
         if (!continuation)
-          return Error(s.begin,
-                       "continue is only supported inside a loop body");
+          return Error(s.begin, std::string(keyword.first) +
+                                    " is only supported inside a loop body");
         if (!EmptyTail(s, keyword.second))
           return false;
         node.kind = Node::Kind::Set;
         if (++continuation->count > 64)
           return Error(s.begin,
                        "continued loop exceeds compiler nesting limit");
-        node.text = continuation->flag;
-        lowered_continue_ = true;
+        const bool exits = keyword.first == "break";
+        node.text = exits ? continuation->exit : continuation->flag;
+        continuation->has_break |= exits;
+        continuation->has_continue |= !exits;
+        lowered_loop_control_ = true;
         node.expression.kind = Expr::Kind::Boolean;
         node.expression.text = "true";
         ++position_;
@@ -1146,11 +1268,14 @@ private:
           return false;
         ++position_;
         // No stock template identifier can collide with this loop-local name.
-        ContinueScope local{"$continue_" + std::to_string(node.offset)};
+        const auto id = std::to_string(node.offset);
+        LoopControl local{"$continue_" + id, "$break_" + id};
         if (!Nodes({"else", "endfor"}, &node.body, depth + 1, elif_depth,
                    &local))
           return false;
-        const bool can_continue = GuardContinuedTail(&node.body, local.flag);
+        const bool can_continue = GuardLoopTail(&node.body, local);
+        if (local.has_break)
+          node.loop_exit = local.exit;
         if (can_continue) {
           Node initialize;
           initialize.kind = Node::Kind::Set;
@@ -1169,7 +1294,7 @@ private:
         if (closing.first == "else") {
           // Loop-else observes whether the body reaches its footer, not just
           // whether the iterator produced a row.
-          if (can_continue)
+          if (local.has_continue)
             return Error(closing.second,
                          "continue with loop else is unsupported");
           ++position_;
@@ -1190,7 +1315,7 @@ private:
     return true;
   }
   bool If(Node *node, size_t depth, size_t elif_depth,
-          ContinueScope *continuation) {
+          LoopControl *continuation) {
     std::vector<Node *> branches;
     for (;;) {
       const Segment &s = segments_[position_++];
@@ -1236,7 +1361,8 @@ private:
   Diagnostic *diagnostic_;
   std::vector<Segment> segments_;
   size_t position_ = 0;
-  bool lowered_continue_ = false;
+  bool lowered_loop_control_ = false;
+  Diagnostic *inventory_ = nullptr;
 };
 } // namespace
 
@@ -1257,6 +1383,10 @@ size_t internal::Utf8PrefixLength(std::string_view text) {
   return cursor;
 }
 
+void CollectMissingSyntax(std::string_view source, Diagnostic &diagnostic) {
+  TemplateParser(source, nullptr).CollectMissingSyntax(diagnostic);
+}
+
 bool ParseTemplate(std::string_view source, Template *out,
                    Diagnostic *diagnostic) {
   if (!out) {
@@ -1266,6 +1396,33 @@ bool ParseTemplate(std::string_view source, Template *out,
     }
     return false;
   }
-  return TemplateParser(source, diagnostic).Parse(out);
+  Diagnostic failure;
+  if (TemplateParser(source, &failure).Parse(out)) {
+    if (diagnostic)
+      *diagnostic = {};
+    return true;
+  }
+  if (diagnostic) {
+    CollectMissingSyntax(source, failure);
+    constexpr std::string_view statement_prefix =
+        "unsupported or misplaced template statement: ";
+    const std::string_view message = failure.message;
+    for (const auto &[reason, tag] : kUnsupportedSyntax) {
+      if (message == reason) {
+        failure.unsupported = true;
+        AddMissingFeature(source, failure.offset, tag, message, failure);
+        break;
+      }
+    }
+    if (message.substr(0, statement_prefix.size()) == statement_prefix) {
+      const auto tag =
+          "statement." + std::string(message.substr(statement_prefix.size()));
+      failure.unsupported = std::any_of(
+          failure.missing_features.begin(), failure.missing_features.end(),
+          [&](const auto &feature) { return feature.tag == tag; });
+    }
+    *diagnostic = std::move(failure);
+  }
+  return false;
 }
 } // namespace hrx::jinja

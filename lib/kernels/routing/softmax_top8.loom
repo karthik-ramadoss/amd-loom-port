@@ -81,7 +81,7 @@ template.def<@llm.routing.select_softmax_topk> device @llm_routing_select_softma
     %cand = scf.select %is_best, %t32, %big_id : i32
     %winner = kernel.workgroup.reduce<minsi> %cand : i32
     %won = scalar.cmpi eq, %winner, %t32 : i32
-    %br = index.assume %round [range(%round, 0, 7)] : index
+    %br = index.assume %round [range(%round, 0, 15)] : index
     scf.if %won {
       view.store %t32, %ids_view[%token, %br] : i32, view<[%tokens]x[%topk]xi32>
     }
@@ -100,7 +100,7 @@ template.def<@llm.routing.select_softmax_topk> device @llm_routing_select_softma
   %c0_i32r = scalar.constant 0 : i32
   %writer = scalar.cmpi sge, %my_k, %c0_i32r : i32
   scf.if %writer {
-    %kb = scalar.assume %my_k [range(%my_k, 0, 7)] : i32
+    %kb = scalar.assume %my_k [range(%my_k, 0, 15)] : i32
     %bk = index.cast %kb : i32 to index
     %renormalize = template.apply<@llm.routing.renormalize_selected>() : () -> (i1)
     %wn = scf.if %renormalize -> (f32) {
@@ -171,15 +171,15 @@ kernel.def target(@llm.platform.target.wave32) @llm.routing.softmax_top8_pair_20
 template.decl @llm.routing.softmax_topk_body(%tokens_arg: index, %experts_arg: index, %width_arg: index, %topk_arg: index, %x: buffer, %w: buffer, %bias: buffer, %corrected: i1, %count: buffer, %ids: buffer, %wts: buffer)
 
 template.def<@llm.routing.softmax_topk_body> device @llm_routing_softmax_topk_body(%tokens_arg: index, %experts_arg: index, %width_arg: index, %topk_arg: index, %x: buffer, %w: buffer, %bias: buffer, %corrected: i1, %count: buffer, %ids: buffer, %wts: buffer) {
-  %width = index.assume %width_arg [range(%width_arg, 2048, 4096), multiple_of(%width_arg, 256)] : index
+  %width = index.assume %width_arg [range(%width_arg, 2048, 8192), multiple_of(%width_arg, 256)] : index
   %tokens = index.assume %tokens_arg [range(%tokens_arg, 1, 512)] : index
-  %topk = index.assume %topk_arg [range(%topk_arg, 4, 8), multiple_of(%topk_arg, 2)] : index
+  %topk = index.assume %topk_arg [range(%topk_arg, 1, 16)] : index
   %token_id = kernel.workgroup.id<x> : index
   %token = index.assume %token_id [lt(%token_id, %tokens)] : index
   %multiplier = index.constant 1 : index
   %active = func.call @llm.experts.active(%tokens, %multiplier, %token, %count) : (index, index, index, buffer) -> (i1)
   scf.if %active {
-    %cE = index.assume %experts_arg [range(%experts_arg, 32, 256)] : index
+    %cE = index.assume %experts_arg [range(%experts_arg, 1, 256)] : index
     %logit_word_bytes = index.constant 4 : offset
     %lg_bytes = index.scale %cE, %logit_word_bytes : index, offset -> offset
     %lg = buffer.alloca<workgroup> align(16) %lg_bytes : buffer

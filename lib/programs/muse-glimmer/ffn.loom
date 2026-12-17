@@ -11,6 +11,8 @@ kernel.decl @llm.decoder.residual(%rows: index, %width$24: index) launch(%width$
 
 kernel.decl @llm.decoder.norm_then_add() launch(%width: index, %epsilon: f32, %count: buffer, %projected: buffer, %gamma: buffer, %residual: buffer)
 
+kernel.decl @llm.decoder.norm_then_add_rows(%rows: index) launch(%rows_arg: index, %width: index, %epsilon: f32, %count: buffer, %projected: buffer, %gamma: buffer, %residual: buffer)
+
 kernel.decl @llm.decoder.rmsnorm_active(%rows$29: index, %width$30: index) launch(%rows$31: index, %width$32: index, %epsilon: f32, %count: buffer, %input: buffer, %gamma: buffer, %output: buffer)
 
 func.decl pure @loom_port.config.layer_ffn(%layer: index) -> (index, index, index, index, index, index, index)
@@ -44,9 +46,20 @@ command.def @loom_port.decoder.ffn(%layer: index, %phase: index, %rows: index) l
   scf.if %singleton {
     kernel.launch @llm.decoder.norm_then_add(%hidden, %posteps, %count, %projected, %postgamma, %residual) : (index, f32, buffer, buffer, view<[%hidden]xf32>, buffer)
   } else {
-    %post = buffer.alloca<global> align(256) %projected_bytes : buffer
-    kernel.launch @llm.decoder.rmsnorm_active[%rows, %hidden](%rows, %hidden, %posteps, %count, %projected, %postgamma, %post) : [index, index](index, index, f32, buffer, buffer, view<[%hidden]xf32>, buffer)
-    kernel.launch @llm.decoder.residual[%rows, %hidden](%hidden, %count, %post, %residual) : [index, index](index, buffer, buffer, buffer)
+    %four = index.constant 4 : index
+    %zero = index.constant 0 : index
+    %tail = index.rem %hidden, %four : index
+    %tile = index.cmp eq, %tail, %zero : index
+    %bulk_capacity = index.constant 256 : index
+    %bulk_rows = index.cmp uge, %rows, %bulk_capacity : index
+    %vector_rows = scalar.andi %bulk_rows, %tile : i1
+    scf.if %vector_rows {
+      kernel.launch @llm.decoder.norm_then_add_rows[%rows](%rows, %hidden, %posteps, %count, %projected, %postgamma, %residual) : [index](index, index, f32, buffer, buffer, view<[%hidden]xf32>, buffer)
+    } else {
+      %post = buffer.alloca<global> align(256) %projected_bytes : buffer
+      kernel.launch @llm.decoder.rmsnorm_active[%rows, %hidden](%rows, %hidden, %posteps, %count, %projected, %postgamma, %post) : [index, index](index, index, f32, buffer, buffer, view<[%hidden]xf32>, buffer)
+      kernel.launch @llm.decoder.residual[%rows, %hidden](%hidden, %count, %post, %residual) : [index, index](index, buffer, buffer, buffer)
+    }
   }
   command.return
 }

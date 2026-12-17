@@ -1,0 +1,96 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+// Q8_0 rows have scale 1 and a distinct signed code in each projected row.
+template.decl @llm.gdn.slice_weight_pair(%first: index, %second: index, %total: index, %weights: view<[%total]xi8>) -> (view<[%first]xi8>, view<[%second]xi8>)
+
+template.decl @llm.projection.matrix(%rows: index, %input_width: index, %output_width: index, %tag: index, %weight_bytes: index, %count: buffer, %input: buffer, %weight: view<[%weight_bytes]xi8>, %output: buffer)
+
+func.def @fused_gdn.init(%weight: buffer) {
+  %origin = index.constant 0 : offset
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %rows = index.constant 12 : index
+  %blocks = index.constant 4 : index
+  %end = index.constant 34 : index
+  %two = index.constant 2 : index
+  %scale_high = scalar.constant 60 : i8
+  %scale_low = scalar.constant 0 : i8
+  %bytes = buffer.view %weight[%origin] : buffer -> view<12x4x34xi8>
+  scf.for %n = [%zero to %rows step %one] {
+    %row = index.cast %n : index to i32
+    %signed_row = scalar.trunci %row : i32 to i8
+    %center = scalar.constant 5 : i8
+    %code = scalar.subi %signed_row, %center : i8
+    scf.for %block = [%zero to %blocks step %one] {
+      view.store %scale_low, %bytes[%n, %block, 0] : i8, view<12x4x34xi8>
+      view.store %scale_high, %bytes[%n, %block, 1] : i8, view<12x4x34xi8>
+      scf.for %byte = [%two to %end step %one] {
+        view.store %code, %bytes[%n, %block, %byte] : i8, view<12x4x34xi8>
+      }
+    }
+  }
+  func.return
+}
+
+command.def @fused_gdn.project() launch(%weight: buffer, %x: buffer, %count: buffer, %qkv: buffer, %z: buffer) {
+  %origin = index.constant 0 : offset
+  %rows = index.constant 1 : index
+  %hidden = index.constant 128 : index
+  %qkv_width = index.constant 8 : index
+  %gate_width = index.constant 4 : index
+  %tag = index.constant 8 : index
+  %total = index.constant 1632 : index
+  %first = index.constant 1088 : index
+  %second = index.constant 544 : index
+  %packed = buffer.view %weight[%origin] : buffer -> view<[%total]xi8>
+  %qw, %zw = template.apply<@llm.gdn.slice_weight_pair>(%first, %second, %total, %packed) : (index, index, index, view<[%total]xi8>) -> (view<[%first]xi8>, view<[%second]xi8>)
+  template.apply<@llm.projection.matrix>(%rows, %hidden, %qkv_width, %tag, %first, %count, %x, %qw, %qkv) : (index, index, index, index, index, buffer, buffer, view<[%first]xi8>, buffer)
+  template.apply<@llm.projection.matrix>(%rows, %hidden, %gate_width, %tag, %second, %count, %x, %zw, %z) : (index, index, index, index, index, buffer, buffer, view<[%second]xi8>, buffer)
+  command.return
+}
+
+func.def @fused_gdn.expected(%weight: buffer, %x: buffer, %count: buffer, %qkv: buffer, %z: buffer) {
+  %origin = index.constant 0 : offset
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %four = index.constant 4 : index
+  %eight = index.constant 8 : index
+  %scale = scalar.constant 128.0 : f32
+  %q_bias = scalar.constant -5.0 : f32
+  %z_bias = scalar.constant 3.0 : f32
+  %q = buffer.view %qkv[%origin] : buffer -> view<8xf32>
+  %g = buffer.view %z[%origin] : buffer -> view<4xf32>
+  scf.for %r = [%zero to %eight step %one] {
+    %row = index.cast %r : index to i32
+    %rf = scalar.uitofp %row : i32 to f32
+    %code = scalar.addf %rf, %q_bias : f32
+    %expected = scalar.mulf %code, %scale : f32
+    view.store %expected, %q[%r] : f32, view<8xf32>
+  }
+  scf.for %r = [%zero to %four step %one] {
+    %row = index.cast %r : index to i32
+    %rf = scalar.uitofp %row : i32 to f32
+    %code = scalar.addf %rf, %z_bias : f32
+    %expected = scalar.mulf %code, %scale : f32
+    view.store %expected, %g[%r] : f32, view<4xf32>
+  }
+  func.return
+}
+
+check.scenario @fused_gdn.slices_distinct_qkv_and_gate {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %w = check.generate.fill value(-99) : tensor<1632xi8>
+    %x = check.generate.fill value(1.0) : tensor<128xf32>
+    %count = check.generate.fill value(1) : tensor<3xi32>
+    %qkv = check.generate.fill value(-999.0) : tensor<8xf32>
+    %z = check.generate.fill value(-888.0) : tensor<4xf32>
+    check.generate<@fused_gdn.init>(%w) : (tensor<1632xi8>) -> ()
+    check.compare<@fused_gdn.project, @fused_gdn.expected>(%w, %x, %count, %qkv, %z) : (tensor<1632xi8>, tensor<128xf32>, tensor<3xi32>, tensor<8xf32>, tensor<4xf32>) -> () {
+      check.expect.bitwise actual(%w) expected(%w) : tensor<1632xi8>
+      check.expect.bitwise actual(%x) expected(%x) : tensor<128xf32>
+      check.expect.approximate actual(%qkv) expected(%qkv) atol(0.125) rtol(0.001) nan(same) : tensor<8xf32>, tensor<8xf32>
+      check.expect.approximate actual(%z) expected(%z) atol(0.125) rtol(0.001) nan(same) : tensor<4xf32>, tensor<4xf32>
+    }
+  }
+  check.return
+}

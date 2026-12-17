@@ -4,11 +4,11 @@
 // not identify a checkpoint; matrix encoding and dimensions are operation facts.
 template.decl @loom_port.llama.model_layout(%hidden: index, %head: index, %vocabulary: index)
 
-template.def<@loom_port.llama.model_layout> @loom_port_llama_model_layout(%hidden: index, %head: index, %vocabulary: index) where [range(%hidden, 1024, 32768), multiple_of(%hidden, 256), range(%head, 64, 128), multiple_of(%head, 64), range(%vocabulary, 1, 262144)] {
+template.def<@loom_port.llama.model_layout> priority(10) @loom_port_llama_model_layout(%hidden: index, %head: index, %vocabulary: index) where [range(%hidden, 512, 32768), multiple_of(%hidden, 64), range(%head, 32, 128), multiple_of(%head, 32), range(%vocabulary, 1, 262144)] {
   template.return
 }
 
-template.def<@loom_port.llama.model_layout> @loom_port_llama_model_layout_h48(%hidden: index, %head: index, %vocabulary: index) where [eq(%hidden, 288), eq(%head, 48), range(%vocabulary, 1, 262144)] {
+template.def<@loom_port.llama.model_layout> @loom_port_llama_model_layout_compact(%hidden: index, %head: index, %vocabulary: index) where [range(%hidden, 128, 32768), multiple_of(%hidden, 32), range(%head, 32, 64), multiple_of(%head, 2), range(%vocabulary, 1, 262144)] {
   template.return
 }
 

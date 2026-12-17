@@ -1,7 +1,7 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
-// Inkling NoPE attention. Full-layer logarithmic Q/R scaling is exactly one
-// throughout the admitted context<=4096 (source scale floor8192).
+// Inkling NoPE attention. Full layers scale Q and relative Q by the
+// position-dependent temperature. Sliding-window layers use unit scale.
 func.decl @llm.experts.active(%rows: index, %multiplier: index, %row: index, %count: buffer) -> (i1)
 
 func.decl @llm.decoder.position(%row: index, %rows: index, %capacity: index, %origin: offset, %epoch: buffer) -> (i1, index)
@@ -145,13 +145,32 @@ kernel.def @llm.inkling2.attend(%T: index) {
     %sinks = buffer.view %sink[%origin] : buffer -> view<[%T]x24xf32>
     %kc = buffer.view %cache[%key_origin] : buffer -> view<[%pool]x1024xf16>
     %vc = buffer.view %cache[%value_origin] : buffer -> view<[%pool]x1024xf16>
-    %qv = view.load %q[%row, %head, %lane] : view<[%T]x24x128xf32> -> f32
     %sink_value = view.load %sinks[%row, %head] : view<[%T]x24xf32> -> f32
     %kh = index.div %head, %three : index
     %c0 = index.madd %kh, %H, %lane : index
     %column = index.assume %c0 [range(%c0, 0, 1023)] : index
     %end = index.add %position, %one : index
     %local = index.cmp ne, %window, %zero : index
+    %floor = index.constant 8192 : index
+    %past_floor = index.cmp ugt, %end, %floor : index
+    %true = scalar.constant true : i1
+    %global = scalar.xori %local, %true : i1
+    %scale_position = scalar.andi %global, %past_floor : i1
+    %tau = scf.if %scale_position -> (f32) {
+      %end32 = index.cast %end : index to i32
+      %number = scalar.uitofp %end32 : i32 to f32
+      %reciprocal_floor = scalar.constant 0.0001220703125 : f32
+      %ratio = scalar.mulf %number, %reciprocal_floor : f32
+      %log_ratio = scalar.logf<afn> %ratio : f32
+      %alpha = scalar.constant 0.10000000000000001 : f32
+      %increment = scalar.mulf %alpha, %log_ratio : f32
+      %scaled = scalar.addf %one_f, %increment : f32
+      scf.yield %scaled : f32
+    } else {
+      scf.yield %one_f : f32
+    }
+    %query_value = view.load %q[%row, %head, %lane] : view<[%T]x24x128xf32> -> f32
+    %qv = scalar.mulf %query_value, %tau : f32
     // Clamp before subtraction, following the shared attention core's gfx11
     // schedule-safe window formulation.
     %requested = scf.select %local, %window, %end : index
@@ -160,7 +179,7 @@ kernel.def @llm.inkling2.attend(%T: index) {
     %start = index.sub %end, %retained : index
     // All lanes share max/denominator; each lane owns one value component.
     %maximum, %denominator, %numerator = scf.for %k0 = [%start to %end step %one](%m = %zero_f : f32, %z = %one_f : f32, %a = %zero_f : f32) -> (f32, f32, f32) {
-      %logical = index.assume %k0 [range(%k0, 0, 4095), lt(%k0, %capacity)] : index
+      %logical = index.assume %k0 [range(%k0, 0, 32767), lt(%k0, %capacity)] : index
       %p = func.call @qwen38_kv_position(%capacity, %map, %map_origin, %logical, %pool) : (index, buffer, offset, index, index) -> (index)
       %physical = index.assume %p [range(%p, 0, 4194303), lt(%p, %pool)] : index
       %k16 = view.load %kc[%physical, %column] : view<[%pool]x1024xf16> -> f16
@@ -176,7 +195,8 @@ kernel.def @llm.inkling2.attend(%T: index) {
         %component = index.assume %lane [range(%lane, 0, 15)] : index
         %rv = view.load %r[%row, %head, %component] : view<[%T]x24x16xf32> -> f32
         %bv = view.load %bias[%distance, %component] : view<1024x16xf32> -> f32
-        %v = scalar.mulf %rv, %bv : f32
+        %scaled_rv = scalar.mulf %rv, %tau : f32
+        %v = scalar.mulf %scaled_rv, %bv : f32
         scf.yield %v : f32
       } else {
         scf.yield %zero_f : f32

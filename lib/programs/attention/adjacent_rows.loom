@@ -11,7 +11,61 @@ template.decl @llm.attention.decode_global(%H: index, %QH: index, %KH: index, %l
 
 template.decl @loom_port.llama.attend_rows(%layer: index, %phase: index, %rows: index, %control_origin: offset, %cache_base: offset, %map_origin: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %attended: buffer)
 
-template.def<@loom_port.llama.attend_rows> @loom_port_llama_attend_rows(%layer: index, %phase: index, %rows: index, %control_origin: offset, %cache_base: offset, %map_origin: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %attended: buffer) where [range(%layer, 0, 63), range(%phase, 0, 1), range(%rows, 1, 512)] {
+config.def @llm.platform.attention.compact_h64 = 0 : %enabled: index where [range(%enabled, 0, 1)]
+
+template.decl @llm.attention.decode_native_h64(%H: index, %QH: index, %KH: index, %layer: index, %capacity: index, %pool: index, %scale: f32, %cache_base: offset, %co: offset, %mo: offset, %query: buffer, %control: buffer, %map: buffer, %cache: buffer, %out: buffer)
+
+kernel.decl @llm.platform.attention.flash2_compact_h64(%tokens: index, %heads$132: index) launch(%storage: index, %heads$134: index, %tokens_arg: index, %kv_heads: index, %context: index, %pool: index, %scale: f32, %stride: offset, %ko: offset, %vo: offset, %mo: offset, %co: offset, %control: buffer, %map: buffer, %q: buffer, %cache: buffer, %out: buffer)
+
+func.decl pure @llm.attention.descriptor_cache_plane_bytes(%capacity: index, %pool: index, %stride: offset) -> (offset)
+
+func.decl pure @llm.attention.kv_plane_origins(%layer: index, %plane_bytes: offset, %base: offset) -> (offset, offset)
+
+// Phase0 uses compact per-head F32 queries and F16 cache rows. The tile width
+// is a kernel detail, so neither RoPE nor cache publication needs padding.
+template.def<@loom_port.llama.attend_rows> @loom_port_llama_attend(%layer: index, %phase: index, %rows: index, %control_origin: offset, %cache_base: offset, %map_origin: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %attended: buffer) where [range(%layer, 0, 127), range(%phase, 0, 1), range(%rows, 1, 512)] {
+  %setting = config.get @llm.platform.attention.compact_h64 : index
+  %h = config.get @loom_port.model.head_size : index
+  %qh = config.get @loom_port.model.query_heads : index
+  %kh = config.get @loom_port.model.kv_heads : index
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %h64 = index.constant 64 : index
+  %max_heads = index.constant 128 : index
+  %enabled = index.cmp ne, %setting, %zero : index
+  %phase0 = index.cmp eq, %phase, %zero : index
+  %compact = index.cmp ule, %h, %h64 : index
+  %bounded = index.cmp ule, %qh, %max_heads : index
+  %group_tail = index.rem %qh, %kh : index
+  %grouped = index.cmp eq, %group_tail, %zero : index
+  %standard = scalar.andi %enabled, %phase0 : i1
+  %shape = scalar.andi %compact, %bounded : i1
+  %usable = scalar.andi %shape, %grouped : i1
+  %eligible = scalar.andi %standard, %usable : i1
+  scf.if %eligible {
+    %capacity = config.get @loom_port.attention.cache_capacity : index
+    %pool = config.get @loom_port.attention.pool_capacity : index
+    %scale = config.get @loom_port.model.attention_scale : f32
+    %single = index.cmp eq, %rows, %one : index
+    scf.if %single {
+      template.apply<@llm.attention.decode_native_h64>(%h, %qh, %kh, %layer, %capacity, %pool, %scale, %cache_base, %control_origin, %map_origin, %query, %control, %map, %cache, %attended) : (index, index, index, index, index, index, f32, offset, offset, offset, buffer, buffer, buffer, buffer, buffer)
+    } else {
+      %half = index.constant 2 : offset
+      %kv_width = index.mul %kh, %h : index
+      %stride = index.scale %kv_width, %half : index, offset -> offset
+      %plane = func.call pure @llm.attention.descriptor_cache_plane_bytes(%capacity, %pool, %stride) : (index, index, offset) -> (offset)
+      %ko, %vo = func.call pure @llm.attention.kv_plane_origins(%layer, %plane, %cache_base) : (index, offset, offset) -> (offset, offset)
+      kernel.launch @llm.platform.attention.flash2_compact_h64[%rows, %qh](%h, %qh, %rows, %kh, %capacity, %pool, %scale, %stride, %ko, %vo, %map_origin, %control_origin, %control, %map, %query, %cache, %attended) : [index, index](index, index, index, index, index, index, f32, offset, offset, offset, offset, offset, buffer, buffer, buffer, buffer, buffer)
+    }
+  } else {
+    template.apply<@loom_port.llama.attend_legacy_rows>(%layer, %phase, %rows, %control_origin, %cache_base, %map_origin, %control, %map, %query, %cache, %attended) : (index, index, index, offset, offset, offset, buffer, buffer, buffer, buffer, buffer)
+  }
+  template.return
+}
+
+template.decl @loom_port.llama.attend_legacy_rows(%layer: index, %phase: index, %rows: index, %control_origin: offset, %cache_base: offset, %map_origin: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %attended: buffer)
+
+template.def<@loom_port.llama.attend_legacy_rows> @loom_port_llama_attend_rows(%layer: index, %phase: index, %rows: index, %control_origin: offset, %cache_base: offset, %map_origin: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %attended: buffer) where [range(%layer, 0, 127), range(%phase, 0, 1), range(%rows, 1, 512)] {
   %q_heads = config.get @loom_port.model.query_heads : index
   %head_size = config.get @loom_port.model.head_size : index
   %zero = index.constant 0 : index
@@ -73,7 +127,7 @@ kernel.decl @llm.platform.attention.flash_prefill_h64_gqa4_precise_bulk(%C$115: 
 
 kernel.decl @llm.platform.attention.flash_prefill_h128_gqa4_precise_bulk(%C$115: index, %launch_kh: index, %prefix_limit$117: index) launch(%C$118: index, %KH: index, %prefix_limit$120: index, %capacity: index, %pool: index, %scale: f32, %stride: offset, %ko: offset, %vo: offset, %mo: offset, %co: offset, %qo: offset, %oo: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %output: buffer)
 
-template.def<@loom_port.llama.attend_rows> priority(20) @loom_port_llama_attend_prefill(%layer: index, %phase: index, %rows: index, %control_origin: offset, %cache_base: offset, %map_origin: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %attended: buffer) where [eq(%phase, 0), range(%rows, 17, 512)] {
+template.def<@loom_port.llama.attend_legacy_rows> priority(20) @loom_port_llama_attend_prefill(%layer: index, %phase: index, %rows: index, %control_origin: offset, %cache_base: offset, %map_origin: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %attended: buffer) where [eq(%phase, 0), range(%rows, 17, 512)] {
   %qh = config.get @loom_port.model.query_heads : index
   %kh = config.get @loom_port.model.kv_heads : index
   %h = config.get @loom_port.model.head_size : index

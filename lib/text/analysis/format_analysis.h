@@ -41,7 +41,8 @@ enum class TextToolKind {
   TaggedNamed,
   TaggedKeyValue,
   JsonLikeMapping,
-  CallNotation
+  CallNotation,
+  FencedJson
 };
 enum class TextJsonArgumentWire { RawJson, Json };
 enum class TextCapture {
@@ -80,6 +81,8 @@ struct TextValueCodec {
   bool trim = false;
   // Only JsonLike uses these literal source string boundaries.
   std::string string_open, string_close;
+  // The source may render a null subject with Jinja's ordinary stringification.
+  bool python_none = false;
 };
 
 // A bounded source pattern consumed by output emission. Repeats own the one
@@ -149,6 +152,10 @@ struct TextToolFormat {
   // CallNotation proves name(key=value) syntax and the quoted-string codec;
   // these source join separators remain distinct even when their bytes agree.
   std::string argument_separator;
+  // FencedJson has one repeated record, with an optional first prefix and
+  // a literal trailer after completed records.
+  std::string record_open;
+  std::string record_trailer;
   std::vector<TextFormatPart> call_body;
   // Populated for tagged and JSON-like mappings after routes and predicate
   // bindings are final. JSON envelopes do not use this description.

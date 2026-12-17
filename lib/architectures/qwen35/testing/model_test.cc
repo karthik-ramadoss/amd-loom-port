@@ -864,6 +864,13 @@ protected:
         EXPECT_LE(physical, 512);
         EXPECT_EQ(physical % 64, 0);
         packed_inputs.emplace(args.values[7], args.values[5]);
+      } else if (kernel == "llm.projection.prepare_scaled_f16_vector4") {
+        ASSERT_EQ(args.count, 6u);
+        const auto physical = Constant(view.module, args.values[0]);
+        EXPECT_EQ(physical, int64_t(tokens));
+        EXPECT_LE(physical, 512);
+        EXPECT_EQ(physical % 64, 0);
+        packed_inputs.emplace(args.values[5], args.values[3]);
       } else if (kernel == "qwen38_gdn_recurrent_spans") {
         recurrences.push_back(op);
       }
@@ -871,8 +878,13 @@ protected:
       const bool regular =
           kernel.find("llm.platform.regular_projection.codec") == 0;
       const bool integer = kernel == "llm.platform.q5_integer_m256";
+      const bool short_batch = kernel == "llm.projection.q8_short_batch" ||
+                               kernel == "llm.projection.q8_short_batch_wide" ||
+                               kernel == "llm.projection.q5k_q8_quad" ||
+                               kernel == "llm.projection.q6k_q8_quad";
       if (args.count != (regular ? 9u : (raw ? 8u : 6u)) ||
-          (!raw && !regular && !integer && kernel.find("ggml_linear_") != 0))
+          (!raw && !regular && !integer && !short_batch &&
+           kernel.find("ggml_linear_") != 0))
         return;
       const size_t count_index = regular || raw ? 4u : 2u;
       const size_t input_index = regular || raw ? 5u : 3u;
@@ -917,11 +929,11 @@ protected:
         EXPECT_EQ(normalized_outputs.count(normalized), 1u) << name;
       }
       projections.emplace(
-          name,
-          Projection{kernel, normalized,
-                     integer ? LOOM_VALUE_ID_INVALID : args.values[count_index],
-                     args.values[output_index], args.values[input_index],
-                     regular ? args.values[6] : LOOM_VALUE_ID_INVALID});
+          name, Projection{kernel, normalized,
+                           (integer || short_batch) ? LOOM_VALUE_ID_INVALID
+                                                    : args.values[count_index],
+                           args.values[output_index], args.values[input_index],
+                           regular ? args.values[6] : LOOM_VALUE_ID_INVALID});
     });
     size_t ordinal = 0;
     size_t expected_canonical_preparations = 0;

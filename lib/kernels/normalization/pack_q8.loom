@@ -1,0 +1,95 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+func.decl @llm.active_row(%row: index, %begin: index, %fixed_count: i32, %origin: offset, %count: buffer) -> (i1)
+
+template.decl @llm.rmsnorm.row_inverse(%width: index, %divisor: f32, %rows: index, %row: index, %epsilon: f32, %input: view<[%rows]x[%width]xf32>) -> (f32)
+
+template.decl @ggml.quantize_q8_1_x4.cohort_values_policy(%slots: index, %slot: index, %native: i1, %mmq: i1, %publish: i1, %participates: i1, %groups: index, %group: index, %lane: index, %values: vector<4xf32>, %output: buffer)
+
+func.decl @ggml_qk_mmvq_compat_select(%capacity: index, %row: index, %begin: index, %fixed_count: i32, %origin: offset, %count: buffer) -> (i1, i1, i1)
+
+template.decl @llm.rmsnorm.pack_q8_1_x4_row(%canonical: i1, %width0: index, %epsilon: f32, %count: buffer, %input: buffer, %gamma: buffer, %output: buffer)
+
+template.def<@llm.rmsnorm.pack_q8_1_x4_row> device @llm_rmsnorm_pack_q8_1_x4_row(%canonical: i1, %width0: index, %epsilon: f32, %count: buffer, %input: buffer, %gamma: buffer, %output: buffer) {
+  %width = index.assume %width0 [range(%width0, 128, 8192), multiple_of(%width0, 128)] : index
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %cohorts = index.constant 8 : index
+  %cohort_size = index.constant 32 : index
+  %group_size = index.constant 128 : index
+  %origin = index.constant 0 : offset
+  %dynamic = scalar.constant -1 : i32
+  %live = func.call @llm.active_row(%zero, %zero, %dynamic, %origin, %count) : (index, index, i32, offset, buffer) -> (i1)
+  %write = scalar.ori %live, %canonical : i1
+  scf.if %write {
+    %native = scf.if %canonical -> (i1) {
+      %no = scalar.constant false : i1
+      scf.yield %no : i1
+    } else {
+      %estimate, %one_row, %reverse = func.call @ggml_qk_mmvq_compat_select(%one, %zero, %zero, %dynamic, %origin, %count) : (index, index, index, i32, offset, buffer) -> (i1, i1, i1)
+      scf.yield %estimate : i1
+    }
+    %mmq = scalar.constant false : i1
+    %publish = scalar.constant true : i1
+    %input_noalias, %gamma_noalias, %output_noalias = buffer.assume.noalias %input, %gamma, %output : buffer, buffer, buffer
+    %row = buffer.view %input_noalias[%origin] : buffer -> view<[%one]x[%width]xf32>
+    %width32 = index.cast %width : index to i32
+    %divisor = scalar.uitofp %width32 : i32 to f32
+    %inverse = scf.if %live -> (f32) {
+      %value = template.apply<@llm.rmsnorm.row_inverse>(%width, %divisor, %one, %zero, %epsilon, %row) : (index, f32, index, index, f32, view<[%one]x[%width]xf32>) -> (f32)
+      scf.yield %value : f32
+    } else {
+      %zero_f = scalar.constant 0.0 : f32
+      scf.yield %zero_f : f32
+    }
+    %scale = vector.splat %inverse : vector<4xf32>
+    %groups = index.div %width, %group_size : index
+    %input_view = buffer.view %input_noalias[%origin] : buffer -> view<[%groups]x32x4xf32>
+    %gamma_view = buffer.view %gamma_noalias[%origin] : buffer -> view<[%groups]x32x4xf32>
+    %thread0 = kernel.workitem.id<x> : index
+    %thread = index.assume %thread0 [range(%thread0, 0, 255)] : index
+    %cohort = index.div %thread, %cohort_size : index
+    %lane = index.rem %thread, %cohort_size : index
+    %zeros = vector.splatf 0.0 : vector<4xf32>
+    scf.for %base = [%zero to %groups step %cohorts] {
+      %candidate = index.add %base, %cohort : index
+      %active = index.cmp ult, %candidate, %groups : index
+      %group = scf.select %active, %candidate, %base : index
+      %load = scalar.andi %active, %live : i1
+      %values = scf.if %load -> (vector<4xf32>) {
+        %bounded_group = index.assume %group [lt(%group, %groups)] : index
+        %x = vector.load %input_view[%bounded_group, %lane, %zero] : view<[%groups]x32x4xf32> -> vector<4xf32>
+        %weights = vector.load %gamma_view[%bounded_group, %lane, %zero] : view<[%groups]x32x4xf32> -> vector<4xf32>
+        %unit = vector.mulf<nnan|ninf|nsz> %x, %scale : vector<4xf32>
+        %weighted = vector.mulf<nnan|ninf|nsz> %unit, %weights : vector<4xf32>
+        scf.yield %weighted : vector<4xf32>
+      } else {
+        scf.yield %zeros : vector<4xf32>
+      }
+      template.apply<@ggml.quantize_q8_1_x4.cohort_values_policy>(%cohorts, %cohort, %native, %mmq, %publish, %active, %groups, %group, %lane, %values, %output_noalias) : (index, index, i1, i1, i1, i1, index, index, index, vector<4xf32>, buffer)
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    }
+  }
+  template.return
+}
+
+kernel.def @llm.rmsnorm.pack_q8_1_x4_singleton(%width: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%width0: index, %epsilon: f32, %count: buffer, %input: buffer, %gamma: buffer, %output: buffer) {
+  %canonical = scalar.constant false : i1
+  template.apply<@llm.rmsnorm.pack_q8_1_x4_row>(%canonical, %width0, %epsilon, %count, %input, %gamma, %output) : (i1, index, f32, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+// Canonical consumers read every launched packet, including inactive rows.
+kernel.def @llm.rmsnorm.pack_canonical_q8_1_x4_singleton(%width: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%width0: index, %epsilon: f32, %count: buffer, %input: buffer, %gamma: buffer, %output: buffer) {
+  %canonical = scalar.constant true : i1
+  template.apply<@llm.rmsnorm.pack_q8_1_x4_row>(%canonical, %width0, %epsilon, %count, %input, %gamma, %output) : (i1, index, f32, buffer, buffer, buffer, buffer)
+  kernel.return
+}

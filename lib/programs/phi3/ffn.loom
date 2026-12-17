@@ -31,17 +31,31 @@ command.def @loom_port.decoder.ffn(%layer: index, %phase: index, %rows: index) l
   %hidden_bytes = index.scale %hidden_elements, %word : index, offset -> offset
   %normal = buffer.alloca<global> align(256) %hidden_bytes : buffer
   %projected = buffer.alloca<global> align(256) %hidden_bytes : buffer
-  %fused_elements = index.mul %physical, %twice_F : index
-  %fused_bytes = index.scale %fused_elements, %word : index, offset -> offset
-  %fused = buffer.alloca<global> align(256) %fused_bytes : buffer
+  %bulk_width_limit = index.constant 32768 : index
   %elements = index.mul %rows, %F : index
   %bytes = index.scale %elements, %word : index, offset -> offset
-  %gate = buffer.alloca<global> align(256) %bytes : buffer
-  %up = buffer.alloca<global> align(256) %bytes : buffer
+  %oversized = index.cmp ugt, %twice_F, %bulk_width_limit : index
+  %gate_rows = scf.select %oversized, %physical, %rows : index
+  %gate_elements = index.mul %gate_rows, %F : index
+  %gate_bytes = index.scale %gate_elements, %word : index, offset -> offset
+  %gate = buffer.alloca<global> align(256) %gate_bytes : buffer
+  %up = buffer.alloca<global> align(256) %gate_bytes : buffer
   %activated = buffer.alloca<global> align(256) %bytes : buffer
   kernel.launch @llm.decoder.rmsnorm_active[%rows, %hidden](%rows, %hidden, %epsilon, %count, %residual, %gamma, %normal) : [index, index](index, index, f32, buffer, buffer, view<[%hidden]xf32>, buffer)
-  template.apply<@llm.projection.matrix>(%rows, %hidden, %twice_F, %gt, %gb, %count, %normal, %weight, %fused) : (index, index, index, index, index, buffer, buffer, view<[%gb]xi8>, buffer)
-  kernel.launch @llm.projection.split_gate_up[%rows, %F](%rows, %F, %count, %fused, %gate, %up) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  scf.if %oversized {
+    %zero = index.constant 0 : index
+    %half_bytes = index.div %gb, %two : index
+    %gate_weight = view.subview %weight[%zero] : view<[%gb]xi8> -> view<[%half_bytes]xi8>
+    %up_weight = view.subview %weight[%half_bytes] : view<[%gb]xi8> -> view<[%half_bytes]xi8>
+    template.apply<@llm.projection.matrix>(%rows, %hidden, %F, %gt, %half_bytes, %count, %normal, %gate_weight, %gate) : (index, index, index, index, index, buffer, buffer, view<[%half_bytes]xi8>, buffer)
+    template.apply<@llm.projection.matrix>(%rows, %hidden, %F, %gt, %half_bytes, %count, %normal, %up_weight, %up) : (index, index, index, index, index, buffer, buffer, view<[%half_bytes]xi8>, buffer)
+  } else {
+    %fused_elements = index.mul %physical, %twice_F : index
+    %fused_bytes = index.scale %fused_elements, %word : index, offset -> offset
+    %fused = buffer.alloca<global> align(256) %fused_bytes : buffer
+    template.apply<@llm.projection.matrix>(%rows, %hidden, %twice_F, %gt, %gb, %count, %normal, %weight, %fused) : (index, index, index, index, index, buffer, buffer, view<[%gb]xi8>, buffer)
+    kernel.launch @llm.projection.split_gate_up[%rows, %F](%rows, %F, %count, %fused, %gate, %up) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  }
   kernel.launch @llm.projection.active_swiglu[%rows, %F](%rows, %F, %count, %gate, %up, %activated) : [index, index](index, index, buffer, buffer, buffer, buffer)
   kernel.launch @llm.projection.prepare_f32_prefix[%rows, %F](%rows, %F, %count, %activated, %activated) : [index, index](index, index, buffer, buffer, buffer)
   template.apply<@llm.projection.matrix>(%rows, %F, %hidden, %dt, %db, %count, %activated, %down_weight, %projected) : (index, index, index, index, index, buffer, buffer, view<[%db]xi8>, buffer)

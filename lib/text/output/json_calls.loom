@@ -235,7 +235,7 @@ func.def @output_json.append(%a: buffer, %b: buffer) -> (buffer) {
   func.return %result : buffer
 }
 
-func.def @output_json.like_raw(%text: buffer, %begin: offset, %end: offset, %key: i1) -> (buffer) {
+func.def @output_json.like_raw(%text: buffer, %begin: offset, %end: offset, %key: i1, %python_none: i1) -> (buffer) {
   %raw = func.call @text.slice(%text, %begin, %end) : (buffer, offset, offset) -> (buffer)
   %result = scf.if %key -> (buffer) {
     %quoted = func.call @text.json_quote(%raw) : (buffer) -> (buffer)
@@ -245,7 +245,7 @@ func.def @output_json.like_raw(%text: buffer, %begin: offset, %end: offset, %key
     %first = func.call @output_schema.skip(%raw, %zero) : (buffer, offset) -> (offset)
     %size = buffer.length %raw
     %nonempty = index.cmp ult, %first, %size : offset
-    scf.if %nonempty {
+    %converted = scf.if %nonempty -> (buffer) {
       %byte = buffer.load.i8.u %raw[%first]
       %minus = scalar.constant 45 : i32
       %digit0 = scalar.constant 48 : i32
@@ -260,13 +260,34 @@ func.def @output_json.like_raw(%text: buffer, %begin: offset, %end: offset, %key
       %number = scalar.ori %negative, %digit : i1
       %true = scalar.cmpi eq, %byte, %t : i32
       %false = scalar.cmpi eq, %byte, %f : i32
-      %null = scalar.cmpi eq, %byte, %n : i32
+      %n64 = scalar.constant 78 : i32
+      %json_null = scalar.cmpi eq, %byte, %n : i32
+      %python_null = scalar.cmpi eq, %byte, %n64 : i32
+      %null = scf.select %python_none, %python_null, %json_null : i1
       %bool = scalar.ori %true, %false : i1
       %literal = scalar.ori %bool, %null : i1
       %valid = scalar.ori %number, %literal : i1
       func.call @text.output_check(%valid) : (i1)
+      %rewrite = scalar.andi %python_none, %python_null : i1
+      %value = scf.if %rewrite -> (buffer) {
+        %four = index.constant 4 : offset
+        %stop = index.add %first, %four : offset
+        %none_spelling = buffer.constant utf8("None") : buffer
+        %matches = func.call @text.at(%raw, %first, %none_spelling) : (buffer, offset, buffer) -> (i1)
+        func.call @text.output_check(%matches) : (i1)
+        %trailing = func.call @output_schema.skip(%raw, %stop) : (buffer, offset) -> (offset)
+        %whole = index.cmp eq, %trailing, %size : offset
+        func.call @text.output_check(%whole) : (i1)
+        %null_value = buffer.constant utf8("null") : buffer
+        scf.yield %null_value : buffer
+      } else {
+        scf.yield %raw : buffer
+      }
+      scf.yield %value : buffer
+    } else {
+      scf.yield %raw : buffer
     }
-    scf.yield %raw : buffer
+    scf.yield %converted : buffer
   }
   func.return %result : buffer
 }
@@ -276,7 +297,7 @@ func.def @output_json.like_raw(%text: buffer, %begin: offset, %end: offset, %key
 // likewise have lexical meaning; no ambiguity recovery or schema coercion.
 // Return strict root-object JSON and the byte after its close; leave suffixes to
 // callers. Unlike envelope parsing, incomplete values raise without a result.
-func.def public @output_json.transcode_like(%response: buffer, %begin: offset, %string_open: buffer, %string_close: buffer) -> (buffer, offset) {
+func.def public @output_json.transcode_like(%response: buffer, %begin: offset, %string_open: buffer, %string_close: buffer, %python_none: i1) -> (buffer, offset) {
   %brace = buffer.constant utf8("{") : buffer
   %root = func.call @text.at(%response, %begin, %brace) : (buffer, offset, buffer) -> (i1)
   func.call @text.output_check(%root) : (i1)
@@ -301,7 +322,7 @@ func.def public @output_json.transcode_like(%response: buffer, %begin: offset, %
   } do(%p: offset, %raw: offset, %depth: i64, %prior: buffer, %done: i1) {
     %framed = func.call @text.at(%response, %p, %string_open) : (buffer, offset, buffer) -> (i1)
     %next, %raw_next, %depth_next, %output, %complete = scf.if %framed -> (offset, offset, i64, buffer, i1) {
-      %pending = func.call @output_json.like_raw(%response, %raw, %p, %false) : (buffer, offset, offset, i1) -> (buffer)
+      %pending = func.call @output_json.like_raw(%response, %raw, %p, %false, %python_none) : (buffer, offset, offset, i1, i1) -> (buffer)
       %open_size = buffer.length %string_open
       %data = index.add %p, %open_size : offset
       %stop = func.call @output_json.find(%response, %data, %string_close) : (buffer, offset, buffer) -> (offset)
@@ -335,7 +356,7 @@ func.def public @output_json.transcode_like(%response: buffer, %begin: offset, %
       %punctuation = scalar.ori %container, %other : i1
       %after = index.add %p, %one : offset
       %raw2, %depth2, %joined, %done2 = scf.if %punctuation -> (offset, i64, buffer, i1) {
-        %pending = func.call @output_json.like_raw(%response, %raw, %p, %is_key) : (buffer, offset, offset, i1) -> (buffer)
+        %pending = func.call @output_json.like_raw(%response, %raw, %p, %is_key, %python_none) : (buffer, offset, offset, i1, i1) -> (buffer)
         %token = func.call @text.slice(%response, %p, %after) : (buffer, offset, offset) -> (buffer)
         %with_pending = func.call @output_json.append(%prior, %pending) : (buffer, buffer) -> (buffer)
         %output = func.call @output_json.append(%with_pending, %token) : (buffer, buffer) -> (buffer)
@@ -374,7 +395,7 @@ func.def @output_json.expect_like(%response: buffer, %at: offset, %marker: buffe
 
 // Exact source-owned call framing. Any malformed later call aborts the whole
 // transaction; unlike JSON envelopes an opened incomplete call never succeeds.
-func.def public @output_json.parse_like_calls(%schemas: buffer, %response: buffer, %prefix: buffer, %boundary: buffer, %suffix: buffer, %string_open: buffer, %string_close: buffer) -> (buffer) {
+func.def public @output_json.parse_like_calls(%schemas: buffer, %response: buffer, %prefix: buffer, %boundary: buffer, %suffix: buffer, %string_open: buffer, %string_close: buffer, %python_none: i1) -> (buffer) {
   %zero = index.constant 0 : offset
   %size = buffer.length %response
   %empty = buffer.constant utf8("") : buffer
@@ -401,7 +422,7 @@ func.def public @output_json.parse_like_calls(%schemas: buffer, %response: buffe
     %name = func.call @text.slice(%response, %name_begin, %name_end) : (buffer, offset, offset) -> (buffer)
     %known = func.call @output_json.known_tool(%schemas, %name) : (buffer, buffer) -> (i1)
     func.call @text.output_check(%known) : (i1)
-    %arguments, %args_end = func.call @output_json.transcode_like(%response, %name_end, %string_open, %string_close) : (buffer, offset, buffer, buffer) -> (buffer, offset)
+    %arguments, %args_end = func.call @output_json.transcode_like(%response, %name_end, %string_open, %string_close, %python_none) : (buffer, offset, buffer, buffer, i1) -> (buffer, offset)
     %next = func.call @output_json.expect_like(%response, %args_end, %suffix) : (buffer, offset, buffer) -> (offset)
     %record = func.call @output_json.call_record(%name, %arguments) : (buffer, buffer) -> (buffer)
     %separator = scf.select %any, %comma, %empty : buffer
@@ -816,5 +837,59 @@ func.def public @output_json.parse_named_json_calls(%schemas: buffer, %response:
     scf.yield %next, %new_records, %new_any : offset, buffer, i1
   }
   %result = func.call @text.join8(%records, %list_close, %empty, %empty, %empty, %empty, %empty, %empty) : (buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer) -> (buffer)
+  func.return %result : buffer
+}
+
+// The compiler proves invariant record markers even when the surrounding
+// tool-list marker depends on history or ordinal.
+func.def public @output_json.parse_fenced_calls(%schemas: buffer, %response: buffer, %prefix: buffer, %boundary: buffer, %close: buffer) -> (buffer) {
+  %zero = index.constant 0 : offset
+  %false = scalar.constant false : i1
+  %empty = global.load @output_json.empty : buffer
+  %prefix_size = buffer.length %prefix
+  %boundary_size = buffer.length %boundary
+  %close_size = buffer.length %close
+  %size = buffer.length %response
+  %list_open = global.load @output_json.list_open : buffer
+  %list_close = global.load @output_json.list_close : buffer
+  %comma = global.load @output_json.comma : buffer
+  %end, %records, %any = scf.while(%p = %zero : offset, %prior = %list_open : buffer, %has = %false : i1) -> (offset, buffer, i1) {
+    %start = func.call @output_json.find(%response, %p, %prefix) : (buffer, offset, buffer) -> (offset)
+    %found = index.cmp ult, %start, %size : offset
+    scf.condition %found, %start, %prior, %has : i1, offset, buffer, i1
+  } do(%start: offset, %prior: buffer, %has: i1) {
+    %begin = index.add %start, %prefix_size : offset
+    %fence = func.call @output_json.find(%response, %begin, %boundary) : (buffer, offset, buffer) -> (offset)
+    %has_fence = index.cmp ult, %fence, %size : offset
+    %next, %joined, %new_has = scf.if %has_fence -> (offset, buffer, i1) {
+      %arg_begin = index.add %fence, %boundary_size : offset
+      %stop = func.call @output_json.find_close(%response, %arg_begin, %close) : (buffer, offset, buffer) -> (offset)
+      %complete = index.cmp ult, %stop, %size : offset
+      %next_p, %next_records, %next_has = scf.if %complete -> (offset, buffer, i1) {
+        %name = func.call @text.slice(%response, %begin, %fence) : (buffer, offset, offset) -> (buffer)
+        %known = func.call @output_json.known_tool(%schemas, %name) : (buffer, buffer) -> (i1)
+        func.call @text.output_check(%known) : (i1)
+        %args = func.call @text.slice(%response, %arg_begin, %stop) : (buffer, offset, offset) -> (buffer)
+        func.call @output_schema.admit_mapping(%args) : (buffer)
+        %fields, %kind, %count = func.call @members(%args) : (buffer) -> (buffer, i32, i64)
+        %object_kind = scalar.constant 2 : i32
+        %object = scalar.cmpi eq, %kind, %object_kind : i32
+        func.call @text.output_check(%object) : (i1)
+        %record = func.call @output_json.call_record(%name, %args) : (buffer, buffer) -> (buffer)
+        %separator = scf.select %has, %comma, %empty : buffer
+        %result = func.call @text.join8(%prior, %separator, %record, %empty, %empty, %empty, %empty, %empty) : (buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer) -> (buffer)
+        %after = index.add %stop, %close_size : offset
+        %true = scalar.constant true : i1
+        scf.yield %after, %result, %true : offset, buffer, i1
+      } else {
+        scf.yield %size, %prior, %has : offset, buffer, i1
+      }
+      scf.yield %next_p, %next_records, %next_has : offset, buffer, i1
+    } else {
+      scf.yield %size, %prior, %has : offset, buffer, i1
+    }
+    scf.yield %next, %joined, %new_has : offset, buffer, i1
+  }
+  %result = func.call @output_json.append(%records, %list_close) : (buffer, buffer) -> (buffer)
   func.return %result : buffer
 }

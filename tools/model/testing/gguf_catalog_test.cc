@@ -49,7 +49,8 @@ std::string Fixture(unsigned tensors = 1, uint64_t dimension = 4,
                     const std::string &extra_metadata = "",
                     unsigned extra_fields = 0,
                     const std::string &prefix = "test.weight.",
-                    const std::string &architecture_name = "llama") {
+                    const std::string &architecture_name = "llama",
+                    uint32_t storage_type = 0) {
   std::string bytes = "GGUF";
   Number(bytes, 3, 4);
   Number(bytes, tensors, 8);
@@ -61,7 +62,7 @@ std::string Fixture(unsigned tensors = 1, uint64_t dimension = 4,
     Number(bytes, rank, 4);
     for (unsigned d = 0; d < rank; ++d)
       Number(bytes, d == 0 ? dimension : 2, 8);
-    Number(bytes, 0, 4); // f32
+    Number(bytes, storage_type, 4);
     Number(bytes, offset + i * 32, 8);
   }
   while (bytes.size() % 32)
@@ -79,6 +80,17 @@ bool Inspect(const std::string &bytes, GgufCatalog *catalog, std::string *error,
     return false;
   }
   return ReadGgufCatalog(file.get(), catalog, error, primary_context);
+}
+
+TEST(GgufCatalog, UnknownEncodingReportsTensorNameAndType) {
+  const auto bytes =
+      Fixture(1, 4, 2, true, false, 0, "", 0, "test.weight.", "llama", 9876);
+  GgufCatalog catalog;
+  std::string error;
+  EXPECT_FALSE(Inspect(bytes, &catalog, &error));
+  EXPECT_NE(error.find("unsupported GGUF tensor encoding: test.weight.0 "
+                       "(GGML type 9876)"),
+            std::string::npos);
 }
 
 // Context fixtures share the ordinary wire writer and all payload checks.
@@ -324,12 +336,14 @@ TEST(GgufCatalog, FirstModelEncodingsRetainRankIdentityAndSparseStorageSpans) {
     uint64_t bytes;
   };
   const Case cases[] = {
-      {0, "f32", 2048},    {1, "f16", 1024},   {2, "q4_0", 288},
-      {3, "q4_1", 320},    {6, "q5_0", 352},   {8, "q8_0", 544},
-      {12, "q4_K", 288},   {13, "q5_K", 352},  {14, "q6_K", 420},
-      {23, "iq4_XS", 272}, {11, "q3_K", 220},  {20, "iq4_NL", 288},
-      {21, "iq3_S", 220},  {30, "bf16", 1024}, {41, "q1_0", 72},
-      {39, "mxfp4", 272},  {40, "nvfp4", 288}};
+      {0, "f32", 2048},     {1, "f16", 1024},    {2, "q4_0", 288},
+      {3, "q4_1", 320},     {6, "q5_0", 352},    {8, "q8_0", 544},
+      {12, "q4_K", 288},    {13, "q5_K", 352},   {14, "q6_K", 420},
+      {23, "iq4_XS", 272},  {11, "q3_K", 220},   {20, "iq4_NL", 288},
+      {16, "iq2_XXS", 132}, {17, "iq2_XS", 148}, {21, "iq3_S", 220},
+      {30, "bf16", 1024},   {41, "q1_0", 72},    {39, "mxfp4", 272},
+      {40, "nvfp4", 288},   {10, "q2_K", 168},   {18, "iq3_xxs", 196},
+      {19, "iq1_S", 100},   {29, "iq1_M", 112},  {42, "q2_0", 144}};
   for (const auto &test : cases) {
     SCOPED_TRACE(test.name);
     const uint64_t relative = uint64_t{1} << 32;
@@ -649,6 +663,18 @@ TEST(GgufCatalog, Q5ZeroBlockExtentsAreDistinctFromQ5K) {
   EXPECT_FALSE(EncodedTensorByteSize(6, 32, UINT64_MAX, &bytes));
   EXPECT_EQ(bytes, 99);
 }
+TEST(GgufCatalog, Q2KAndIQ3XXSRequireCompleteBlocks) {
+  for (const auto &[tag, stride] :
+       std::array<std::pair<uint32_t, uint64_t>, 2>{{{10, 84}, {18, 98}}}) {
+    uint64_t bytes = 99;
+    ASSERT_TRUE(EncodedTensorByteSize(tag, 512, 7 * 64, &bytes));
+    EXPECT_EQ(bytes, 2 * 7 * 64 * stride);
+    bytes = 99;
+    EXPECT_FALSE(EncodedTensorByteSize(tag, 255, 7, &bytes));
+    EXPECT_FALSE(EncodedTensorByteSize(tag, 256, UINT64_MAX, &bytes));
+    EXPECT_EQ(bytes, 99u);
+  }
+}
 TEST(GgufCatalog, Q5AffineAndIQ2SmallStorageRetainExactBlockExtents) {
   uint64_t bytes = 99;
   ASSERT_TRUE(EncodedTensorByteSize(7, 640, 262144, &bytes));
@@ -661,6 +687,23 @@ TEST(GgufCatalog, Q5AffineAndIQ2SmallStorageRetainExactBlockExtents) {
     EXPECT_EQ(bytes, 99u);
     EXPECT_FALSE(EncodedTensorByteSize(tag, 32768, UINT64_MAX, &bytes));
     EXPECT_EQ(bytes, 99u);
+  }
+}
+
+TEST(GgufCatalog, UltraLowBitStorageUsesWholeBlocks) {
+  struct Case {
+    uint32_t tag;
+    uint64_t elements;
+    uint64_t bytes;
+  };
+  for (const Case test : {Case{19, 256, 50}, {29, 256, 56}, {42, 64, 18}}) {
+    uint64_t bytes = 0;
+    ASSERT_TRUE(EncodedTensorByteSize(test.tag, test.elements * 3, 7, &bytes));
+    EXPECT_EQ(bytes, test.bytes * 21);
+    EXPECT_FALSE(EncodedTensorByteSize(test.tag, test.elements - 1, 7, &bytes));
+    EXPECT_FALSE(EncodedTensorByteSize(test.tag, test.elements + 1, 7, &bytes));
+    EXPECT_FALSE(
+        EncodedTensorByteSize(test.tag, test.elements, UINT64_MAX, &bytes));
   }
 }
 } // namespace

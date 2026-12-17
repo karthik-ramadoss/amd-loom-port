@@ -19,6 +19,9 @@ def main():
     )
     if g2b:
         arguments.remove(g2b)
+    residual = "--residual" in arguments
+    if residual:
+        arguments.remove("--residual")
     seeded = "--seeded" in arguments
     if seeded:
         arguments.remove("--seeded")
@@ -32,10 +35,19 @@ def main():
     if shape:
         arguments.remove(shape)
         assert not (g2a or g2b or g2c)
+    iq2 = next((arg for arg in arguments if arg.startswith("--iq2-oracle=")), None)
+    if iq2:
+        arguments.remove(iq2)
     helper, destination, stage, capacity, *tags = arguments
     spec = importlib.util.spec_from_file_location("routed_geometry_helpers", helper)
     h = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(h)
+    if iq2:
+        iq2_spec = importlib.util.spec_from_file_location(
+            "iq2_scalar", iq2.split("=", 1)[1]
+        )
+        h.IQ2_ORACLE = importlib.util.module_from_spec(iq2_spec)
+        iq2_spec.loader.exec_module(h.IQ2_ORACLE)
     c = int(capacity)
     assert 1 <= c <= 512
     tags = [int(tag) for tag in tags]
@@ -94,8 +106,9 @@ def main():
             c=c,
             expert_width=hidden,
             experts=experts,
-            selected=bool(g2b) or seeded or fanout != 8,
+            selected=bool(g2b) or seeded or residual or fanout != 8,
             seeded=seeded,
+            residual=residual,
         )
     else:
         raise ValueError(stage)

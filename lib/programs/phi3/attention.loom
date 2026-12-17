@@ -6,7 +6,7 @@ template.decl @llm.projection.matrix(%rows: index, %input_width: index, %output_
 
 kernel.decl @llm.decoder.residual(%rows: index, %width$30: index) launch(%width$31: index, %count: buffer, %source: buffer, %residual: buffer)
 
-kernel.decl @llm.decoder.publish_kv_h128(%rows: index, %heads: index) launch(%layer: index, %layers: index, %capacity: index, %pool: index, %cache_base: offset, %control_origin: offset, %map_origin: offset, %epoch: buffer, %map: buffer, %key: buffer, %value: buffer, %cache: buffer)
+kernel.decl @llm.decoder.publish_kv_width(%rows: index, %heads: index) launch(%width_arg: index, %layer: index, %layers: index, %capacity: index, %pool: index, %cache_base: offset, %control_origin: offset, %map_origin: offset, %epoch: buffer, %map: buffer, %key: buffer, %value: buffer, %cache: buffer)
 
 template.decl @llm.decoder.attend_h128(%rows: index, %qh: index, %kh: index, %layer: index, %layers: index, %capacity: index, %pool: index, %scale: f32, %cache_base: offset, %control_origin: offset, %map_origin: offset, %epoch: buffer, %map: buffer, %query: buffer, %cache: buffer, %output: buffer)
 
@@ -16,7 +16,7 @@ func.decl pure @loom_port.config.layer_attention(%layer: index) -> (index, index
 
 kernel.decl @llm.decoder.split_qkv(%rows: index, %qwidth$68: index, %kv$69: index) launch(%qwidth$70: index, %kv$71: index, %count: buffer, %fused: buffer, %q: buffer, %k: buffer, %v: buffer)
 
-kernel.decl @llm.attention.prepare_qk_partial_factored_h128(%rows: index, %heads: index) launch(%capacity: index, %step: f32, %amplitude: f32, %origin: offset, %epoch: buffer, %projection: buffer, %factors: buffer, %output: buffer)
+kernel.decl @llm.attention.prepare_qk_factored_width(%rows: index, %heads: index) launch(%width_arg: index, %rotary: index, %factored: i1, %capacity: index, %step: f32, %amplitude: f32, %origin: offset, %epoch: buffer, %projection: buffer, %factors: buffer, %output: buffer)
 
 command.def @loom_port.decoder.attention(%layer: index, %phase: index, %rows: index, %control_origin: offset) launch(%parameters: buffer, %normalized: buffer, %residual: buffer, %count: buffer, %epoch: buffer, %map: buffer, %cache: buffer) where [range(%rows, 1, 512), range(%phase, 0, 1)] {
   %hidden = config.get @loom_port.model.hidden_size : index
@@ -66,29 +66,42 @@ command.def @loom_port.decoder.attention(%layer: index, %phase: index, %rows: in
   %attended = buffer.alloca<global> align(256) %attended_bytes : buffer
   template.apply<@llm.projection.matrix>(%rows, %hidden, %fused_width, %qkvt, %qkvb, %count, %normalized, %qkvw, %fused) : (index, index, index, index, index, buffer, buffer, view<[%qkvb]xi8>, buffer)
   kernel.launch @llm.decoder.split_qkv[%rows, %qwidth, %kv](%qwidth, %kv, %count, %fused, %q, %k, %v) : [index, index, index](index, index, buffer, buffer, buffer, buffer, buffer)
+  %head = config.get @loom_port.model.head_size : index
+  %rotary = config.get @loom_port.model.factored_rotary_width : index
+  %factor_count = index.div %rotary, %two : index
   %amplitude = config.get @loom_port.model.rope_amplitude : f32
-  %long_rope = config.get @loom_port.model.long_rope : index
-  %zero = index.constant 0 : index
-  %use_long = index.cmp ne, %long_rope, %zero : index
-  scf.if %use_long {
-    %factors = command.parameter %parameters, "rope_factors_long.weight" : view<48xf32>
-    kernel.launch @llm.attention.prepare_qk_partial_factored_h128[%rows, %qh](%capacity, %rope_step, %amplitude, %control_origin, %epoch, %q, %factors, %query) : [index, index](index, f32, f32, offset, buffer, buffer, view<48xf32>, buffer)
-    kernel.launch @llm.attention.prepare_qk_partial_factored_h128[%rows, %kh](%capacity, %rope_step, %amplitude, %control_origin, %epoch, %k, %factors, %key) : [index, index](index, f32, f32, offset, buffer, buffer, view<48xf32>, buffer)
+  %factor_policy = config.get @loom_port.model.has_rope_factors : index
+  %zero_index = index.constant 0 : index
+  %factored = index.cmp ne, %factor_policy, %zero_index : index
+  scf.if %factored {
+    %long_rope = config.get @loom_port.model.long_rope : index
+    %zero = index.constant 0 : index
+    %use_long = index.cmp ne, %long_rope, %zero : index
+    scf.if %use_long {
+      %factors = command.parameter %parameters, "rope_factors_long.weight" : view<[%factor_count]xf32>
+      kernel.launch @llm.attention.prepare_qk_factored_width[%rows, %qh](%head, %rotary, %factored, %capacity, %rope_step, %amplitude, %control_origin, %epoch, %q, %factors, %query) : [index, index](index, index, i1, index, f32, f32, offset, buffer, buffer, view<[%factor_count]xf32>, buffer)
+      kernel.launch @llm.attention.prepare_qk_factored_width[%rows, %kh](%head, %rotary, %factored, %capacity, %rope_step, %amplitude, %control_origin, %epoch, %k, %factors, %key) : [index, index](index, index, i1, index, f32, f32, offset, buffer, buffer, view<[%factor_count]xf32>, buffer)
+    } else {
+      %factors = command.parameter %parameters, "rope_factors_short.weight" : view<[%factor_count]xf32>
+      kernel.launch @llm.attention.prepare_qk_factored_width[%rows, %qh](%head, %rotary, %factored, %capacity, %rope_step, %amplitude, %control_origin, %epoch, %q, %factors, %query) : [index, index](index, index, i1, index, f32, f32, offset, buffer, buffer, view<[%factor_count]xf32>, buffer)
+      kernel.launch @llm.attention.prepare_qk_factored_width[%rows, %kh](%head, %rotary, %factored, %capacity, %rope_step, %amplitude, %control_origin, %epoch, %k, %factors, %key) : [index, index](index, index, i1, index, f32, f32, offset, buffer, buffer, view<[%factor_count]xf32>, buffer)
+    }
   } else {
-    %factors = command.parameter %parameters, "rope_factors_short.weight" : view<48xf32>
-    kernel.launch @llm.attention.prepare_qk_partial_factored_h128[%rows, %qh](%capacity, %rope_step, %amplitude, %control_origin, %epoch, %q, %factors, %query) : [index, index](index, f32, f32, offset, buffer, buffer, view<48xf32>, buffer)
-    kernel.launch @llm.attention.prepare_qk_partial_factored_h128[%rows, %kh](%capacity, %rope_step, %amplitude, %control_origin, %epoch, %k, %factors, %key) : [index, index](index, f32, f32, offset, buffer, buffer, view<48xf32>, buffer)
+    kernel.launch @llm.attention.prepare_qk_factored_width[%rows, %qh](%head, %rotary, %factored, %capacity, %rope_step, %amplitude, %control_origin, %epoch, %q, %q, %query) : [index, index](index, index, i1, index, f32, f32, offset, buffer, buffer, buffer, buffer)
+    kernel.launch @llm.attention.prepare_qk_factored_width[%rows, %kh](%head, %rotary, %factored, %capacity, %rope_step, %amplitude, %control_origin, %epoch, %k, %k, %key) : [index, index](index, index, i1, index, f32, f32, offset, buffer, buffer, buffer, buffer)
   }
-  kernel.launch @llm.decoder.publish_kv_h128[%rows, %kh](%layer, %layers, %capacity, %pool, %cache_base, %control_origin, %map_origin, %epoch, %map, %key, %v, %cache) : [index, index](index, index, index, index, offset, offset, offset, buffer, buffer, buffer, buffer, buffer)
+  kernel.launch @llm.decoder.publish_kv_width[%rows, %kh](%head, %layer, %layers, %capacity, %pool, %cache_base, %control_origin, %map_origin, %epoch, %map, %key, %v, %cache) : [index, index](index, index, index, index, index, offset, offset, offset, buffer, buffer, buffer, buffer, buffer)
   // Keep non-G3 custom consumers on their existing evaluator ownership.
   %prefill_group = index.constant 3 : index
   %prefill_qh = index.mul %kh, %prefill_group : index
-  %shared_g3 = index.cmp eq, %qh, %prefill_qh : index
-  %attention_head = index.constant 128 : index
+  %g3 = index.cmp eq, %qh, %prefill_qh : index
+  %h128 = index.constant 128 : index
+  %wide = index.cmp eq, %head, %h128 : index
+  %shared_g3 = scalar.andi %g3, %wide : i1
   scf.if %shared_g3 {
     template.apply<@llm.decoder.attend_h128>(%rows, %qh, %kh, %layer, %layers, %capacity, %pool, %scale, %cache_base, %control_origin, %map_origin, %epoch, %map, %query, %cache, %attended) : (index, index, index, index, index, index, index, f32, offset, offset, offset, buffer, buffer, buffer, buffer, buffer)
   } else {
-    template.apply<@llm.attention.decode_native_or_scalar>(%attention_head, %rows, %qh, %kh, %layer, %layers, %capacity, %pool, %scale, %cache_base, %control_origin, %map_origin, %epoch, %map, %query, %cache, %attended) : (index, index, index, index, index, index, index, index, f32, offset, offset, offset, buffer, buffer, buffer, buffer, buffer)
+    template.apply<@llm.attention.decode_native_or_scalar>(%head, %rows, %qh, %kh, %layer, %layers, %capacity, %pool, %scale, %cache_base, %control_origin, %map_origin, %epoch, %map, %query, %cache, %attended) : (index, index, index, index, index, index, index, index, f32, offset, offset, offset, buffer, buffer, buffer, buffer, buffer)
   }
   template.apply<@llm.projection.matrix>(%rows, %qwidth, %hidden, %ot, %ob, %count, %attended, %ow, %projected) : (index, index, index, index, index, buffer, buffer, view<[%ob]xi8>, buffer)
   kernel.launch @llm.decoder.residual[%rows, %hidden](%hidden, %count, %projected, %residual) : [index, index](index, buffer, buffer, buffer)

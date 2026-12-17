@@ -26,6 +26,24 @@ template.def<@llm.platform.projection.m256_epilogue> @llm_platform_projection_m2
   template.return
 }
 
+template.decl @llm.platform.projection.m256_product_epilogue(%tag: index, %accumulate: i1, %layout: encoding<layout>, %output: view<256x128xf32, %layout>, %row: index, %wave_column: index, %column_offset: index, %dot: vector<8xf32>, %inverse: vector<8xf32>, %zero: vector<8xf32>)
+
+template.def<@llm.platform.projection.m256_product_epilogue> @llm_platform_projection_m256_product_epilogue(%tag: index, %accumulate: i1, %layout: encoding<layout>, %output: view<256x128xf32, %layout>, %row: index, %wave_column: index, %column_offset: index, %dot: vector<8xf32>, %inverse: vector<8xf32>, %zero: vector<8xf32>) {
+  template.apply<@llm.platform.projection.m256_epilogue>(%accumulate, %layout, %output, %row, %wave_column, %column_offset, %dot, %inverse, %zero) : (i1, encoding<layout>, view<256x128xf32, %layout>, index, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>)
+  template.return
+}
+
+template.def<@llm.platform.projection.m256_product_epilogue> priority(10) @llm_platform_projection_m256_q8_epilogue(%tag: index, %accumulate: i1, %layout: encoding<layout>, %output: view<256x128xf32, %layout>, %row: index, %wave_column: index, %column_offset: index, %dot: vector<8xf32>, %inverse: vector<8xf32>, %zero: vector<8xf32>) where [eq(%tag, 8)] {
+  // A zero inverse identifies an inactive row even if decoding an unrelated
+  // exceptional weight made its accumulator nonfinite.
+  %one = vector.splatf 1.0 : vector<8xf32>
+  %live = vector.cmpf ogt, %inverse, %zero : vector<8xf32> -> vector<8xi1>
+  %safe_dot = vector.select %live, %dot, %zero : vector<8xf32>
+  %safe_inverse = vector.select %live, %inverse, %one : vector<8xf32>
+  template.apply<@llm.platform.projection.m256_epilogue>(%accumulate, %layout, %output, %row, %wave_column, %column_offset, %safe_dot, %safe_inverse, %zero) : (i1, encoding<layout>, view<256x128xf32, %layout>, index, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>)
+  template.return
+}
+
 template.decl @llm.platform.projection.m256_coordinates(%rows: index, %n: index) -> (index, index, index, index, index, index, index, index, index)
 
 template.def<@llm.platform.projection.m256_coordinates> @llm_platform_projection_m256_coordinates(%rows: index, %n: index) -> (index, index, index, index, index, index, index, index, index) {
@@ -109,12 +127,12 @@ template.def<@llm.platform.projection.m256_accumulate_k64> @llm_platform_project
   template.return %m0r0c0_3, %m0r0c1_3, %m0r0c2_3, %m0r0c3_3, %m0r1c0_3, %m0r1c1_3, %m0r1c2_3, %m0r1c3_3, %m0r2c0_3, %m0r2c1_3, %m0r2c2_3, %m0r2c3_3, %m0r3c0_3, %m0r3c1_3, %m0r3c2_3, %m0r3c3_3 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
 }
 
-template.decl @llm.platform.projection.m256_single_tile(%tag: index, %block_bytes: offset, %compute_zero: i1, %rows_arg: index, %k_arg: index, %n_arg: index, %x: buffer, %scales: buffer, %w: buffer, %y: buffer, %accumulate: i1, %map: buffer, %map_origin: offset, %plane: offset, %cache: buffer, %fresh: i1)
+template.decl @llm.platform.projection.m256_single_tile(%tag: index, %block_bytes: offset, %compute_zero: i1, %allow_column_tail: i1, %rows_arg: index, %k_arg: index, %n_arg: index, %x: buffer, %scales: buffer, %w: buffer, %y: buffer, %accumulate: i1, %map: buffer, %map_origin: offset, %plane: offset, %cache: buffer, %fresh: i1)
 
-template.def<@llm.platform.projection.m256_single_tile> @llm_platform_projection_m256_single_tile(%tag: index, %block_bytes: offset, %compute_zero: i1, %rows_arg: index, %k_arg: index, %n_arg: index, %x: buffer, %scales: buffer, %w: buffer, %y: buffer, %accumulate: i1, %map: buffer, %map_origin: offset, %plane: offset, %cache: buffer, %fresh: i1) {
+template.def<@llm.platform.projection.m256_single_tile> @llm_platform_projection_m256_single_tile(%tag: index, %block_bytes: offset, %compute_zero: i1, %allow_column_tail: i1, %rows_arg: index, %k_arg: index, %n_arg: index, %x: buffer, %scales: buffer, %w: buffer, %y: buffer, %accumulate: i1, %map: buffer, %map_origin: offset, %plane: offset, %cache: buffer, %fresh: i1) {
   %rows = index.assume %rows_arg [range(%rows_arg, 256, 8192), multiple_of(%rows_arg, 256)] : index
   %k = index.assume %k_arg [range(%k_arg, 256, 65536), multiple_of(%k_arg, 256)] : index
-  %n = index.assume %n_arg [range(%n_arg, 128, 262144), multiple_of(%n_arg, 128)] : index
+  %n = index.assume %n_arg [range(%n_arg, 128, 262144), multiple_of(%n_arg, 64)] : index
   %origin = index.constant 0 : offset
   %two = index.constant 2 : offset
   %sixteen = index.constant 16 : offset
@@ -132,7 +150,14 @@ template.def<@llm.platform.projection.m256_single_tile> @llm_platform_projection
   %tn = index.constant 128 : index
   %c144_off = index.constant 144 : offset
   %nibble_mask = vector.splati 252645135 : vector<4xi32>
-  %workitem, %lane_row, %wave_row, %wave_row1, %wave_row2, %wave_row3, %wave_col, %row_origin, %out_origin = template.apply<@llm.platform.projection.m256_coordinates>(%rows, %n) : (index, index) -> (index, index, index, index, index, index, index, index, index)
+  %overhang = scf.select %allow_column_tail, %c64, %c0 : index
+  %grid_width = index.add %n, %overhang : index
+  %workitem, %lane_row, %wave_row, %wave_row1, %wave_row2, %wave_row3, %wave_col, %row_origin, %full_origin = template.apply<@llm.platform.projection.m256_coordinates>(%rows, %grid_width) : (index, index) -> (index, index, index, index, index, index, index, index, index)
+  // Use an in-bounds window for the last workgroup and publish its right half.
+  %end_window = index.sub %n, %tn : index
+  %overlaps = index.cmp ugt, %full_origin, %end_window : index
+  %column_tail = scalar.andi %allow_column_tail, %overlaps : i1
+  %out_origin = scf.select %column_tail, %end_window, %full_origin : index
   %blocks = index.div %k, %c256 : index
   %row_bytes = index.scale %blocks, %block_bytes : index, offset -> offset
   %x_view = buffer.view %x[%origin] : buffer -> view<[%rows]x[%k]xf16>
@@ -238,22 +263,27 @@ template.def<@llm.platform.projection.m256_single_tile> @llm_platform_projection
     %no = scalar.constant false : i1
     %ordinary_store = scalar.cmpi eq, %fresh, %no : i1
     scf.if %ordinary_store {
-      template.apply<@llm.platform.projection.m256_epilogue>(%accumulate, %y_layout, %y_view, %wave_row, %wave_col, %c0, %o0r0c0, %inv0, %zero8) : (i1, encoding<layout>, view<256x128xf32, %y_layout>, index, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>)
-      template.apply<@llm.platform.projection.m256_epilogue>(%accumulate, %y_layout, %y_view, %wave_row, %wave_col, %c16, %o0r0c1, %inv0, %zero8) : (i1, encoding<layout>, view<256x128xf32, %y_layout>, index, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>)
-      template.apply<@llm.platform.projection.m256_epilogue>(%accumulate, %y_layout, %y_view, %wave_row, %wave_col, %c32, %o0r0c2, %inv0, %zero8) : (i1, encoding<layout>, view<256x128xf32, %y_layout>, index, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>)
-      template.apply<@llm.platform.projection.m256_epilogue>(%accumulate, %y_layout, %y_view, %wave_row, %wave_col, %c48, %o0r0c3, %inv0, %zero8) : (i1, encoding<layout>, view<256x128xf32, %y_layout>, index, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>)
-      template.apply<@llm.platform.projection.m256_epilogue>(%accumulate, %y_layout, %y_view, %wave_row1, %wave_col, %c0, %o0r1c0, %inv1, %zero8) : (i1, encoding<layout>, view<256x128xf32, %y_layout>, index, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>)
-      template.apply<@llm.platform.projection.m256_epilogue>(%accumulate, %y_layout, %y_view, %wave_row1, %wave_col, %c16, %o0r1c1, %inv1, %zero8) : (i1, encoding<layout>, view<256x128xf32, %y_layout>, index, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>)
-      template.apply<@llm.platform.projection.m256_epilogue>(%accumulate, %y_layout, %y_view, %wave_row1, %wave_col, %c32, %o0r1c2, %inv1, %zero8) : (i1, encoding<layout>, view<256x128xf32, %y_layout>, index, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>)
-      template.apply<@llm.platform.projection.m256_epilogue>(%accumulate, %y_layout, %y_view, %wave_row1, %wave_col, %c48, %o0r1c3, %inv1, %zero8) : (i1, encoding<layout>, view<256x128xf32, %y_layout>, index, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>)
-      template.apply<@llm.platform.projection.m256_epilogue>(%accumulate, %y_layout, %y_view, %wave_row2, %wave_col, %c0, %o0r2c0, %inv2, %zero8) : (i1, encoding<layout>, view<256x128xf32, %y_layout>, index, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>)
-      template.apply<@llm.platform.projection.m256_epilogue>(%accumulate, %y_layout, %y_view, %wave_row2, %wave_col, %c16, %o0r2c1, %inv2, %zero8) : (i1, encoding<layout>, view<256x128xf32, %y_layout>, index, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>)
-      template.apply<@llm.platform.projection.m256_epilogue>(%accumulate, %y_layout, %y_view, %wave_row2, %wave_col, %c32, %o0r2c2, %inv2, %zero8) : (i1, encoding<layout>, view<256x128xf32, %y_layout>, index, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>)
-      template.apply<@llm.platform.projection.m256_epilogue>(%accumulate, %y_layout, %y_view, %wave_row2, %wave_col, %c48, %o0r2c3, %inv2, %zero8) : (i1, encoding<layout>, view<256x128xf32, %y_layout>, index, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>)
-      template.apply<@llm.platform.projection.m256_epilogue>(%accumulate, %y_layout, %y_view, %wave_row3, %wave_col, %c0, %o0r3c0, %inv3, %zero8) : (i1, encoding<layout>, view<256x128xf32, %y_layout>, index, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>)
-      template.apply<@llm.platform.projection.m256_epilogue>(%accumulate, %y_layout, %y_view, %wave_row3, %wave_col, %c16, %o0r3c1, %inv3, %zero8) : (i1, encoding<layout>, view<256x128xf32, %y_layout>, index, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>)
-      template.apply<@llm.platform.projection.m256_epilogue>(%accumulate, %y_layout, %y_view, %wave_row3, %wave_col, %c32, %o0r3c2, %inv3, %zero8) : (i1, encoding<layout>, view<256x128xf32, %y_layout>, index, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>)
-      template.apply<@llm.platform.projection.m256_epilogue>(%accumulate, %y_layout, %y_view, %wave_row3, %wave_col, %c48, %o0r3c3, %inv3, %zero8) : (i1, encoding<layout>, view<256x128xf32, %y_layout>, index, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>)
+      %right = index.cmp eq, %wave_col, %c64 : index
+      %whole = scalar.cmpi eq, %column_tail, %no : i1
+      %publish = scalar.ori %whole, %right : i1
+      scf.if %publish {
+        template.apply<@llm.platform.projection.m256_product_epilogue>(%tag, %accumulate, %y_layout, %y_view, %wave_row, %wave_col, %c0, %o0r0c0, %inv0, %zero8) : (index, i1, encoding<layout>, view<256x128xf32, %y_layout>, index, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>)
+        template.apply<@llm.platform.projection.m256_product_epilogue>(%tag, %accumulate, %y_layout, %y_view, %wave_row, %wave_col, %c16, %o0r0c1, %inv0, %zero8) : (index, i1, encoding<layout>, view<256x128xf32, %y_layout>, index, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>)
+        template.apply<@llm.platform.projection.m256_product_epilogue>(%tag, %accumulate, %y_layout, %y_view, %wave_row, %wave_col, %c32, %o0r0c2, %inv0, %zero8) : (index, i1, encoding<layout>, view<256x128xf32, %y_layout>, index, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>)
+        template.apply<@llm.platform.projection.m256_product_epilogue>(%tag, %accumulate, %y_layout, %y_view, %wave_row, %wave_col, %c48, %o0r0c3, %inv0, %zero8) : (index, i1, encoding<layout>, view<256x128xf32, %y_layout>, index, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>)
+        template.apply<@llm.platform.projection.m256_product_epilogue>(%tag, %accumulate, %y_layout, %y_view, %wave_row1, %wave_col, %c0, %o0r1c0, %inv1, %zero8) : (index, i1, encoding<layout>, view<256x128xf32, %y_layout>, index, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>)
+        template.apply<@llm.platform.projection.m256_product_epilogue>(%tag, %accumulate, %y_layout, %y_view, %wave_row1, %wave_col, %c16, %o0r1c1, %inv1, %zero8) : (index, i1, encoding<layout>, view<256x128xf32, %y_layout>, index, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>)
+        template.apply<@llm.platform.projection.m256_product_epilogue>(%tag, %accumulate, %y_layout, %y_view, %wave_row1, %wave_col, %c32, %o0r1c2, %inv1, %zero8) : (index, i1, encoding<layout>, view<256x128xf32, %y_layout>, index, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>)
+        template.apply<@llm.platform.projection.m256_product_epilogue>(%tag, %accumulate, %y_layout, %y_view, %wave_row1, %wave_col, %c48, %o0r1c3, %inv1, %zero8) : (index, i1, encoding<layout>, view<256x128xf32, %y_layout>, index, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>)
+        template.apply<@llm.platform.projection.m256_product_epilogue>(%tag, %accumulate, %y_layout, %y_view, %wave_row2, %wave_col, %c0, %o0r2c0, %inv2, %zero8) : (index, i1, encoding<layout>, view<256x128xf32, %y_layout>, index, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>)
+        template.apply<@llm.platform.projection.m256_product_epilogue>(%tag, %accumulate, %y_layout, %y_view, %wave_row2, %wave_col, %c16, %o0r2c1, %inv2, %zero8) : (index, i1, encoding<layout>, view<256x128xf32, %y_layout>, index, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>)
+        template.apply<@llm.platform.projection.m256_product_epilogue>(%tag, %accumulate, %y_layout, %y_view, %wave_row2, %wave_col, %c32, %o0r2c2, %inv2, %zero8) : (index, i1, encoding<layout>, view<256x128xf32, %y_layout>, index, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>)
+        template.apply<@llm.platform.projection.m256_product_epilogue>(%tag, %accumulate, %y_layout, %y_view, %wave_row2, %wave_col, %c48, %o0r2c3, %inv2, %zero8) : (index, i1, encoding<layout>, view<256x128xf32, %y_layout>, index, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>)
+        template.apply<@llm.platform.projection.m256_product_epilogue>(%tag, %accumulate, %y_layout, %y_view, %wave_row3, %wave_col, %c0, %o0r3c0, %inv3, %zero8) : (index, i1, encoding<layout>, view<256x128xf32, %y_layout>, index, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>)
+        template.apply<@llm.platform.projection.m256_product_epilogue>(%tag, %accumulate, %y_layout, %y_view, %wave_row3, %wave_col, %c16, %o0r3c1, %inv3, %zero8) : (index, i1, encoding<layout>, view<256x128xf32, %y_layout>, index, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>)
+        template.apply<@llm.platform.projection.m256_product_epilogue>(%tag, %accumulate, %y_layout, %y_view, %wave_row3, %wave_col, %c32, %o0r3c2, %inv3, %zero8) : (index, i1, encoding<layout>, view<256x128xf32, %y_layout>, index, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>)
+        template.apply<@llm.platform.projection.m256_product_epilogue>(%tag, %accumulate, %y_layout, %y_view, %wave_row3, %wave_col, %c48, %o0r3c3, %inv3, %zero8) : (index, i1, encoding<layout>, view<256x128xf32, %y_layout>, index, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>)
+      }
     } else {
       template.apply<@llm.platform.projection.m256_cache_write>(%map, %map_origin, %cache, %plane, %row_origin, %wave_row, %out_origin, %wave_col, %c0, %c1, %c16, %c32, %c48, %o0r0c0, %o0r0c1, %o0r0c2, %o0r0c3, %o0r1c0, %o0r1c1, %o0r1c2, %o0r1c3, %o0r2c0, %o0r2c1, %o0r2c2, %o0r2c3, %o0r3c0, %o0r3c1, %o0r3c2, %o0r3c3, %inv0, %inv1, %inv2, %inv3, %zero8) : (buffer, offset, buffer, offset, index, index, index, index, index, index, index, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>)
     }

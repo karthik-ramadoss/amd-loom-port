@@ -476,12 +476,124 @@ def stage(h, raw, destination, kind, capacity, actual=None):
     Path(destination).write_text("".join(out.lines))
 
 
+def decode_residual(h, raw, destination, E=128, F=96, X=4):
+    out = h.Emit(model_width=E, hidden=F, experts=X, fanout=4)
+    out.add(
+        "template.decl @llm.ffn.mxfp4_decode_residual(%C: index, %D: index, %F: index, %X: index, %GU: index, %DB: index, %count: view<3xi32>, %ids: view<[%C]x4xi32>, %weights: view<[%C]x4xf32>, %input: view<[%C]x[%D]xf32>, %gate: view<[%GU]xi8>, %up: view<[%GU]xi8>, %down: view<[%DB]xi8>, %bg: view<[%X]x[%F]xf32>, %bu: view<[%X]x[%F]xf32>, %bd: view<[%X]x[%D]xf32>, %residual: view<[%C]x[%D]xf32>)"
+    )
+    inputs = [((i % 11) - 5) / 32 for i in range(E)]
+    ids, weights = (X - 1, 0, 2, 1), (0.375, 0.125, 0.25, 0.25)
+    seed = -13.0
+
+    def fp32_bytes(values):
+        return struct.pack(f"<{len(values)}f", *values)
+
+    def matrix(rows, width, salt):
+        data, decoded = bytearray(), []
+        for r in range(rows):
+            row = []
+            for i in range(width // 32):
+                exponent = 119 + (r + i + salt) % 4
+                nibble = [(r * 3 + i + j * 5 + salt) % 16 for j in range(32)]
+                data.append(exponent)
+                data.extend(nibble[j] | (nibble[j + 16] << 4) for j in range(16))
+                row.extend(
+                    struct.unpack("<f", struct.pack("<I", decode_bits(exponent, n)))[0]
+                    for n in nibble
+                )
+            decoded.append(row)
+        return bytes(data), decoded
+
+    gate, dgate = matrix(X * F, E, 0)
+    up, dup = matrix(X * F, E, 3)
+    down, ddown = matrix(X * E, F, 5)
+    bg = [((i % 7) - 2) / 64 for i in range(X * F)]
+    bu = [((i % 11) - 3) / 64 for i in range(X * F)]
+    bd = [((i % 13) - 1) / 32 for i in range(X * E)]
+    reference = [0.0] * E
+    for expert, probability in zip(ids, weights):
+        hidden = []
+        for i in range(F):
+            r = expert * F + i
+            g = h.F(sum(a * b for a, b in zip(inputs, dgate[r])) + bg[r])
+            u = h.F(sum(a * b for a, b in zip(inputs, dup[r])) + bu[r])
+            hidden.append(oai(h, g, u))
+        for i in range(E):
+            r = expert * E + i
+            value = h.F(sum(a * b for a, b in zip(hidden, ddown[r])) + bd[r])
+            reference[i] = h.fmadd(probability, value, reference[i])
+    reference = [h.F(seed + v) for v in reference]
+    assert len(set(reference)) > 8
+    tensors = {
+        "count": ("3xi32", None),
+        "ids": ("1x4xi32", struct.pack("<4i", *ids)),
+        "weights": ("1x4xf32", fp32_bytes(weights)),
+        "input": (f"1x{E}xf32", fp32_bytes(inputs)),
+        "gate": (f"{len(gate)}xi8", gate),
+        "up": (f"{len(up)}xi8", up),
+        "down": (f"{len(down)}xi8", down),
+        "bg": (f"{X}x{F}xf32", fp32_bytes(bg)),
+        "bu": (f"{X}x{F}xf32", fp32_bytes(bu)),
+        "bd": (f"{X}x{E}xf32", fp32_bytes(bd)),
+        "residual": (f"1x{E}xf32", None),
+    }
+    for key, (_, data) in tensors.items():
+        if data:
+            raw.blob_initializer(out, "mxfp4_decode." + key, [(0, data)])
+    args = list(tensors)
+    for active in (0, 1, 2):
+        name = f"mxfp4_residual_d{E}_f{F}_c1_a{active}"
+        out.func(name + ".init", args)
+        for key, (_, data) in tensors.items():
+            if data:
+                out.add(f"  func.call @mxfp4_decode.{key}(%{key}) : (buffer)")
+        out.end()
+        if active == 1:
+            raw.blob_initializer(out, name + ".gold", [(0, fp32_bytes(reference))])
+        out.func(name + ".expected", args)
+        if active == 1:
+            out.add(f"  func.call @{name}.gold(%residual) : (buffer)")
+        out.end()
+        body = "".join(
+            f"  %{key} = index.constant {value} : index\n"
+            for key, value in zip(
+                ("C", "D", "F", "X", "GU", "DB"), (1, E, F, X, len(gate), len(down))
+            )
+        )
+        body += "  %zero = index.constant 0 : offset\n"
+        for key, (shape, _) in tensors.items():
+            body += (
+                f"  %v_{key} = buffer.view %{key}[%zero] : buffer -> view<{shape}>\n"
+            )
+        body += (
+            "  template.apply<@llm.ffn.mxfp4_decode_residual>(%C, %D, %F, %X, %GU, %DB, "
+            + ", ".join("%v_" + key for key in args)
+            + ") : (index, index, index, index, index, index, "
+            + ", ".join(f"view<{shape}>" for shape, _ in tensors.values())
+            + ")"
+        )
+        out.command(name + ".actual", args, body)
+        flat = [("count", 3, "i32", active)]
+        for key, data in ((k, d) for k, (_, d) in tensors.items() if d):
+            flat.append((key, len(data), "i8", 0))
+        flat.append(("residual", E, "f32", seed))
+        out.scenario(
+            name,
+            flat,
+            ["residual"],
+            approx={"residual": (2e-5, 2e-6)} if active == 1 else {},
+        )
+    Path(destination).write_text("".join(out.lines))
+
+
 def main():
     paths = {Path(p).name: p for p in sys.argv[1:3]}
     h = load(paths["fixtures.py"], "mxfp4_helpers")
     raw = load(paths["real_weight_fixtures.py"], "mxfp4_rodata")
     if len(sys.argv) == 4:
         codec(h, raw, sys.argv[3])
+    elif sys.argv[4] == "decode_residual":
+        decode_residual(h, raw, sys.argv[3])
     else:
         actual = (
             (sys.argv[6], sys.argv[7], int(sys.argv[8])) if len(sys.argv) == 9 else None

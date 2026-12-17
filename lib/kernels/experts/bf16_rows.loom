@@ -1,5 +1,11 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
+func.decl @ggml_iq2_row_values32(%tag: index, %weight: buffer, %row_origin: offset, %group: index) -> (vector<32xf32>)
+
+func.decl pure @ggml_ultralow_geometry(%tag: index) -> (index, offset)
+
+func.decl @ggml_ultralow_row_values(%tag: index, %weight: buffer, %row_origin: offset, %group32: index) -> (vector<32xf32>)
+
 // BF16 activation contractions adapted from the installed Flash-Next279afe36
 // kernel/{quantized,q8}.loom. Physical codes reuse the owned GGML decoders;
 // block/chunk ownership, affine correction and F32 accumulation stay explicit.
@@ -8,6 +14,20 @@ func.decl @ggml_q4k_chunk(%weight: buffer, %origin: offset, %block: index, %grou
 template.decl @ggml.q5k.chunk(%weight: buffer, %origin: offset, %block: index, %group: index, %half: index) -> (vector<16xi8>, f32, f32)
 
 func.decl @llm.experts.block32_codes(%tag: index, %weight: buffer, %origin: offset) -> (vector<32xi8>, f32, f32)
+
+func.decl @llm.experts.q6_codes(%weight: buffer, %origin: offset, %group: index) -> (vector<32xi8>, f32, f32)
+
+func.decl @ggml.iq4_xs.codes32(%weight: buffer, %origin: offset, %group: index) -> (vector<32xi8>, f32)
+
+func.def inline @llm.experts.bf16_signed_dot16(%codes: vector<16xi8>, %values: vector<16xbf16>) -> (f32) {
+  %wide = vector.sitofp %codes : vector<16xi8> to vector<16xf32>
+  %exact = vector.fptrunc %wide : vector<16xf32> to vector<16xbf16>
+  %seed = vector.splatf 0.0 : vector<8xf32>
+  %pairs = vector.dot2f %exact, %values, %seed : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+  %zero = scalar.constant 0.0 : f32
+  %dot = vector.reduce<addf> %pairs, %zero : vector<8xf32>, f32
+  func.return %dot : f32
+}
 
 // Unsigned affine codes are exact BF16 values. Scale/minimum act after the
 // complete sixteen-value dot, including the original F32 fused correction.
@@ -25,29 +45,65 @@ func.def public inline @llm.experts.bf16_affine_dot16(%codes: vector<16xi8>, %va
   func.return %result : f32
 }
 
-// Each lane owns complete K32 blocks in the Q8/Q5_1 paths. Q5_1 visits its
-// two halves sequentially; Q8 instead performs one signed K32 reduction.
+// Each lane owns complete K32 blocks for Q4_0, Q8_0 and Q5_1. Q5_1 visits
+// two affine halves; Q4_0 and Q8_0 use one signed K32 reduction.
 // QK paths retain sixteen-value chunk ownership and subtract stored minima.
 // The caller validates the format/extent and establishes guarded active rows.
-func.def public inline @llm.experts.bf16_partial(%tag: index, %width: index, %input_origin: offset, %weight_origin: offset, %lane: index, %input: buffer, %weight: buffer) -> (f32) {
+func.decl @llm.experts.mxfp4_values(%weight: buffer, %origin: offset) -> (vector<32xf32>)
+
+func.def inline @llm_experts_lowbit_bf16_partial(%mxfp4: i1, %tag: index, %width: index, %input_origin: offset, %weight_origin: offset, %lane: index, %input: buffer, %weight: buffer) -> (f32) {
+  %step = index.constant 32 : index
+  %zero = scalar.constant 0.0 : f32
+  %groups = index.div %width, %step : index
+  %values = buffer.view %input[%input_origin] : buffer -> view<[%groups]x32xbf16>
+  %sum = scf.for %group = [%lane to %groups step %step](%prior = %zero : f32) -> (f32) {
+    %x = vector.load %values[%group, 0] : view<[%groups]x32xbf16> -> vector<32xbf16>
+    %xf = vector.extf %x : vector<32xbf16> to vector<32xf32>
+    %w = scf.if %mxfp4 -> (vector<32xf32>) {
+      %stride = index.constant 17 : offset
+      %delta = index.scale %group, %stride : index, offset -> offset
+      %origin = index.add %weight_origin, %delta : offset
+      %decoded = func.call @llm.experts.mxfp4_values(%weight, %origin) : (buffer, offset) -> (vector<32xf32>)
+      scf.yield %decoded : vector<32xf32>
+    } else {
+      %decoded = func.call @ggml_ultralow_row_values(%tag, %weight, %weight_origin, %group) : (index, buffer, offset, index) -> (vector<32xf32>)
+      scf.yield %decoded : vector<32xf32>
+    }
+    %next = vector.dotf<reassoc|contract> %xf, %w, %prior : vector<32xf32>, vector<32xf32>, f32
+    scf.yield %next : f32
+  }
+  func.return %sum : f32
+}
+
+func.def inline @llm.experts.bf16_classic_partial(%tag: index, %width: index, %input_origin: offset, %weight_origin: offset, %lane: index, %input: buffer, %weight: buffer) -> (f32) {
   %zero = index.constant 0 : index
   %one = index.constant 1 : index
   %two = index.constant 2 : index
   %eight = index.constant 8 : index
   %sixteen = index.constant 16 : index
   %thirtytwo = index.constant 32 : index
+  %q4_0 = index.constant 2 : index
   %q5_1 = index.constant 7 : index
   %q8 = index.constant 8 : index
   %q5 = index.constant 13 : index
+  %q6 = index.constant 14 : index
+  %iq4 = index.constant 23 : index
+  %is_q6 = index.cmp eq, %tag, %q6 : index
+  %is_iq4 = index.cmp eq, %tag, %iq4 : index
+  %signed_k = scalar.ori %is_q6, %is_iq4 : i1
   %is_q8 = index.cmp eq, %tag, %q8 : index
   %is_q51 = index.cmp eq, %tag, %q5_1 : index
-  %block32 = scalar.ori %is_q8, %is_q51 : i1
+  %is_q4_0 = index.cmp eq, %tag, %q4_0 : index
+  %signed32 = scalar.ori %is_q8, %is_q4_0 : i1
+  %block32 = scalar.ori %signed32, %is_q51 : i1
   %zero_f = scalar.constant 0.0 : f32
   %result = scf.if %block32 -> (f32) {
     %blocks = index.div %width, %thirtytwo : index
     %q51_bytes = index.constant 24 : offset
     %q8_bytes = index.constant 34 : offset
-    %block_bytes = scf.select %is_q8, %q8_bytes, %q51_bytes : offset
+    %q4_bytes = index.constant 18 : offset
+    %signed_bytes = scf.select %is_q8, %q8_bytes, %q4_bytes : offset
+    %block_bytes = scf.select %signed32, %signed_bytes, %q51_bytes : offset
     %values = buffer.view %input[%input_origin] : buffer -> view<[%blocks]x32xbf16>
     %sum = scf.for %block = [%lane to %blocks step %thirtytwo](%prior = %zero_f : f32) -> (f32) {
       %relative = index.scale %block, %block_bytes : index, offset -> offset
@@ -59,12 +115,19 @@ func.def public inline @llm.experts.bf16_partial(%tag: index, %width: index, %in
         %codes, %scale, %minimum = func.call @llm.experts.block32_codes(%format, %weight, %origin) : (index, buffer, offset) -> (vector<32xi8>, f32, f32)
         scf.yield %codes, %scale, %minimum : vector<32xi8>, f32, f32
       } else {
-        %format = index.constant 7 : index
-        %codes, %scale, %minimum = func.call @llm.experts.block32_codes(%format, %weight, %origin) : (index, buffer, offset) -> (vector<32xi8>, f32, f32)
+        %codes, %scale, %minimum = scf.if %is_q4_0 -> (vector<32xi8>, f32, f32) {
+          %format = index.constant 2 : index
+          %codes, %scale, %minimum = func.call @llm.experts.block32_codes(%format, %weight, %origin) : (index, buffer, offset) -> (vector<32xi8>, f32, f32)
+          scf.yield %codes, %scale, %minimum : vector<32xi8>, f32, f32
+        } else {
+          %format = index.constant 7 : index
+          %codes, %scale, %minimum = func.call @llm.experts.block32_codes(%format, %weight, %origin) : (index, buffer, offset) -> (vector<32xi8>, f32, f32)
+          scf.yield %codes, %scale, %minimum : vector<32xi8>, f32, f32
+        }
         scf.yield %codes, %scale, %minimum : vector<32xi8>, f32, f32
       }
       %input_values = vector.load %values[%block, 0] : view<[%blocks]x32xbf16> -> vector<32xbf16>
-      %next = scf.if %is_q8 -> (f32) {
+      %next = scf.if %signed32 -> (f32) {
         %wide = vector.sitofp %codes : vector<32xi8> to vector<32xf32>
         %exact = vector.fptrunc %wide : vector<32xf32> to vector<32xbf16>
         %seed = vector.splatf 0.0 : vector<16xf32>
@@ -88,30 +151,162 @@ func.def public inline @llm.experts.bf16_partial(%tag: index, %width: index, %in
     }
     scf.yield %sum : f32
   } else {
-    %chunks = index.div %width, %sixteen : index
-    %values = buffer.view %input[%input_origin] : buffer -> view<[%chunks]x16xbf16>
-    %is_q5 = index.cmp eq, %tag, %q5 : index
-    %sum = scf.for %chunk = [%lane to %chunks step %thirtytwo](%prior = %zero_f : f32) -> (f32) {
-      %block = index.div %chunk, %sixteen : index
-      %group_index = index.div %chunk, %two : index
-      %group = index.rem %group_index, %eight : index
-      %half = index.rem %chunk, %two : index
-      %codes, %scale, %minimum_magnitude = scf.if %is_q5 -> (vector<16xi8>, f32, f32) {
-        %codes, %scale, %minimum = template.apply<@ggml.q5k.chunk>(%weight, %weight_origin, %block, %group, %half) : (buffer, offset, index, index, index) -> (vector<16xi8>, f32, f32)
-        scf.yield %codes, %scale, %minimum : vector<16xi8>, f32, f32
-      } else {
-        %codes, %scale, %minimum = func.call @ggml_q4k_chunk(%weight, %weight_origin, %block, %group, %half) : (buffer, offset, index, index, index) -> (vector<16xi8>, f32, f32)
-        scf.yield %codes, %scale, %minimum : vector<16xi8>, f32, f32
+    %sum = scf.if %signed_k -> (f32) {
+      %groups = index.div %width, %thirtytwo : index
+      %values = buffer.view %input[%input_origin] : buffer -> view<[%groups]x32xbf16>
+      %q6_bytes = index.constant 210 : offset
+      %iq4_bytes = index.constant 136 : offset
+      %block_bytes = scf.select %is_q6, %q6_bytes, %iq4_bytes : offset
+      %sum = scf.for %group = [%lane to %groups step %thirtytwo](%prior = %zero_f : f32) -> (f32) {
+        %block = index.div %group, %eight : index
+        %local = index.rem %group, %eight : index
+        %relative = index.scale %block, %block_bytes : index, offset -> offset
+        %origin = index.add %weight_origin, %relative : offset
+        %codes, %low_scale, %high_scale = scf.if %is_q6 -> (vector<32xi8>, f32, f32) {
+          %codes, %low, %high = func.call @llm.experts.q6_codes(%weight, %origin, %local) : (buffer, offset, index) -> (vector<32xi8>, f32, f32)
+          scf.yield %codes, %low, %high : vector<32xi8>, f32, f32
+        } else {
+          %codes, %scale = func.call @ggml.iq4_xs.codes32(%weight, %origin, %local) : (buffer, offset, index) -> (vector<32xi8>, f32)
+          scf.yield %codes, %scale, %scale : vector<32xi8>, f32, f32
+        }
+        %x = vector.load %values[%group, %zero] : view<[%groups]x32xbf16> -> vector<32xbf16>
+        %lo_codes = vector.slice %codes[0] : vector<32xi8> -> vector<16xi8>
+        %hi_codes = vector.slice %codes[16] : vector<32xi8> -> vector<16xi8>
+        %lo_x = vector.slice %x[0] : vector<32xbf16> -> vector<16xbf16>
+        %hi_x = vector.slice %x[16] : vector<32xbf16> -> vector<16xbf16>
+        %lo = func.call @llm.experts.bf16_signed_dot16(%lo_codes, %lo_x) : (vector<16xi8>, vector<16xbf16>) -> (f32)
+        %hi = func.call @llm.experts.bf16_signed_dot16(%hi_codes, %hi_x) : (vector<16xi8>, vector<16xbf16>) -> (f32)
+        %first = scalar.fmaf %lo, %low_scale, %prior : f32
+        %next = scalar.fmaf %hi, %high_scale, %first : f32
+        scf.yield %next : f32
       }
-      %minimum = scalar.negf %minimum_magnitude : f32
-      %input_values = vector.load %values[%chunk, 0] : view<[%chunks]x16xbf16> -> vector<16xbf16>
-      %term = func.call @llm.experts.bf16_affine_dot16(%codes, %input_values, %scale, %minimum) : (vector<16xi8>, vector<16xbf16>, f32, f32) -> (f32)
-      %next = scalar.addf %prior, %term : f32
-      scf.yield %next : f32
+      scf.yield %sum : f32
+    } else {
+      %chunks = index.div %width, %sixteen : index
+      %values = buffer.view %input[%input_origin] : buffer -> view<[%chunks]x16xbf16>
+      %is_q5 = index.cmp eq, %tag, %q5 : index
+      %sum = scf.for %chunk = [%lane to %chunks step %thirtytwo](%prior = %zero_f : f32) -> (f32) {
+        %block = index.div %chunk, %sixteen : index
+        %group_index = index.div %chunk, %two : index
+        %group = index.rem %group_index, %eight : index
+        %half = index.rem %chunk, %two : index
+        %codes, %scale, %minimum_magnitude = scf.if %is_q5 -> (vector<16xi8>, f32, f32) {
+          %codes, %scale, %minimum = template.apply<@ggml.q5k.chunk>(%weight, %weight_origin, %block, %group, %half) : (buffer, offset, index, index, index) -> (vector<16xi8>, f32, f32)
+          scf.yield %codes, %scale, %minimum : vector<16xi8>, f32, f32
+        } else {
+          %codes, %scale, %minimum = func.call @ggml_q4k_chunk(%weight, %weight_origin, %block, %group, %half) : (buffer, offset, index, index, index) -> (vector<16xi8>, f32, f32)
+          scf.yield %codes, %scale, %minimum : vector<16xi8>, f32, f32
+        }
+        %minimum = scalar.negf %minimum_magnitude : f32
+        %input_values = vector.load %values[%chunk, 0] : view<[%chunks]x16xbf16> -> vector<16xbf16>
+        %term = func.call @llm.experts.bf16_affine_dot16(%codes, %input_values, %scale, %minimum) : (vector<16xi8>, vector<16xbf16>, f32, f32) -> (f32)
+        %next = scalar.addf %prior, %term : f32
+        scf.yield %next : f32
+      }
+      scf.yield %sum : f32
     }
     scf.yield %sum : f32
   }
   func.return %result : f32
+}
+
+func.decl @ggml.lowbit256.row_group(%is_q2: i1, %weight: buffer, %row: offset, %group32: index) -> (vector<32xf32>)
+
+func.def inline @llm.experts.bf16_partial_lowbit(%tag: index, %width: index, %input_origin: offset, %weight_origin: offset, %lane: index, %input: buffer, %weight: buffer) -> (f32) {
+  %thirtytwo = index.constant 32 : index
+  %zero_f = scalar.constant 0.0 : f32
+  %q2 = index.constant 10 : index
+  %iq3 = index.constant 18 : index
+  %is_q2 = index.cmp eq, %tag, %q2 : index
+  %is_iq3 = index.cmp eq, %tag, %iq3 : index
+  %lowbit = scalar.ori %is_q2, %is_iq3 : i1
+  %result = scf.if %lowbit -> (f32) {
+    %groups = index.div %width, %thirtytwo : index
+    %values = buffer.view %input[%input_origin] : buffer -> view<[%groups]x32xbf16>
+    %sum = scf.for %group = [%lane to %groups step %thirtytwo](%prior = %zero_f : f32) -> (f32) {
+      %weights = func.call @ggml.lowbit256.row_group(%is_q2, %weight, %weight_origin, %group) : (i1, buffer, offset, index) -> (vector<32xf32>)
+      %x = vector.load %values[%group, 0] : view<[%groups]x32xbf16> -> vector<32xbf16>
+      %x_f32 = vector.extf %x : vector<32xbf16> to vector<32xf32>
+      %next = vector.dotf<reassoc|contract> %weights, %x_f32, %prior : vector<32xf32>, vector<32xf32>, f32
+      scf.yield %next : f32
+    }
+    scf.yield %sum : f32
+  } else {
+    %sum = func.call @llm.experts.bf16_classic_partial(%tag, %width, %input_origin, %weight_origin, %lane, %input, %weight) : (index, index, offset, offset, index, buffer, buffer) -> (f32)
+    scf.yield %sum : f32
+  }
+  func.return %result : f32
+}
+
+template.decl @ggml.iq256.values(%tag: index, %weight: buffer, %origin: offset, %group: index) -> (vector<32xf32>)
+
+func.def inline @llm.experts.bf16_partial_iq2(%tag: index, %width: index, %input_origin: offset, %weight_origin: offset, %lane: index, %input: buffer, %weight: buffer) -> (f32) {
+  %iq2_xxs = index.constant 16 : index
+  %iq2_xs = index.constant 17 : index
+  %is_iq2_xxs = index.cmp eq, %tag, %iq2_xxs : index
+  %is_iq2_xs = index.cmp eq, %tag, %iq2_xs : index
+  %is_iq2 = scalar.ori %is_iq2_xxs, %is_iq2_xs : i1
+  %iq3_s = index.constant 21 : index
+  %iq2_s = index.constant 22 : index
+  %third = index.cmp eq, %tag, %iq3_s : index
+  %second = index.cmp eq, %tag, %iq2_s : index
+  %iq_s = scalar.ori %third, %second : i1
+  %iq = scalar.ori %is_iq2, %iq_s : i1
+  %result = scf.if %iq -> (f32) {
+    %eight = index.constant 8 : index
+    %bytes3 = index.constant 110 : offset
+    %bytes2 = index.constant 82 : offset
+    %block_bytes = scf.select %third, %bytes3, %bytes2 : offset
+    %thirty_two = index.constant 32 : index
+    %zero = scalar.constant 0.0 : f32
+    %groups = index.div %width, %thirty_two : index
+    %values = buffer.view %input[%input_origin] : buffer -> view<[%groups]x32xbf16>
+    %sum = scf.for %group = [%lane to %groups step %thirty_two](%prior = %zero : f32) -> (f32) {
+      %w = scf.if %iq_s -> (vector<32xf32>) {
+        %block = index.div %group, %eight : index
+        %within = index.rem %group, %eight : index
+        %delta = index.scale %block, %block_bytes : index, offset -> offset
+        %origin = index.add %weight_origin, %delta : offset
+        %value = scf.if %third -> (vector<32xf32>) {
+          %decoded = template.apply<@ggml.iq256.values>(%iq3_s, %weight, %origin, %within) : (index, buffer, offset, index) -> (vector<32xf32>)
+          scf.yield %decoded : vector<32xf32>
+        } else {
+          %decoded = template.apply<@ggml.iq256.values>(%iq2_s, %weight, %origin, %within) : (index, buffer, offset, index) -> (vector<32xf32>)
+          scf.yield %decoded : vector<32xf32>
+        }
+        scf.yield %value : vector<32xf32>
+      } else {
+        %value = func.call @ggml_iq2_row_values32(%tag, %weight, %weight_origin, %group) : (index, buffer, offset, index) -> (vector<32xf32>)
+        scf.yield %value : vector<32xf32>
+      }
+      %x_bf16 = vector.load %values[%group, 0] : view<[%groups]x32xbf16> -> vector<32xbf16>
+      %x = vector.extf %x_bf16 : vector<32xbf16> to vector<32xf32>
+      %dot = vector.dotf<reassoc|contract> %w, %x, %prior : vector<32xf32>, vector<32xf32>, f32
+      scf.yield %dot : f32
+    }
+    scf.yield %sum : f32
+  } else {
+    %sum = func.call @llm.experts.bf16_partial_lowbit(%tag, %width, %input_origin, %weight_origin, %lane, %input, %weight) : (index, index, offset, offset, index, buffer, buffer) -> (f32)
+    scf.yield %sum : f32
+  }
+  func.return %result : f32
+}
+
+func.def public inline @llm.experts.bf16_partial(%tag: index, %width: index, %input_origin: offset, %weight_origin: offset, %lane: index, %input: buffer, %weight: buffer) -> (f32) {
+  %groups, %unused = func.call pure @ggml_ultralow_geometry(%tag) : (index) -> (index, offset)
+  %zero = index.constant 0 : index
+  %ultralow = index.cmp ne, %groups, %zero : index
+  %mxfp4_tag = index.constant 39 : index
+  %mxfp4 = index.cmp eq, %tag, %mxfp4_tag : index
+  %lowbit = scalar.ori %ultralow, %mxfp4 : i1
+  %sum = scf.if %lowbit -> (f32) {
+    %value = func.call @llm_experts_lowbit_bf16_partial(%mxfp4, %tag, %width, %input_origin, %weight_origin, %lane, %input, %weight) : (i1, index, index, offset, offset, index, buffer, buffer) -> (f32)
+    scf.yield %value : f32
+  } else {
+    %value = func.call @llm.experts.bf16_partial_iq2(%tag, %width, %input_origin, %weight_origin, %lane, %input, %weight) : (index, index, offset, offset, index, buffer, buffer) -> (f32)
+    scf.yield %value : f32
+  }
+  func.return %sum : f32
 }
 
 func.decl @llm.experts.active(%rows: index, %multiplier: index, %row: index, %count: buffer) -> (i1)

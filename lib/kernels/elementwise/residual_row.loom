@@ -4,7 +4,16 @@
 
 template.decl @llm.residual_add_f32.row(%hidden_size0: index, %row_count0: index, %row0: index, %lhs: buffer, %rhs: buffer, %output: buffer)
 
+template.decl @llm.residual_add_f32.row_impl(%hidden_size0: index, %row_count0: index, %row0: index, %scaled: i1, %factor: f32, %lhs: buffer, %rhs: buffer, %output: buffer)
+
 template.def<@llm.residual_add_f32.row> device @llm_residual_add_f32_row(%hidden_size0: index, %row_count0: index, %row0: index, %lhs: buffer, %rhs: buffer, %output: buffer) {
+  %scaled = scalar.constant false : i1
+  %one = scalar.constant 1.0 : f32
+  template.apply<@llm.residual_add_f32.row_impl>(%hidden_size0, %row_count0, %row0, %scaled, %one, %lhs, %rhs, %output) : (index, index, index, i1, f32, buffer, buffer, buffer)
+  template.return
+}
+
+template.def<@llm.residual_add_f32.row_impl> device @llm_residual_add_f32_row_impl(%hidden_size0: index, %row_count0: index, %row0: index, %scaled: i1, %factor: f32, %lhs: buffer, %rhs: buffer, %output: buffer) {
   %hidden_size = index.assume %hidden_size0 [range(%hidden_size0, 4, 32768), multiple_of(%hidden_size0, 4)] : index
   %row_count, %row = index.assume %row_count0, %row0 [range(%row_count0, 1, 512), lt(%row0, %row_count0)] : index, index
   %workgroup = kernel.workgroup.id<x> : index
@@ -25,7 +34,15 @@ template.def<@llm.residual_add_f32.row> device @llm_residual_add_f32_row(%hidden
     %output_view = buffer.view %output[%c0_offset] : buffer -> view<[%row_count]x[%vector_count]x4xf32>
     %lhs_values = vector.load %lhs_view[%row, %vector, %zero] : view<[%row_count]x[%vector_count]x4xf32> -> vector<4xf32>
     %rhs_values = vector.load %rhs_view[%row, %vector, %zero] : view<[%row_count]x[%vector_count]x4xf32> -> vector<4xf32>
-    %result = vector.addf<nnan|ninf|nsz> %lhs_values, %rhs_values : vector<4xf32>
+    // Keep the scale rounded in F32 before the addition, as with two launches.
+    %delta = scf.if %scaled -> (vector<4xf32>) {
+      %factor4 = vector.splat %factor : vector<4xf32>
+      %result = vector.mulf %rhs_values, %factor4 : vector<4xf32>
+      scf.yield %result : vector<4xf32>
+    } else {
+      scf.yield %rhs_values : vector<4xf32>
+    }
+    %result = vector.addf<nnan|ninf|nsz> %lhs_values, %delta : vector<4xf32>
     vector.store %result, %output_view[%row, %vector, %zero] : vector<4xf32>, view<[%row_count]x[%vector_count]x4xf32>
   }
   template.return

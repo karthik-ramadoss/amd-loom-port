@@ -167,11 +167,85 @@ def sensitivity_audit(h):
     return result
 
 
+def decode_gate_up_fixtures(h):
+    yield (
+        "template.decl @llm.projection.gated_base(%T:index,%K:index,%N:index,"
+        "%gt:index,%ut:index,%gb:index,%ub:index,%count:buffer,%input:buffer,"
+        "%gw:view<[%gb]xi8>,%uw:view<[%ub]xi8>,%output:buffer)\n"
+    )
+    width = 256
+    for gate_tag, up_tag, columns in ((12, 13, 33), (14, 8, 128)):
+        gate = weights(h, gate_tag, 0, width, columns)
+        up = weights(h, up_tag, 1, width, columns)
+        for active in (0, 1):
+            name = f"gate_up_decode_{gate_tag}_{up_tag}_n{columns}_a{active}"
+            inputs = input_row(0, width) if active else [math.nan] * width
+            answers = []
+            for column in range(columns):
+                value = 0.0
+                if active:
+                    g = dot(h, gate_tag, 0, column, 0, width, 1, active)
+                    u = dot(h, up_tag, 1, column, 0, width, 1, active)
+                    value = g / (1.0 + math.exp(-g)) * u
+                answers.append(value)
+            yield h.bank(name + ".input", struct.pack(f"<{width}f", *inputs))
+            yield h.bank(name + ".gate", gate)
+            yield h.bank(name + ".up", up)
+            yield h.bank(name + ".answer", struct.pack(f"<{columns}f", *answers))
+            args = "%count:buffer,%input:buffer,%gate:buffer,%up:buffer,%out:buffer"
+            yield (
+                f"func.def @{name}.init(%input:buffer,%gate:buffer,%up:buffer) {{\n"
+                + h.copy_body(name + ".input", "input", width, "f32")
+                + h.copy_body(name + ".gate", "gate", len(gate), "i8")
+                + h.copy_body(name + ".up", "up", len(up), "i8")
+                + "  func.return\n}\n"
+                + f"func.def @{name}.expected({args}) {{\n"
+                + h.copy_body(name + ".answer", "out", columns, "f32")
+                + "  func.return\n}\n"
+            )
+            yield f"""command.def @{name}.actual() launch({args}) {{
+  %origin = index.constant 0 : offset
+  %T = index.constant 1 : index
+  %K = index.constant {width} : index
+  %N = index.constant {columns} : index
+  %gt = index.constant {gate_tag} : index
+  %ut = index.constant {up_tag} : index
+  %gb = index.constant {len(gate)} : index
+  %ub = index.constant {len(up)} : index
+  %gw = buffer.view %gate[%origin] : buffer -> view<[%gb]xi8>
+  %uw = buffer.view %up[%origin] : buffer -> view<[%ub]xi8>
+  template.apply<@llm.projection.gated_base>(%T,%K,%N,%gt,%ut,%gb,%ub,%count,%input,%gw,%uw,%out) : (index,index,index,index,index,index,index,buffer,buffer,view<[%gb]xi8>,view<[%ub]xi8>,buffer)
+  command.return
+}}
+check.scenario @{name}.witness {{
+  check.trial[1](%trial:index,%entropy:check.entropy) {{
+    %count = check.generate.fill value({active}) : tensor<3xi32>
+    %input = check.generate.fill value(-23.0) : tensor<{width}xf32>
+    %gate = check.generate.fill value(-23) : tensor<{len(gate)}xi8>
+    %up = check.generate.fill value(-23) : tensor<{len(up)}xi8>
+    %owner = check.generate.fill value(-991.0) : tensor<{columns+8}xf32>
+    %out = check.tensor.view %owner offset(16) : tensor<{columns+8}xf32> -> tensor<{columns}xf32>
+    %prefix = check.tensor.view %owner offset(0) : tensor<{columns+8}xf32> -> tensor<4xf32>
+    %suffix = check.tensor.view %owner offset({(columns+4)*4}) : tensor<{columns+8}xf32> -> tensor<4xf32>
+    check.generate<@{name}.init>(%input,%gate,%up) : (tensor<{width}xf32>,tensor<{len(gate)}xi8>,tensor<{len(up)}xi8>) -> ()
+    check.compare<@{name}.actual,@{name}.expected>(%count,%input,%gate,%up,%out) : (tensor<3xi32>,tensor<{width}xf32>,tensor<{len(gate)}xi8>,tensor<{len(up)}xi8>,tensor<{columns}xf32>) -> () {{
+      check.expect.approximate actual(%out) expected(%out) atol(0.00001) rtol(0.00001) nan(same) : tensor<{columns}xf32>,tensor<{columns}xf32>
+      check.expect.bitwise actual(%prefix) expected(%prefix) : tensor<4xf32>
+      check.expect.bitwise actual(%suffix) expected(%suffix) : tensor<4xf32>
+    }}
+  }}
+  check.return
+}}
+"""
+            if active and columns >= 128 and columns % 32 == 0:
+                yield f"check.benchmark<@{name}.witness> @bench_{name}\n"
+
+
 def emit(h, mode, destination):
     if mode == "audit":
         Path(destination).write_text(json.dumps(sensitivity_audit(h), indent=2) + "\n")
         return
-    assert mode in ("tiny", "full")
+    assert mode in ("tiny", "full", "decode")
     cases = [(0, (8, 12, 14), 1, 1, 64, 32)]
     if mode == "full":
         # Expanded only after the actual tiny SOURCE/BC pair passed. Keep all
@@ -241,7 +315,8 @@ def emit(h, mode, destination):
         "template.decl @llm.projection.policy_qkv(%profile:index,%T:index,%K:index,%Q:index,%KV:index,%qt:index,%kt:index,%vt:index,%qb:index,%kb:index,%vb:index,%count:buffer,%input:buffer,%qw:view<[%qb]xi8>,%kw:view<[%kb]xi8>,%vw:view<[%vb]xi8>,%q:buffer,%k:buffer,%v:buffer)\n"
     )
     matrix_cases = []
-    if mode == "full":
+    decode = mode == "decode"
+    if mode == "full" or decode:
         out.append(
             "template.decl @llm.projection.matrix_qkv_fallback(%T:index,%K:index,%Q:index,%KV:index,%qt:index,%kt:index,%vt:index,%qb:index,%kb:index,%vb:index,%count:buffer,%input:buffer,%qw:view<[%qb]xi8>,%kw:view<[%kb]xi8>,%vw:view<[%vb]xi8>,%q:buffer,%k:buffer,%v:buffer)\n"
         )
@@ -251,20 +326,61 @@ def emit(h, mode, destination):
             for rows, active in ((1, 0), (1, 1), (16, 3))
         ]
         matrix_cases += [(1, (13, 8, 30), 17, active, 13, 7) for active in (0, 3, 17)]
+    if decode:
+        cases = []
+        matrix_cases = [
+            (1, tags, 1, active, query, kv)
+            for tags, query, kv in (
+                ((12, 13, 14), 13, 7),
+                ((8, 14, 13), 257, 65),
+                ((12, 12, 8), 512, 128),
+            )
+            for active in (0, 1)
+        ]
     out.append(h.fixture_config(tokens=512))
     variants = [(False, case) for case in cases] + [
         (True, case) for case in matrix_cases
     ]
-    for matrix, (profile, tags, rows, active, query_width, kv_width) in variants:
-        width = 256
+    variants = [
+        (False, matrix, case, 1024 if decode and case[-2] > 32 else 256)
+        for matrix, case in variants
+    ]
+    if decode:
+        variants += [
+            (True, True, case, width)
+            for case in matrix_cases
+            if case[-2] == 13
+            for width in (256, 768)
+        ]
+        out.append(
+            "kernel.decl @llm.rmsnorm.pack_canonical_q8_1_x4_singleton(%width:index)"
+            " launch(%w:index,%epsilon:f32,%count:buffer,%input:buffer,%gamma:buffer,%output:buffer)\n"
+            "kernel.decl @llm.projection.decode_qkv(%query:index,%kv:index)"
+            " launch(%w:index,%q:index,%k:index,%qt:index,%kt:index,%vt:index,%packed:buffer,"
+            "%qw:buffer,%kw:buffer,%vw:buffer,%qo:buffer,%ko:buffer,%vo:buffer)\n"
+        )
+    for (
+        rms,
+        matrix,
+        (profile, tags, rows, active, query_width, kv_width),
+        width,
+    ) in variants:
         name = f"policy_qkv_p{profile}_{tags[0]}_{tags[1]}_{tags[2]}_t{rows}_a{active}_q{query_width}_kv{kv_width}"
         if matrix:
             name = f"matrix_{name}"
+        if rms:
+            name = f"rms_{name}" + (f"_k{width}" if width != 256 else "")
         roles = list(zip(("q", "k", "v"), tags, (query_width, kv_width, kv_width)))
         inputs = [
             input_row(row, width) if row < active else [math.nan] * width
             for row in range(rows)
         ]
+        if rms:
+            # Residual 1 with epsilon 3 gives exactly 1/2 before gamma.
+            # The ordinary scalar quantization oracle therefore still applies.
+            gamma = [2 * value for value in input_row(0, width)]
+            out.append(h.bank(name + ".gamma", struct.pack(f"<{width}f", *gamma)))
+            inputs = [[1.0] * width] if active else inputs
         out.append(
             h.bank(
                 name + ".input",
@@ -301,20 +417,35 @@ def emit(h, mode, destination):
             types.append(f"tensor<{len(wire)}xi8>")
             compare += f"      check.expect.bitwise actual(%{role}w_owner) expected(%{role}w_owner) : tensor<{len(wire)+512}xi8>\n"
         init_args = "%input:buffer,%qw:buffer,%kw:buffer,%vw:buffer"
+        if rms:
+            init_args += ",%gamma:buffer"
+            init += h.copy_body(name + ".gamma", "gamma", width, "f32")
         out.append(
             f"func.def @{name}.init({init_args}) {{\n" + init + "  func.return\n}\n"
         )
         args = "%count:buffer,%input:buffer,%qw:buffer,%kw:buffer,%vw:buffer,%q:buffer,%k:buffer,%v:buffer"
+        if rms:
+            args += ",%gamma:buffer"
         out.append(
             f"func.def @{name}.expected({args}) {{\n" + expected + "  func.return\n}\n"
         )
+        rms_launch = f"""  %epsilon = scalar.constant 3.0 : f32
+  %bytes = index.constant {width // 128 * 144} : offset
+  %packet = buffer.alloca<global> align(256) %bytes : buffer
+  kernel.launch @llm.rmsnorm.pack_canonical_q8_1_x4_singleton[%K](%K,%epsilon,%count,%input,%gamma,%packet) : [index](index,f32,buffer,buffer,buffer,buffer)
+  kernel.launch @llm.projection.decode_qkv[%Q,%KV](%K,%Q,%KV,%qt,%kt,%vt,%packet,%qweight,%kweight,%vweight,%q,%k,%v) : [index,index](index,index,index,index,index,index,buffer,view<[%qb]xi8>,view<[%kb]xi8>,view<[%vb]xi8>,buffer,buffer,buffer)
+"""
         out.append(
             f"command.def @{name}.actual() launch({args}) {{\n  %profile = index.constant {profile} : index\n  %T = index.constant {rows} : index\n  %K = index.constant {width} : index\n  %Q = index.constant {query_width} : index\n  %KV = index.constant {kv_width} : index\n  %origin = index.constant 0 : offset\n"
             + constants
             + (
-                "  template.apply<@llm.projection.matrix_qkv_fallback>(%T,%K,%Q,%KV,%qt,%kt,%vt,%qb,%kb,%vb,%count,%input,%qweight,%kweight,%vweight,%q,%k,%v) : (index,index,index,index,index,index,index,index,index,index,buffer,buffer,view<[%qb]xi8>,view<[%kb]xi8>,view<[%vb]xi8>,buffer,buffer,buffer)\n"
-                if matrix
-                else "  template.apply<@llm.projection.policy_qkv>(%profile,%T,%K,%Q,%KV,%qt,%kt,%vt,%qb,%kb,%vb,%count,%input,%qweight,%kweight,%vweight,%q,%k,%v) : (index,index,index,index,index,index,index,index,index,index,index,buffer,buffer,view<[%qb]xi8>,view<[%kb]xi8>,view<[%vb]xi8>,buffer,buffer,buffer)\n"
+                rms_launch
+                if rms
+                else (
+                    "  template.apply<@llm.projection.matrix_qkv_fallback>(%T,%K,%Q,%KV,%qt,%kt,%vt,%qb,%kb,%vb,%count,%input,%qweight,%kweight,%vweight,%q,%k,%v) : (index,index,index,index,index,index,index,index,index,index,buffer,buffer,view<[%qb]xi8>,view<[%kb]xi8>,view<[%vb]xi8>,buffer,buffer,buffer)\n"
+                    if matrix
+                    else "  template.apply<@llm.projection.policy_qkv>(%profile,%T,%K,%Q,%KV,%qt,%kt,%vt,%qb,%kb,%vb,%count,%input,%qweight,%kweight,%vweight,%q,%k,%v) : (index,index,index,index,index,index,index,index,index,index,index,buffer,buffer,view<[%qb]xi8>,view<[%kb]xi8>,view<[%vb]xi8>,buffer,buffer,buffer)\n"
+                )
             )
             + "  command.return\n}\n"
         )
@@ -343,17 +474,28 @@ def emit(h, mode, destination):
                     compare += f"      check.expect.bitwise actual(%{role}_inactive) expected(%{role}_inactive) : tensor<{(rows-active)*columns}xf32>\n"
         init_types = [types[1]] + types[2:]
         types += [f"tensor<{rows*columns}xf32>" for _, _, columns in roles]
+        gamma_arg = ""
+        if rms:
+            gamma_type = f"tensor<{width}xf32>"
+            out.append(
+                f"    %gamma = check.generate.fill value(-23.0) : {gamma_type}\n"
+            )
+            init_types.append(gamma_type)
+            types.append(gamma_type)
+            gamma_arg = ",%gamma"
         out.append(
-            f"    check.generate<@{name}.init>(%input,%qw,%kw,%vw) : ({','.join(init_types)}) -> ()\n    check.compare<@{name}.actual,@{name}.expected>(%count,%input,%qw,%kw,%vw,%q,%k,%v) : ({','.join(types)}) -> () {{\n"
+            f"    check.generate<@{name}.init>(%input,%qw,%kw,%vw{gamma_arg}) : ({','.join(init_types)}) -> ()\n    check.compare<@{name}.actual,@{name}.expected>(%count,%input,%qw,%kw,%vw,%q,%k,%v{gamma_arg}) : ({','.join(types)}) -> () {{\n"
             + compare
             + f"      check.expect.bitwise actual(%count_owner) expected(%count_owner) : tensor<11xi32>\n      check.expect.bitwise actual(%input_owner) expected(%input_owner) : tensor<{rows*width+8}xf32>\n    }}\n  }}\n  check.return\n}}\n"
         )
-        if (
+        if (decode and not rms and active == 1) or (
             rows == 17
             and active == 17
             and tags in ((12, 13, 8), (1, 1, 1), (30, 1, 30), (0, 0, 0))
         ):
             out.append(f"check.benchmark<@{name}.witness> @bench_{name}\n")
+    if decode:
+        out.extend(decode_gate_up_fixtures(h))
     Path(destination).write_text("".join(out))
 
 

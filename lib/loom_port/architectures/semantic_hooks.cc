@@ -8,18 +8,12 @@
 #include "tools/model/architectures/qwen35moe_capabilities.h"
 namespace hrx::loom_port::internal {
 namespace {
-bool QualifiedGemma4FrequencyProfile(const model::ModelDescriptor &m) {
-  const auto L = m.layers.size(), E = m.embedding_width,
-             Q = m.layers.empty() ? 0 : m.layers.front().query_heads,
-             P = m.layer_input_width;
-  if (m.routed_experts)
-    return L == 30 && E == 2816 && Q == 16 && P == 0;
-  return (L == 48 && E == 3840 && Q == 16 && P == 0) ||
-         (L == 60 && E == 5376 && Q == 32 && P == 0) ||
-         (L == 35 && E == 1536 && Q == 8 && P == 256 &&
-          m.shared_kv_layers == 20) ||
-         (L == 42 && E == 2560 && Q == 8 && P == 256 &&
-          m.shared_kv_layers == 18);
+bool PaddedDecoderDimensions(const model::ModelDescriptor &m) {
+  const auto L = m.layers.size(), E = m.embedding_width;
+  const auto P = m.layer_input_width, shared = m.shared_kv_layers;
+  return L && L <= 256 && E >= 128 && E <= 32768 && E % 32 == 0 &&
+         (P == 0 || P == 256) && P * L <= 32768 &&
+         (!shared || (P && shared < L && L - shared >= 2));
 }
 } // namespace
 bool ReadGemma4SourceFacts(FILE *, uint64_t, model::ModelDescriptor *m,
@@ -30,8 +24,14 @@ bool ReadGemma4SourceFacts(FILE *, uint64_t, model::ModelDescriptor *m,
   uint64_t pairs = 0;
   if (!frequency)
     return Fail(error, "missing Gemma4 frequency source role");
-  if (!QualifiedGemma4FrequencyProfile(*m))
-    return Fail(error, "unqualified Gemma4 proportional rotary profile");
+  if (!PaddedDecoderDimensions(*m) ||
+      m->value_head_width != m->key_head_width ||
+      m->rope.width != m->key_head_width)
+    return Fail(error, "invalid Gemma4 proportional rotary geometry");
+  for (const auto &layer : m->layers)
+    if (!layer.query_heads || layer.query_heads > 128 || !layer.kv_heads ||
+        layer.query_heads % layer.kv_heads)
+      return Fail(error, "invalid Gemma4 proportional rotary head grouping");
   if (!DeriveGemma4ProportionalRotaryPairs(*frequency, m->key_head_width,
                                            &pairs, error))
     return false;
@@ -84,8 +84,7 @@ bool EmitPaddedDecoderFacts(Producer &p, const model::ModelDescriptor &m,
         e.experts_per_token != 8 || e.feed_forward_width != 704 ||
         e.shared_feed_forward_width || e.leading_dense_layers)
       return Fail(error, "unsupported Gemma4 routed profile");
-  } else if (E < 128 || E > 32768 || E % 32 || (P != 0 && P != 256) ||
-             P * L > 32768 || (!P && m.shared_kv_layers)) {
+  } else if (!PaddedDecoderDimensions(m)) {
     return Fail(error, "unsupported Gemma4 dense geometry");
   }
   const auto pool = layout.pool_capacity, base = layout.cache_base;
@@ -143,13 +142,17 @@ bool EmitPaddedDecoderFacts(Producer &p, const model::ModelDescriptor &m,
       if (owner != expected || m.layers[i].kv_heads != m.layers[owner].kv_heads)
         return Fail(error, "invalid Gemma 3n KV producer");
     } else if (i >= producers) {
-      owner = producers;
-      for (size_t j = 0; j < producers; ++j)
-        if (m.layers[j].attention_window == m.layers[i].attention_window &&
-            m.layers[j].key_head_width == m.layers[i].key_head_width &&
-            m.layers[j].kv_heads == m.layers[i].kv_heads)
-          owner = j;
-      if (owner == producers)
+      // llama.cpp reuses the penultimate producer for sliding attention and
+      // the final producer for global attention.
+      if (producers < 2)
+        return Fail(error, "Gemma4 shared cache requires two KV producers");
+      const auto &consumer = m.layers[i];
+      owner = producers - (consumer.attention_window ? 2 : 1);
+      const auto &producer = m.layers[owner];
+      if (producer.attention_window != consumer.attention_window ||
+          producer.key_head_width != consumer.key_head_width ||
+          producer.value_head_width != consumer.value_head_width ||
+          producer.kv_heads != consumer.kv_heads)
         return Fail(error, "Gemma4 shared cache has no compatible producer");
     }
     owners.push_back(owner);
@@ -174,7 +177,7 @@ bool EmitPaddedDecoderFacts(Producer &p, const model::ModelDescriptor &m,
     if ((!altup &&
          !p.Tensor(l.tensors, "layer_output_scale", 1, 1, {0}, l.index)) ||
         !p.Tensor(l.tensors, "query_norm", H, 1, {0}, l.index) ||
-        ((!altup || owners[i] == i) &&
+        (owners[i] == i &&
          !p.Tensor(l.tensors, "key_norm", H, 1, {0}, l.index)))
       return false;
     if (altup &&
@@ -194,14 +197,13 @@ bool EmitPaddedDecoderFacts(Producer &p, const model::ModelDescriptor &m,
                                &o))
       return false;
     const bool publish = owners[i] == i;
-    const bool explicit_value = local || P;
+    const bool explicit_value = Role(l.tensors, "value") != nullptr;
     if (publish && !p.CanonicalProjection(l.tensors, "key", E, KV, l.index, &k))
       return false;
     if (publish && explicit_value) {
       if (!p.CanonicalProjection(l.tensors, "value", E, KV, l.index, &v))
         return false;
-    } else if (!explicit_value && Role(l.tensors, "value"))
-      return Fail(error, "Gemma4 routed global V must consume raw K");
+    }
     if (!p.CanonicalProjection(l.tensors, "ffn_gate", E, F, l.index, &g) ||
         !p.CanonicalProjection(l.tensors, "ffn_up", E, F, l.index, &u))
       return false;
@@ -210,12 +212,12 @@ bool EmitPaddedDecoderFacts(Producer &p, const model::ModelDescriptor &m,
                                "expert_branch_norm", "expert_router_scale"})
         if (!p.Tensor(l.tensors, role, E, 1, {0}, l.index))
           return false;
-      if (!p.Tensor(l.tensors, "ffn_down", F, E, {6, 8}, l.index, 2) ||
+      if (!p.Tensor(l.tensors, "ffn_down", F, E, {2, 6, 8}, l.index, 2) ||
           !p.Tensor(l.tensors, "expert_router", E, 128, {0}, l.index, 2) ||
           !p.Tensor(l.tensors, "expert_down_scale", 128, 1, {0}, l.index) ||
-          !p.TensorShape(l.tensors, "expert_gate_up", {E, 1408, 128}, {12},
-                         l.index) ||
-          !p.TensorShape(l.tensors, "expert_down", {704, E, 128}, {6, 8},
+          !p.TensorShape(l.tensors, "expert_gate_up", {E, 1408, 128},
+                         {2, 8, 12, 13}, l.index) ||
+          !p.TensorShape(l.tensors, "expert_down", {704, E, 128}, {2, 6, 7, 8},
                          l.index))
         return false;
       const auto *down = Role(l.tensors, "ffn_down"),
@@ -372,7 +374,7 @@ bool EmitGatedDeltaFacts(Producer &p, const model::ModelDescriptor &m,
   };
   const bool grouped = spec.mixer.grouped_gdn_inputs;
   const bool routed = spec.ffn == model::FeedForward::kRouted;
-  if (!m.ssm || m.layers.empty() || m.layers.size() > 64 ||
+  if (!m.ssm || m.layers.empty() || m.layers.size() > 128 ||
       (m.stored_layer_count && m.stored_layer_count < m.layers.size()))
     return Fail(
         error,
@@ -384,13 +386,21 @@ bool EmitGatedDeltaFacts(Producer &p, const model::ModelDescriptor &m,
   const uint64_t G = m.ssm->value_heads, K = m.ssm->key_heads;
   const uint64_t D = m.ssm->state_width, H = m.key_head_width;
   const uint64_t W = m.ssm->inner_width;
+  const bool yarn = m.rope.scaling_kind == "yarn";
   if (!E || !V || !F || !QH || !KH || QH % KH || !H ||
       H != m.value_head_width || !K || !G || G % K || !D || !W || W % D ||
       W / D != G || !m.ssm->convolution_kernel || !PositiveF32(m.rms_epsilon) ||
       !m.rope.width || m.rope.width % 2 || m.rope.width > H ||
       !PositiveF32(m.rope.base) || m.rope.base < 1 ||
-      m.rope.scaling_factor != 1 ||
-      (m.rope.scaling_kind != "none" && m.rope.scaling_kind != "linear"))
+      (yarn ? grouped || m.rope.base <= 1 || !m.rope.original_context ||
+                  !PositiveF32(m.rope.scaling_factor) ||
+                  !PositiveF32(m.rope.yarn_amplitude) ||
+                  !std::isfinite(m.rope.yarn_low) ||
+                  !std::isfinite(m.rope.yarn_high) || m.rope.yarn_low < 0 ||
+                  m.rope.yarn_high < m.rope.yarn_low ||
+                  m.rope.yarn_high > m.rope.width - 1
+            : m.rope.scaling_factor != 1 || (m.rope.scaling_kind != "none" &&
+                                             m.rope.scaling_kind != "linear")))
     return Fail(error,
                 "inconsistent Qwen numerical or unsupported rotary facts");
   uint64_t sections = 0;
@@ -401,6 +411,14 @@ bool EmitGatedDeltaFacts(Producer &p, const model::ModelDescriptor &m,
   if (!grouped &&
       (!Product(2, sections, &section_width) || section_width != m.rope.width))
     return Fail(error, "inconsistent Qwen rotary sections");
+  if (!grouped) {
+    // Token-only IMRoPE provides [position, position, position, 0].
+    // Reject schedules that need the stationary fourth coordinate.
+    const uint64_t pairs = m.rope.width / 2;
+    for (uint64_t axis = 0; axis < 3; ++axis)
+      if (m.rope.sections[axis] < (pairs + 2 - axis) / 3)
+        return Fail(error, "unsupported stationary Qwen IMRoPE pairs");
+  }
   uint64_t attention_width, query_gate_width, kv_width;
   if (!Product(QH, H, &attention_width) ||
       !Product(2, attention_width, &query_gate_width) ||
@@ -420,7 +438,7 @@ bool EmitGatedDeltaFacts(Producer &p, const model::ModelDescriptor &m,
     return Fail(error, "dense Qwen35 cannot consume routed experts");
   uint64_t gdn_count = 0, attention_count = 0;
   std::vector<std::vector<uint64_t>> routes, ffn, attention_projections,
-      gdn_projections, gdn_layouts, experts, shared;
+      gdn_projections, gdn_layouts, experts, shared, shared_router;
   for (size_t slot = 0; slot < m.layers.size(); ++slot) {
     const auto &l = m.layers[slot];
     layer = l.index;
@@ -433,17 +451,22 @@ bool EmitGatedDeltaFacts(Producer &p, const model::ModelDescriptor &m,
       return false;
     if (routed) {
       const auto X = m.routed_experts->expert_count;
+      const std::initializer_list<uint32_t> expert_formats{
+          8, 10, 12, 13, 14, 16, 17, 18, 21, 22, 23};
+      const auto *router = Role(t, "shared_router");
       if (!p.Tensor(t, "expert_router", E, X, {0}, l.index, 2) ||
-          !BindExpertMatrices(p, l, E, F, X, experts, {12, 14}, {12, 14, 8},
-                              {12, 13, 14, 8}) ||
-          !(grouped ? p.Tensor(t, "shared_router", E, 1, {1}, l.index, 1)
-                    : p.Tensor(t, "shared_router", E, 1, {0}, l.index,
-                               Role(t, "shared_router")
-                                   ? Role(t, "shared_router")->rank
-                                   : 1)))
+          !BindExpertMatrices(p, l, E, F, X, experts, expert_formats,
+                              expert_formats, expert_formats) ||
+          !router ||
+          !(grouped ? p.Tensor(t, "shared_router", E, 1, {0, 1, 30}, l.index,
+                               router->rank)
+                    : p.Tensor(t, "shared_router", E, 1, {0, 1}, l.index,
+                               router->rank)))
         return false;
+      shared_router.push_back({router->storage_type, router->byte_size});
       FfnValues values;
-      if (!BindSharedFfn(p, l, E, F, &values, {12, 14, 8}))
+      if (!BindSharedFfn(p, l, E, F, &values,
+                         {8, 12, 13, 14, 16, 17, 21, 22, 23, 30}))
         return false;
       AppendFfnFormatsRow(shared, values);
     } else if (!BindFfnProjections(p, l, E, {}, ffn))
@@ -479,21 +502,59 @@ bool EmitGatedDeltaFacts(Producer &p, const model::ModelDescriptor &m,
         p.Projection(output, W, E);
         gdn_layouts.push_back({packed ? 1u : 0u});
       } else {
-        if (!tensor(t, "recurrent_qkv", E, QKV, {}) ||
-            !tensor(t, "recurrent_gate", E, W, {}) ||
-            !tensor(t, "alpha", E, G, {}) || !tensor(t, "beta", E, G, {}))
+        const auto bind_pair = [&](const char *merged_role,
+                                   const char *left_role, uint64_t left_rows,
+                                   const char *right_role, uint64_t right_rows,
+                                   uint32_t &left_tag, uint64_t &left_bytes,
+                                   uint32_t &right_tag, uint64_t &right_bytes) {
+          if (const auto *merged = Role(t, merged_role)) {
+            if (Role(t, left_role) || Role(t, right_role))
+              return Fail(error, "ambiguous fused GDN projection role: " +
+                                     std::string(merged_role));
+            uint64_t rows;
+            if (!Sum(left_rows, right_rows, &rows) ||
+                !tensor(t, merged_role, E, rows, {}))
+              return false;
+            left_tag = right_tag = merged->storage_type;
+            return model::EncodedTensorByteSize(left_tag, E, left_rows,
+                                                &left_bytes) &&
+                   model::EncodedTensorByteSize(right_tag, E, right_rows,
+                                                &right_bytes);
+          }
+          if (!tensor(t, left_role, E, left_rows, {}) ||
+              !tensor(t, right_role, E, right_rows, {}))
+            return false;
+          const auto &left = *Role(t, left_role), &right = *Role(t, right_role);
+          left_tag = left.storage_type;
+          right_tag = right.storage_type;
+          left_bytes = left.byte_size;
+          right_bytes = right.byte_size;
+          return true;
+        };
+        GdnProjectionValues values{E,
+                                   QKV,
+                                   W,
+                                   G,
+                                   0,
+                                   0,
+                                   0,
+                                   0,
+                                   output.storage_type,
+                                   0,
+                                   0,
+                                   0,
+                                   0,
+                                   output.byte_size};
+        if (!bind_pair("recurrent_qkv_gate", "recurrent_qkv", QKV,
+                       "recurrent_gate", W, values.qkv_tag, values.qkv_bytes,
+                       values.gate_tag, values.gate_bytes) ||
+            !bind_pair("recurrent_beta_alpha", "beta", G, "alpha", G,
+                       values.beta_tag, values.beta_bytes, values.alpha_tag,
+                       values.alpha_bytes) ||
+            !BuildGdnProjectionConfig(p, values, gdn_projections))
           return false;
-        const auto &qkv = *Role(t, "recurrent_qkv"),
-                   &gate = *Role(t, "recurrent_gate"),
-                   &alpha = *Role(t, "alpha"), &beta = *Role(t, "beta");
-        if (!BuildGdnProjectionConfig(
-                p,
-                {E, QKV, W, G, qkv.storage_type, gate.storage_type,
-                 alpha.storage_type, beta.storage_type, output.storage_type,
-                 qkv.byte_size, gate.byte_size, alpha.byte_size, beta.byte_size,
-                 output.byte_size},
-                gdn_projections))
-          return false;
+        gdn_layouts.push_back({Role(t, "recurrent_qkv_gate") ? 1u : 0u,
+                               Role(t, "recurrent_beta_alpha") ? 1u : 0u});
       }
     } else if (l.kind == model::LayerKind::kAttention) {
       if (!l.attention_ordinal || *l.attention_ordinal != attention_count ||
@@ -521,9 +582,9 @@ bool EmitGatedDeltaFacts(Producer &p, const model::ModelDescriptor &m,
     } else
       return Fail(error, "unsupported Qwen layer kind");
   }
-  // These are the complete consumers' actual ordinal bounds, not a checkpoint
-  // layer ratio. Both lookup products currently require at least one row.
-  if (!gdn_count || gdn_count > 48 || !attention_count || attention_count > 16)
+  // The two lookup products require at least one row. Ordinals are compact
+  // within each route and share the layer-count envelope above.
+  if (!gdn_count || !attention_count)
     return Fail(error, "unsupported Qwen recurrent/attention ordinal counts");
   RecurrentSizes recurrent;
   uint64_t layer_bytes, state_bytes;
@@ -616,6 +677,8 @@ bool EmitGatedDeltaFacts(Producer &p, const model::ModelDescriptor &m,
   p.KeyedLayerLookup("loom_port.config.attention_projections",
                      attention_projections);
   p.KeyedLayerLookup("loom_port.config.gdn_projections", gdn_projections);
+  if (!grouped)
+    p.KeyedLayerLookup("loom_port.config.gdn_fused_projections", gdn_layouts);
   if (grouped) {
     p.KeyedLayerLookup("loom_port.config.gdn_grouped_qkvz", gdn_layouts);
     p.Index("llm.experts.bf16.expert_count", m.routed_experts->expert_count);
@@ -628,9 +691,188 @@ bool EmitGatedDeltaFacts(Producer &p, const model::ModelDescriptor &m,
             m.routed_experts->experts_per_token);
     p.KeyedLayerLookup("loom_port.config.layer_experts", experts);
     p.KeyedLayerLookup("loom_port.config.layer_shared_ffn", shared);
+    p.KeyedLayerLookup("loom_port.config.layer_shared_router", shared_router);
   } else {
     p.KeyedLayerLookup("loom_port.config.layer_ffn", ffn);
   }
+  return true;
+}
+
+bool EmitNemotronHFacts(Producer &p, const model::ModelDescriptor &m,
+                        const ConfigurationSettings &o,
+                        const model::ArchitectureSpec &spec,
+                        const OrdinaryLayout &layout,
+                        const OrdinaryEmbeddingFacts &embedding) {
+  auto *error = p.error;
+  if (!m.ssm || !m.routed_experts || m.layers.empty() || m.layers.size() > 64 ||
+      m.embedding_width < 1024 || m.embedding_width > 8192 ||
+      m.embedding_width % 128 || m.key_head_width != 128 ||
+      m.value_head_width != 128 || !m.rope.width || m.rope.width > 128 ||
+      m.rope.width % 2 || !PositiveF32(m.rms_epsilon) ||
+      !PositiveF32(m.rope.base) || m.rope.scaling_factor != 1 ||
+      (m.rope.scaling_kind != "linear" && m.rope.scaling_kind != "none"))
+    return Fail(error, "unsupported Nemotron H numerical profile");
+  const auto E = m.embedding_width, V = m.vocabulary_size;
+  const auto H = m.key_head_width, W = m.ssm->inner_width;
+  const auto D = m.ssm->state_width, G = m.ssm->key_heads;
+  const auto N = m.ssm->value_heads, taps = m.ssm->convolution_kernel;
+  const auto &x = *m.routed_experts;
+  const auto F = x.feed_forward_width, S = x.shared_feed_forward_width;
+  if (!W || !D || !G || !N || W % N || N % G || taps < 2 || taps > 8 ||
+      x.expert_count < 32 || x.expert_count > 256 || x.experts_per_token < 1 ||
+      x.experts_per_token > 8 || !F || !S)
+    return Fail(error, "unsupported Nemotron H SSM or expert geometry");
+  const uint64_t conv_width = W + 2 * G * D;
+  const uint64_t input_width = W + conv_width + N;
+  if (m.ssm->convolution_history_elements != (taps - 1) * conv_width ||
+      m.ssm->recurrent_state_elements != D * W)
+    return Fail(error, "inconsistent Nemotron H persistent state geometry");
+
+  ConfigRows routes, attention, mamba, experts, shared;
+  std::vector<LayerRotaryFacts> rotary;
+  uint64_t attention_count = 0, recurrent_count = 0, expert_count = 0;
+  uint64_t attention_query_width = 0, attention_kv_width = 0;
+  for (size_t slot = 0; slot < m.layers.size(); ++slot) {
+    const auto &l = m.layers[slot];
+    if (l.index != slot ||
+        !p.Tensor(l.tensors, "input_norm", E, 1, {0}, l.index))
+      return Fail(error, "invalid Nemotron H layer identity or norm");
+    if (l.kind == model::LayerKind::kAttention) {
+      if (!l.attention_ordinal || *l.attention_ordinal != attention_count ||
+          l.recurrent_ordinal || !l.kv_heads || l.feed_forward_width)
+        return Fail(error, "invalid Nemotron H attention schedule");
+      AttentionSizes sizes;
+      ConfigRows row;
+      if (!ComputeAttentionSizes(l.query_heads, l.kv_heads, H, H, &sizes,
+                                 error) ||
+          !BindCanonicalAttentionMatrices(p, l, E, sizes, row))
+        return false;
+      attention.push_back(row.front());
+      if ((attention_query_width &&
+           attention_query_width != sizes.query_width) ||
+          (attention_kv_width && attention_kv_width != sizes.key_width))
+        return Fail(error, "varying Nemotron attention geometry");
+      attention_query_width = sizes.query_width;
+      attention_kv_width = sizes.key_width;
+      routes.push_back({0, l.index, attention_count++});
+    } else if (l.kind == model::LayerKind::kMamba2) {
+      if (!l.recurrent_ordinal || *l.recurrent_ordinal != recurrent_count ||
+          l.attention_ordinal || l.kv_heads || l.feed_forward_width ||
+          !p.Tensor(l.tensors, "mamba_convolution", taps, conv_width, {0},
+                    l.index, 2) ||
+          !p.Tensor(l.tensors, "mamba_convolution_bias", conv_width, 1, {0},
+                    l.index) ||
+          !p.Tensor(l.tensors, "mamba_dt_bias", N, 1, {0}, l.index) ||
+          !p.TensorShape(l.tensors, "mamba_decay", {1, N}, {0}, l.index) ||
+          !p.TensorShape(l.tensors, "mamba_skip", {1, N}, {0}, l.index) ||
+          !p.TensorShape(l.tensors, "mamba_norm", {W / G, G}, {0}, l.index))
+        return Fail(error, "invalid Nemotron H Mamba2 layer");
+      CanonicalProjectionFacts input, output;
+      if (!p.CanonicalProjection(l.tensors, "mamba_input", E, input_width,
+                                 l.index, &input) ||
+          !p.CanonicalProjection(l.tensors, "mamba_output", W, E, l.index,
+                                 &output))
+        return false;
+      mamba.push_back({input.storage_tag, output.storage_tag,
+                       input.weight_bytes, output.weight_bytes});
+      attention.push_back({0, 0, 0, 0, 0, 0, 0, 0});
+      routes.push_back({1, l.index, recurrent_count++});
+    } else if (l.kind == model::LayerKind::kFeedForward) {
+      if (l.attention_ordinal || l.recurrent_ordinal || l.kv_heads ||
+          l.feed_forward_width != F ||
+          !p.Tensor(l.tensors, "expert_router", E, x.expert_count, {0}, l.index,
+                    2) ||
+          !p.Tensor(l.tensors, "expert_correction_bias", x.expert_count, 1, {0},
+                    l.index) ||
+          !p.TensorShape(l.tensors, "expert_up", {E, F, x.expert_count},
+                         {2, 6, 7, 8, 12, 13, 14}, l.index) ||
+          !p.TensorShape(l.tensors, "expert_down", {F, E, x.expert_count},
+                         {2, 6, 7, 8, 12, 13, 14}, l.index))
+        return Fail(error, "invalid Nemotron H expert layer");
+      CanonicalProjectionFacts up, down;
+      if (!p.CanonicalProjection(l.tensors, "shared_up", E, S, l.index, &up) ||
+          !p.CanonicalProjection(l.tensors, "shared_down", S, E, l.index,
+                                 &down))
+        return false;
+      const auto &router = *Role(l.tensors, "expert_router");
+      const auto &expert_up = *Role(l.tensors, "expert_up");
+      const auto &expert_down = *Role(l.tensors, "expert_down");
+      p.Projection(router, E, x.expert_count);
+      p.Projection(expert_up, E, F);
+      p.Projection(expert_down, F, E);
+      experts.push_back({expert_up.storage_type, expert_down.storage_type,
+                         expert_up.byte_size, expert_down.byte_size});
+      shared.push_back({up.storage_tag, down.storage_tag, up.weight_bytes,
+                        down.weight_bytes});
+      attention.push_back({0, 0, 0, 0, 0, 0, 0, 0});
+      routes.push_back({2, l.index, expert_count++});
+    } else {
+      return Fail(error, "unsupported Nemotron H layer kind");
+    }
+    rotary.push_back(
+        {0, m.rope.width,
+         float(-2 * std::log(l.rope_base ? l.rope_base : m.rope.base) /
+               m.rope.width)});
+  }
+  if (!attention_count || !recurrent_count || !expert_count)
+    return Fail(error, "Nemotron H requires all three layer kinds");
+
+  uint64_t history_bytes, recurrent_bytes, layer_bytes, state_bytes;
+  uint64_t plane_token_bytes, all_token_bytes, private_stride;
+  if (!Product(m.ssm->convolution_history_elements, 4, &history_bytes) ||
+      !Product(m.ssm->recurrent_state_elements, 4, &recurrent_bytes) ||
+      !Sum(history_bytes, recurrent_bytes, &layer_bytes) ||
+      !Product(recurrent_count, layer_bytes, &state_bytes) ||
+      !Product(attention_kv_width, 1, &plane_token_bytes) ||
+      !Product(2, plane_token_bytes, &plane_token_bytes) ||
+      !Product(2 * m.layers.size(), plane_token_bytes, &all_token_bytes) ||
+      !Sum(state_bytes, 256 + 2048 + 256, &private_stride))
+    return Fail(error, "overflowing Nemotron H state allocation");
+
+  EmitDecoderModelFacts(p, m, o, spec, attention_query_width,
+                        attention_kv_width, embedding);
+  EmitDecoderStateFacts(p, m, o, layout, m.layers.size(), attention_kv_width,
+                        private_stride, 256, state_bytes);
+  p.Index("loom_port.model.qk_prep_mode", 0);
+  p.Index("loom_port.model.rope_adjacent", 0);
+  p.Index("loom_port.model.attention_layer_count", attention_count);
+  p.Index("loom_port.model.expert_count", x.expert_count);
+  p.Index("loom_port.model.expert_width", F);
+  p.Index("loom_port.model.experts_per_token", x.experts_per_token);
+  p.Real("nemotron.model.expert_scale", float(spec.routing.corrected_scale));
+  p.Index("nemotron.model.shared_width", S);
+  p.Index("nemotron.model.rope_size", m.rope.width);
+  p.Index("nemotron.model.mamba_inner", W);
+  p.Index("nemotron.model.mamba_state", D);
+  p.Index("nemotron.model.mamba_groups", G);
+  p.Index("nemotron.model.mamba_heads", N);
+  p.Index("nemotron.model.mamba_head_width", W / N);
+  p.Index("nemotron.model.mamba_conv_width", conv_width);
+  p.Index("nemotron.model.mamba_input_width", input_width);
+  p.Index("nemotron.model.mamba_taps", taps);
+  p.Index("nemotron.model.mamba_history_bytes", history_bytes);
+  p.Index("nemotron.model.mamba_recurrent_bytes", recurrent_bytes);
+  p.Index("nemotron.model.mamba_layer_bytes", layer_bytes);
+  p.Index("qwen.model.kv_plane_token_bytes", plane_token_bytes);
+  p.Index("qwen.model.target_kv_planes", 2 * m.layers.size());
+  p.Index("qwen.model.target_kv_token_bytes", all_token_bytes);
+  p.Index("qwen.model.hidden_capacity_bytes", 512 * E * 4);
+  p.Index("qwen.model.projection_capacity_bytes",
+          512 * std::max({W, input_width, attention_query_width}) * 4);
+  p.Index("qwen.model.hidden_row_bytes", E * 4);
+  p.Index("qwen.model.head_scratch_bytes", 1024);
+  p.Index("qwen.model.logits_row_bytes", V * 4);
+  p.Index("qwen.model.argmax_partial_row_bytes", ((V + 4095) / 4096) * 4);
+  p.Index("qwen.model.embedding_row_bytes",
+          Role(m.globals, "token_embedding")->byte_size / V);
+  p.KeyedLayerLookup("loom_port.config.layer_route", routes);
+  p.Lookup("loom_port.config.layer_attention", attention);
+  p.LayerRotaryLookup(rotary);
+  p.KeyedLayerLookup("nemotron.config.mamba_projections", mamba);
+  p.KeyedLayerLookup("nemotron.config.experts", experts);
+  p.KeyedLayerLookup("nemotron.config.shared", shared);
+  p.facts.specialized_decode = o.token_capacity > 1;
+  p.Index("runner.qwen38.specialized_decode", p.facts.specialized_decode);
   return true;
 }
 } // namespace hrx::loom_port::internal
@@ -649,7 +891,7 @@ bool EmitLoopFacts(Producer &p, const model::ModelDescriptor &m,
       m.short_convolution || m.low_rank_attention || m.vision_language ||
       m.decision || m.output_tied_to_embedding || !s.token_capacity ||
       s.token_capacity > 512 || s.context_capacity < s.token_capacity ||
-      s.context_capacity > 4096)
+      s.context_capacity > spec.context_limit)
     return Fail(error, "unsupported Inkling numerical profile or capacities");
   const auto &f = *m.inkling2;
   const auto &e = *m.routed_experts;
@@ -658,8 +900,10 @@ bool EmitLoopFacts(Producer &p, const model::ModelDescriptor &m,
       f.padded_vocabulary_size > 262144 || f.relative_width != 16 ||
       f.relative_extent != 1024 || f.convolution_taps != 4 ||
       f.residual_block_layers != 6 || f.loop_start != 6 || f.loop_end != 18 ||
-      f.loop_passes != 3 || f.loop_gate_rank != 64 ||
-      f.log_scale_floor != 8192 ||
+      (f.loop_varying
+           ? (f.legacy_loop_layout || !f.loop_passes || f.loop_passes > 6)
+           : f.loop_passes != 3) ||
+      f.loop_gate_rank != 64 || f.log_scale_floor != 8192 ||
       float(f.qk_clip) != float(22.627416610717773) || f.relative_clip != 8 ||
       float(f.log_scale_alpha) != float(.1) || f.expert_weights_scale != 8 ||
       f.situ_beta != 4 || f.situ_linear_beta != 25 ||
@@ -669,11 +913,23 @@ bool EmitLoopFacts(Producer &p, const model::ModelDescriptor &m,
       e.leading_dense_layers)
     return Fail(error, "unsupported Inkling loop, attention or expert facts");
   const auto V = f.padded_vocabulary_size;
-  if (m.globals.size() != 5 || embedding.storage_tag != 8 ||
-      Role(m.globals, "output")->storage_type != 8 ||
+  const auto *output = Role(m.globals, "output");
+  if (m.globals.size() != (f.legacy_loop_layout ? 7 : 5) ||
+      (embedding.storage_tag != 8 && embedding.storage_tag != 12 &&
+       embedding.storage_tag != 20 && embedding.storage_tag != 30) ||
+      !output ||
+      (output->storage_type != 8 && output->storage_type != 13 &&
+       output->storage_type != 14) ||
       !p.TensorShape(m.globals, "embedding_norm", {2304}, {0}) ||
       !p.TensorShape(m.globals, "output_residual_query", {2304}, {0}))
     return Fail(error, "unsupported Inkling global bindings");
+  if (f.legacy_loop_layout)
+    for (const auto *role :
+         {"loop_residual_queries", "loop_kv_residual_queries"})
+      if (!p.TensorShape(m.globals, role,
+                         {m.embedding_width, 2 * (f.loop_end - f.loop_start)},
+                         {0}))
+        return false;
   using Shape = std::vector<uint64_t>;
   std::map<std::string, Shape> common = {
       {"attention_gate", {2304, 3072}},
@@ -692,10 +948,11 @@ bool EmitLoopFacts(Producer &p, const model::ModelDescriptor &m,
       {"expert_correction_bias", {128}},
       {"expert_gate_up", {2304, 2304, 128}},
       {"expert_down", {1152, 2304, 128}}};
-  const std::set<std::string> quantized = {
-      "query",          "key",
-      "value",          "attention_output",
-      "attention_gate", "relative_projection"};
+  const std::set<std::string> dense_projections = {"attention_gate",
+                                                   "relative_projection"};
+  const std::set<std::string> narrow_projections = {
+      "sink_projection", "key_dynamic_convolution",
+      "value_dynamic_convolution"};
   std::map<std::string, ConfigRows> projections;
   ConfigRows attention;
   for (uint32_t i = 0; i < 24; ++i) {
@@ -723,15 +980,29 @@ bool EmitLoopFacts(Producer &p, const model::ModelDescriptor &m,
     }
     const auto *gate = Role(l.tensors, "expert_gate_up");
     const auto *down = Role(l.tensors, "expert_down");
-    if (!gate || !down || gate->storage_type != down->storage_type ||
-        (gate->storage_type != 8 && gate->storage_type != 40))
-      return Fail(error, "Inkling requires paired NV40 or Q8 expert weights");
+    if (!gate || !down)
+      return Fail(error, "missing Inkling expert weights");
+    const auto gate_tag = gate->storage_type;
+    const auto down_tag = down->storage_type;
+    const bool paired =
+        gate_tag == down_tag && (gate_tag == 8 || gate_tag == 40);
+    const auto in = [](auto tag, std::initializer_list<uint32_t> tags) {
+      return std::find(tags.begin(), tags.end(), tag) != tags.end();
+    };
+    const bool mixed =
+        in(gate_tag, {8, 10, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 29, 42}) &&
+        in(down_tag, {6, 7, 8, 20, 42}) &&
+        gate->normalized_extents[0] % 256 == 0 &&
+        down->normalized_extents[0] % (down_tag == 42 ? 64 : 32) == 0;
+    if (!paired && !mixed)
+      return Fail(error, "unsupported Inkling SiTU expert codec pair");
     if (gate->storage_type == 40) {
       shapes["expert_gate_up_scale"] = {128};
       shapes["expert_down_scale"] = {128};
     }
     if (i >= 6 && i < 18) {
-      shapes["loop_message_query"] = {2304, 4};
+      if (!f.legacy_loop_layout)
+        shapes["loop_message_query"] = {2304, 4};
       for (const auto *kind : {"q", "k", "v", "ffn"}) {
         const auto prefix = std::string("loop_") + kind;
         shapes[prefix + "_down"] = {4608, 64};
@@ -742,35 +1013,49 @@ bool EmitLoopFacts(Producer &p, const model::ModelDescriptor &m,
     if (l.tensors.size() != shapes.size() + 4)
       return Fail(error, "Inkling requires exact physical layer roles");
     if (!BindCanonicalAttentionMatrices(p, l, 2304, {3072, 1024, 1024, 3072},
-                                        attention, {8}))
+                                        attention,
+                                        {1, 8, 12, 13, 14, 20, 23, 30}))
       return false;
     for (const auto &entry : shapes) {
       const auto &role = entry.first;
       const auto &shape = entry.second;
       const auto *t = Role(l.tensors, role);
-      const uint32_t tag = quantized.count(role) ? 8
-                           : role == "sink_projection" ||
-                                   role == "key_dynamic_convolution" ||
-                                   role == "value_dynamic_convolution"
-                               ? 30
-                           : role == "expert_gate_up" || role == "expert_down"
-                               ? gate->storage_type
-                               : 0;
-      // TensorShape takes an initializer list; keep original rank explicit.
-      const auto bind = [&]() {
-        if (shape.size() == 1)
-          return p.TensorShape(l.tensors, role, {shape[0]}, {tag}, i);
-        if (shape.size() == 2)
-          return p.TensorShape(l.tensors, role, {shape[0], shape[1]}, {tag}, i);
-        return p.TensorShape(l.tensors, role, {shape[0], shape[1], shape[2]},
-                             {tag}, i);
+      if (!t)
+        return Fail(error, "missing Inkling tensor role: " + role);
+      const auto bind = [&](std::initializer_list<uint32_t> formats) {
+        switch (shape.size()) {
+        case 1:
+          return p.TensorShape(l.tensors, role, {shape[0]}, formats, i);
+        case 2:
+          return p.TensorShape(l.tensors, role, {shape[0], shape[1]}, formats,
+                               i);
+        default:
+          return p.TensorShape(l.tensors, role, {shape[0], shape[1], shape[2]},
+                               formats, i);
+        }
       };
-      if (!t || !bind())
+      if (dense_projections.count(role)) {
+        if (!bind({1, 8, 12, 13, 14, 20, 23, 30}))
+          return false;
+      } else if (narrow_projections.count(role)) {
+        if (!bind({0, 1, 8, 12, 20, 30}))
+          return false;
+      } else if (role.rfind("loop_", 0) == 0 && role != "loop_message_query") {
+        const bool down_projection =
+            role.size() >= 5 && role.compare(role.size() - 5, 5, "_down") == 0;
+        if (!(down_projection ? bind({0, 8, 12}) : bind({0, 6, 8})))
+          return false;
+      } else if (!bind({role == "expert_gate_up" || role == "expert_down"
+                            ? t->storage_type
+                            : 0u})) {
         return false;
+      }
+      const auto tag = t->storage_type;
       if (shape.size() == 2) {
         projections[role].resize(24, {0, 0});
         projections[role][i] = {tag, t->byte_size};
-        if (tag == 8 || tag == 30)
+        if (dense_projections.count(role) || narrow_projections.count(role) ||
+            (tag == 12 && role.rfind("loop_", 0) == 0))
           p.Projection(*t, shape[0], shape[1]);
       }
       if (role == "expert_gate_up" || role == "expert_down") {
@@ -781,6 +1066,10 @@ bool EmitLoopFacts(Producer &p, const model::ModelDescriptor &m,
   }
   EmitDecoderRootFacts(p, m, s, spec, embedding);
   p.Index("inkling2.model.padded_vocabulary_size", V);
+  p.Index("inkling2.model.legacy_loop_layout", f.legacy_loop_layout);
+  p.Index("inkling2.model.loop_start", f.loop_start);
+  p.Index("inkling2.model.loop_passes", f.loop_passes);
+  p.Index("inkling2.model.loop_query_rows", 2 * (f.loop_end - f.loop_start));
   EmitDecoderAttentionFacts(p, m, spec, 3072, 1024);
   OrdinaryLayout layout;
   if (!ComputeOrdinaryLayout(s.token_capacity, s.context_capacity, &layout,
@@ -790,11 +1079,15 @@ bool EmitLoopFacts(Producer &p, const model::ModelDescriptor &m,
   // interval. Put convolution history before paged KV, as in other recurrent
   // ordinary families, so that interval never encloses cache planes.
   const auto history_origin = (layout.cache_base + 255) / 256 * 256;
-  const auto base = history_origin + 3833856;
+  const auto visits =
+      m.layers.size() + (f.loop_passes - 1) * (f.loop_end - f.loop_start);
+  constexpr uint64_t slot_bytes = 79872;
+  const auto history_bytes = visits * slot_bytes;
+  const auto base = history_origin + history_bytes;
   p.Index("inkling2.convolution.history_base", history_origin, "offset");
-  p.Index("inkling2.convolution.slot_bytes", 79872, "offset");
-  EmitDecoderStateFacts(p, m, s, layout, 48, 1024, base, history_origin,
-                        3833856, V);
+  p.Index("inkling2.convolution.slot_bytes", slot_bytes, "offset");
+  EmitDecoderStateFacts(p, m, s, layout, visits, 1024, base, history_origin,
+                        history_bytes, V);
   p.Lookup("loom_port.config.layer_attention", attention);
   for (const auto &[role, rows] : projections)
     p.Lookup("loom_port.config.inkling2_" + role, rows);

@@ -5,6 +5,7 @@ package(default_visibility = ["//visibility:public"])
 exports_files([
     "plain_ffn.loom",
     "gated_delta.loom",
+    "kda.loom",
     "rows.loom",
     "factored_neox.loom",
     "scale.loom",

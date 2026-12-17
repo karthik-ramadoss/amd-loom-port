@@ -1,0 +1,115 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+// Nemotron H interleaves complete attention, Mamba2, and MoE residual blocks.
+config.decl @loom_port.model.hidden_size : index
+
+config.decl @loom_port.model.rms_epsilon : f32
+
+config.decl @loom_port.model.embedding_weight_bytes : index
+
+config.decl @loom_port.model.vocabulary_size : index
+
+config.decl @loom_port.model.embedding_tag : index
+
+config.decl @loom_port.model.layer_count : index
+
+config.decl @loom_port.model.output_weight_bytes : index
+
+config.decl @loom_port.model.tie_word_embeddings : index
+
+config.decl @loom_port.model.output_tag : index
+
+config.decl @loom_port.serving.token_capacity : index
+
+func.decl pure @loom_port.model.output_policy() -> (index)
+
+func.decl pure @loom_port.config.layer_route(%slot: index) -> (index, index, index)
+
+kernel.decl @llm.epoch.snapshot_count() launch(%kind: index, %origin: offset, %packet: buffer, %count: buffer)
+
+kernel.decl @llm.decoder.rmsnorm_active(%rows: index, %width: index) launch(%rows_arg: index, %width_arg: index, %epsilon: f32, %count: buffer, %input: buffer, %gamma: buffer, %output: buffer)
+
+template.decl @llm.embedding.ordinary_f32(%rows: index, %hidden: index, %vocabulary: index, %tag: index, %weight_bytes: index, %control_origin: offset, %epoch: buffer, %count: buffer, %ids: buffer, %weight: view<[%weight_bytes]xi8>, %output: view<[%rows]x[%hidden]xf32>)
+
+template.decl @llm.output.last_greedy(%capacity: index, %begin: index, %origin: offset, %hidden: index, %vocab: index, %weight_bytes: index, %policy: index, %weight_tag: index, %input: buffer, %control: buffer, %gamma: view<[%hidden]xf32>, %weight: view<[%weight_bytes]xi8>, %token: buffer)
+
+command.decl @loom_port.decoder.attention(%layer: index, %phase: index, %rows: index, %control_origin: offset) launch(%parameters: buffer, %normalized: buffer, %residual: buffer, %count: buffer, %epoch: buffer, %map: buffer, %cache: buffer)
+
+command.decl @nemotron.mamba(%layer: index, %ordinal: index, %rows: index) launch(%parameters: buffer, %normalized: buffer, %residual: buffer, %count: buffer, %cache: buffer)
+
+command.decl @nemotron.experts(%layer: index, %ordinal: index, %rows: index) launch(%parameters: buffer, %normalized: buffer, %residual: buffer, %count: buffer)
+
+command.def @loom_port.decoder.layer(%slot: index, %phase: index, %rows: index, %control_origin: offset) launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %map: buffer, %cache: buffer, %count: buffer) where [range(%rows, 1, 512), range(%phase, 0, 1)] {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %hidden = config.get @loom_port.model.hidden_size : index
+  %word = index.constant 4 : offset
+  %elements = index.mul %rows, %hidden : index
+  %bytes = index.scale %elements, %word : index, offset -> offset
+  %normalized = buffer.alloca<global> align(256) %bytes : buffer
+  %kind, %layer, %ordinal = func.call pure @loom_port.config.layer_route(%slot) : (index) -> (index, index, index)
+  %epsilon = config.get @loom_port.model.rms_epsilon : f32
+  %gamma = command.parameter %parameters, "blk.{}.attn_norm.weight"[%layer] : view<[%hidden]xf32>
+  kernel.launch @llm.decoder.rmsnorm_active[%rows, %hidden](%rows, %hidden, %epsilon, %count, %residual, %gamma, %normalized) : [index, index](index, index, f32, buffer, buffer, view<[%hidden]xf32>, buffer)
+  %attention = index.cmp eq, %kind, %zero : index
+  scf.if %attention {
+    command.launch @loom_port.decoder.attention[%layer, %phase, %rows, %control_origin](%parameters, %normalized, %residual, %count, %epoch, %map, %cache) : [index, index, index, offset](buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  } else {
+    %mamba = index.cmp eq, %kind, %one : index
+    scf.if %mamba {
+      command.launch @nemotron.mamba[%layer, %ordinal, %rows](%parameters, %normalized, %residual, %count, %cache) : [index, index, index](buffer, buffer, buffer, buffer, buffer)
+    } else {
+      command.launch @nemotron.experts[%layer, %ordinal, %rows](%parameters, %normalized, %residual, %count) : [index, index, index](buffer, buffer, buffer, buffer)
+    }
+  }
+  command.return
+}
+
+command.def @loom_port.model.execute(%rows: index) launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %map: buffer, %cache: buffer, %input_ids: buffer, %selected_ids: buffer) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %phase = index.constant 0 : index
+  %descriptor_origin = index.constant 12 : offset
+  %zero_offset = index.constant 0 : offset
+  %count_bytes = index.constant 12 : offset
+  %count = buffer.alloca<global> align(256) %count_bytes : buffer
+  kernel.launch @llm.epoch.snapshot_count(%phase, %descriptor_origin, %epoch, %count) : (index, offset, buffer, buffer)
+  %embedding_bytes = config.get @loom_port.model.embedding_weight_bytes : index
+  %embedding = command.parameter %parameters, "token_embd.weight" : view<[%embedding_bytes]xi8>
+  %hidden = config.get @loom_port.model.hidden_size : index
+  %vocab = config.get @loom_port.model.vocabulary_size : index
+  %embedding_tag = config.get @loom_port.model.embedding_tag : index
+  %embedding_output = buffer.view %residual[%zero_offset] : buffer -> view<[%rows]x[%hidden]xf32>
+  template.apply<@llm.embedding.ordinary_f32>(%rows, %hidden, %vocab, %embedding_tag, %embedding_bytes, %descriptor_origin, %epoch, %count, %input_ids, %embedding, %embedding_output) : (index, index, index, index, index, offset, buffer, buffer, buffer, view<[%embedding_bytes]xi8>, view<[%rows]x[%hidden]xf32>)
+  %layers = config.get @loom_port.model.layer_count : index
+  scf.for %slot = [%zero to %layers step %one] unroll {
+    command.launch @loom_port.decoder.layer[%slot, %phase, %rows, %descriptor_origin](%parameters, %residual, %epoch, %map, %cache, %count) : [index, index, index, offset](buffer, buffer, buffer, buffer, buffer, buffer)
+  }
+  %output_bytes = config.get @loom_port.model.output_weight_bytes : index
+  %output_gamma = command.parameter %parameters, "output_norm.weight" : view<[%hidden]xf32>
+  %tie = config.get @loom_port.model.tie_word_embeddings : index
+  %tied = index.cmp ne, %tie, %zero : index
+  %weight = scf.if %tied -> (view<[%output_bytes]xi8>) {
+    %shared = command.parameter %parameters, "token_embd.weight" : view<[%output_bytes]xi8>
+    scf.yield %shared : view<[%output_bytes]xi8>
+  } else {
+    %separate = command.parameter %parameters, "output.weight" : view<[%output_bytes]xi8>
+    scf.yield %separate : view<[%output_bytes]xi8>
+  }
+  %head_tag = config.get @loom_port.model.output_tag : index
+  %policy = func.call pure @loom_port.model.output_policy() : () -> (index)
+  template.apply<@llm.output.last_greedy>(%rows, %zero, %zero_offset, %hidden, %vocab, %output_bytes, %policy, %head_tag, %residual, %count, %output_gamma, %weight, %selected_ids) : (index, index, offset, index, index, index, index, index, buffer, buffer, view<[%hidden]xf32>, view<[%output_bytes]xi8>, buffer)
+  command.return
+}
+
+command.def @loom_port.model.model() launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %map: buffer, %cache: buffer, %input_ids: buffer, %selected_ids: buffer) {
+  %rows = config.get @loom_port.serving.token_capacity : index
+  command.launch @loom_port.model.execute[%rows](%parameters, %residual, %epoch, %map, %cache, %input_ids, %selected_ids) : [index](buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+command.def @loom_port.model.decode_model() launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %map: buffer, %cache: buffer, %input_ids: buffer, %selected_ids: buffer) {
+  %rows = index.constant 1 : index
+  command.launch @loom_port.model.execute[%rows](%parameters, %residual, %epoch, %map, %cache, %input_ids, %selected_ids) : [index](buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}

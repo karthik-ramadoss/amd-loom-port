@@ -202,9 +202,18 @@ func.def public inline @llm.experts.block32_codes(%tag: index, %weight: buffer, 
 }
 
 func.def public inline @gemma4_block32_values(%tag: index, %w: buffer, %origin: offset, %within: index) -> (vector<32xf32>) {
-  %codes, %scale, %unused = func.call @llm.experts.block32_codes(%tag, %w, %origin) : (index, buffer, offset) -> (vector<32xi8>, f32, f32)
+  %codes, %scale, %minimum = func.call @llm.experts.block32_codes(%tag, %w, %origin) : (index, buffer, offset) -> (vector<32xi8>, f32, f32)
   %values = vector.sitofp %codes : vector<32xi8> to vector<32xf32>
   %s = vector.splat %scale : vector<32xf32>
   %weighted = vector.mulf %values, %s : vector<32xf32>
-  func.return %weighted : vector<32xf32>
+  %affine_tag = index.constant 7 : index
+  %affine = index.cmp eq, %tag, %affine_tag : index
+  %dequantized = scf.if %affine -> (vector<32xf32>) {
+    %m = vector.splat %minimum : vector<32xf32>
+    %affine_values = vector.addf %weighted, %m : vector<32xf32>
+    scf.yield %affine_values : vector<32xf32>
+  } else {
+    scf.yield %weighted : vector<32xf32>
+  }
+  func.return %dequantized : vector<32xf32>
 }

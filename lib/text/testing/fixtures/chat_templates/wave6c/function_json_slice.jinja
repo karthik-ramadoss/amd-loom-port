@@ -1,0 +1,17 @@
+{%- for message in messages %}
+  {%- if message.role == "assistant" %}
+    {{- "<assistant>" }}
+    {%- if message.tool_calls %}
+      {{- "[TOOL_CALLS][" }}
+      {%- for tool_call in message.tool_calls %}
+        {%- set out = tool_call.function | tojson %}
+        {{- out[:-1] + ', "id": "' + tool_call.id + '"}' }}
+        {%- if not loop.last %}{{- "," }}{%- endif %}
+      {%- endfor %}
+      {{- "]</turn>" }}
+    {%- else %}
+      {{- message.content + "</turn>" }}
+    {%- endif %}
+  {%- endif %}
+{%- endfor %}
+{%- if add_generation_prompt %}{{- "<assistant>" }}{%- endif %}

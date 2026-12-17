@@ -5,9 +5,13 @@ func.decl @llm.decoder.position(%row: index, %rows: index, %capacity: index, %or
 
 template.decl @llm.decoder.qk_coefficients(%h: index, %lane: index, %position: index, %rope_log_step: f32) -> (f32, f32)
 
+template.decl @llm.decoder.qk_coefficients_direct(%h: index, %lane: index, %position: index, %rope_log_step: f32) -> (f32, f32)
+
 template.decl @llm.attention.yarn_frequency_phase(%pair: index, %log_frequency_step: f32, %position: i32, %factor: f32, %low: f32, %high: f32) -> (f32, f32)
 
 template.decl @llm.attention.rope_proportional_coefficients(%pair: index, %step: f32, %position: i32) -> (f32, f32)
+
+template.decl @llm.attention.rope_neox_rotate(%value: f32, %partner_value: f32, %sine: f32, %cosine: f32, %is_low_half: i1) -> (f32)
 
 template.decl @llm.attention.rope_phase_sincos(%phase: f32) -> (f32, f32)
 
@@ -17,11 +21,9 @@ template.decl @llm.attention.head_rms_value(%raw: f32, %divisor: f32, %epsilon: 
 
 // A token's rotation coefficients are the same for all its Q and K heads.
 // Stage rounded F32 sine and cosine together, using the existing arithmetic.
-kernel.def @llm.decoder.qk_coefficient_packet_h128(%rows: index) {
-  %one = index.constant 1 : index
-  %lanes = index.constant 64 : index
-  kernel.launch.config workgroups(%rows, %one, %one) workgroup_size(%lanes, %one, %one) : index
-} launch(%capacity_arg: index, %step: f32, %yarn: i1, %yarn_pairs: index, %proportional: i1, %factor: f32, %low: f32, %high: f32, %amplitude: f32, %control_origin: offset, %epoch: buffer, %coefficients: buffer) {
+template.decl @llm.decoder.stage_qk_coefficients_h128(%capacity_arg: index, %step: f32, %direct: i1, %yarn: i1, %yarn_pairs: index, %proportional: i1, %factor: f32, %low: f32, %high: f32, %amplitude: f32, %control_origin: offset, %epoch: buffer, %coefficients: buffer)
+
+template.def<@llm.decoder.stage_qk_coefficients_h128> device @llm_decoder_stage_qk_coefficients_h128(%capacity_arg: index, %step: f32, %direct: i1, %yarn: i1, %yarn_pairs: index, %proportional: i1, %factor: f32, %low: f32, %high: f32, %amplitude: f32, %control_origin: offset, %epoch: buffer, %coefficients: buffer) {
   %rows0 = kernel.workgroup.count<x> : index
   %rows = index.assume %rows0 [range(%rows0, 1, 512)] : index
   %row0 = kernel.workgroup.id<x> : index
@@ -52,7 +54,13 @@ kernel.def @llm.decoder.qk_coefficient_packet_h128(%rows: index) {
         scf.yield %s, %c : f32, f32
       } else {
         %h = index.constant 128 : index
-        %s, %c = template.apply<@llm.decoder.qk_coefficients>(%h, %pair, %position, %step) : (index, index, index, f32) -> (f32, f32)
+        %s, %c = scf.if %direct -> (f32, f32) {
+          %sn, %cs = template.apply<@llm.decoder.qk_coefficients_direct>(%h, %pair, %position, %step) : (index, index, index, f32) -> (f32, f32)
+          scf.yield %sn, %cs : f32, f32
+        } else {
+          %sn, %cs = template.apply<@llm.decoder.qk_coefficients>(%h, %pair, %position, %step) : (index, index, index, f32) -> (f32, f32)
+          scf.yield %sn, %cs : f32, f32
+        }
         scf.yield %s, %c : f32, f32
       }
       scf.yield %sn, %cs : f32, f32
@@ -67,6 +75,30 @@ kernel.def @llm.decoder.qk_coefficient_packet_h128(%rows: index) {
   %first = vector.insert %sine into %empty[0] : f32, vector<2xf32>
   %value = vector.insert %cosine into %first[1] : f32, vector<2xf32>
   vector.store %value, %packet[%row, %pair, 0] : vector<2xf32>, view<[%rows]x64x2xf32>
+  template.return
+}
+
+kernel.def @llm.decoder.qk_coefficient_packet_h128(%rows: index) {
+  %one = index.constant 1 : index
+  %lanes = index.constant 64 : index
+  kernel.launch.config workgroups(%rows, %one, %one) workgroup_size(%lanes, %one, %one) : index
+} launch(%capacity_arg: index, %step: f32, %yarn: i1, %yarn_pairs: index, %proportional: i1, %factor: f32, %low: f32, %high: f32, %amplitude: f32, %control_origin: offset, %epoch: buffer, %coefficients: buffer) {
+  %direct = scalar.constant false : i1
+  template.apply<@llm.decoder.stage_qk_coefficients_h128>(%capacity_arg, %step, %direct, %yarn, %yarn_pairs, %proportional, %factor, %low, %high, %amplitude, %control_origin, %epoch, %coefficients) : (index, f32, i1, i1, index, i1, f32, f32, f32, f32, offset, buffer, buffer)
+  kernel.return
+}
+
+kernel.def @llm.decoder.qk_adjacent_coefficient_packet_h128(%rows: index) {
+  %one = index.constant 1 : index
+  %lanes = index.constant 64 : index
+  kernel.launch.config workgroups(%rows, %one, %one) workgroup_size(%lanes, %one, %one) : index
+} launch(%capacity_arg: index, %step: f32, %control_origin: offset, %epoch: buffer, %coefficients: buffer) {
+  %direct = scalar.constant true : i1
+  %no = scalar.constant false : i1
+  %pairs = index.constant 64 : index
+  %zero = scalar.constant 0.0 : f32
+  %one = scalar.constant 1.0 : f32
+  template.apply<@llm.decoder.stage_qk_coefficients_h128>(%capacity_arg, %step, %direct, %no, %pairs, %no, %one, %zero, %zero, %one, %control_origin, %epoch, %coefficients) : (index, f32, i1, i1, index, i1, f32, f32, f32, f32, offset, buffer, buffer)
   kernel.return
 }
 
@@ -176,5 +208,94 @@ template.def<@llm.decoder.prepare_qk_bulk_mode_h128> @llm_decoder_prepare_qk_bul
   %packet = buffer.alloca<global> align(256) %bytes : buffer
   kernel.launch @llm.decoder.qk_coefficient_packet_h128[%rows](%capacity, %step, %yarn, %yarn_pairs, %proportional, %factor, %low, %high, %amplitude, %origin, %epoch, %packet) : [index](index, f32, i1, index, i1, f32, f32, f32, f32, offset, buffer, buffer)
   kernel.launch @llm.decoder.prepare_qk_packet_h128[%rows, %qh, %kh](%qh, %kh, %capacity, %epsilon, %yarn, %yarn_pairs, %proportional, %origin, %epoch, %packet, %q, %k, %qgamma, %kgamma, %qo, %ko) : [index, index, index](index, index, index, f32, i1, index, i1, offset, buffer, buffer, buffer, buffer, view<128xf32>, view<128xf32>, buffer, buffer)
+  template.return
+}
+
+template.decl @llm.decoder.rotate_adjacent_packet_head(%rows: index, %heads: index, %row: index, %head_arg: index, %pair: index, %valid: i1, %coefficients: buffer, %projection: buffer, %output: buffer)
+
+template.def<@llm.decoder.rotate_adjacent_packet_head> device @llm_decoder_rotate_adjacent_packet_head(%rows: index, %heads: index, %row: index, %head_arg: index, %pair: index, %valid: i1, %coefficients: buffer, %projection: buffer, %output: buffer) {
+  %head = index.assume %head_arg [lt(%head_arg, %heads)] : index
+  %origin = index.constant 0 : offset
+  %empty = vector.splatf 0.0 : vector<2xf32>
+  %values = scf.if %valid -> (vector<2xf32>) {
+    %packet = buffer.view %coefficients[%origin] : buffer -> view<[%rows]x64x2xf32>
+    %rotation = vector.load %packet[%row, %pair, 0] : view<[%rows]x64x2xf32> -> vector<2xf32>
+    %sine = vector.extract %rotation[0] : vector<2xf32> -> f32
+    %cosine = vector.extract %rotation[1] : vector<2xf32> -> f32
+    %in = buffer.view %projection[%origin] : buffer -> view<[%rows]x[%heads]x64x2xf32>
+    %input = vector.load %in[%row, %head, %pair, 0] : view<[%rows]x[%heads]x64x2xf32> -> vector<2xf32>
+    %lo = vector.extract %input[0] : vector<2xf32> -> f32
+    %hi = vector.extract %input[1] : vector<2xf32> -> f32
+    %low_half = scalar.constant true : i1
+    %high_half = scalar.constant false : i1
+    %a = template.apply<@llm.attention.rope_neox_rotate>(%lo, %hi, %sine, %cosine, %low_half) : (f32, f32, f32, f32, i1) -> (f32)
+    %b = template.apply<@llm.attention.rope_neox_rotate>(%hi, %lo, %sine, %cosine, %high_half) : (f32, f32, f32, f32, i1) -> (f32)
+    %first = vector.insert %a into %empty[0] : f32, vector<2xf32>
+    %rotated = vector.insert %b into %first[1] : f32, vector<2xf32>
+    scf.yield %rotated : vector<2xf32>
+  } else {
+    scf.yield %empty : vector<2xf32>
+  }
+  %out = buffer.view %output[%origin] : buffer -> view<[%rows]x[%heads]x64x2xf32>
+  vector.store %values, %out[%row, %head, %pair, 0] : vector<2xf32>, view<[%rows]x[%heads]x64x2xf32>
+  template.return
+}
+
+kernel.def @llm.decoder.rotate_adjacent_qk_packet_h128(%rows: index, %query_heads: index, %key_heads: index) {
+  %heads = index.add %query_heads, %key_heads : index
+  %pairs = index.constant 64 : index
+  %one = index.constant 1 : index
+  kernel.launch.config workgroups(%heads, %rows, %one) workgroup_size(%pairs, %one, %one) : index
+} launch(%query_heads: index, %key_heads: index, %capacity_arg: index, %origin: offset, %epoch: buffer, %coefficients: buffer, %q: buffer, %k: buffer, %query: buffer, %key: buffer) {
+  %qh = index.assume %query_heads [range(%query_heads, 1, 128)] : index
+  %kh = index.assume %key_heads [range(%key_heads, 1, 128)] : index
+  %rows0 = kernel.workgroup.count<y> : index
+  %rows = index.assume %rows0 [range(%rows0, 1, 512)] : index
+  %head = kernel.workgroup.id<x> : index
+  %row0 = kernel.workgroup.id<y> : index
+  %row = index.assume %row0 [lt(%row0, %rows)] : index
+  %lane0 = kernel.workitem.id<x> : index
+  %pair = index.assume %lane0 [range(%lane0, 0, 63)] : index
+  %capacity = index.assume %capacity_arg [range(%capacity_arg, 1, 262144)] : index
+  %valid, %position = func.call @llm.decoder.position(%row, %rows, %capacity, %origin, %epoch) : (index, index, index, offset, buffer) -> (i1, index)
+  %is_query = index.cmp ult, %head, %qh : index
+  scf.if %is_query {
+    template.apply<@llm.decoder.rotate_adjacent_packet_head>(%rows, %qh, %row, %head, %pair, %valid, %coefficients, %q, %query) : (index, index, index, index, index, i1, buffer, buffer, buffer)
+  } else {
+    %key_head = index.sub %head, %qh : index
+    template.apply<@llm.decoder.rotate_adjacent_packet_head>(%rows, %kh, %row, %key_head, %pair, %valid, %coefficients, %k, %key) : (index, index, index, index, index, i1, buffer, buffer, buffer)
+  }
+  kernel.return
+}
+
+template.decl @llm.decoder.rotate_adjacent_qk_bulk_h128(%rows: index, %qh: index, %kh: index, %capacity: index, %step: f32, %origin: offset, %epoch: buffer, %q: buffer, %k: buffer, %query: buffer, %key: buffer)
+
+template.def<@llm.decoder.rotate_adjacent_qk_bulk_h128> @llm_decoder_rotate_adjacent_qk_bulk_h128(%rows: index, %qh: index, %kh: index, %capacity: index, %step: f32, %origin: offset, %epoch: buffer, %q: buffer, %k: buffer, %query: buffer, %key: buffer) where [range(%rows, 1, 512), range(%qh, 1, 128), range(%kh, 1, 128)] {
+  %stride = index.constant 512 : offset
+  %bytes = index.scale %rows, %stride : index, offset -> offset
+  %packet = buffer.alloca<global> align(256) %bytes : buffer
+  kernel.launch @llm.decoder.qk_adjacent_coefficient_packet_h128[%rows](%capacity, %step, %origin, %epoch, %packet) : [index](index, f32, offset, buffer, buffer)
+  kernel.launch @llm.decoder.rotate_adjacent_qk_packet_h128[%rows, %qh, %kh](%qh, %kh, %capacity, %origin, %epoch, %packet, %q, %k, %query, %key) : [index, index, index](index, index, index, offset, buffer, buffer, buffer, buffer, buffer, buffer)
+  template.return
+}
+
+kernel.decl @llm.decoder.prepare_plain_qk_h128(%rows: index, %heads: index) launch(%capacity: index, %step: f32, %width: index, %enabled: i1, %adjacent_layout: i1, %origin: offset, %epoch: buffer, %input: buffer, %output: buffer)
+
+template.decl @llm.decoder.prepare_plain_qk_pair_h128(%rows: index, %qh: index, %kh: index, %capacity: index, %step: f32, %width: index, %enabled: i1, %adjacent: i1, %control_origin: offset, %epoch: buffer, %q: buffer, %k: buffer, %query: buffer, %key: buffer)
+
+template.def<@llm.decoder.prepare_plain_qk_pair_h128> @llm_decoder_prepare_plain_qk_pair_h128(%rows: index, %qh: index, %kh: index, %capacity: index, %step: f32, %width: index, %enabled: i1, %adjacent: i1, %control_origin: offset, %epoch: buffer, %q: buffer, %k: buffer, %query: buffer, %key: buffer) {
+  %minimum_rows = index.constant 256 : index
+  %bulk = index.cmp uge, %rows, %minimum_rows : index
+  %head = index.constant 128 : index
+  %full_head = index.cmp eq, %width, %head : index
+  %layout = scalar.andi %full_head, %adjacent : i1
+  %rotate = scalar.andi %enabled, %layout : i1
+  %stage = scalar.andi %bulk, %rotate : i1
+  scf.if %stage {
+    template.apply<@llm.decoder.rotate_adjacent_qk_bulk_h128>(%rows, %qh, %kh, %capacity, %step, %control_origin, %epoch, %q, %k, %query, %key) : (index, index, index, index, f32, offset, buffer, buffer, buffer, buffer, buffer)
+  } else {
+    kernel.launch @llm.decoder.prepare_plain_qk_h128[%rows, %qh](%capacity, %step, %width, %enabled, %adjacent, %control_origin, %epoch, %q, %query) : [index, index](index, f32, index, i1, i1, offset, buffer, buffer, buffer)
+    kernel.launch @llm.decoder.prepare_plain_qk_h128[%rows, %kh](%capacity, %step, %width, %enabled, %adjacent, %control_origin, %epoch, %k, %key) : [index, index](index, f32, index, i1, i1, offset, buffer, buffer, buffer)
+  }
   template.return
 }

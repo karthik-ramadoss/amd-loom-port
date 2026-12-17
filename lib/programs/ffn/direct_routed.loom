@@ -27,6 +27,10 @@ kernel.decl @llm.routing.initialize_parallel_arrivals() launch(%arrivals: buffer
 
 kernel.decl @llm.routing.softmax_topk(%tokens: index, %experts: index, %width: index, %topk: index) launch(%tokens_arg: index, %experts_arg: index, %width_arg: index, %topk_arg: index, %x: buffer, %w: buffer, %count: buffer, %ids: buffer, %wts: buffer)
 
+kernel.decl @llm.experts.indexed_down_accumulate(%tag$107: index, %n$108: index, %width$109: index, %experts$110: index, %fanout$111: index, %seeded$112: i1, %post_add$113: i1) launch(%tag$114: index, %n$115: index, %width$116: index, %experts$117: index, %fanout$118: index, %seeded$119: i1, %post_add$120: i1, %count: buffer, %ids: buffer, %packed: buffer, %down: buffer, %weights: buffer, %out: buffer, %seed: buffer)
+
+kernel.decl @llm.experts.indexed_swiglu_split_q8(%gate_tag$128: index, %up_tag$129: index, %n$130: index, %width$131: index, %experts$132: index, %fanout$133: index) launch(%gate_tag$134: index, %up_tag$135: index, %n$136: index, %width$137: index, %experts$138: index, %fanout$139: index, %count: buffer, %ids: buffer, %x: buffer, %gate: buffer, %up: buffer, %packed: buffer)
+
 kernel.decl @llm.experts.indexed_swiglu_w2_small(%gate_tag$81: index, %up_tag$82: index, %n: index, %tokens: index, %width: index, %experts: index, %fanout: index, %minimum: index, %control: view<3xi32>) launch(%gate_tag$90: index, %up_tag$91: index, %n_arg: index, %tokens_arg: index, %width_arg: index, %experts_arg: index, %fanout_arg: index, %count: buffer, %ids: buffer, %x: buffer, %gate: buffer, %up: buffer, %y: buffer)
 
 kernel.decl @llm.experts.indexed_swiglu_w3_small(%gate_tag$103: index, %up_tag$104: index, %n: index, %tokens: index, %width: index, %experts: index, %fanout: index, %minimum: index, %control: view<3xi32>) launch(%gate_tag$112: index, %up_tag$113: index, %n_arg: index, %tokens_arg: index, %width_arg: index, %experts_arg: index, %fanout_arg: index, %count: buffer, %ids: buffer, %x: buffer, %gate: buffer, %up: buffer, %y: buffer)
@@ -34,6 +38,8 @@ kernel.decl @llm.experts.indexed_swiglu_w3_small(%gate_tag$103: index, %up_tag$1
 kernel.decl @llm.experts.indexed_swiglu_w4_small(%gate_tag$103: index, %up_tag$104: index, %n: index, %tokens: index, %width: index, %experts: index, %fanout: index, %minimum: index, %control: view<3xi32>) launch(%gate_tag$112: index, %up_tag$113: index, %n_arg: index, %tokens_arg: index, %width_arg: index, %experts_arg: index, %fanout_arg: index, %count: buffer, %ids: buffer, %x: buffer, %gate: buffer, %up: buffer, %y: buffer)
 
 kernel.decl @llm.experts.indexed_swiglu_limited_small(%gate_tag$103: index, %up_tag$104: index, %n: index, %tokens: index, %width: index, %experts: index, %fanout: index, %minimum: index, %control: view<3xi32>) launch(%gate_tag$112: index, %up_tag$113: index, %n_arg: index, %tokens_arg: index, %width_arg: index, %experts_arg: index, %fanout_arg: index, %count: buffer, %ids: buffer, %x: buffer, %gate: buffer, %up: buffer, %y: buffer, %activation_limit: f32)
+
+kernel.decl @llm.experts.indexed_swiglu_wide_small(%gate_tag$103: index, %up_tag$104: index, %n: index, %tokens: index, %width: index, %experts: index, %fanout: index, %minimum: index, %control: view<3xi32>) launch(%gate_tag$112: index, %up_tag$113: index, %n_arg: index, %tokens_arg: index, %width_arg: index, %experts_arg: index, %fanout_arg: index, %count: buffer, %ids: buffer, %x: buffer, %gate: buffer, %up: buffer, %y: buffer, %activation_limit: f32)
 
 kernel.decl @llm.experts.indexed_gate_w2_small(%tag$125: index, %n: index, %tokens: index, %width: index, %experts: index, %fanout: index, %minimum: index, %control: view<3xi32>) launch(%tag$133: index, %n_arg: index, %tokens_arg: index, %width_arg: index, %experts_arg: index, %fanout_arg: index, %count: buffer, %ids: buffer, %x: buffer, %weight: buffer, %y: buffer)
 
@@ -47,7 +53,25 @@ kernel.decl @llm.experts.indexed_down_w2_small(%tag$182: index, %n: index, %toke
 
 kernel.decl @llm.experts.indexed_down_w3_small(%tag$182: index, %n: index, %tokens: index, %width: index, %experts: index, %fanout: index, %minimum: index, %control: view<3xi32>) launch(%tag$190: index, %n_arg: index, %tokens_arg: index, %width_arg: index, %experts_arg: index, %fanout_arg: index, %count: buffer, %ids: buffer, %x: buffer, %weight: buffer, %y: buffer)
 
+kernel.decl @llm.experts.indexed_down_wide_small(%tag$182: index, %n: index, %tokens: index, %width: index, %experts: index, %fanout: index, %minimum: index, %control: view<3xi32>) launch(%tag$190: index, %n_arg: index, %tokens_arg: index, %width_arg: index, %experts_arg: index, %fanout_arg: index, %count: buffer, %ids: buffer, %x: buffer, %weight: buffer, %y: buffer)
+
 template.decl @llm.experts.gate_up_tag(%tag: index)
+
+template.def<@llm.experts.gate_up_tag> @llm_experts_gate_up_tag_iq2(%tag: index) where [range(%tag, 16, 17)] {
+  template.return
+}
+
+template.def<@llm.experts.gate_up_tag> @llm_experts_gate_up_tag_19(%tag: index) where [eq(%tag, 19)] {
+  template.return
+}
+
+template.def<@llm.experts.gate_up_tag> @llm_experts_gate_up_tag_29(%tag: index) where [eq(%tag, 29)] {
+  template.return
+}
+
+template.def<@llm.experts.gate_up_tag> @llm_experts_gate_up_tag_42(%tag: index) where [eq(%tag, 42)] {
+  template.return
+}
 
 template.def<@llm.experts.gate_up_tag> @llm_experts_gate_up_tag_12(%tag: index) where [eq(%tag, 12)] {
   template.return
@@ -65,7 +89,43 @@ template.def<@llm.experts.gate_up_tag> @llm_experts_gate_up_tag_8(%tag: index) w
   template.return
 }
 
+template.def<@llm.experts.gate_up_tag> @llm_experts_gate_up_tag_iq(%tag: index) where [range(%tag, 21, 23)] {
+  template.return
+}
+
+template.def<@llm.experts.gate_up_tag> @llm_experts_gate_up_tag_2(%tag: index) where [eq(%tag, 2)] {
+  template.return
+}
+
+template.def<@llm.experts.gate_up_tag> @llm_experts_gate_up_tag_6(%tag: index) where [eq(%tag, 6)] {
+  template.return
+}
+
+template.def<@llm.experts.gate_up_tag> @llm_experts_gate_up_tag_7(%tag: index) where [eq(%tag, 7)] {
+  template.return
+}
+
+template.def<@llm.experts.gate_up_tag> @llm_experts_gate_up_tag_20(%tag: index) where [eq(%tag, 20)] {
+  template.return
+}
+
 template.decl @llm.experts.down_tag(%tag: index)
+
+template.def<@llm.experts.down_tag> @llm_experts_down_tag_iq2(%tag: index) where [range(%tag, 16, 17)] {
+  template.return
+}
+
+template.def<@llm.experts.down_tag> @llm_experts_down_tag_19(%tag: index) where [eq(%tag, 19)] {
+  template.return
+}
+
+template.def<@llm.experts.down_tag> @llm_experts_down_tag_29(%tag: index) where [eq(%tag, 29)] {
+  template.return
+}
+
+template.def<@llm.experts.down_tag> @llm_experts_down_tag_42(%tag: index) where [eq(%tag, 42)] {
+  template.return
+}
 
 template.def<@llm.experts.down_tag> @llm_experts_down_tag_12(%tag: index) where [eq(%tag, 12)] {
   template.return
@@ -91,6 +151,14 @@ template.def<@llm.experts.down_tag> @llm_experts_down_tag_6(%tag: index) where [
   template.return
 }
 
+template.def<@llm.experts.down_tag> @llm_experts_down_tag_7(%tag: index) where [eq(%tag, 7)] {
+  template.return
+}
+
+template.def<@llm.experts.down_tag> @llm_experts_down_tag_20(%tag: index) where [eq(%tag, 20)] {
+  template.return
+}
+
 func.decl pure @llm.experts.encoding_block(%tag: index) -> (index, index)
 
 template.decl @llm.experts.exact_extent(%actual: index, %expected: index)
@@ -100,9 +168,13 @@ template.def<@llm.experts.exact_extent> @llm_experts_exact_extent(%actual: index
 }
 
 // Public profiles bound every product before this helper is used.
+template.def<@llm.experts.down_tag> @llm_experts_down_tag_iq(%tag: index) where [range(%tag, 21, 23)] {
+  template.return
+}
+
 template.decl @llm.experts.weight_extent(%K: index, %N: index, %experts: index, %tag: index, %bytes: index)
 
-template.def<@llm.experts.weight_extent> @llm_experts_weight_extent(%K: index, %N: index, %experts: index, %tag: index, %bytes: index) where [range(%K, 1, 4096), range(%N, 1, 4096), range(%experts, 32, 512)] {
+template.def<@llm.experts.weight_extent> @llm_experts_weight_extent(%K: index, %N: index, %experts: index, %tag: index, %bytes: index) where [range(%K, 1, 16384), range(%N, 1, 16384), range(%experts, 1, 512)] {
   template.apply<@llm.experts.down_tag>(%tag) : (index)
   %block_values, %block_bytes = func.call pure @llm.experts.encoding_block(%tag) : (index) -> (index, index)
   %blocks = index.div %K, %block_values : index
@@ -130,7 +202,7 @@ template.def<@llm.experts.packet_capacity> @llm_experts_packet_capacity(%C: inde
 
 template.decl @llm.experts.assignment_profile(%A: index, %X: index, %T: index)
 
-template.def<@llm.experts.assignment_profile> @llm_experts_assignment_profile(%A: index, %X: index, %T: index) where [range(%A, 4, 5120), range(%X, 32, 512), range(%T, 4, 10), multiple_of(%T, 2), multiple_of(%A, %T)] {
+template.def<@llm.experts.assignment_profile> @llm_experts_assignment_profile(%A: index, %X: index, %T: index) where [range(%A, 1, 8192), range(%X, 1, 512), range(%T, 1, 16), le(%T, %X), multiple_of(%A, %T)] {
   %C = index.div %A, %T : index
   template.apply<@llm.experts.packet_capacity>(%C) : (index)
   template.return
@@ -140,7 +212,7 @@ template.def<@llm.experts.assignment_profile> @llm_experts_assignment_profile(%A
 // invalid packets still dispatch so the original body defines zero scratch.
 template.decl @llm.experts.pack_small(%rows: index, %width: index, %repeat: index, %minimum: index, %count: buffer, %input: buffer, %packed: buffer)
 
-template.def<@llm.experts.pack_small> @llm_experts_pack_small(%rows: index, %width: index, %repeat: index, %minimum: index, %count: buffer, %input: buffer, %packed: buffer) where [range(%rows, 1, 5120), range(%width, 32, 4096), multiple_of(%width, 32), range(%repeat, 1, 10), multiple_of(%rows, %repeat)] {
+template.def<@llm.experts.pack_small> @llm_experts_pack_small(%rows: index, %width: index, %repeat: index, %minimum: index, %count: buffer, %input: buffer, %packed: buffer) where [range(%rows, 1, 8192), range(%width, 32, 16384), multiple_of(%width, 32), range(%repeat, 1, 16), multiple_of(%rows, %repeat)] {
   template.apply<@llm.experts.small_minimum>(%minimum) : (index)
   %capacity = index.div %rows, %repeat : index
   template.apply<@llm.experts.packet_capacity>(%capacity) : (index)
@@ -152,13 +224,13 @@ template.def<@llm.experts.pack_small> @llm_experts_pack_small(%rows: index, %wid
 
 template.decl @llm.experts.single_profile(%assignments: index, %K: index, %N: index, %experts: index, %per_token: index, %input_repeat: index, %tag: index)
 
-template.def<@llm.experts.single_profile> @llm_experts_single_gate_profile(%assignments: index, %K: index, %N: index, %experts: index, %per_token: index, %input_repeat: index, %tag: index) where [range(%K, 2048, 4096), multiple_of(%K, 256), range(%N, 512, 3072), multiple_of(%N, 128), eq(%input_repeat, %per_token)] {
+template.def<@llm.experts.single_profile> @llm_experts_single_gate_profile(%assignments: index, %K: index, %N: index, %experts: index, %per_token: index, %input_repeat: index, %tag: index) where [range(%K, 2048, 4096), multiple_of(%K, 32), range(%N, 512, 3072), multiple_of(%N, 32), eq(%input_repeat, %per_token)] {
   template.apply<@llm.experts.assignment_profile>(%assignments, %experts, %per_token) : (index, index, index)
   template.apply<@llm.experts.gate_up_tag>(%tag) : (index)
   template.return
 }
 
-template.def<@llm.experts.single_profile> @llm_experts_single_down_profile(%assignments: index, %K: index, %N: index, %experts: index, %per_token: index, %input_repeat: index, %tag: index) where [range(%K, 512, 3072), multiple_of(%K, 128), range(%N, 2048, 4096), multiple_of(%N, 256), eq(%input_repeat, 1)] {
+template.def<@llm.experts.single_profile> @llm_experts_single_down_profile(%assignments: index, %K: index, %N: index, %experts: index, %per_token: index, %input_repeat: index, %tag: index) where [range(%K, 512, 16384), multiple_of(%K, 32), range(%N, 2048, 8192), multiple_of(%N, 32), eq(%input_repeat, 1)] {
   template.apply<@llm.experts.assignment_profile>(%assignments, %experts, %per_token) : (index, index, index)
   template.apply<@llm.experts.down_tag>(%tag) : (index)
   template.return
@@ -166,7 +238,7 @@ template.def<@llm.experts.single_profile> @llm_experts_single_down_profile(%assi
 
 template.decl @llm.experts.launch_single(%experts: index, %K: index, %tag: index, %N: index, %assignments: index, %per_token: index, %input_repeat: index, %bytes: index, %minimum: index, %selection_control: view<3xi32>, %count: buffer, %ids: buffer, %packed: buffer, %weight: view<[%bytes]xi8>, %output: buffer)
 
-template.def<@llm.experts.launch_single> @llm_experts_launch_single_gate(%experts: index, %K: index, %tag: index, %N: index, %assignments: index, %per_token: index, %input_repeat: index, %bytes: index, %minimum: index, %selection_control: view<3xi32>, %count: buffer, %ids: buffer, %packed: buffer, %weight: view<[%bytes]xi8>, %output: buffer) where [range(%K, 2048, 4096), multiple_of(%K, 256), range(%N, 512, 3072), multiple_of(%N, 128), eq(%input_repeat, %per_token)] {
+template.def<@llm.experts.launch_single> @llm_experts_launch_single_gate(%experts: index, %K: index, %tag: index, %N: index, %assignments: index, %per_token: index, %input_repeat: index, %bytes: index, %minimum: index, %selection_control: view<3xi32>, %count: buffer, %ids: buffer, %packed: buffer, %weight: view<[%bytes]xi8>, %output: buffer) where [range(%K, 2048, 4096), multiple_of(%K, 32), range(%N, 512, 3072), multiple_of(%N, 32), eq(%input_repeat, %per_token)] {
   %pivot = index.constant 2048 : index
   %first = index.cmp eq, %K, %pivot : index
   scf.if %first {
@@ -183,7 +255,7 @@ template.def<@llm.experts.launch_single> @llm_experts_launch_single_gate(%expert
   template.return
 }
 
-template.def<@llm.experts.launch_single> @llm_experts_launch_single_down(%experts: index, %K: index, %tag: index, %N: index, %assignments: index, %per_token: index, %input_repeat: index, %bytes: index, %minimum: index, %selection_control: view<3xi32>, %count: buffer, %ids: buffer, %packed: buffer, %weight: view<[%bytes]xi8>, %output: buffer) where [range(%K, 512, 3072), multiple_of(%K, 128), range(%N, 2048, 4096), multiple_of(%N, 256), eq(%input_repeat, 1)] {
+template.def<@llm.experts.launch_single> @llm_experts_launch_single_down(%experts: index, %K: index, %tag: index, %N: index, %assignments: index, %per_token: index, %input_repeat: index, %bytes: index, %minimum: index, %selection_control: view<3xi32>, %count: buffer, %ids: buffer, %packed: buffer, %weight: view<[%bytes]xi8>, %output: buffer) where [range(%K, 512, 16384), multiple_of(%K, 32), range(%N, 2048, 8192), multiple_of(%N, 32), eq(%input_repeat, 1)] {
   %pivot = index.constant 1024 : index
   %first = index.cmp ule, %K, %pivot : index
   scf.if %first {
@@ -194,7 +266,13 @@ template.def<@llm.experts.launch_single> @llm_experts_launch_single_down(%expert
     scf.if %fits_two_waves {
       kernel.launch @llm.experts.indexed_down_w2_small[%tag, %N, %assignments, %K, %experts, %per_token, %minimum, %selection_control](%tag, %N, %assignments, %K, %experts, %per_token, %count, %ids, %packed, %weight, %output) : [index, index, index, index, index, index, index, view<3xi32>](index, index, index, index, index, index, buffer, buffer, buffer, view<[%bytes]xi8>, buffer)
     } else {
-      kernel.launch @llm.experts.indexed_down_w3_small[%tag, %N, %assignments, %K, %experts, %per_token, %minimum, %selection_control](%tag, %N, %assignments, %K, %experts, %per_token, %count, %ids, %packed, %weight, %output) : [index, index, index, index, index, index, index, view<3xi32>](index, index, index, index, index, index, buffer, buffer, buffer, view<[%bytes]xi8>, buffer)
+      %three_wave_limit = index.constant 3072 : index
+      %fits_three_waves = index.cmp ule, %K, %three_wave_limit : index
+      scf.if %fits_three_waves {
+        kernel.launch @llm.experts.indexed_down_w3_small[%tag, %N, %assignments, %K, %experts, %per_token, %minimum, %selection_control](%tag, %N, %assignments, %K, %experts, %per_token, %count, %ids, %packed, %weight, %output) : [index, index, index, index, index, index, index, view<3xi32>](index, index, index, index, index, index, buffer, buffer, buffer, view<[%bytes]xi8>, buffer)
+      } else {
+        kernel.launch @llm.experts.indexed_down_wide_small[%tag, %N, %assignments, %K, %experts, %per_token, %minimum, %selection_control](%tag, %N, %assignments, %K, %experts, %per_token, %count, %ids, %packed, %weight, %output) : [index, index, index, index, index, index, index, view<3xi32>](index, index, index, index, index, index, buffer, buffer, buffer, view<[%bytes]xi8>, buffer)
+      }
     }
   }
   template.return
@@ -249,11 +327,11 @@ template.def<@llm.experts.indexed_swiglu> @llm_experts_indexed_swiglu(%assignmen
   template.return
 }
 
-template.def<@llm.experts.indexed_swiglu_small> @llm_experts_indexed_swiglu_small(%assignments: index, %K: index, %N: index, %experts: index, %per_token: index, %input_repeat: index, %gate_tag: index, %up_tag: index, %gate_bytes: index, %up_bytes: index, %minimum: index, %count: buffer, %ids: buffer, %packed: buffer, %gate: view<[%gate_bytes]xi8>, %up: view<[%up_bytes]xi8>, %output: buffer) {
+template.def<@llm.experts.indexed_swiglu_small> @llm_experts_indexed_swiglu_small(%assignments: index, %K: index, %N: index, %experts: index, %per_token: index, %input_repeat: index, %gate_tag: index, %up_tag: index, %gate_bytes: index, %up_bytes: index, %minimum: index, %count: buffer, %ids: buffer, %packed: buffer, %gate: view<[%gate_bytes]xi8>, %up: view<[%up_bytes]xi8>, %output: buffer) where [range(%N, 512, 16384), multiple_of(%N, 128), eq(%input_repeat, %per_token)] {
   template.apply<@llm.experts.small_minimum>(%minimum) : (index)
   %selection_origin = index.constant 0 : offset
   %selection_control = buffer.view %count[%selection_origin] : buffer -> view<3xi32>
-  template.apply<@llm.experts.single_profile>(%assignments, %K, %N, %experts, %per_token, %input_repeat, %gate_tag) : (index, index, index, index, index, index, index)
+  template.apply<@llm.experts.assignment_profile>(%assignments, %experts, %per_token) : (index, index, index)
   template.apply<@llm.experts.gate_up_tag>(%gate_tag) : (index)
   template.apply<@llm.experts.gate_up_tag>(%up_tag) : (index)
   template.apply<@llm.experts.weight_extent>(%K, %N, %experts, %gate_tag, %gate_bytes) : (index, index, index, index, index)
@@ -264,15 +342,7 @@ template.def<@llm.experts.indexed_swiglu_small> @llm_experts_indexed_swiglu_smal
 
 template.decl @llm.experts.selected_profile(%D: index, %F: index, %X: index, %T: index)
 
-template.def<@llm.experts.selected_profile> @llm_experts_selected_profile(%D: index, %F: index, %X: index, %T: index) where [range(%D, 2048, 4096), multiple_of(%D, 256), range(%F, 512, 3072), multiple_of(%F, 128), range(%X, 32, 256), range(%T, 4, 8), multiple_of(%T, 2)] {
-  template.return
-}
-
-template.def<@llm.experts.selected_profile> @llm_experts_wide_selected_profile(%D: index, %F: index, %X: index, %T: index) where [range(%D, 2048, 4096), multiple_of(%D, 256), range(%F, 512, 1536), multiple_of(%F, 128), eq(%X, 512), eq(%T, 10)] {
-  template.return
-}
-
-template.def<@llm.experts.selected_profile> @llm_experts_288_selected_profile(%D: index, %F: index, %X: index, %T: index) where [range(%D, 2048, 4096), multiple_of(%D, 256), range(%F, 512, 1536), multiple_of(%F, 128), eq(%X, 288), eq(%T, 8)] {
+template.def<@llm.experts.selected_profile> @llm_experts_selected_profile(%D: index, %F: index, %X: index, %T: index) where [range(%D, 2048, 8192), multiple_of(%D, 256), range(%F, 512, 16384), multiple_of(%F, 128), range(%X, 1, 512), range(%T, 1, 16), le(%T, %X)] {
   template.return
 }
 
@@ -300,7 +370,7 @@ kernel.decl @llm.routing.softmax_top8_pair_2048(%experts: index) launch(%experts
 
 template.decl @llm.ffn.route_softmax(%C: index, %D: index, %F: index, %X: index, %T: index, %count: buffer, %input: buffer, %router: view<[%X]x[%D]xf32>, %ids: buffer, %weights: buffer)
 
-template.def<@llm.ffn.route_softmax> @llm_ffn_route_softmax(%C: index, %D: index, %F: index, %X: index, %T: index, %count: buffer, %input: buffer, %router: view<[%X]x[%D]xf32>, %ids: buffer, %weights: buffer) {
+template.def<@llm.ffn.route_softmax> @llm_ffn_route_softmax(%C: index, %D: index, %F: index, %X: index, %T: index, %count: buffer, %input: buffer, %router: view<[%X]x[%D]xf32>, %ids: buffer, %weights: buffer) where [range(%X, 1, 256), range(%T, 1, 16), le(%T, %X)] {
   kernel.launch @llm.routing.softmax_topk[%C, %X, %D, %T](%C, %X, %D, %T, %input, %router, %count, %ids, %weights) : [index, index, index, index](index, index, index, index, buffer, view<[%X]x[%D]xf32>, buffer, buffer, buffer)
   template.return
 }
@@ -412,10 +482,10 @@ template.def<@llm.ffn.indexed_experts_body> @llm_ffn_indexed_experts_body(%C: in
 
 template.def<@llm.ffn.indexed_experts_body_with_tile> @llm_ffn_indexed_experts_body_with_tile(%C: index, %D: index, %F: index, %X: index, %T: index, %gate_tag: index, %up_tag: index, %down_tag: index, %gate_bytes: index, %up_bytes: index, %down_bytes: index, %minimum: index, %tile: index, %count: buffer, %input: buffer, %ids: buffer, %gate: view<[%gate_bytes]xi8>, %up: view<[%up_bytes]xi8>, %down: view<[%down_bytes]xi8>, %expert_output: buffer, %activation_limit: f32) {
   %one = index.constant 1 : index
-  %fanout = index.assume %T [range(%T, 4, 10), multiple_of(%T, 2)] : index
-  %hidden_width = index.assume %D [range(%D, 2048, 4096), multiple_of(%D, 256)] : index
-  %expert_width = index.assume %F [range(%F, 512, 3072), multiple_of(%F, 128)] : index
-  %experts = index.assume %X [range(%X, 32, 512)] : index
+  %fanout = index.assume %T [range(%T, 1, 16)] : index
+  %hidden_width = index.assume %D [range(%D, 2048, 8192), multiple_of(%D, 256)] : index
+  %expert_width = index.assume %F [range(%F, 512, 16384), multiple_of(%F, 128)] : index
+  %experts = index.assume %X [range(%X, 1, 512)] : index
   %assignments = index.mul %C, %fanout : index
   %input_group_values = index.constant 32 : index
   %input_group_bytes = index.constant 40 : offset
@@ -440,12 +510,18 @@ template.def<@llm.ffn.indexed_experts_body_with_tile> @llm_ffn_indexed_experts_b
   template.apply<@llm.experts.pack_small>(%C, %hidden_width, %one, %minimum, %count, %input, %packed_input) : (index, index, index, index, buffer, buffer, buffer)
   %minimum_limit = scalar.constant 9.9999999747524271e-07 : f32
   %limited = scalar.cmpf ogt, %activation_limit, %minimum_limit : f32
-  scf.if %limited {
-    %origin = index.constant 0 : offset
-    %control = buffer.view %count[%origin] : buffer -> view<3xi32>
-    kernel.launch @llm.experts.indexed_swiglu_limited_small[%gate_tag, %up_tag, %expert_width, %assignments, %hidden_width, %experts, %fanout, %minimum, %control](%gate_tag, %up_tag, %expert_width, %assignments, %hidden_width, %experts, %fanout, %count, %ids, %packed_input, %gate, %up, %hidden, %activation_limit) : [index, index, index, index, index, index, index, index, view<3xi32>](index, index, index, index, index, index, index, buffer, buffer, buffer, view<[%gate_bytes]xi8>, view<[%up_bytes]xi8>, buffer, f32)
+  %fixed_wave_limit = index.constant 4096 : index
+  %wide = index.cmp ugt, %hidden_width, %fixed_wave_limit : index
+  %origin = index.constant 0 : offset
+  %control = buffer.view %count[%origin] : buffer -> view<3xi32>
+  scf.if %wide {
+    kernel.launch @llm.experts.indexed_swiglu_wide_small[%gate_tag, %up_tag, %expert_width, %assignments, %hidden_width, %experts, %fanout, %minimum, %control](%gate_tag, %up_tag, %expert_width, %assignments, %hidden_width, %experts, %fanout, %count, %ids, %packed_input, %gate, %up, %hidden, %activation_limit) : [index, index, index, index, index, index, index, index, view<3xi32>](index, index, index, index, index, index, index, buffer, buffer, buffer, view<[%gate_bytes]xi8>, view<[%up_bytes]xi8>, buffer, f32)
   } else {
-    template.apply<@llm.ffn.indexed_swiglu_small_tile>(%tile, %assignments, %hidden_width, %expert_width, %experts, %fanout, %fanout, %gate_tag, %up_tag, %gate_bytes, %up_bytes, %minimum, %count, %ids, %packed_input, %gate, %up, %hidden) : (index, index, index, index, index, index, index, index, index, index, index, index, buffer, buffer, buffer, view<[%gate_bytes]xi8>, view<[%up_bytes]xi8>, buffer)
+    scf.if %limited {
+      kernel.launch @llm.experts.indexed_swiglu_limited_small[%gate_tag, %up_tag, %expert_width, %assignments, %hidden_width, %experts, %fanout, %minimum, %control](%gate_tag, %up_tag, %expert_width, %assignments, %hidden_width, %experts, %fanout, %count, %ids, %packed_input, %gate, %up, %hidden, %activation_limit) : [index, index, index, index, index, index, index, index, view<3xi32>](index, index, index, index, index, index, index, buffer, buffer, buffer, view<[%gate_bytes]xi8>, view<[%up_bytes]xi8>, buffer, f32)
+    } else {
+      template.apply<@llm.ffn.indexed_swiglu_small_tile>(%tile, %assignments, %hidden_width, %expert_width, %experts, %fanout, %fanout, %gate_tag, %up_tag, %gate_bytes, %up_bytes, %minimum, %count, %ids, %packed_input, %gate, %up, %hidden) : (index, index, index, index, index, index, index, index, index, index, index, index, buffer, buffer, buffer, view<[%gate_bytes]xi8>, view<[%up_bytes]xi8>, buffer)
+    }
   }
   template.apply<@llm.experts.pack_small>(%assignments, %expert_width, %fanout, %minimum, %count, %hidden, %packed_hidden) : (index, index, index, index, buffer, buffer, buffer)
   template.apply<@llm.ffn.indexed_matmul_small_tile>(%tile, %assignments, %expert_width, %hidden_width, %experts, %fanout, %one, %down_tag, %down_bytes, %minimum, %count, %ids, %packed_hidden, %down, %expert_output) : (index, index, index, index, index, index, index, index, index, index, buffer, buffer, buffer, view<[%down_bytes]xi8>, buffer)
@@ -454,11 +530,42 @@ template.def<@llm.ffn.indexed_experts_body_with_tile> @llm_ffn_indexed_experts_b
 
 template.decl @llm.ffn.selected_experts_minimum(%D: index, %F: index, %X: index, %T: index, %gate_tag: index, %up_tag: index, %down_tag: index) -> (index)
 
+template.decl @llm.ffn.grouped_experts_minimum(%D: index, %F: index, %X: index, %T: index, %gate_tag: index, %up_tag: index, %down_tag: index) -> (index)
+
+func.def pure inline @llm.ffn.grouped_expert_codec(%tag: index) -> (i1) {
+  %yes = scalar.constant true : i1
+  %no = scalar.constant false : i1
+  %supported = scf.lookup %tag {
+    10 = (%no),
+    18 = (%no),
+    21 = (%no),
+    22 = (%no),
+    23 = (%no)
+  } default(%yes) : i1
+  func.return %supported : i1
+}
+
 template.def<@llm.ffn.selected_experts_minimum> @llm_ffn_selected_experts_minimum(%D: index, %F: index, %X: index, %T: index, %gate_tag: index, %up_tag: index, %down_tag: index) -> (index) {
+  %gate_grouped = func.call pure @llm.ffn.grouped_expert_codec(%gate_tag) : (index) -> (i1)
+  %up_grouped = func.call pure @llm.ffn.grouped_expert_codec(%up_tag) : (index) -> (i1)
+  %down_grouped = func.call pure @llm.ffn.grouped_expert_codec(%down_tag) : (index) -> (i1)
+  %gate_up = scalar.andi %gate_grouped, %up_grouped : i1
+  %grouped = scalar.andi %gate_up, %down_grouped : i1
+  %minimum = scf.if %grouped -> (index) {
+    %threshold = template.apply<@llm.ffn.grouped_experts_minimum>(%D, %F, %X, %T, %gate_tag, %up_tag, %down_tag) : (index, index, index, index, index, index, index) -> (index)
+    scf.yield %threshold : index
+  } else {
+    %indexed_only = index.constant 0 : index
+    scf.yield %indexed_only : index
+  }
+  template.return %minimum : index
+}
+
+template.def<@llm.ffn.grouped_experts_minimum> @llm_ffn_grouped_experts_minimum(%D: index, %F: index, %X: index, %T: index, %gate_tag: index, %up_tag: index, %down_tag: index) -> (index) {
   // Compact tiles amortize grouping at 128 active rows on their qualified shape.
   // Other grouped providers keep the 256-row density rule.
-  %fanout = index.assume %T [range(%T, 4, 10), multiple_of(%T, 2)] : index
-  %experts = index.assume %X [range(%X, 32, 512)] : index
+  %fanout = index.assume %T [range(%T, 1, 16)] : index
+  %experts = index.assume %X [range(%X, 1, 512)] : index
   %zero = index.constant 0 : index
   %threshold = index.constant 256 : index
   %x64 = index.constant 64 : index
@@ -474,12 +581,30 @@ template.def<@llm.ffn.selected_experts_minimum> @llm_ffn_selected_experts_minimu
   %aligned = index.cmp eq, %tail, %zero : index
   %has_tail = index.cmp ne, %tail, %zero : index
   %ordinary_bank = index.cmp ule, %experts, %threshold : index
-  %unaligned_bank = scalar.andi %has_tail, %ordinary_bank : i1
+  %minimum_bank = index.cmp uge, %experts, %wave : index
+  %bounded_bank = scalar.andi %minimum_bank, %ordinary_bank : i1
+  %unaligned_bank = scalar.andi %has_tail, %bounded_bank : i1
   %generic_domain = scalar.ori %qualified_aligned, %unaligned_bank : i1
   %assignments_at_threshold = index.mul %threshold, %fanout : index
   %minimum_assignments = index.mul %experts, %density_floor : index
   %dense_enough = index.cmp uge, %assignments_at_threshold, %minimum_assignments : index
-  %enabled = scalar.andi %generic_domain, %dense_enough : i1
+  %legacy_top = index.constant 8 : index
+  %legacy_min_top = index.constant 4 : index
+  %two = index.constant 2 : index
+  %top_tail = index.rem %T, %two : index
+  %even = index.cmp eq, %top_tail, %zero : index
+  %top_low = index.cmp uge, %T, %legacy_min_top : index
+  %top_high = index.cmp ule, %T, %legacy_top : index
+  %top_bounds = scalar.andi %top_low, %top_high : i1
+  %top_ok = scalar.andi %top_bounds, %even : i1
+  %width_limit = index.constant 4096 : index
+  %ffn_limit = index.constant 3072 : index
+  %width_ok = index.cmp ule, %D, %width_limit : index
+  %ffn_ok = index.cmp ule, %F, %ffn_limit : index
+  %widths_ok = scalar.andi %width_ok, %ffn_ok : i1
+  %legacy = scalar.andi %top_ok, %widths_ok : i1
+  %candidate = scalar.andi %generic_domain, %dense_enough : i1
+  %enabled = scalar.andi %legacy, %candidate : i1
   %compact = template.apply<@llm.ffn.grouped_generic.compact_tiles>(%D, %F, %X, %T, %gate_tag, %up_tag, %down_tag) : (index, index, index, index, index, index, index) -> (i1)
   %compact_threshold = index.constant 128 : index
   %early_grouping = scalar.andi %compact, %aligned : i1
@@ -488,22 +613,44 @@ template.def<@llm.ffn.selected_experts_minimum> @llm_ffn_selected_experts_minimu
   template.return %minimum : index
 }
 
-template.def<@llm.ffn.selected_experts_minimum> priority(10) @llm_ffn_288_selected_experts_minimum(%D: index, %F: index, %X: index, %T: index, %gate_tag: index, %up_tag: index, %down_tag: index) -> (index) where [eq(%X, 288), eq(%T, 8)] {
+template.def<@llm.ffn.grouped_experts_minimum> priority(10) @llm_ffn_288_selected_experts_minimum(%D: index, %F: index, %X: index, %T: index, %gate_tag: index, %up_tag: index, %down_tag: index) -> (index) where [eq(%X, 288), eq(%T, 8), range(%D, 2048, 4096), range(%F, 512, 1536)] {
   %minimum = index.constant 256 : index
   template.return %minimum : index
 }
 
 // The full-packet wide route amortizes the 512 buckets. Short work retains
 // direct indexed products, even with a full-capacity buffer.
-template.def<@llm.ffn.selected_experts_minimum> priority(10) @llm_ffn_wide_selected_experts_minimum(%D: index, %F: index, %X: index, %T: index, %gate_tag: index, %up_tag: index, %down_tag: index) -> (index) where [eq(%X, 512), eq(%T, 10)] {
+template.def<@llm.ffn.grouped_experts_minimum> priority(10) @llm_ffn_wide_selected_experts_minimum(%D: index, %F: index, %X: index, %T: index, %gate_tag: index, %up_tag: index, %down_tag: index) -> (index) where [eq(%X, 512), eq(%T, 10)] {
   %minimum = index.constant 512 : index
   template.return %minimum : index
 }
 
+func.def pure inline @llm.ffn.expert_grouping_minimum(%requested: index, %gate: index, %up: index, %down: index) -> (index) {
+  %gate_grouped = func.call pure @llm.ffn.grouped_expert_codec(%gate) : (index) -> (i1)
+  %up_grouped = func.call pure @llm.ffn.grouped_expert_codec(%up) : (index) -> (i1)
+  %down_grouped = func.call pure @llm.ffn.grouped_expert_codec(%down) : (index) -> (i1)
+  %pair = scalar.andi %gate_grouped, %up_grouped : i1
+  %grouped = scalar.andi %pair, %down_grouped : i1
+  %zero = index.constant 0 : index
+  %minimum = scf.select %grouped, %requested, %zero : index
+  func.return %minimum : index
+}
+
 template.def<@llm.ffn.selected_experts_body> @llm_ffn_selected_experts_body(%C: index, %D: index, %F: index, %X: index, %T: index, %gate_tag: index, %up_tag: index, %down_tag: index, %gate_bytes: index, %up_bytes: index, %down_bytes: index, %count: buffer, %input: buffer, %ids: buffer, %weights: buffer, %gate: view<[%gate_bytes]xi8>, %up: view<[%up_bytes]xi8>, %down: view<[%down_bytes]xi8>, %output: buffer, %seeded: i1, %post_add: i1, %seed: buffer) where [range(%C, 1, 512)] {
-  %minimum = template.apply<@llm.ffn.selected_experts_minimum>(%D, %F, %X, %T, %gate_tag, %up_tag, %down_tag) : (index, index, index, index, index, index, index) -> (index)
+  %requested = template.apply<@llm.ffn.selected_experts_minimum>(%D, %F, %X, %T, %gate_tag, %up_tag, %down_tag) : (index, index, index, index, index, index, index) -> (index)
+  %minimum = func.call pure @llm.ffn.expert_grouping_minimum(%requested, %gate_tag, %up_tag, %down_tag) : (index, index, index, index) -> (index)
   template.apply<@llm.ffn.selected_experts_body_with_minimum>(%C, %D, %F, %X, %T, %gate_tag, %up_tag, %down_tag, %gate_bytes, %up_bytes, %down_bytes, %minimum, %count, %input, %ids, %weights, %gate, %up, %down, %output, %seeded, %post_add, %seed) : (index, index, index, index, index, index, index, index, index, index, index, index, buffer, buffer, buffer, buffer, view<[%gate_bytes]xi8>, view<[%up_bytes]xi8>, view<[%down_bytes]xi8>, buffer, i1, i1, buffer)
   template.return
+}
+
+template.decl @llm.ffn.allocate_expert_products(%assignments: index, %width: index) -> (buffer)
+
+template.def<@llm.ffn.allocate_expert_products> @llm_ffn_allocate_expert_products(%assignments: index, %width: index) -> (buffer) {
+  %word = index.constant 4 : offset
+  %values = index.mul %assignments, %width : index
+  %bytes = index.scale %values, %word : index, offset -> offset
+  %products = buffer.alloca<global> align(256) %bytes : buffer
+  template.return %products : buffer
 }
 
 template.decl @llm.ffn.prepare_selected_products_limited(%C: index, %D: index, %F: index, %X: index, %T: index, %gate_tag: index, %up_tag: index, %down_tag: index, %gate_bytes: index, %up_bytes: index, %down_bytes: index, %requested_minimum: index, %count: buffer, %input: buffer, %ids: buffer, %gate: view<[%gate_bytes]xi8>, %up: view<[%up_bytes]xi8>, %down: view<[%down_bytes]xi8>, %activation_limit: f32) -> (buffer)
@@ -525,21 +672,49 @@ template.def<@llm.ffn.validate_selected_products> @llm_ffn_validate_selected_pro
 template.def<@llm.ffn.prepare_selected_products_limited> @llm_ffn_prepare_selected_products_limited(%C: index, %D: index, %F: index, %X: index, %T: index, %gate_tag: index, %up_tag: index, %down_tag: index, %gate_bytes: index, %up_bytes: index, %down_bytes: index, %requested_minimum: index, %count: buffer, %input: buffer, %ids: buffer, %gate: view<[%gate_bytes]xi8>, %up: view<[%up_bytes]xi8>, %down: view<[%down_bytes]xi8>, %activation_limit: f32) -> (buffer) where [range(%C, 1, 512)] {
   template.apply<@llm.experts.selected_profile>(%D, %F, %X, %T) : (index, index, index, index)
   %one = index.constant 1 : index
-  %fanout = index.assume %T [range(%T, 4, 10), multiple_of(%T, 2)] : index
-  %hidden_width = index.assume %D [range(%D, 2048, 4096), multiple_of(%D, 256)] : index
-  %expert_width = index.assume %F [range(%F, 512, 3072), multiple_of(%F, 128)] : index
-  %experts = index.assume %X [range(%X, 32, 512)] : index
+  %fanout = index.assume %T [range(%T, 1, 16)] : index
+  %hidden_width = index.assume %D [range(%D, 2048, 8192), multiple_of(%D, 256)] : index
+  %expert_width = index.assume %F [range(%F, 512, 16384), multiple_of(%F, 128)] : index
+  %experts = index.assume %X [range(%X, 1, 512)] : index
   %assignments = index.mul %C, %fanout : index
   template.apply<@llm.ffn.validate_selected_products>(%hidden_width, %expert_width, %experts, %gate_tag, %up_tag, %down_tag, %gate_bytes, %up_bytes, %down_bytes, %requested_minimum) : (index, index, index, index, index, index, index, index, index, index)
-  %word = index.constant 4 : offset
-  %values = index.mul %assignments, %hidden_width : index
-  %expert_bytes = index.scale %values, %word : index, offset -> offset
-  %expert_output = buffer.alloca<global> align(256) %expert_bytes : buffer
+  %expert_output = template.apply<@llm.ffn.allocate_expert_products>(%assignments, %hidden_width) : (index, index) -> (buffer)
   template.apply<@llm.ffn.selected_expert_products>(%C, %hidden_width, %expert_width, %experts, %fanout, %gate_tag, %up_tag, %down_tag, %gate_bytes, %up_bytes, %down_bytes, %requested_minimum, %count, %ids, %input, %gate, %up, %down, %expert_output, %activation_limit) : (index, index, index, index, index, index, index, index, index, index, index, index, buffer, buffer, buffer, view<[%gate_bytes]xi8>, view<[%up_bytes]xi8>, view<[%down_bytes]xi8>, buffer, f32)
   template.return %expert_output : buffer
 }
 
 template.decl @llm.ffn.prepare_selected_products(%C: index, %D: index, %F: index, %X: index, %T: index, %gate_tag: index, %up_tag: index, %down_tag: index, %gate_bytes: index, %up_bytes: index, %down_bytes: index, %requested_minimum: index, %count: buffer, %input: buffer, %ids: buffer, %gate: view<[%gate_bytes]xi8>, %up: view<[%up_bytes]xi8>, %down: view<[%down_bytes]xi8>) -> (buffer)
+
+template.decl @llm.ffn.pack_singleton_hidden(%C: index, %D: index, %F: index, %X: index, %T: index, %gate_tag: index, %up_tag: index, %gate_bytes: index, %up_bytes: index, %count: buffer, %input: buffer, %ids: buffer, %gate: view<[%gate_bytes]xi8>, %up: view<[%up_bytes]xi8>) -> (buffer)
+
+template.def<@llm.ffn.pack_singleton_hidden> @llm_ffn_pack_singleton_hidden(%C: index, %D: index, %F: index, %X: index, %T: index, %gate_tag: index, %up_tag: index, %gate_bytes: index, %up_bytes: index, %count: buffer, %input: buffer, %ids: buffer, %gate: view<[%gate_bytes]xi8>, %up: view<[%up_bytes]xi8>) -> (buffer) where [eq(%C, 1), multiple_of(%D, 256), multiple_of(%F, 128)] {
+  %one = index.constant 1 : index
+  %minimum = index.constant 0 : index
+  %group_width = index.constant 32 : index
+  %group_bytes = index.constant 40 : offset
+  %input_groups = index.div %D, %group_width : index
+  %input_bytes = index.scale %input_groups, %group_bytes : index, offset -> offset
+  %hidden_width = index.mul %T, %F : index
+  %hidden_groups = index.div %hidden_width, %group_width : index
+  %hidden_bytes = index.scale %hidden_groups, %group_bytes : index, offset -> offset
+  %packed_input = buffer.alloca<global> align(256) %input_bytes : buffer
+  %packed_hidden = buffer.alloca<global> align(256) %hidden_bytes : buffer
+  template.apply<@llm.experts.pack_small>(%C, %D, %one, %minimum, %count, %input, %packed_input) : (index, index, index, index, buffer, buffer, buffer)
+  kernel.launch @llm.experts.indexed_swiglu_split_q8[%gate_tag, %up_tag, %F, %D, %X, %T](%gate_tag, %up_tag, %F, %D, %X, %T, %count, %ids, %packed_input, %gate, %up, %packed_hidden) : [index, index, index, index, index, index](index, index, index, index, index, index, buffer, buffer, buffer, view<[%gate_bytes]xi8>, view<[%up_bytes]xi8>, buffer)
+  template.return %packed_hidden : buffer
+}
+
+template.def<@llm.ffn.prepare_selected_products> priority(10) @llm_ffn_prepare_singleton_products(%C: index, %D: index, %F: index, %X: index, %T: index, %gate_tag: index, %up_tag: index, %down_tag: index, %gate_bytes: index, %up_bytes: index, %down_bytes: index, %requested_minimum: index, %count: buffer, %input: buffer, %ids: buffer, %gate: view<[%gate_bytes]xi8>, %up: view<[%up_bytes]xi8>, %down: view<[%down_bytes]xi8>) -> (buffer) where [eq(%C, 1), ne(%requested_minimum, 1), range(%D, 2048, 4096), range(%F, 512, 3072), multiple_of(%D, 256), multiple_of(%F, 128)] {
+  template.apply<@llm.experts.selected_profile>(%D, %F, %X, %T) : (index, index, index, index)
+  template.apply<@llm.ffn.validate_selected_products>(%D, %F, %X, %gate_tag, %up_tag, %down_tag, %gate_bytes, %up_bytes, %down_bytes, %requested_minimum) : (index, index, index, index, index, index, index, index, index, index)
+  %packed_hidden = template.apply<@llm.ffn.pack_singleton_hidden>(%C, %D, %F, %X, %T, %gate_tag, %up_tag, %gate_bytes, %up_bytes, %count, %input, %ids, %gate, %up) : (index, index, index, index, index, index, index, index, index, buffer, buffer, buffer, view<[%gate_bytes]xi8>, view<[%up_bytes]xi8>) -> (buffer)
+  %one = index.constant 1 : index
+  %minimum = index.constant 0 : index
+  %products = template.apply<@llm.ffn.allocate_expert_products>(%T, %D) : (index, index) -> (buffer)
+  %tile = template.apply<@llm.ffn.indexed_expert_tile>(%C, %D, %F, %X, %T, %gate_tag, %up_tag, %down_tag) : (index, index, index, index, index, index, index, index) -> (index)
+  template.apply<@llm.ffn.indexed_matmul_small_tile>(%tile, %T, %F, %D, %X, %T, %one, %down_tag, %down_bytes, %minimum, %count, %ids, %packed_hidden, %down, %products) : (index, index, index, index, index, index, index, index, index, index, buffer, buffer, buffer, view<[%down_bytes]xi8>, buffer)
+  template.return %products : buffer
+}
 
 template.def<@llm.ffn.prepare_selected_products> @llm_ffn_prepare_selected_products(%C: index, %D: index, %F: index, %X: index, %T: index, %gate_tag: index, %up_tag: index, %down_tag: index, %gate_bytes: index, %up_bytes: index, %down_bytes: index, %requested_minimum: index, %count: buffer, %input: buffer, %ids: buffer, %gate: view<[%gate_bytes]xi8>, %up: view<[%up_bytes]xi8>, %down: view<[%down_bytes]xi8>) -> (buffer) where [range(%C, 1, 512)] {
   %no_activation_limit = scalar.constant 0.0 : f32
@@ -563,6 +738,14 @@ template.decl @llm.ffn.combine_selected_products(%C: index, %D: index, %F: index
 
 template.def<@llm.ffn.selected_experts_body_with_minimum> @llm_ffn_selected_experts_body_with_minimum(%C: index, %D: index, %F: index, %X: index, %T: index, %gate_tag: index, %up_tag: index, %down_tag: index, %gate_bytes: index, %up_bytes: index, %down_bytes: index, %requested_minimum: index, %count: buffer, %input: buffer, %ids: buffer, %weights: buffer, %gate: view<[%gate_bytes]xi8>, %up: view<[%up_bytes]xi8>, %down: view<[%down_bytes]xi8>, %output: buffer, %seeded: i1, %post_add: i1, %seed: buffer) where [range(%C, 1, 512)] {
   template.apply<@llm.ffn.combine_selected_products>(%C, %D, %F, %X, %T, %gate_tag, %up_tag, %down_tag, %gate_bytes, %up_bytes, %down_bytes, %requested_minimum, %count, %input, %ids, %weights, %gate, %up, %down, %output, %seeded, %post_add, %seed) : (index, index, index, index, index, index, index, index, index, index, index, index, buffer, buffer, buffer, buffer, view<[%gate_bytes]xi8>, view<[%up_bytes]xi8>, view<[%down_bytes]xi8>, buffer, i1, i1, buffer)
+  template.return
+}
+
+template.def<@llm.ffn.combine_selected_products> priority(10) @llm_ffn_combine_singleton_products(%C: index, %D: index, %F: index, %X: index, %T: index, %gate_tag: index, %up_tag: index, %down_tag: index, %gate_bytes: index, %up_bytes: index, %down_bytes: index, %requested_minimum: index, %count: buffer, %input: buffer, %ids: buffer, %weights: buffer, %gate: view<[%gate_bytes]xi8>, %up: view<[%up_bytes]xi8>, %down: view<[%down_bytes]xi8>, %output: buffer, %seeded: i1, %post_add: i1, %seed: buffer) where [eq(%C, 1), range(%D, 2048, 4096), range(%F, 512, 3072), ne(%requested_minimum, 1), multiple_of(%D, 256), multiple_of(%F, 128)] {
+  template.apply<@llm.experts.selected_profile>(%D, %F, %X, %T) : (index, index, index, index)
+  template.apply<@llm.ffn.validate_selected_products>(%D, %F, %X, %gate_tag, %up_tag, %down_tag, %gate_bytes, %up_bytes, %down_bytes, %requested_minimum) : (index, index, index, index, index, index, index, index, index, index)
+  %packed_hidden = template.apply<@llm.ffn.pack_singleton_hidden>(%C, %D, %F, %X, %T, %gate_tag, %up_tag, %gate_bytes, %up_bytes, %count, %input, %ids, %gate, %up) : (index, index, index, index, index, index, index, index, index, buffer, buffer, buffer, view<[%gate_bytes]xi8>, view<[%up_bytes]xi8>) -> (buffer)
+  kernel.launch @llm.experts.indexed_down_accumulate[%down_tag, %D, %F, %X, %T, %seeded, %post_add](%down_tag, %D, %F, %X, %T, %seeded, %post_add, %count, %ids, %packed_hidden, %down, %weights, %output, %seed) : [index, index, index, index, index, i1, i1](index, index, index, index, index, i1, i1, buffer, buffer, buffer, view<[%down_bytes]xi8>, buffer, buffer, buffer)
   template.return
 }
 
@@ -593,11 +776,8 @@ template.decl @llm.ffn.combine_grouped_products(%C: index, %D: index, %F: index,
 template.def<@llm.ffn.combine_grouped_products> @llm_ffn_combine_grouped_products(%C: index, %D: index, %F: index, %X: index, %T: index, %gate_tag: index, %up_tag: index, %down_tag: index, %gate_bytes: index, %up_bytes: index, %down_bytes: index, %requested_minimum: index, %count: buffer, %input: buffer, %ids: buffer, %weights: buffer, %gate: view<[%gate_bytes]xi8>, %up: view<[%up_bytes]xi8>, %down: view<[%down_bytes]xi8>, %output: buffer, %seeded: i1, %post_add: i1, %seed: buffer) {
   template.apply<@llm.ffn.validate_selected_products>(%D, %F, %X, %gate_tag, %up_tag, %down_tag, %gate_bytes, %up_bytes, %down_bytes, %requested_minimum) : (index, index, index, index, index, index, index, index, index, index)
   %origin = index.constant 0 : offset
-  %word = index.constant 4 : offset
   %assignments = index.mul %C, %T : index
-  %elements = index.mul %assignments, %D : index
-  %bytes = index.scale %elements, %word : index, offset -> offset
-  %indexed = buffer.alloca<global> align(256) %bytes : buffer
+  %indexed = template.apply<@llm.ffn.allocate_expert_products>(%assignments, %D) : (index, index) -> (buffer)
   %control = buffer.view %count[%origin] : buffer -> view<3xi32>
   %input_view = buffer.view %input[%origin] : buffer -> view<[%C]x[%D]xf32>
   %ids_view = buffer.view %ids[%origin] : buffer -> view<[%C]x[%T]xi32>
@@ -678,7 +858,8 @@ template.def<@llm.ffn.selected_expert_products> @llm_ffn_selected_expert_product
 template.decl @llm.ffn.selected_experts_limited(%C: index, %D: index, %F: index, %X: index, %T: index, %gate_tag: index, %up_tag: index, %down_tag: index, %gate_bytes: index, %up_bytes: index, %down_bytes: index, %count: buffer, %input: buffer, %ids: buffer, %weights: buffer, %gate: view<[%gate_bytes]xi8>, %up: view<[%up_bytes]xi8>, %down: view<[%down_bytes]xi8>, %output: buffer, %activation_limit: f32)
 
 template.def<@llm.ffn.selected_experts_limited> @llm_ffn_selected_experts_limited(%C: index, %D: index, %F: index, %X: index, %T: index, %gate_tag: index, %up_tag: index, %down_tag: index, %gate_bytes: index, %up_bytes: index, %down_bytes: index, %count: buffer, %input: buffer, %ids: buffer, %weights: buffer, %gate: view<[%gate_bytes]xi8>, %up: view<[%up_bytes]xi8>, %down: view<[%down_bytes]xi8>, %output: buffer, %activation_limit: f32) where [range(%C, 1, 512)] {
-  %minimum = template.apply<@llm.ffn.selected_experts_minimum>(%D, %F, %X, %T, %gate_tag, %up_tag, %down_tag) : (index, index, index, index, index, index, index) -> (index)
+  %requested = template.apply<@llm.ffn.selected_experts_minimum>(%D, %F, %X, %T, %gate_tag, %up_tag, %down_tag) : (index, index, index, index, index, index, index) -> (index)
+  %minimum = func.call pure @llm.ffn.expert_grouping_minimum(%requested, %gate_tag, %up_tag, %down_tag) : (index, index, index, index) -> (index)
   %products = template.apply<@llm.ffn.prepare_selected_products_limited>(%C, %D, %F, %X, %T, %gate_tag, %up_tag, %down_tag, %gate_bytes, %up_bytes, %down_bytes, %minimum, %count, %input, %ids, %gate, %up, %down, %activation_limit) : (index, index, index, index, index, index, index, index, index, index, index, index, buffer, buffer, buffer, view<[%gate_bytes]xi8>, view<[%up_bytes]xi8>, view<[%down_bytes]xi8>, f32) -> (buffer)
   kernel.launch @llm.routing.weighted_topk[%C, %D, %T](%C, %D, %T, %count, %products, %weights, %output) : [index, index, index](index, index, index, buffer, buffer, buffer, buffer)
   template.return
@@ -690,9 +871,26 @@ template.decl @llm.ffn.direct_routed_residual_next_norm(%C: index, %D: index, %F
 
 template.def<@llm.ffn.direct_routed_residual_next_norm> @llm_ffn_direct_routed_residual_next_norm(%C: index, %D: index, %F: index, %X: index, %T: index, %gate_tag: index, %up_tag: index, %down_tag: index, %gate_bytes: index, %up_bytes: index, %down_bytes: index, %count: buffer, %input: buffer, %router: view<[%X]x[%D]xf32>, %gate: view<[%gate_bytes]xi8>, %up: view<[%up_bytes]xi8>, %down: view<[%down_bytes]xi8>, %output: buffer, %epsilon: f32, %next_gamma: view<[%D]xf32>, %next_normalized: buffer) where [range(%C, 1, 512), eq(%D, 2048)] {
   %ids, %weights = template.apply<@llm.ffn.route_selected>(%C, %D, %F, %X, %T, %count, %input, %router) : (index, index, index, index, index, buffer, buffer, view<[%X]x[%D]xf32>) -> (buffer, buffer)
-  %minimum = template.apply<@llm.ffn.selected_experts_minimum>(%D, %F, %X, %T, %gate_tag, %up_tag, %down_tag) : (index, index, index, index, index, index, index) -> (index)
+  %requested = template.apply<@llm.ffn.selected_experts_minimum>(%D, %F, %X, %T, %gate_tag, %up_tag, %down_tag) : (index, index, index, index, index, index, index) -> (index)
+  %minimum = func.call pure @llm.ffn.expert_grouping_minimum(%requested, %gate_tag, %up_tag, %down_tag) : (index, index, index, index) -> (index)
   %expert_output = template.apply<@llm.ffn.prepare_selected_products>(%C, %D, %F, %X, %T, %gate_tag, %up_tag, %down_tag, %gate_bytes, %up_bytes, %down_bytes, %minimum, %count, %input, %ids, %gate, %up, %down) : (index, index, index, index, index, index, index, index, index, index, index, index, buffer, buffer, buffer, view<[%gate_bytes]xi8>, view<[%up_bytes]xi8>, view<[%down_bytes]xi8>) -> (buffer)
   %publish_packet = scalar.constant false : i1
   kernel.launch @llm.routing.weighted_next_norm[%C, %T, %publish_packet](%C, %T, %publish_packet, %epsilon, %count, %expert_output, %weights, %output, %output, %next_gamma, %next_normalized, %next_normalized) : [index, index, i1](index, index, i1, f32, buffer, buffer, buffer, buffer, buffer, view<[%D]xf32>, buffer, buffer)
+  template.return
+}
+
+template.def<@llm.experts.gate_up_tag> @llm_experts_gate_up_tag_10(%tag: index) where [eq(%tag, 10)] {
+  template.return
+}
+
+template.def<@llm.experts.gate_up_tag> @llm_experts_gate_up_tag_18(%tag: index) where [eq(%tag, 18)] {
+  template.return
+}
+
+template.def<@llm.experts.down_tag> @llm_experts_down_tag_10(%tag: index) where [eq(%tag, 10)] {
+  template.return
+}
+
+template.def<@llm.experts.down_tag> @llm_experts_down_tag_18(%tag: index) where [eq(%tag, 18)] {
   template.return
 }

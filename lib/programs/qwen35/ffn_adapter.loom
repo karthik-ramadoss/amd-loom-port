@@ -14,7 +14,7 @@ config.decl @loom_port.ffn.profile : index
 
 func.decl pure @loom_port.config.layer_ffn(%layer: index) -> (index, index, index, index, index, index, index)
 
-command.def public @loom_port.qwen.ffn(%layer: index, %phase: index, %rows: index) launch(%parameters: buffer, %residual: buffer, %count: buffer) where [range(%layer, 0, 64), range(%phase, 0, 1), range(%rows, 1, 512)] {
+command.def public @loom_port.qwen.ffn(%layer: index, %phase: index, %rows: index) launch(%parameters: buffer, %residual: buffer, %count: buffer) where [range(%layer, 0, 127), range(%phase, 0, 1), range(%rows, 1, 512)] {
   %hidden = config.get @loom_port.model.hidden_size : index
   %epsilon = config.get @loom_port.model.rms_epsilon : f32
   %profile = config.get @loom_port.ffn.profile : index

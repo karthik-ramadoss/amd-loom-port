@@ -14,6 +14,7 @@ from preparation_subjects_fixtures import bytes_of, scenario
 
 K, N = 2112, 2816
 POSITIONS = (0, 31, 32, 63, 64, 1023, 2047, 2111)
+BLOCK_BYTES = {2: 18, 6: 22, 8: 34}
 
 
 @cache
@@ -25,7 +26,7 @@ def weights(tag):
             bits = (0x2555, 0xA492, 0x2801)[(channel + block) % 3]
             scale_wire = struct.pack("<H", bits)
             scale = struct.unpack("<e", scale_wire)[0]
-            width, center = (32, 16) if tag == 6 else (256, 128)
+            width, center = {2: (16, 8), 6: (32, 16), 8: (256, 128)}[tag]
             codes = [
                 ((j * 7 + block * 5 + channel * 11) % width) - center for j in range(32)
             ]
@@ -41,6 +42,10 @@ def weights(tag):
                     (unsigned[j] & 15) | ((unsigned[j + 16] & 15) << 4)
                     for j in range(16)
                 )
+            elif tag == 2:
+                wire.extend(
+                    (codes[j] + 8) | ((codes[j + 16] + 8) << 4) for j in range(16)
+                )
             else:
                 wire.extend(code & 255 for code in codes)
             row.extend(code * scale for code in codes)
@@ -49,7 +54,7 @@ def weights(tag):
 
 
 def weight_initializer(tag):
-    stride = K // 32 * (22 if tag == 6 else 34)
+    stride = K // 32 * BLOCK_BYTES[tag]
     rows_per_chunk = 96  # A multiple of the three distinct seed rows.
     chunks, tail = divmod(N, rows_per_chunk)
     return f"""  %woffset = index.constant 0 : offset
@@ -86,14 +91,16 @@ def fixture(
         cut = "routed_common"
     if baseline:
         cut = "baseline"
-    matrix = not baseline and (
-        not routed or (capacity % 64 == 0 and 64 <= active <= capacity)
+    matrix = (
+        tag != 2
+        and not baseline
+        and (not routed or (capacity % 64 == 0 and 64 <= active <= capacity))
     )
     name = f"block32_down_q{tag}_{cut}_c{capacity}_a{active}".replace("-", "m")
     if requested != capacity:
         name += f"_requested{requested}"
     _, logical = weights(tag)
-    weight_size = K // 32 * (22 if tag == 6 else 34) * N
+    weight_size = K // 32 * BLOCK_BYTES[tag] * N
     x, halves, factors, gold = [], [], [], []
     witness = False
     for row in range(capacity):
@@ -280,6 +287,12 @@ template.decl @llm.ffn.block32_down(%tag:index,%capacity:index,%bytes:index,%cou
 template.decl @llm.ffn.block32_down_matrix(%tag:index,%capacity:index,%bytes:index,%requested_rows:index,%count:buffer,%input:buffer,%weight:view<[%bytes]xi8>,%output:buffer)
 """,
     ]
+    wire, _ = weights(2)
+    text.append(bank("block32_down_q2.weight_seed", wire * 32))
+    for capacity, active in ((1, 1), (17, 16), (64, 64)):
+        text.append(
+            fixture(2, capacity, active, complete=True, routed=True, common=True)
+        )
     for tag in (6, 8):
         wire, _ = weights(tag)
         text.append(bank(f"block32_down_q{tag}.weight_seed", wire * 32))

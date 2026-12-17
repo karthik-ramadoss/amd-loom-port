@@ -58,6 +58,8 @@ struct Node {
   Expr expression;
   // For only: evaluated in item scope, before binding this loop's metadata.
   std::optional<Expr> predicate;
+  // For only: compiler-owned, per-iteration flag set by a break statement.
+  std::string loop_exit;
   std::vector<std::string> parameters;
   // Trailing parameter defaults, evaluated afresh at each invocation.
   std::vector<Expr> defaults;

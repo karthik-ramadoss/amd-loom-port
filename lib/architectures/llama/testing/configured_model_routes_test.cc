@@ -89,12 +89,18 @@ protected:
     ASSERT_TRUE(materialized);
     const std::string ir = print(materialized.get());
     const bool promoted = phase == 0 && rows > 16;
-    const size_t preparations =
+    const size_t scalar_preparations =
         occurrences(ir, "kernel.launch @llm.projection.prepare_scaled_f16[");
+    const size_t vector_preparations = occurrences(
+        ir, "kernel.launch @llm.projection.prepare_scaled_f16_vector4[");
+    const size_t expected_vector =
+        promoted && attention && rows % 64 == 0 ? 1 : 0;
+    EXPECT_EQ(vector_preparations, expected_vector) << ir;
     const size_t pairs =
         occurrences(ir, "kernel.launch @llm.platform.paired_projection[");
     if (promoted) {
-      EXPECT_EQ(preparations, attention ? 2u : 1u) << ir;
+      EXPECT_EQ(scalar_preparations, (attention ? 2u : 1u) - expected_vector)
+          << ir;
       EXPECT_EQ(pairs, attention ? 0u : 1u) << ir;
       if (attention)
         EXPECT_EQ(
@@ -108,7 +114,7 @@ protected:
                   1u)
             << ir;
     } else {
-      EXPECT_EQ(preparations, 0u) << ir;
+      EXPECT_EQ(scalar_preparations, 0u) << ir;
       EXPECT_EQ(pairs, 0u) << ir;
       EXPECT_EQ(occurrences(
                     ir, "kernel.launch @llm.platform.regular_projection.codec"),

@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <vector>
@@ -80,6 +81,66 @@ protected:
   fs::path scratch_;
 };
 
+TEST_P(TemplateProbeRunnerTest, SingletonTestsAndLiteralFormat) {
+  GeneratedTemplate generated;
+  std::string error, rendered;
+  ASSERT_TRUE(Compile(
+      "{{ '<{1}> {{ {0} }} {1}'.format(label, marker) }}|"
+      "{{ '{}:{}'.format(zero is sameas false, missing is sameas none) }}|"
+      "{{ value is sameas(other=True) }}|{{ null is sameas none }}",
+      &generated, &error))
+      << error;
+  std::unique_ptr<PreparedTemplate> prepared;
+  ASSERT_TRUE(Prepare(generated, &prepared, &error)) << error;
+  ASSERT_TRUE(prepared->Render(
+      R"({"label":"L","marker":"Ω","zero":0,"value":true,"null":null})",
+      &rendered, &error))
+      << error;
+  EXPECT_EQ(rendered, "<Ω> { L } Ω|False:False|True|True");
+}
+
+TEST_P(TemplateProbeRunnerTest, BreakPreservesPositionsAndStopsNestedLoop) {
+  GeneratedTemplate generated;
+  std::string error, rendered;
+  ASSERT_TRUE(Compile(
+      "{% set ns = namespace(total=0) %}"
+      "{% for x in rows %}"
+      "{% for n in range(5) %}"
+      "{% if n == x %}{% break %}{% endif %}"
+      "{% if n > x %}{{ raise_exception('ran after break') }}{% endif %}"
+      "{% if n == 1 %}{% continue %}{% endif %}"
+      "{{ loop.index0 }}/{{ loop.length }};"
+      "{% set ns.total = ns.total + n %}"
+      "{% endfor %}|"
+      "{% endfor %}{{ ns.total }}",
+      &generated, &error))
+      << error;
+  std::unique_ptr<PreparedTemplate> prepared;
+  ASSERT_TRUE(Prepare(generated, &prepared, &error)) << error;
+  ASSERT_TRUE(prepared->Render(R"({"rows":[0,2,3]})", &rendered, &error))
+      << error;
+  EXPECT_EQ(rendered, "|0/5;|0/5;2/5;|2");
+  ASSERT_TRUE(prepared->Render(R"({"rows":[]})", &rendered, &error)) << error;
+  EXPECT_EQ(rendered, "0");
+  ASSERT_TRUE(
+      Compile("{% for x in rows %}{% break %}{% else %}empty{% endfor %}",
+              &generated, &error))
+      << error;
+  ASSERT_TRUE(Prepare(generated, &prepared, &error)) << error;
+  ASSERT_TRUE(prepared->Render(R"({"rows":[1]})", &rendered, &error)) << error;
+  EXPECT_EQ(rendered, "empty");
+  ASSERT_TRUE(prepared->Render(R"({"rows":[]})", &rendered, &error)) << error;
+  EXPECT_EQ(rendered, "empty");
+  ASSERT_TRUE(Compile("{% for x in rows %}{% if x %}{% break %}{% endif %}"
+                      "normal{% else %}empty{% endfor %}",
+                      &generated, &error))
+      << error;
+  ASSERT_TRUE(Prepare(generated, &prepared, &error)) << error;
+  ASSERT_TRUE(prepared->Render(R"({"rows":[0,1]})", &rendered, &error))
+      << error;
+  EXPECT_EQ(rendered, "normal");
+}
+
 TEST_P(TemplateProbeRunnerTest, RepeatedRenderRecoversAfterTemplateError) {
   GeneratedTemplate generated;
   std::string error;
@@ -103,6 +164,112 @@ TEST_P(TemplateProbeRunnerTest, RepeatedRenderRecoversAfterTemplateError) {
   EXPECT_EQ(output, "last");
   ASSERT_TRUE(prepared->Render("{}", &output, &error)) << error;
   EXPECT_TRUE(output.empty());
+}
+
+TEST_P(TemplateProbeRunnerTest, SameAsUsesSingletonIdentity) {
+  GeneratedTemplate generated;
+  std::string error, rendered;
+  ASSERT_TRUE(Compile(
+      "{{ [yes is sameas true, zero is sameas false, "
+      "one is sameas(True), no is sameas(False), "
+      "empty is sameas(other=none), absent is not sameas none] | tojson }}",
+      &generated, &error))
+      << error;
+  std::unique_ptr<PreparedTemplate> prepared;
+  ASSERT_TRUE(Prepare(generated, &prepared, &error)) << error;
+  ASSERT_TRUE(prepared->Render(
+      R"({"yes":true,"no":false,"zero":0,"one":1,"empty":null})", &rendered,
+      &error))
+      << error;
+  EXPECT_EQ(rendered, "[true, false, false, true, true, true]");
+  EXPECT_FALSE(Compile("{{ one is sameas 1 }}", &generated, &error));
+}
+
+TEST_P(TemplateProbeRunnerTest, DictConsumesOrderedStringPairs) {
+  GeneratedTemplate generated;
+  std::string error, rendered;
+  ASSERT_TRUE(Compile(
+      "{{ dict((base|items|list) + "
+      "(override|items|rejectattr('0','equalto','$ref')|list))|tojson }}",
+      &generated, &error))
+      << error;
+  std::unique_ptr<PreparedTemplate> prepared;
+  ASSERT_TRUE(Prepare(generated, &prepared, &error)) << error;
+  ASSERT_TRUE(prepared->Render(
+      R"({"base":{"x":1,"y":2},"override":{"$ref":"ignored","x":3,"z":4}})",
+      &rendered, &error))
+      << error;
+  EXPECT_EQ(rendered, R"({"x": 3, "y": 2, "z": 4})");
+  ASSERT_TRUE(Compile("{{ dict(pairs) | tojson }}", &generated, &error))
+      << error;
+  ASSERT_TRUE(Prepare(generated, &prepared, &error)) << error;
+  EXPECT_FALSE(prepared->Render(R"({"pairs":[[true,1]]})", &rendered, &error));
+  EXPECT_FALSE(
+      prepared->Render(R"({"pairs":[["only-key"]]})", &rendered, &error));
+  ASSERT_TRUE(prepared->Render(R"({"pairs":[]})", &rendered, &error)) << error;
+  EXPECT_EQ(rendered, "{}");
+}
+
+TEST_P(TemplateProbeRunnerTest,
+       NamespaceAliasKeepsCapturedIdentityAfterRebind) {
+  GeneratedTemplate generated;
+  std::string error, rendered;
+  ASSERT_TRUE(Compile(
+      "{% set cell=namespace(value='old') %}{% set snapshot=cell %}"
+      "{% macro get() %}{{ snapshot.value }}{% endmacro %}"
+      "{% set cell=namespace(value='new') %}{{ get() }}|{{ cell.value }}",
+      &generated, &error))
+      << error;
+  std::unique_ptr<PreparedTemplate> prepared;
+  ASSERT_TRUE(Prepare(generated, &prepared, &error)) << error;
+  ASSERT_TRUE(prepared->Render("{}", &rendered, &error)) << error;
+  EXPECT_EQ(rendered, "old|new");
+  EXPECT_FALSE(Compile("{% set cell=namespace(value='old') %}"
+                       "{% macro get() %}{{ cell.value }}{% endmacro %}"
+                       "{% set cell=namespace(value='new') %}{{ get() }}",
+                       &generated, &error));
+  EXPECT_NE(error.find("multiple module namespace identities"),
+            std::string::npos);
+}
+
+std::string ReadStockTemplate(const std::string &helpers,
+                              std::string_view path) {
+  std::ifstream input(fs::path(helpers) /
+                          "lib/text/testing/fixtures/chat_templates" / path,
+                      std::ios::binary);
+  return {std::istreambuf_iterator<char>(input), {}};
+}
+
+TEST_P(TemplateProbeRunnerTest, StockDiplodocusLowersWithoutFallback) {
+  constexpr std::string_view path = "diplodocus/70723815.jinja";
+  const std::string source = ReadStockTemplate(helpers_, path);
+  ASSERT_FALSE(source.empty());
+  GeneratedTemplate generated;
+  Diagnostic diagnostic;
+  ASSERT_TRUE(CompileTemplate(source, path, &generated, &diagnostic))
+      << FormatDiagnostic(diagnostic);
+}
+
+TEST_P(TemplateProbeRunnerTest, StockGraniteRendersWithoutFallback) {
+  // Granite 4.2 3B has the same chat_template bytes as the 8B source.
+  const std::string source =
+      ReadStockTemplate(helpers_, "granite/40810e10.jinja");
+  ASSERT_FALSE(source.empty());
+  GeneratedTemplate generated;
+  std::string error, rendered;
+  ASSERT_TRUE(Compile(source, &generated, &error)) << error;
+  std::unique_ptr<PreparedTemplate> prepared;
+  ASSERT_TRUE(Prepare(generated, &prepared, &error)) << error;
+  ASSERT_TRUE(prepared->Render(
+      R"({"messages":[{"role":"system","content":"Test system"},{"role":"user","content":"First"},{"role":"assistant","content":"Earlier answer","reasoning_content":"Hidden"},{"role":"user","content":"Latest"}],"tools":[],"reasoning_effort":"low","add_generation_prompt":true})",
+      &rendered, &error))
+      << error;
+  EXPECT_EQ(rendered,
+            "<|im_start|>system\nTest system<|im_end|>\n"
+            "<|im_start|>user\nFirst<|im_end|>\n"
+            "<|im_start|>assistant\n<think></think>\nEarlier answer<|im_end|>\n"
+            "<|im_start|>user\nLatest\n\n{reasoning effort: low}<|im_end|>\n"
+            "<|im_start|>assistant\n<think>\n");
 }
 
 TEST_P(TemplateProbeRunnerTest, ConstantIntegerTablePreservesNumericKeys) {

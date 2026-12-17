@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MIT
 config.decl @inkling2.model.padded_vocabulary_size : index
 
+config.decl @inkling2.model.loop_passes : index
+
 // Physical weights are shared. KV and convolution state use chronological slots.
 kernel.decl @llm.inkling2.validate_chunk(%T$3: index, %C$4: index) launch(%T$5: index, %C$6: index, %epoch: buffer, %ids: buffer, %count: buffer, %checked_epoch: buffer)
 
@@ -15,22 +17,14 @@ kernel.decl @llm.inkling2.depth_mix(%T$29: index, %C$30: index, %Q$31: index) la
 
 template.decl @llm.embedding.ordinary_f32(%T: index, %E: index, %V: index, %tag: index, %B: index, %origin: offset, %epoch: buffer, %count: buffer, %ids: buffer, %weight: view<[%B]xi8>, %output: view<[%T]x[%E]xf32>)
 
-command.decl @loom_port.inkling2.layer(%p: index, %slot: index, %pass: index, %T: index) launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %map: buffer, %cache: buffer, %count: buffer, %bank: buffer, %previous: buffer)
+command.decl @loom_port.inkling2.stack(%passes: index, %T: index, %row_bytes: offset) launch(%parameters: buffer, %residual: buffer, %checked: buffer, %map: buffer, %cache: buffer, %count: buffer, %bank: buffer)
 
 command.decl @loom_port.inkling2.head(%T: index) launch(%parameters: buffer, %count: buffer, %input: buffer, %selected: buffer)
 
 command.def @loom_port.model.execute(%T: index) launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %map: buffer, %cache: buffer, %input_ids: buffer, %selected: buffer) {
-  %zero = index.constant 0 : index
   %one = index.constant 1 : index
-  %two = index.constant 2 : index
-  %three = index.constant 3 : index
   %four = index.constant 4 : index
   %five = index.constant 5 : index
-  %six = index.constant 6 : index
-  %twelve = index.constant 12 : index
-  %eighteen = index.constant 18 : index
-  %twentyfour = index.constant 24 : index
-  %fortytwo = index.constant 42 : index
   %E = index.constant 2304 : index
   %V = config.get @inkling2.model.padded_vocabulary_size : index
   %tag = config.get @loom_port.model.embedding_tag : index
@@ -44,14 +38,10 @@ command.def @loom_port.model.execute(%T: index) launch(%parameters: buffer, %res
   %elements = index.mul %T, %E : index
   %row_bytes = index.scale %elements, %word : index, offset -> offset
   %bank_bytes = index.scale %five, %row_bytes : index, offset -> offset
-  %previous_bytes = index.scale %two, %row_bytes : index, offset -> offset
   %count = buffer.alloca<global> align(256) %count_bytes : buffer
   %checked = buffer.alloca<global> align(256) %packet_bytes : buffer
   %embedded = buffer.alloca<global> align(256) %row_bytes : buffer
   %bank = buffer.alloca<global> align(256) %bank_bytes : buffer
-  %prelude = buffer.alloca<global> align(256) %row_bytes : buffer
-  %middle = buffer.alloca<global> align(256) %row_bytes : buffer
-  %previous = buffer.alloca<global> align(256) %previous_bytes : buffer
   %mixed = buffer.alloca<global> align(256) %row_bytes : buffer
   kernel.launch @llm.inkling2.reset_selected(%selected) : (buffer)
   %capacity = config.get @loom_port.attention.cache_capacity : index
@@ -65,30 +55,8 @@ command.def @loom_port.model.execute(%T: index) launch(%parameters: buffer, %res
   // rows so rejected chunks and inactive residual storage remain untouched.
   kernel.launch @llm.decoder.rmsnorm_active[%T, %E](%T, %E, %epsilon, %count, %embedded, %gamma, %mixed) : [index, index](index, index, f32, buffer, buffer, view<2304xf32>, buffer)
   kernel.launch @llm.inkling2.copy_rows[%T](%T, %origin, %origin, %no, %count, %mixed, %residual) : [index](index, offset, offset, i1, buffer, buffer, buffer)
-  scf.for %p = [%zero to %six step %one] unroll {
-    command.launch @loom_port.inkling2.layer[%p, %p, %zero, %T](%parameters, %residual, %checked, %map, %cache, %count, %bank, %previous) : [index, index, index, index](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
-  }
-  kernel.launch @llm.inkling2.copy_rows[%T](%T, %origin, %origin, %no, %count, %residual, %prelude) : [index](index, offset, offset, i1, buffer, buffer, buffer)
-  scf.for %pass = [%zero to %three step %one] unroll {
-    // Restore only the stream. Block0 remains immutable; later snapshots are
-    // overwritten at physical6/12, and the prior-pass bank is frozen until end.
-    kernel.launch @llm.inkling2.copy_rows[%T](%T, %origin, %origin, %no, %count, %prelude, %residual) : [index](index, offset, offset, i1, buffer, buffer, buffer)
-    scf.for %p = [%six to %eighteen step %one] unroll {
-      %at_middle = index.cmp eq, %p, %twelve : index
-      scf.if %at_middle {
-        kernel.launch @llm.inkling2.copy_rows[%T](%T, %origin, %origin, %no, %count, %residual, %middle) : [index](index, offset, offset, i1, buffer, buffer, buffer)
-      }
-      %pass_slots = index.mul %pass, %twelve : index
-      %slot = index.add %p, %pass_slots : index
-      command.launch @loom_port.inkling2.layer[%p, %slot, %pass, %T](%parameters, %residual, %checked, %map, %cache, %count, %bank, %previous) : [index, index, index, index](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
-    }
-    kernel.launch @llm.inkling2.copy_rows[%T](%T, %origin, %origin, %no, %count, %middle, %previous) : [index](index, offset, offset, i1, buffer, buffer, buffer)
-    kernel.launch @llm.inkling2.copy_rows[%T](%T, %origin, %row_bytes, %no, %count, %residual, %previous) : [index](index, offset, offset, i1, buffer, buffer, buffer)
-  }
-  scf.for %p = [%eighteen to %twentyfour step %one] unroll {
-    %slot = index.add %p, %twentyfour : index
-    command.launch @loom_port.inkling2.layer[%p, %slot, %zero, %T](%parameters, %residual, %checked, %map, %cache, %count, %bank, %previous) : [index, index, index, index](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
-  }
+  %passes = config.get @inkling2.model.loop_passes : index
+  command.launch @loom_port.inkling2.stack[%passes, %T, %row_bytes](%parameters, %residual, %checked, %map, %cache, %count, %bank) : [index, index, offset](buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   %last = index.scale %four, %row_bytes : index, offset -> offset
   kernel.launch @llm.inkling2.copy_rows[%T](%T, %origin, %last, %no, %count, %residual, %bank) : [index](index, offset, offset, i1, buffer, buffer, buffer)
   %query = command.parameter %parameters, "output_res_query.weight" : view<2304xf32>

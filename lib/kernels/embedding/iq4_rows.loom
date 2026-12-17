@@ -1,0 +1,42 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+func.decl @ggml.iq4_nl.codes32(%weight: buffer, %origin: offset) -> (vector<32xi8>, f32)
+
+func.decl @ggml.iq4_xs.codes32(%weight: buffer, %origin: offset, %group: index) -> (vector<32xi8>, f32)
+
+func.def inline @llm.embedding.iq4_row(%hidden: index, %nl: i1, %token: i32, %output_origin: offset, %weight: buffer, %output: buffer) {
+  %group_width = index.constant 32 : index
+  %nl_groups = index.constant 1 : index
+  %xs_groups = index.constant 8 : index
+  %groups_per_block = scf.select %nl, %nl_groups, %xs_groups : index
+  %nl_bytes = index.constant 18 : offset
+  %xs_bytes = index.constant 136 : offset
+  %block_bytes = scf.select %nl, %nl_bytes, %xs_bytes : offset
+  %groups = index.div %hidden, %group_width : index
+  %blocks = index.div %groups, %groups_per_block : index
+  %token_index = index.cast %token : i32 to index
+  %first_block = index.mul %token_index, %blocks : index
+  %row_origin = index.scale %first_block, %block_bytes : index, offset -> offset
+  %lane = kernel.workitem.id<x> : index
+  %threads = index.constant 256 : index
+  %zero = index.constant 0 : index
+  %destination = buffer.view %output[%output_origin] : buffer -> view<[%groups]x32xf32>
+  scf.for %group = [%lane to %groups step %threads] {
+    %block = index.div %group, %groups_per_block : index
+    %block_offset = index.scale %block, %block_bytes : index, offset -> offset
+    %origin = index.add %row_origin, %block_offset : offset
+    %codes, %scale = scf.if %nl -> (vector<32xi8>, f32) {
+      %raw, %d = func.call @ggml.iq4_nl.codes32(%weight, %origin) : (buffer, offset) -> (vector<32xi8>, f32)
+      scf.yield %raw, %d : vector<32xi8>, f32
+    } else {
+      %part = index.rem %group, %xs_groups : index
+      %raw, %d = func.call @ggml.iq4_xs.codes32(%weight, %origin, %part) : (buffer, offset, index) -> (vector<32xi8>, f32)
+      scf.yield %raw, %d : vector<32xi8>, f32
+    }
+    %values = vector.sitofp %codes : vector<32xi8> to vector<32xf32>
+    %factors = vector.splat %scale : vector<32xf32>
+    %decoded = vector.mulf %values, %factors : vector<32xf32>
+    vector.store %decoded, %destination[%group, %zero] : vector<32xf32>, view<[%groups]x32xf32>
+  }
+  func.return
+}

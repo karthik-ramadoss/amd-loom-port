@@ -58,11 +58,19 @@ func.def readonly inline @llm.projection.block32_counts(%capacity: index, %count
   func.return %matrix_rows, %raw_rows : index, index
 }
 
+kernel.decl @gemma4_dense_down_q4_0.selected(%n: index, %capacity: index, %launch_rows: index) launch(%n_arg: index, %capacity_arg: index, %count: buffer, %input: buffer, %weight: buffer, %output: buffer)
+
 kernel.decl @gemma4_dense_down_q5_0.selected(%n: index, %capacity: index, %launch_rows: index) launch(%n_arg: index, %capacity_arg: index, %count: buffer, %input: buffer, %weight: buffer, %output: buffer)
 
 kernel.decl @gemma4_dense_down_q8_0.selected(%n: index, %capacity: index, %launch_rows: index) launch(%n_arg: index, %capacity_arg: index, %count: buffer, %input: buffer, %weight: buffer, %output: buffer)
 
 template.decl @llm.projection.block32_raw(%tag: index, %capacity: index, %launch_rows: index, %bytes: index, %count: buffer, %input: buffer, %weight: view<[%bytes]xi8>, %output: buffer)
+
+template.def<@llm.projection.block32_raw> @llm_projection_block32_raw_q4(%tag: index, %capacity: index, %launch_rows: index, %bytes: index, %count: buffer, %input: buffer, %weight: view<[%bytes]xi8>, %output: buffer) where [eq(%tag, 2), eq(%bytes, 3345408), range(%capacity, 1, 512)] {
+  %n = index.constant 2816 : index
+  kernel.launch @gemma4_dense_down_q4_0.selected[%n, %capacity, %launch_rows](%n, %capacity, %count, %input, %weight, %output) : [index, index, index](index, index, buffer, buffer, view<[%bytes]xi8>, buffer)
+  template.return
+}
 
 template.def<@llm.projection.block32_raw> @llm_projection_block32_raw_q5(%tag: index, %capacity: index, %launch_rows: index, %bytes: index, %count: buffer, %input: buffer, %weight: view<[%bytes]xi8>, %output: buffer) where [eq(%tag, 6), eq(%bytes, 4088832), range(%capacity, 1, 512)] {
   %n = index.constant 2816 : index
@@ -83,7 +91,7 @@ template.def<@llm.projection.block32> @llm_projection_block32_raw(%tag: index, %
   template.return
 }
 
-template.def<@llm.projection.block32> priority(20) @llm_projection_block32_bulk(%tag: index, %capacity: index, %bytes: index, %count: buffer, %input: buffer, %weight: view<[%bytes]xi8>, %output: buffer) where [range(%capacity, 64, 512), multiple_of(%capacity, 64)] {
+template.def<@llm.projection.block32> priority(20) @llm_projection_block32_bulk(%tag: index, %capacity: index, %bytes: index, %count: buffer, %input: buffer, %weight: view<[%bytes]xi8>, %output: buffer) where [range(%tag, 6, 8), range(%capacity, 64, 512), multiple_of(%capacity, 64)] {
   %matrix_rows, %raw_rows = func.call readonly @llm.projection.block32_counts(%capacity, %count) : (index, buffer) -> (index, index)
   template.apply<@llm.projection.block32_matrix>(%tag, %capacity, %bytes, %matrix_rows, %count, %input, %weight, %output) : (index, index, index, index, buffer, buffer, view<[%bytes]xi8>, buffer)
   template.apply<@llm.projection.block32_raw>(%tag, %capacity, %raw_rows, %bytes, %count, %input, %weight, %output) : (index, index, index, index, buffer, buffer, view<[%bytes]xi8>, buffer)

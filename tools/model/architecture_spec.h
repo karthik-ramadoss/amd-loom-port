@@ -7,7 +7,13 @@
 #include <optional>
 #include <cstdint>
 namespace hrx::model {
-enum class AttentionGeometry { kOrdinary, kLowRank, kMixedWidth, kAsymmetric };
+enum class AttentionGeometry {
+  kOrdinary,
+  kLowRank,
+  kAbsorbedLowRank,
+  kMixedWidth,
+  kAsymmetric
+};
 struct AttentionSpec {
   AttentionGeometry geometry = AttentionGeometry::kOrdinary;
   bool qkv_bias = false;
@@ -67,6 +73,7 @@ struct NormSpec {
   bool post_only = false;
   bool centered_shared_input = false;
   bool affine_layer_norm = false;
+  bool grouped_rms = false;
 
   bool HasPostBranchNorms() const { return sandwich || post_only; }
 };
@@ -81,6 +88,7 @@ struct DecoderLayout {
   FfnActivation ffn_activation = FfnActivation::kSwiGlu;
   bool ffn_bias = false;
   bool fused_qkv_bias = false, vocabulary_bias = false;
+  bool learned_positions = false;
 };
 enum class ArithmeticMode {
   kCompatibleQ8,
@@ -121,6 +129,7 @@ struct RoutingSpec {
   bool width_from_feed_forward = false;
   bool swiglu_limits = false;
   bool implicit_selected_normalization = false;
+  bool classic_expert_weights = false;
   uint32_t expert_groups = 0;
   uint32_t selected_groups = 0;
   uint32_t default_dense_layers = 0;
@@ -141,6 +150,7 @@ struct DecoderGeometry {
   uint32_t query_heads_limit = 128;
   uint32_t hidden_max = 32768;
   uint32_t layer_limit = 64;
+  uint32_t head_width_multiple = 0;
 };
 struct DecoderMixer {
   uint32_t shortconv_taps = 0;
@@ -152,6 +162,11 @@ struct DecoderMixer {
   bool grouped_gdn_inputs = false;
   bool repeated_loop = false;
   bool optional_neox_frequencies = false;
+  bool repeated_stack = false;
+  bool xdrope = false;
+  bool sequential_text_mrope = false;
+  bool mamba2 = false;
+  bool vector_decay = false;
 };
 enum class TextVision { kNone, kSections, kInterleavedSections };
 // Semantic differences of the ordinary causal RMS/SwiGLU sequence. Product
@@ -186,6 +201,7 @@ struct ArchitectureSpec {
   bool checkpoint_scales = false;
 };
 const ArchitectureSpec *FindArchitectureSpec(std::string_view family);
+ArchitectureSpec DecoderSpecForExperts(const ArchitectureSpec &, bool routed);
 ArchitectureSpec DecoderSpecForLayers(const ArchitectureSpec &,
                                       uint64_t layers);
 } // namespace hrx::model

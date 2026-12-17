@@ -235,3 +235,68 @@ kernel.def @llm.rmsnorm.post_add_f32_singleton(%width: index) {
   }
   kernel.return
 }
+
+template.decl @ggml.quantize_q8_1_x4.cohort_values_policy(%slots: index, %slot: index, %native: i1, %mmq: i1, %publish: i1, %participates: i1, %groups: index, %group: index, %lane: index, %values: vector<4xf32>, %output: buffer)
+
+// Preserve the residual update and the vector RMS reduction of post_add_vector.
+// Exchange normalized values within the workgroup for the canonical packet writer.
+kernel.def @llm.rmsnorm.post_add_canonical_q8(%width: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%width_arg: index, %epsilon: f32, %count: buffer, %delta: buffer, %residual: buffer, %gamma: buffer, %packed: buffer) {
+  %width = index.assume %width_arg [range(%width_arg, 128, 8192), multiple_of(%width_arg, 128)] : index
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %four = index.constant 4 : index
+  %blocks_per_group = index.constant 4 : index
+  %cohorts = index.constant 8 : index
+  %block_width = index.constant 32 : index
+  %origin = index.constant 0 : offset
+  %word = index.constant 4 : offset
+  %bytes = index.scale %width, %word : index, offset -> offset
+  %storage = buffer.alloca<workgroup> align(16) %bytes : buffer
+  %blocks = index.div %width, %block_width : index
+  %groups = index.div %blocks, %blocks_per_group : index
+  %local = buffer.view %storage[%origin] : buffer -> view<[%blocks]x32xf32>
+  %flat = buffer.view %storage[%origin] : buffer -> view<[%width]xf32>
+  %lane0 = kernel.workitem.id<x> : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 255)] : index
+  %writer = index.cmp ult, %lane, %blocks : index
+  %live = func.call @llm.decoder.active_row(%zero, %one, %count) : (index, index, buffer) -> (i1)
+  %yes = scalar.constant true : i1
+  %no = scalar.constant false : i1
+  scf.if %live {
+    %width32 = index.cast %width : index to i32
+    %divisor = scalar.uitofp %width32 : i32 to f32
+    %normalized = func.call @llm.rmsnorm.post_add_vector_row(%one, %zero, %blocks, %divisor, %epsilon, %yes, %delta, %residual, %gamma) : (index, index, index, f32, f32, i1, buffer, buffer, buffer) -> (vector<32xf32>)
+    scf.if %writer {
+      %block = index.assume %lane [lt(%lane, %blocks)] : index
+      vector.store %normalized, %local[%block, %zero] : vector<32xf32>, view<[%blocks]x32xf32>
+    }
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %slot = index.div %lane, %block_width : index
+  %word_lane = index.rem %lane, %block_width : index
+  %zeros = vector.splatf 0.0 : vector<4xf32>
+  scf.for %base = [%zero to %groups step %cohorts] {
+    %group = index.add %base, %slot : index
+    %active = index.cmp ult, %group, %groups : index
+    %read = scalar.andi %active, %live : i1
+    %values = scf.if %read -> (vector<4xf32>) {
+      %valid = index.assume %group [lt(%group, %groups)] : index
+      %packet_width = index.constant 128 : index
+      %start = index.mul %valid, %packet_width : index
+      %word = index.mul %word_lane, %four : index
+      %column = index.add %start, %word : index
+      %value = vector.load %flat[%column] : view<[%width]xf32> -> vector<4xf32>
+      scf.yield %value : vector<4xf32>
+    } else {
+      scf.yield %zeros : vector<4xf32>
+    }
+    %safe_group = scf.select %active, %group, %base : index
+    template.apply<@ggml.quantize_q8_1_x4.cohort_values_policy>(%cohorts, %slot, %no, %no, %yes, %active, %groups, %safe_group, %word_lane, %values, %packed) : (index, index, i1, i1, i1, i1, index, index, index, vector<4xf32>, buffer)
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  }
+  kernel.return
+}

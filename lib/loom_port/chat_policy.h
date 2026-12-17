@@ -12,6 +12,8 @@ namespace hrx::text::serve {
 struct TemplateAnalysisOptions;
 }
 namespace hrx::loom_port {
+inline constexpr std::string_view kBuiltinChatMlSourceKey = "builtin.chatml";
+
 struct ChatTemplateSelection {
   std::string source_key;
   std::optional<std::string> template_name;
@@ -32,6 +34,10 @@ struct PreparedTextControl {
   std::string derived_tokenizer_json;
   std::string token_conventions_json;
   std::string publication_source;
+  // Nonempty on successful recovery. Callers surface this verbatim.
+  std::string fallback_warning;
+  // Populated only when an explicit fallback replaces the selected source.
+  std::string fallback_source;
 };
 
 // Compiles the selected source once, binds its actual GGUF globals, validates
@@ -46,7 +52,8 @@ bool PrepareGeneratedText(
     std::string_view tokenizer_json,
     const hrx::text::serve::TemplateAnalysisOptions &analysis_options,
     PreparedTextControl *out, std::string *error,
-    std::string_view gguf_tokenizer_source = {});
+    std::string_view gguf_tokenizer_source = {},
+    const std::optional<std::string> &fallback_file = std::nullopt);
 
 // Source selection is independent of control compilation and numerical
 // execution. On failure, preserve the caller's output.

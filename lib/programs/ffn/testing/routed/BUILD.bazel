@@ -238,6 +238,26 @@ loom_provider_checks(
     ],
 )
 
+genrule(
+    name = "wide_paired_fixtures",
+    testonly = True,
+    srcs = [
+        "fixtures.py",
+        "geometry_fixtures.py",
+    ],
+    outs = ["wide_paired_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location geometry_fixtures.py) $(location fixtures.py) $@ composition 1 12 12 12 --shape=4096,14336,8,2",
+)
+
+loom_checks(
+    name = "wide_paired",
+    args = ["--sanitizer=access"],
+    checks = [":wide_paired_fixtures"],
+    execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    parity = True,
+    provider_name = "provider",
+)
+
 # Exercise the R8 route at active 64 and its R2 fallback with the same weights.
 genrule(
     name = "indexed_r8_fixtures",
@@ -313,6 +333,7 @@ _G1_CASES = [
     ("pair_c17", "pair 17 12 12"),
     ("down_c17", "down 17 12"),
     ("composition_c17", "composition 17 12 12 12"),
+    ("composition_singleton_residual", "composition 1 12 8 14 --shape=2560,1280,64,6 --residual"),
     ("composition_c512", "composition 512 12 12 12"),
 ]
 
@@ -390,6 +411,7 @@ _G2A_CASES = [
     cmd = "$(LOOM_PORT_PYTHON) $(location sigmoid_fixtures.py) $(location fixtures.py) $(location real_weight_fixtures.py) $@ " + policy + " " + mode + " " + str(capacity),
 ) for policy in [
     "lfm",
+    "lfm32",
     "flint",
     "laguna",
 ] for mode in [
@@ -399,7 +421,14 @@ _G2A_CASES = [
     1,
     17,
     512,
-]]
+] if policy != "lfm32" or (mode == "projected" and capacity == 17)]
+
+loom_checks(
+    name = "sigmoid_lfm32",
+    checks = [":sigmoid_lfm32_projected_c17_fixtures"],
+    execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    provider_name = "sigmoid_provider",
+)
 
 [loom_merge(
     name = "sigmoid_provider_" + format,
@@ -1156,3 +1185,56 @@ loom_checks(
     "bc",
     "text",
 ]]
+
+[genrule(
+    name = "iq2_composition_" + str(down) + "_fixtures",
+    testonly = True,
+    srcs = [
+        "fixtures.py",
+        "geometry_fixtures.py",
+        "//lib/programs/projection/testing/matrix:iq2_scalar.py",
+    ],
+    outs = ["iq2_composition_" + str(down) + "_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location geometry_fixtures.py) $(location fixtures.py) $@ composition 17 16 17 " + str(down) + " --shape=2048,512,32,4 --iq2-oracle=$(location //lib/programs/projection/testing/matrix:iq2_scalar.py)",
+) for down in [
+    16,
+    17,
+]]
+
+[loom_checks(
+    name = "iq2_composition_" + str(down),
+    checks = [":iq2_composition_" + str(down) + "_fixtures"],
+    execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    provider_name = "provider",
+) for down in [
+    16,
+    17,
+]]
+
+genrule(
+    name = "fanout_fixtures",
+    testonly = True,
+    srcs = [
+        "fanout_fixtures.py",
+        "fixtures.py",
+    ],
+    outs = ["fanout_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location fanout_fixtures.py) $(location fixtures.py) $@",
+)
+
+loom_provider_checks(
+    name = "fanout",
+    checks = [":fanout_fixtures"],
+    execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    provider_name = "fanout_provider",
+    provider_srcs = [
+        "//lib/kernels/elementwise:geglu_row.loom",
+        "//lib/kernels/epoch:active_rows.loom",
+        "//lib/kernels/experts:bf16_sources",
+        "//lib/kernels/projection:block32_launch.loom",
+        "//lib/platforms/amdgpu/gfx11:targets.loom",
+        "//lib/platforms/amdgpu/gfx11/experts:grouped_generic_sources",
+        "//lib/programs/ffn:direct_routed_sources",
+        "//lib/programs/ffn:routed_selection_sources",
+    ],
+)

@@ -544,8 +544,11 @@ package(default_visibility = ["//visibility:public"])
     outs = [prefix + "llama_" + head + "_adapter_checks.loom"],
     cmd = "$(LOOM_PORT_PYTHON) $(location fixtures.py) $@ --llama-adapters=" + head + (" --gpu-init" if prefix else "") + (" --setup-bridge" if prefix == "setup_bridge_" else ""),
 ) for head in [
+    "h32",
     "h64",
+    "h96",
     "h128",
+    "deep_h128",
     "h128_gqa4_32",
 ] for prefix in [
     "",
@@ -565,6 +568,8 @@ package(default_visibility = ["//visibility:public"])
         "//lib/kernels/decoder:implementation_sources",
         "//lib/programs/decoder:adjacent_provider_sources",
         "//lib/programs/attention:decode_global.loom",
+        "//lib/programs/attention:decode_native_h64.loom",
+        "//lib/kernels/attention:decode_gate.loom",
         "qwen2_candidate.loom",
         "//lib/programs/attention:adjacent_rows.loom",
         "//lib/programs/decoder:attention_prefill_config",
@@ -577,8 +582,11 @@ package(default_visibility = ["//visibility:public"])
     declarations = "//lib/serving:model_config.loom",
     output_format = form,
 ) for head in [
+    "h32",
     "h64",
+    "h96",
     "h128",
+    "deep_h128",
     "h128_gqa4_32",
 ] for form in [
     "text",
@@ -601,8 +609,11 @@ package(default_visibility = ["//visibility:public"])
     execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
     tags = ["manual"] if form == "text" or prefix else [],
 ) for head in [
+    "h32",
     "h64",
+    "h96",
     "h128",
+    "deep_h128",
     "h128_gqa4_32",
 ] for form in [
     "text",

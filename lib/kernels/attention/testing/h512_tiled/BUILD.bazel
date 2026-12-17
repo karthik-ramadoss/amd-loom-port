@@ -80,8 +80,9 @@ loom_checks(
         "//lib/platforms/amdgpu/gfx11:targets.loom",
         "//lib/programs/decoder:scaled_attention.loom",
         "//lib/kernels/attention:scaled_rows.loom",
-        "//lib/platforms/amdgpu/gfx11:wmma_abi",
-        # The shared WMMA ABI also declares the finite-fragment attention helper.
+        # Merge the WMMA ABI and its finite-fragment dependency together so
+        # both fixture formats carry the complete callable contract.
+        "//lib/platforms/amdgpu/gfx11:wmma_abi.loom",
         "//lib/platforms/amdgpu/gfx11/projection/testing/raw_bulk:finite_fragment.loom",
     ],
     declarations = "//lib/serving:model_config.loom",

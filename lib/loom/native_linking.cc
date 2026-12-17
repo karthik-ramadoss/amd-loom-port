@@ -259,10 +259,13 @@ bool ReadLinkProduct(loomc_context_t *context, loomc_workspace_t *workspace,
   loomc_module_t *raw_product = nullptr;
   loomc_result_t *raw_result = nullptr;
   loomc_status_t status;
+  // A deserialization diagnostic can retain the borrowed source until the
+  // result is released, so keep the legacy backing bytes here too.
+  std::string legacy_storage;
   if (assets) {
-    std::string bytes;
+    std::string_view bytes;
     asset_format::Format format;
-    if (!assets->Read(path, &bytes, &format, error)) {
+    if (!assets->ReadView(path, &legacy_storage, &bytes, &format, error)) {
       if (resources_unavailable)
         *resources_unavailable = true;
       return false;
@@ -273,7 +276,7 @@ bool ReadLinkProduct(loomc_context_t *context, loomc_workspace_t *workspace,
                          : LOOMC_SOURCE_FORMAT_BYTECODE;
     options.identifier = loomc_make_cstring_view(path.c_str());
     options.contents = loomc_make_byte_span(bytes.data(), bytes.size());
-    options.storage = LOOMC_SOURCE_STORAGE_COPY;
+    options.storage = LOOMC_SOURCE_STORAGE_BORROWED;
     loomc_source_t *raw = nullptr;
     if (!Status(loomc_source_create(&options, loomc_allocator_system(), &raw),
                 error, internal_error))

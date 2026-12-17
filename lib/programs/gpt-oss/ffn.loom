@@ -14,6 +14,14 @@ template.decl @llm.ffn.grouped_half.mxfp4_experts_selected(%C: index, %count: vi
 
 template.decl @llm.ffn.mxfp4_biased_experts_paired(%C: index, %count: view<3xi32>, %input: view<[%C]x2880xf32>, %ids: view<[%C]x4xi32>, %pairs: buffer, %stats: buffer, %gate: view<141004800xi8>, %up: view<141004800xi8>, %down: view<141004800xi8>, %gate_bias: view<32x2880xf32>, %up_bias: view<32x2880xf32>, %down_bias: view<32x2880xf32>, %output: view<[%C]x4x2880xf32>)
 
+template.decl @llm.ffn.mxfp4_decode_residual(%C: index, %D: index, %F: index, %X: index, %GU: index, %DB: index, %count: view<3xi32>, %ids: view<[%C]x4xi32>, %weights: view<[%C]x4xf32>, %input: view<[%C]x[%D]xf32>, %gate: view<[%GU]xi8>, %up: view<[%GU]xi8>, %down: view<[%DB]xi8>, %bg: view<[%X]x[%F]xf32>, %bu: view<[%X]x[%F]xf32>, %bd: view<[%X]x[%D]xf32>, %residual: view<[%C]x[%D]xf32>)
+
+func.decl pure @loom_port.config.layer_experts(%layer: index) -> (index, index, index, index)
+
+kernel.decl @llm.experts.biased_q8_gate_up(%n: index, %tokens: index) launch(%n_arg: index, %tokens_arg: index, %count: buffer, %ids: buffer, %x: buffer, %w: buffer, %w2: buffer, %bg: buffer, %bu: buffer, %y: buffer)
+
+kernel.decl @llm.experts.biased_q8_down(%n: index, %tokens: index) launch(%n_arg: index, %tokens_arg: index, %count: buffer, %ids: buffer, %x: buffer, %w: buffer, %bd: buffer, %y: buffer)
+
 command.def @loom_port.decoder.ffn(%layer: index, %phase: index, %C: index) launch(%parameters: buffer, %residual: buffer, %count: buffer) where [range(%C, 1, 512), range(%phase, 0, 1)] {
   %D = index.constant 2880 : index
   %X = index.constant 32 : index
@@ -27,18 +35,13 @@ command.def @loom_port.decoder.ffn(%layer: index, %phase: index, %C: index) laun
   %selected_bytes = index.scale %C, %selected_row_bytes : index, offset -> offset
   %expert_bytes = index.scale %C, %expert_row_bytes : index, offset -> offset
   %normalized = buffer.alloca<global> align(256) %bytes : buffer
-  %combined = buffer.alloca<global> align(256) %bytes : buffer
   %selected_ids = buffer.alloca<global> align(256) %selected_bytes : buffer
   %selected_weights = buffer.alloca<global> align(256) %selected_bytes : buffer
-  %expert_outputs = buffer.alloca<global> align(256) %expert_bytes : buffer
   %gamma = command.parameter %parameters, "blk.{}.post_attention_norm.weight"[%layer] : view<2880xf32>
   %router = command.parameter %parameters, "blk.{}.ffn_gate_inp.weight"[%layer] : view<32x2880xf32>
   %router_bias = command.parameter %parameters, "blk.{}.ffn_gate_inp.bias"[%layer] : view<32xf32>
-  %gate = command.parameter %parameters, "blk.{}.ffn_gate_exps.weight"[%layer] : view<141004800xi8>
   %gate_bias = command.parameter %parameters, "blk.{}.ffn_gate_exps.bias"[%layer] : view<32x2880xf32>
-  %up = command.parameter %parameters, "blk.{}.ffn_up_exps.weight"[%layer] : view<141004800xi8>
   %up_bias = command.parameter %parameters, "blk.{}.ffn_up_exps.bias"[%layer] : view<32x2880xf32>
-  %down = command.parameter %parameters, "blk.{}.ffn_down_exps.weight"[%layer] : view<141004800xi8>
   %down_bias = command.parameter %parameters, "blk.{}.ffn_down_exps.bias"[%layer] : view<32x2880xf32>
   %epsilon = config.get @loom_port.model.rms_epsilon : f32
   kernel.launch @llm.decoder.rmsnorm_active[%C, %D](%C, %D, %epsilon, %count, %residual, %gamma, %normalized) : [index, index](index, index, f32, buffer, buffer, view<2880xf32>, buffer)
@@ -46,22 +49,60 @@ command.def @loom_port.decoder.ffn(%layer: index, %phase: index, %C: index) laun
   %nv = buffer.view %normalized[%zero] : buffer -> view<[%C]x2880xf32>
   %iv = buffer.view %selected_ids[%zero] : buffer -> view<[%C]x4xi32>
   %wv = buffer.view %selected_weights[%zero] : buffer -> view<[%C]x4xf32>
-  %ev = buffer.view %expert_outputs[%zero] : buffer -> view<[%C]x4x2880xf32>
-  %short_limit = index.constant 8 : index
-  %short = index.cmp ule, %C, %short_limit : index
-  %pair_minimum = index.constant 2 : index
-  %pair_capacity = index.cmp uge, %C, %pair_minimum : index
-  %pair_short = scalar.andi %short, %pair_capacity : i1
-  scf.if %pair_short {
-    %pairs = buffer.alloca<global> align(256) %selected_bytes : buffer
-    %stats = buffer.alloca<global> align(16) %word : buffer
-    template.apply<@llm.routing.softmax_bias_top4_pairs>(%C, %cv, %nv, %router, %router_bias, %iv, %wv, %pairs, %stats) : (index, view<3xi32>, view<[%C]x2880xf32>, view<32x2880xf32>, view<32xf32>, view<[%C]x4xi32>, view<[%C]x4xf32>, buffer, buffer)
-    template.apply<@llm.ffn.mxfp4_biased_experts_paired>(%C, %cv, %nv, %iv, %pairs, %stats, %gate, %up, %down, %gate_bias, %up_bias, %down_bias, %ev) : (index, view<3xi32>, view<[%C]x2880xf32>, view<[%C]x4xi32>, buffer, buffer, view<141004800xi8>, view<141004800xi8>, view<141004800xi8>, view<32x2880xf32>, view<32x2880xf32>, view<32x2880xf32>, view<[%C]x4x2880xf32>)
-  } else {
+  %tag, %GB, %UB, %DB = func.call pure @loom_port.config.layer_experts(%layer) : (index) -> (index, index, index, index)
+  %q8_tag = index.constant 8 : index
+  %q8 = index.cmp eq, %tag, %q8_tag : index
+  scf.if %q8 {
+    %gate = command.parameter %parameters, "blk.{}.ffn_gate_exps.weight"[%layer] : view<[%GB]xi8>
+    %up = command.parameter %parameters, "blk.{}.ffn_up_exps.weight"[%layer] : view<[%UB]xi8>
+    %down = command.parameter %parameters, "blk.{}.ffn_down_exps.weight"[%layer] : view<[%DB]xi8>
+    %assignments = index.mul %C, %T : index
+    %activated = buffer.alloca<global> align(256) %expert_bytes : buffer
+    %expert_outputs = buffer.alloca<global> align(256) %expert_bytes : buffer
+    %combined = buffer.alloca<global> align(256) %bytes : buffer
     template.apply<@llm.routing.softmax_bias_top4>(%C, %D, %X, %T, %cv, %nv, %router, %router_bias, %iv, %wv) : (index, index, index, index, view<3xi32>, view<[%C]x2880xf32>, view<32x2880xf32>, view<32xf32>, view<[%C]x4xi32>, view<[%C]x4xf32>)
-    template.apply<@llm.ffn.grouped_half.mxfp4_experts_selected>(%C, %cv, %iv, %nv, %gate, %up, %down, %gate_bias, %up_bias, %down_bias, %ev) : (index, view<3xi32>, view<[%C]x4xi32>, view<[%C]x2880xf32>, view<141004800xi8>, view<141004800xi8>, view<141004800xi8>, view<32x2880xf32>, view<32x2880xf32>, view<32x2880xf32>, view<[%C]x4x2880xf32>)
+    kernel.launch @llm.experts.biased_q8_gate_up[%D, %assignments](%D, %assignments, %count, %selected_ids, %normalized, %gate, %up, %gate_bias, %up_bias, %activated) : [index, index](index, index, buffer, buffer, buffer, view<[%GB]xi8>, view<[%UB]xi8>, view<32x2880xf32>, view<32x2880xf32>, buffer)
+    kernel.launch @llm.experts.biased_q8_down[%D, %assignments](%D, %assignments, %count, %selected_ids, %activated, %down, %down_bias, %expert_outputs) : [index, index](index, index, buffer, buffer, buffer, view<[%DB]xi8>, view<32x2880xf32>, buffer)
+    kernel.launch @llm.routing.weighted_topk[%C, %D, %T](%C, %D, %T, %count, %expert_outputs, %selected_weights, %combined) : [index, index, index](index, index, index, buffer, buffer, buffer, buffer)
+    kernel.launch @llm.decoder.residual[%C, %D](%D, %count, %combined, %residual) : [index, index](index, buffer, buffer, buffer)
+  } else {
+    %gate = command.parameter %parameters, "blk.{}.ffn_gate_exps.weight"[%layer] : view<141004800xi8>
+    %up = command.parameter %parameters, "blk.{}.ffn_up_exps.weight"[%layer] : view<141004800xi8>
+    %down = command.parameter %parameters, "blk.{}.ffn_down_exps.weight"[%layer] : view<141004800xi8>
+    %decode_limit = index.constant 1 : index
+    %small = index.cmp ule, %C, %decode_limit : index
+    scf.if %small {
+      %block = index.constant 32 : index
+      %wire = index.constant 17 : index
+      %blocks = index.div %D, %block : index
+      %rows = index.mul %D, %X : index
+      %matrix_blocks = index.mul %rows, %blocks : index
+      %wire_bytes = index.mul %matrix_blocks, %wire : index
+      %decode_input = buffer.view %normalized[%zero] : buffer -> view<[%C]x[%D]xf32>
+      %destination = buffer.view %residual[%zero] : buffer -> view<[%C]x[%D]xf32>
+      template.apply<@llm.routing.softmax_bias_top4>(%C, %D, %X, %T, %cv, %nv, %router, %router_bias, %iv, %wv) : (index, index, index, index, view<3xi32>, view<[%C]x2880xf32>, view<32x2880xf32>, view<32xf32>, view<[%C]x4xi32>, view<[%C]x4xf32>)
+      template.apply<@llm.ffn.mxfp4_decode_residual>(%C, %D, %D, %X, %wire_bytes, %wire_bytes, %cv, %iv, %wv, %decode_input, %gate, %up, %down, %gate_bias, %up_bias, %down_bias, %destination) : (index, index, index, index, index, index, view<3xi32>, view<[%C]x4xi32>, view<[%C]x4xf32>, view<[%C]x[%D]xf32>, view<141004800xi8>, view<141004800xi8>, view<141004800xi8>, view<32x2880xf32>, view<32x2880xf32>, view<32x2880xf32>, view<[%C]x[%D]xf32>)
+    } else {
+      %combined = buffer.alloca<global> align(256) %bytes : buffer
+      %expert_outputs = buffer.alloca<global> align(256) %expert_bytes : buffer
+      %ev = buffer.view %expert_outputs[%zero] : buffer -> view<[%C]x4x2880xf32>
+      %short_limit = index.constant 8 : index
+      %short = index.cmp ule, %C, %short_limit : index
+      %pair_minimum = index.constant 2 : index
+      %pair_capacity = index.cmp uge, %C, %pair_minimum : index
+      %pair_short = scalar.andi %short, %pair_capacity : i1
+      scf.if %pair_short {
+        %pairs = buffer.alloca<global> align(256) %selected_bytes : buffer
+        %stats = buffer.alloca<global> align(16) %word : buffer
+        template.apply<@llm.routing.softmax_bias_top4_pairs>(%C, %cv, %nv, %router, %router_bias, %iv, %wv, %pairs, %stats) : (index, view<3xi32>, view<[%C]x2880xf32>, view<32x2880xf32>, view<32xf32>, view<[%C]x4xi32>, view<[%C]x4xf32>, buffer, buffer)
+        template.apply<@llm.ffn.mxfp4_biased_experts_paired>(%C, %cv, %nv, %iv, %pairs, %stats, %gate, %up, %down, %gate_bias, %up_bias, %down_bias, %ev) : (index, view<3xi32>, view<[%C]x2880xf32>, view<[%C]x4xi32>, buffer, buffer, view<141004800xi8>, view<141004800xi8>, view<141004800xi8>, view<32x2880xf32>, view<32x2880xf32>, view<32x2880xf32>, view<[%C]x4x2880xf32>)
+      } else {
+        template.apply<@llm.routing.softmax_bias_top4>(%C, %D, %X, %T, %cv, %nv, %router, %router_bias, %iv, %wv) : (index, index, index, index, view<3xi32>, view<[%C]x2880xf32>, view<32x2880xf32>, view<32xf32>, view<[%C]x4xi32>, view<[%C]x4xf32>)
+        template.apply<@llm.ffn.grouped_half.mxfp4_experts_selected>(%C, %cv, %iv, %nv, %gate, %up, %down, %gate_bias, %up_bias, %down_bias, %ev) : (index, view<3xi32>, view<[%C]x4xi32>, view<[%C]x2880xf32>, view<141004800xi8>, view<141004800xi8>, view<141004800xi8>, view<32x2880xf32>, view<32x2880xf32>, view<32x2880xf32>, view<[%C]x4x2880xf32>)
+      }
+      kernel.launch @llm.routing.weighted_topk[%C, %D, %T](%C, %D, %T, %count, %expert_outputs, %selected_weights, %combined) : [index, index, index](index, index, index, buffer, buffer, buffer, buffer)
+      kernel.launch @llm.decoder.residual[%C, %D](%D, %count, %combined, %residual) : [index, index](index, buffer, buffer, buffer)
+    }
   }
-  kernel.launch @llm.routing.weighted_topk[%C, %D, %T](%C, %D, %T, %count, %expert_outputs, %selected_weights, %combined) : [index, index, index](index, index, index, buffer, buffer, buffer, buffer)
-  kernel.launch @llm.decoder.residual[%C, %D](%D, %count, %combined, %residual) : [index, index](index, buffer, buffer, buffer)
   command.return
 }

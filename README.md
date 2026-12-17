@@ -20,17 +20,23 @@ pip install loom-port
 loom-port --version
 loom-model-inspect --version
 loom-model-inspect --gguf=model.gguf
-loom-port --gguf=model.gguf --platform=auto --output=model.loombc
-loom-port --gguf=model.gguf --output-dir=package
+loom-port model.gguf --platform=auto --output=model.loombc
+loom-port model.gguf --output-dir=package
 ```
 
-`--platform=auto` selects a supported AMD GPU recipe. Use
-`--platform=amdgpu:gfx11-generic` for an explicit offline export or
-`--platform=amdgpu:gfx1151` for Strix Halo. Use `--check-control` with a local
-GGUF and tokenizer to validate its chat template. Serve export bundles a
-tokenizer from GGUF metadata when supported. Supply `--tokenizer=tokenizer.json`
-to override it or to export a checkpoint with unsupported tokenizer metadata.
-Checkpoints stay external.
+The default `--platform=auto` chooses a recipe from the visible AMD GPU and
+uses the generic gfx11 recipe on offline hosts. Select
+`amdgpu:gfx11-generic`, `amdgpu:gfx1100`, or `amdgpu:gfx1151` explicitly
+for reproducible exports. Serve packages include a validated tokenizer. Supply
+`--tokenizer=tokenizer.json` when the checkpoint needs an external tokenizer.
+Use `--check-control` with a local GGUF and tokenizer to validate text control
+independently. Checkpoint weights stay external.
+
+The converter supports dense, routed MoE, latent-attention, and recurrent
+decoders, with tensor-role checks for mixed GGML formats including low-bit
+weights. See the [registered architectures and encodings](lib/docs/coverage.md#gguf-export-coverage)
+for scope and qualification boundaries. The Linux wheel stores its indexed
+Loom products in a single Zstandard-compressed asset bundle.
 
 See the [GGUF export guide](lib/docs/gguf-export.md), the
 [model inspector guide](tools/loom-model-inspect/README.md), and
@@ -46,5 +52,8 @@ bazel test -c opt --features=-thin_lto --test_tag_filters=-gpu,-amdgpu,-manual /
 ```
 
 The [build guide](build_tools/README.md) covers formatting, the standalone suite,
-and the TinyStories hardware smoke test. [Releasing](RELEASING.md) documents
-manylinux wheel verification and PyPI Trusted Publishing.
+and the TinyStories hardware smoke test. Use synthetic fixtures or geometry
+from a local GGUF header with the
+[operation benchmark runner](lib/docs/benchmarking.md#operation-benchmark-runner).
+The [release guide](RELEASING.md) documents manylinux wheel verification and
+PyPI Trusted Publishing.

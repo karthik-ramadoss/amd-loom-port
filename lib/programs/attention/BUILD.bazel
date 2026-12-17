@@ -17,4 +17,6 @@ exports_files([
     "decode_native_h64.loom",
     "decode_qwen.loom",
     "decode_wide.loom",
+    "latent_prefix.loom",
+    "gated_latent_prefix.loom",
 ])

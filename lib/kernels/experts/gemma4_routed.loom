@@ -10,19 +10,54 @@ func.decl @llm.experts.active(%rows: index, %multiplier: index, %row: index, %co
 
 func.decl @llm.experts.store_row(%y: buffer, %tokens: index, %n: index, %token: index, %row: index, %value: f32, %accumulate: i32)
 
+func.decl @llm.experts.q5_codes(%w: buffer, %origin: offset, %group: index) -> (vector<32xi8>, f32, f32)
+
 func.decl @llm.experts.q4_codes(%w: buffer, %origin: offset, %group: index) -> (vector<32xi8>, f32, f32)
 
 func.decl @llm.experts.block32_codes(%tag: index, %weight: buffer, %origin: offset) -> (vector<32xi8>, f32, f32)
 
+func.decl pure @llm.experts.encoding_block(%tag: index) -> (index, index)
+
 func.decl @gemma4_block32_values(%tag: index, %w: buffer, %origin: offset, %within: index) -> (vector<32xf32>)
 
-func.def inline @gemma4_q4_values(%w: buffer, %origin: offset, %group: index) -> (vector<32xf32>, f32, f32) {
-  %codes, %scale, %minimum = func.call @llm.experts.q4_codes(%w, %origin, %group) : (buffer, offset, index) -> (vector<32xi8>, f32, f32)
+func.def inline @gemma4_expert_k_values(%tag: index, %w: buffer, %origin: offset, %group: index) -> (vector<32xf32>, f32, f32) {
+  %q5_tag = index.constant 13 : index
+  %q5 = index.cmp eq, %tag, %q5_tag : index
+  %codes, %scale, %minimum = scf.if %q5 -> (vector<32xi8>, f32, f32) {
+    %v, %d, %m = func.call @llm.experts.q5_codes(%w, %origin, %group) : (buffer, offset, index) -> (vector<32xi8>, f32, f32)
+    scf.yield %v, %d, %m : vector<32xi8>, f32, f32
+  } else {
+    %v, %d, %m = func.call @llm.experts.q4_codes(%w, %origin, %group) : (buffer, offset, index) -> (vector<32xi8>, f32, f32)
+    scf.yield %v, %d, %m : vector<32xi8>, f32, f32
+  }
   %values = vector.sitofp %codes : vector<32xi8> to vector<32xf32>
   func.return %values, %scale, %minimum : vector<32xf32>, f32, f32
 }
 
-func.def inline @gemma4_expert_geglu.body(%n_arg: index, %tokens_arg: index, %count: buffer, %ids: buffer, %x: buffer, %w: buffer, %w2: buffer, %y: buffer) {
+func.def inline @gemma4_expert_gate_values(%tag: index, %w: buffer, %origin: offset, %group: index) -> (vector<32xf32>, f32, f32) {
+  %q4_tag = index.constant 2 : index
+  %q8_tag = index.constant 8 : index
+  %q4 = index.cmp eq, %tag, %q4_tag : index
+  %q8 = index.cmp eq, %tag, %q8_tag : index
+  %block32 = scalar.ori %q4, %q8 : i1
+  %values, %scale, %minimum = scf.if %block32 -> (vector<32xf32>, f32, f32) {
+    %codes, %d, %m = scf.if %q4 -> (vector<32xi8>, f32, f32) {
+      %v, %scale_q4, %min_q4 = func.call @llm.experts.block32_codes(%q4_tag, %w, %origin) : (index, buffer, offset) -> (vector<32xi8>, f32, f32)
+      scf.yield %v, %scale_q4, %min_q4 : vector<32xi8>, f32, f32
+    } else {
+      %v, %scale_q8, %min_q8 = func.call @llm.experts.block32_codes(%q8_tag, %w, %origin) : (index, buffer, offset) -> (vector<32xi8>, f32, f32)
+      scf.yield %v, %scale_q8, %min_q8 : vector<32xi8>, f32, f32
+    }
+    %v = vector.sitofp %codes : vector<32xi8> to vector<32xf32>
+    scf.yield %v, %d, %m : vector<32xf32>, f32, f32
+  } else {
+    %v, %d, %m = func.call @gemma4_expert_k_values(%tag, %w, %origin, %group) : (index, buffer, offset, index) -> (vector<32xf32>, f32, f32)
+    scf.yield %v, %d, %m : vector<32xf32>, f32, f32
+  }
+  func.return %values, %scale, %minimum : vector<32xf32>, f32, f32
+}
+
+func.def inline @gemma4_expert_geglu.body(%tag: index, %n_arg: index, %tokens_arg: index, %count: buffer, %ids: buffer, %x: buffer, %w: buffer, %w2: buffer, %y: buffer) {
   %n = index.assume %n_arg [eq(%n_arg, 704)] : index
   %tokens = index.assume %tokens_arg [range(%tokens_arg, 8, 4096), multiple_of(%tokens_arg, 8)] : index
   %group_id = kernel.workgroup.id<y> : index
@@ -43,9 +78,16 @@ func.def inline @gemma4_expert_geglu.body(%n_arg: index, %tokens_arg: index, %co
     %cKU = index.constant 8 : index
     %rows_per = index.constant 2 : index
     %cW = index.constant 3 : index
-    %row_bytes = index.constant 1584 : offset
-    %expert_bytes = index.constant 2230272 : offset
-    %block_bytes = index.constant 144 : offset
+    %two = index.constant 2 : index
+    %block_values, %block_extent = func.call pure @llm.experts.encoding_block(%tag) : (index) -> (index, index)
+    %width = index.constant 2816 : index
+    %group_width = index.constant 32 : index
+    %blocks = index.div %width, %block_values : index
+    %cgpb = index.div %block_values, %group_width : index
+    %block_bytes = index.cast %block_extent : index to offset
+    %row_bytes = index.scale %blocks, %block_bytes : index, offset -> offset
+    %up_bytes = index.scale %n, %row_bytes : index, offset -> offset
+    %expert_bytes = index.scale %two, %up_bytes : index, offset -> offset
     %zero_f = scalar.constant 0.0 : f32
     %zero32 = vector.splatf 0.0 : vector<32xf32>
     %c0_i32 = scalar.constant 0 : i32
@@ -67,7 +109,6 @@ func.def inline @gemma4_expert_geglu.body(%n_arg: index, %tokens_arg: index, %co
     %g_last = index.constant 87 : index
     %g_c = index.min %workitem, %g_last : index
     %g = index.assume %g_c [range(%g_c, 0, 87)] : index
-    %cgpb = index.constant 8 : index
     %blk = index.div %g, %cgpb : index
     %within = index.rem %g, %cgpb : index
     %ba = index.scale %blk, %block_bytes : index, offset -> offset
@@ -90,7 +131,7 @@ func.def inline @gemma4_expert_geglu.body(%n_arg: index, %tokens_arg: index, %co
       %o0 = index.add %ro, %ba : offset
       %o = index.add %o0, %e_off : offset
       %wv0, %sc0, %mn0 = scf.if %ok -> (vector<32xf32>, f32, f32) {
-        %v, %sa, %sb = func.call @gemma4_q4_values(%w, %o, %within) : (buffer, offset, index) -> (vector<32xf32>, f32, f32)
+        %v, %sa, %sb = func.call @gemma4_expert_gate_values(%tag, %w, %o, %within) : (index, buffer, offset, index) -> (vector<32xf32>, f32, f32)
         scf.yield %v, %sa, %sb : vector<32xf32>, f32, f32
       } else {
         scf.yield %zero32, %zero_f, %zero_f : vector<32xf32>, f32, f32
@@ -103,10 +144,9 @@ func.def inline @gemma4_expert_geglu.body(%n_arg: index, %tokens_arg: index, %co
       scf.if %first {
         view.store %s0, %pv[0, %wave, %rb] : f32, view<2x3x2xf32>
       }
-      %up_bytes = index.constant 1115136 : offset
       %o_u = index.add %o, %up_bytes : offset
       %wv1, %sc1, %mn1 = scf.if %ok -> (vector<32xf32>, f32, f32) {
-        %v, %sa, %sb = func.call @gemma4_q4_values(%w2, %o_u, %within) : (buffer, offset, index) -> (vector<32xf32>, f32, f32)
+        %v, %sa, %sb = func.call @gemma4_expert_gate_values(%tag, %w2, %o_u, %within) : (index, buffer, offset, index) -> (vector<32xf32>, f32, f32)
         scf.yield %v, %sa, %sb : vector<32xf32>, f32, f32
       } else {
         scf.yield %zero32, %zero_f, %zero_f : vector<32xf32>, f32, f32
@@ -176,11 +216,12 @@ kernel.def target(@llm.platform.target.wave32) @gemma4_expert_geglu(%n: index, %
   %row_groups = index.div %n, %rows_per : index
   kernel.launch.config workgroups(%tokens, %row_groups, %c1) workgroup_size(%lanes, %c1, %c1) : index
 } launch(%n_arg: index, %tokens_arg: index, %count: buffer, %ids: buffer, %x: buffer, %w: buffer, %w2: buffer, %y: buffer) {
-  func.call @gemma4_expert_geglu.body(%n_arg, %tokens_arg, %count, %ids, %x, %w, %w2, %y) : (index, index, buffer, buffer, buffer, buffer, buffer, buffer)
+  %tag = index.constant 12 : index
+  func.call @gemma4_expert_geglu.body(%tag, %n_arg, %tokens_arg, %count, %ids, %x, %w, %w2, %y) : (index, index, index, buffer, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
-kernel.def target(@llm.platform.target.wave32) @gemma4_expert_geglu_small(%n: index, %tokens: index, %minimum: index, %control: view<3xi32>) {
+kernel.def target(@llm.platform.target.wave32) @gemma4_expert_geglu_small(%codec: index, %n: index, %tokens: index, %minimum: index, %control: view<3xi32>) {
   %c1 = index.constant 1 : index
   %lanes = index.constant 96 : index
   %rows_per = index.constant 2 : index
@@ -192,8 +233,8 @@ kernel.def target(@llm.platform.target.wave32) @gemma4_expert_geglu_small(%n: in
   %selected_x = func.call pure @llm.experts.selected_launch_count(%tokens, %selection_M, %minimum, %selection_large, %selection_active) : (index, index, index, i1, i32) -> (index)
   %bounded_x = index.assume %selected_x [range(%selected_x, 0, 65535)] : index
   kernel.launch.config workgroups(%bounded_x, %row_groups, %c1) workgroup_size(%lanes, %c1, %c1) : index
-} launch(%n_arg: index, %tokens_arg: index, %count: buffer, %ids: buffer, %x: buffer, %w: buffer, %w2: buffer, %y: buffer) {
-  func.call @gemma4_expert_geglu.body(%n_arg, %tokens_arg, %count, %ids, %x, %w, %w2, %y) : (index, index, buffer, buffer, buffer, buffer, buffer, buffer)
+} launch(%tag: index, %n_arg: index, %tokens_arg: index, %count: buffer, %ids: buffer, %x: buffer, %w: buffer, %w2: buffer, %y: buffer) {
+  func.call @gemma4_expert_geglu.body(%tag, %n_arg, %tokens_arg, %count, %ids, %x, %w, %w2, %y) : (index, index, index, buffer, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
@@ -325,7 +366,7 @@ kernel.def target(@llm.platform.target.wave32) @gemma4_expert_down_q5_0(%n: inde
   kernel.return
 }
 
-kernel.def target(@llm.platform.target.wave32) @gemma4_expert_down_q5_0_small(%n: index, %tokens: index, %minimum: index, %control: view<3xi32>) {
+kernel.def target(@llm.platform.target.wave32) @gemma4_expert_down_q5_small(%codec: index, %n: index, %tokens: index, %minimum: index, %control: view<3xi32>) {
   %c1 = index.constant 1 : index
   %lanes = index.constant 32 : index
   %rows_per = index.constant 2 : index
@@ -337,8 +378,27 @@ kernel.def target(@llm.platform.target.wave32) @gemma4_expert_down_q5_0_small(%n
   %selected_x = func.call pure @llm.experts.selected_launch_count(%tokens, %selection_M, %minimum, %selection_large, %selection_active) : (index, index, index, i1, i32) -> (index)
   %bounded_x = index.assume %selected_x [range(%selected_x, 0, 65535)] : index
   kernel.launch.config workgroups(%bounded_x, %row_groups, %c1) workgroup_size(%lanes, %c1, %c1) : index
-} launch(%n_arg: index, %tokens_arg: index, %count: buffer, %ids: buffer, %x: buffer, %w: buffer, %y: buffer) {
-  func.call @gemma4_expert_down_q5_0.body(%n_arg, %tokens_arg, %count, %ids, %x, %w, %y) : (index, index, buffer, buffer, buffer, buffer, buffer)
+} launch(%tag: index, %n_arg: index, %tokens_arg: index, %count: buffer, %ids: buffer, %x: buffer, %w: buffer, %y: buffer) {
+  %channels = index.constant 704 : index
+  %block_values, %block_extent = func.call pure @llm.experts.encoding_block(%tag) : (index) -> (index, index)
+  %blocks = index.div %channels, %block_values : index
+  %block_bytes = index.cast %block_extent : index to offset
+  %row_bytes = index.scale %blocks, %block_bytes : index, offset -> offset
+  %expert_bytes = index.scale %n_arg, %row_bytes : index, offset -> offset
+  %q4_tag = index.constant 2 : index
+  %q4 = index.cmp eq, %tag, %q4_tag : index
+  scf.if %q4 {
+    func.call @gemma4_expert_down_block32(%n_arg, %tokens_arg, %count, %ids, %x, %w, %y, %row_bytes, %expert_bytes, %block_bytes, %q4_tag) : (index, index, buffer, buffer, buffer, buffer, buffer, offset, offset, offset, index)
+  } else {
+    %affine_tag = index.constant 7 : index
+    %symmetric_tag = index.constant 6 : index
+    %affine = index.cmp eq, %tag, %affine_tag : index
+    scf.if %affine {
+      func.call @gemma4_expert_down_block32(%n_arg, %tokens_arg, %count, %ids, %x, %w, %y, %row_bytes, %expert_bytes, %block_bytes, %affine_tag) : (index, index, buffer, buffer, buffer, buffer, buffer, offset, offset, offset, index)
+    } else {
+      func.call @gemma4_expert_down_block32(%n_arg, %tokens_arg, %count, %ids, %x, %w, %y, %row_bytes, %expert_bytes, %block_bytes, %symmetric_tag) : (index, index, buffer, buffer, buffer, buffer, buffer, offset, offset, offset, index)
+    }
+  }
   kernel.return
 }
 

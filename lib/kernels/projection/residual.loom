@@ -5,13 +5,13 @@ target.decl @llm.platform.target.wave32
 
 template.decl @ggml.linear_q4k_q8_1_x4.body(%rows: index, %k: index, %n: index, %packed: buffer, %weight: buffer) -> (f32, index, index, i1, index, index)
 
-template.decl @ggml.linear_q6k_q8_1_x4.body(%publish: i1, %rows: index, %row: index, %k: index, %n: index, %packed: buffer, %weight: buffer) -> (f32, index, index, i1, index, index)
+template.decl @ggml.linear_q6k_q8_1_x4.body(%publish: i1, %tile: index, %rows: index, %row: index, %k: index, %n: index, %packed: buffer, %weight: buffer) -> (f32, index, index, i1, index, index)
 
 func.decl @llm.decoder.active_row(%row: index, %rows: index, %count: buffer) -> (i1)
 
-template.decl @llm.projection.canonical_residual.body(%tag: index, %rows: index, %k: index, %n: index, %count: buffer, %packed: buffer, %weight: buffer, %residual: buffer)
+template.decl @llm.projection.canonical_residual.body(%tag: index, %rows: index, %k: index, %n: index, %factor: f32, %count: buffer, %packed: buffer, %weight: buffer, %residual: buffer)
 
-template.def<@llm.projection.canonical_residual.body> device @llm_projection_canonical_residual_body(%tag: index, %rows: index, %k: index, %n: index, %count: buffer, %packed: buffer, %weight: buffer, %residual: buffer) {
+template.def<@llm.projection.canonical_residual.body> device @llm_projection_canonical_residual_body(%tag: index, %rows: index, %k: index, %n: index, %factor: f32, %count: buffer, %packed: buffer, %weight: buffer, %residual: buffer) {
   %count_read, %packed_read, %weight_read, %output = buffer.assume.noalias %count, %packed, %weight, %residual : buffer, buffer, buffer, buffer
   %q4 = index.constant 12 : index
   %is_q4 = index.cmp eq, %tag, %q4 : index
@@ -21,7 +21,8 @@ template.def<@llm.projection.canonical_residual.body> device @llm_projection_can
   } else {
     %publish = scalar.constant true : i1
     %row0 = kernel.workgroup.id<y> : index
-    %v, %r, %c, %ok, %h, %w = template.apply<@ggml.linear_q6k_q8_1_x4.body>(%publish, %rows, %row0, %k, %n, %packed_read, %weight_read) : (i1, index, index, index, index, buffer, buffer) -> (f32, index, index, i1, index, index)
+    %tile = index.constant 8 : index
+    %v, %r, %c, %ok, %h, %w = template.apply<@ggml.linear_q6k_q8_1_x4.body>(%publish, %tile, %rows, %row0, %k, %n, %packed_read, %weight_read) : (i1, index, index, index, index, index, buffer, buffer) -> (f32, index, index, i1, index, index)
     scf.yield %v, %r, %c, %ok, %h, %w : f32, index, index, i1, index, index
   }
   %active = func.call @llm.decoder.active_row(%row, %height, %count_read) : (index, index, buffer) -> (i1)
@@ -34,8 +35,9 @@ template.def<@llm.projection.canonical_residual.body> device @llm_projection_can
     %origin = index.constant 0 : offset
     %view = buffer.view %output[%origin] : buffer -> view<[%height]x[%width]xf32>
     %old = view.load %view[%row, %channel] : view<[%height]x[%width]xf32> -> f32
-    // Preserve the rounded F32 dot, then the original residual add flags/order.
-    %value = scalar.addf<nnan|ninf|nsz> %old, %dot : f32
+    // Keep the rounded F32 dot and multiply separate from the add.
+    %delta = scalar.mulf %dot, %factor : f32
+    %value = scalar.addf<nnan|ninf|nsz> %old, %delta : f32
     view.store %value, %view[%row, %channel] : f32, view<[%height]x[%width]xf32>
   }
   template.return
@@ -51,9 +53,9 @@ kernel.def target(@llm.platform.target.wave32) @llm.projection.q4k_add_residual(
   %padded = index.add %columns, %padding : index
   %tiles = index.div %padded, %channels : index
   kernel.launch.config workgroups(%tiles, %rows, %one) workgroup_size(%threads, %one, %one) : index
-} launch(%rows: index, %k: index, %n: index, %count: buffer, %packed: buffer, %weight: buffer, %residual: buffer) {
+} launch(%rows: index, %k: index, %n: index, %factor: f32, %count: buffer, %packed: buffer, %weight: buffer, %residual: buffer) {
   %tag = index.constant 12 : index
-  template.apply<@llm.projection.canonical_residual.body>(%tag, %rows, %k, %n, %count, %packed, %weight, %residual) : (index, index, index, index, buffer, buffer, buffer, buffer)
+  template.apply<@llm.projection.canonical_residual.body>(%tag, %rows, %k, %n, %factor, %count, %packed, %weight, %residual) : (index, index, index, index, f32, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
@@ -66,8 +68,8 @@ kernel.def @llm.projection.q6k_add_residual(%rows: index, %k: index, %n: index) 
   %padded = index.add %columns, %padding : index
   %tiles = index.div %padded, %channels : index
   kernel.launch.config workgroups(%tiles, %rows, %one) workgroup_size(%threads, %one, %one) : index
-} launch(%rows: index, %k: index, %n: index, %count: buffer, %packed: buffer, %weight: buffer, %residual: buffer) {
+} launch(%rows: index, %k: index, %n: index, %factor: f32, %count: buffer, %packed: buffer, %weight: buffer, %residual: buffer) {
   %tag = index.constant 14 : index
-  template.apply<@llm.projection.canonical_residual.body>(%tag, %rows, %k, %n, %count, %packed, %weight, %residual) : (index, index, index, index, buffer, buffer, buffer, buffer)
+  template.apply<@llm.projection.canonical_residual.body>(%tag, %rows, %k, %n, %factor, %count, %packed, %weight, %residual) : (index, index, index, index, f32, buffer, buffer, buffer, buffer)
   kernel.return
 }

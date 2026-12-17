@@ -18,11 +18,13 @@ git_override(
     patch_strip = 1,
     patches = [
         "//build_tools:patches/hrx-unreachable-low-calls.patch",
+        "//build_tools:patches/hrx-canonical-parameter-placement.patch",
         "//build_tools:patches/hrx-command-compile-cache.patch",
         "//build_tools:patches/hrx-wide-ssa-encoding.patch",
         "//build_tools:patches/hrx-prepare-memory-limit.patch",
         "//build_tools:patches/hrx-text-optional-storage.patch",
         "//lib/text/tokenizer:hrx-exact-unicode-ranges.patch",
+        "//lib/text/tokenizer:hrx-gguf-tokenizer-profiles.patch",
     ],
     remote = "https://github.com/ROCm/hrx-system.git",
 )

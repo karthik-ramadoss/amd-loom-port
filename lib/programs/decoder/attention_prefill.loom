@@ -234,13 +234,14 @@ template.def<@llm.decoder.attend_h128> priority(31) @llm_decoder_attend_h128_gro
     %continuation_small_group = scalar.ori %gqa1, %gqa4 : i1
     %continuation_group = scalar.ori %continuation_small_group, %long_grouped : i1
     %tiled_supported = scalar.andi %continuation_group, %tiled_rows : i1
-    %donor_unused = scalar.xori %donor_shape, %yes : i1
+    // A fresh-only donor cannot consume the continuation packet.
+    %no_continuation_donor = scalar.xori %allow_continuation, %yes : i1
     %zero_scale = scalar.constant 0.0 : f32
     %maximum_scale = scalar.constant 0.088388347648318447 : f32
     %scale_positive = scalar.cmpf ogt, %scale, %zero_scale : f32
     %scale_bounded = scalar.cmpf ole, %scale, %maximum_scale : f32
     %legal_scale = scalar.andi %scale_positive, %scale_bounded : i1
-    %new_tiled = scalar.andi %tiled_supported, %donor_unused : i1
+    %new_tiled = scalar.andi %tiled_supported, %no_continuation_donor : i1
     %max_tiled_heads = index.constant 64 : index
     %tiled_heads_ok = index.cmp ule, %kh, %max_tiled_heads : index
     %minimum_shared_prefix = index.constant 512 : index

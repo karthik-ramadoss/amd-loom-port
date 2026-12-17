@@ -1,38 +1,74 @@
 #!/usr/bin/env python3
 # Copyright 2026 AMD ROCm™ Software
 # SPDX-License-Identifier: MIT
-"""Q5_0/Q5_1 first/middle/final-row gathers from independent physical/value anchors."""
+"""Quantized first/middle/final-row gathers from independent physical/value anchors."""
 
-import importlib.util
 from pathlib import Path
 import struct
 import sys
 
 sys.path.insert(0, str(Path(sys.argv[2]).parent))
+from classic_fixtures import weights as classic_weights
+from q3k_fixtures import weights as q3_weights
 from q5_1_fixtures import weights
-from iq3_s_fixtures import helpers
+from iq3_s_fixtures import helpers, weights as iq3_s_weights
+from iq2_s_fixtures import weights as iq2_s_weights
+from mxfp4_fixtures import weights as mxfp4_weights
+from ultralow_fixtures import weights as ultralow_weights
 
 h = helpers(sys.argv[1])
 text = [
     "// Copyright 2026 AMD ROCm™ Software\n// SPDX-License-Identifier: MIT\n",
+    "template.decl @llm.embedding.ordinary_f32(%R:index,%H:index,%V:index,%tag:index,%B:index,%co:offset,%epoch:buffer,%count:buffer,%ids:buffer,%weight:view<[%B]xi8>,%out:view<[%R]x[%H]xf32>)\n",
     "template.decl @llm.embedding.gather_f32(%R:index,%H:index,%V:index,%tag:index,%B:index,%ids:buffer,%weight:view<[%B]xi8>,%out:view<[%R]x[%H]xf32>)\n",
 ]
-for tag, hidden, vocabulary in (
+cases = (
     (7, 32, 3),
     (7, 640, 262144),
     (7, 32768, 3),
     (6, 32, 3),
     (6, 2880, 17),
     (6, 32768, 3),
-):
-    block_bytes = 22 if tag == 6 else 24
-    name = f"q5{tag-6}_gather_h{hidden}_v{vocabulary}"
-    row_bytes = (hidden // 32) * block_bytes
+    (2, 96, 5),
+    (11, 8960, 5),
+    (21, 512, 5),
+    (22, 512, 5),
+    (39, 96, 5),
+    (39, 8224, 5),
+)
+if sys.argv[4:] == ["q2_0"]:
+    cases = ((42, 64, 3), (42, 192, 5))
+for tag, hidden, vocabulary in cases:
+    block_width, block_bytes = {
+        2: (32, 18),
+        6: (32, 22),
+        7: (32, 24),
+        11: (256, 110),
+        21: (256, 110),
+        22: (256, 82),
+        39: (32, 17),
+        42: (64, 18),
+    }[tag]
+    name = f"codec{tag}_gather_h{hidden}_v{vocabulary}"
+    row_bytes = (hidden // block_width) * block_bytes
     total = row_bytes * vocabulary
     ids = (0, vocabulary // 2, vocabulary - 1)
-    wire, logical = (
-        h.encoded_weight(6, hidden, 3) if tag == 6 else weights(h, hidden, 3)
-    )
+    if tag == 2:
+        wire, logical = classic_weights(tag, hidden, 3)
+    elif tag == 6:
+        wire, logical = h.encoded_weight(tag, hidden, 3)
+    elif tag == 7:
+        wire, logical = weights(h, hidden, 3)
+    elif tag == 21:
+        wire, logical = iq3_s_weights(h, hidden, 3)
+    elif tag == 22:
+        wire, logical = iq2_s_weights(h, hidden, 3)
+    elif tag == 39:
+        wire, logical = mxfp4_weights(hidden, 3)
+    elif tag == 42:
+        wire, logical = ultralow_weights(tag, hidden, 3)
+    else:
+        wire, logical = q3_weights(h, hidden, 3)
     if tag == 6:
         # Positive/negative zero scale verifies multiply-only decoder semantics.
         wire = bytearray(wire)
@@ -106,11 +142,9 @@ check.scenario @{name}.witness {{
 }}
 """
     )
-    if tag == 6 and hidden == 2880:
-        text.append(
-            "template.decl @llm.embedding.ordinary_f32(%R:index,%H:index,%V:index,%tag:index,%B:index,%co:offset,%epoch:buffer,%count:buffer,%ids:buffer,%weight:view<[%B]xi8>,%out:view<[%R]x[%H]xf32>)\n"
-        )
-        for active in (-1, 0, 1, 3, 4):
+    if (tag == 6 and hidden == 2880) or tag in (2, 11, 21, 22, 39, 42):
+        counts = (-1, 0, 1, 3, 4) if tag == 6 else (2, 3)
+        for active in counts:
             case = name + f".active{active if active>=0 else 'negative'}"
             expected = [
                 v
@@ -143,7 +177,7 @@ command.def @{case}.actual() launch(%weight:buffer,%ids:buffer,%epoch:buffer,%co
   %R = index.constant 3 : index
   %H = index.constant {hidden} : index
   %V = index.constant {vocabulary} : index
-  %tag = index.constant 6 : index
+  %tag = index.constant {tag} : index
   %B = index.constant {total} : index
   %co = index.constant 12 : offset
   %zero = index.constant 0 : offset

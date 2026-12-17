@@ -9,14 +9,14 @@ namespace hrx::loom_port::testing {
 inline model::ModelDescriptor
 Qwen3ModelFacts(uint64_t hidden = 1024, uint32_t layers = 2, bool tied = true,
                 uint64_t query_heads = 16, uint64_t kv_heads = 8,
-                uint64_t feed_forward = 3072) {
+                uint64_t feed_forward = 3072, uint64_t head_width = 128) {
   model::ModelDescriptor m;
   m.family = "qwen3";
   m.name = "Qwen3 configuration fixture";
   m.embedding_width = hidden;
   m.vocabulary_size = 151936;
   m.training_context = 40960;
-  m.key_head_width = m.value_head_width = m.rope.width = 128;
+  m.key_head_width = m.value_head_width = m.rope.width = head_width;
   m.rms_epsilon = 1e-6;
   m.rope.base = 1000000;
   m.output_tied_to_embedding = tied;
@@ -54,13 +54,14 @@ Qwen3ModelFacts(uint64_t hidden = 1024, uint32_t layers = 2, bool tied = true,
     l.tensors = {
         tensor("input_norm", p + "attn_norm.weight", 0, hidden),
         tensor("post_norm", p + "ffn_norm.weight", 0, hidden),
-        tensor("query_norm", p + "attn_q_norm.weight", 0, 128),
-        tensor("key_norm", p + "attn_k_norm.weight", 0, 128),
-        tensor("query", p + "attn_q.weight", 12, hidden, query_heads * 128),
-        tensor("key", p + "attn_k.weight", 12, hidden, kv_heads * 128),
-        tensor("value", p + "attn_v.weight", 14, hidden, kv_heads * 128),
+        tensor("query_norm", p + "attn_q_norm.weight", 0, head_width),
+        tensor("key_norm", p + "attn_k_norm.weight", 0, head_width),
+        tensor("query", p + "attn_q.weight", 12, hidden,
+               query_heads * head_width),
+        tensor("key", p + "attn_k.weight", 12, hidden, kv_heads * head_width),
+        tensor("value", p + "attn_v.weight", 14, hidden, kv_heads * head_width),
         tensor("attention_output", p + "attn_output.weight", 12,
-               query_heads * 128, hidden),
+               query_heads * head_width, hidden),
         tensor("ffn_gate", p + "ffn_gate.weight", 12, hidden,
                l.feed_forward_width),
         tensor("ffn_up", p + "ffn_up.weight", 12, hidden, l.feed_forward_width),

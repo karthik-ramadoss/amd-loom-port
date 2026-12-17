@@ -972,6 +972,11 @@ void Lowering::EmitLoop(const Node &node, State &state) {
   const bool streamed = IsStreamProducer(iterable);
   Stream stream;
   const bool filtered = streamed || node.predicate.has_value();
+  const bool exits = !node.loop_exit.empty();
+  if (exits && filtered) {
+    Fail(node.offset, "break in a filtered loop is unsupported");
+    return;
+  }
   const bool range = iterable.kind == Expr::Kind::Call &&
                      !iterable.args.empty() &&
                      iterable.args[0].kind == Expr::Kind::Name &&
@@ -1038,6 +1043,7 @@ void Lowering::EmitLoop(const Node &node, State &state) {
   Line(one + " = index.constant 1 : index");
   FlushOutput(state);
   const auto position = Fresh();
+  const auto active = exits ? Fresh() : ValueId{};
   BufferBuilder prior, output;
   std::vector<ValueId> outputs;
   std::vector<std::string> types;
@@ -1051,7 +1057,7 @@ void Lowering::EmitLoop(const Node &node, State &state) {
               {prior.used, state.output.used, "offset"}};
   }
   std::map<size_t, std::vector<LoopArgument>> namespace_headers;
-  const bool track_accepted = filtered && !node.otherwise.empty();
+  const bool track_accepted = (filtered || exits) && !node.otherwise.empty();
   bool metadata = false, lookahead = false;
   if (filtered) {
     VisitSyntax(
@@ -1142,6 +1148,8 @@ void Lowering::EmitLoop(const Node &node, State &state) {
     // constructor must not retain the previous iteration's namespace
     // presence.
     ResetLoopNamespaces(node.body, inner);
+    if (exits)
+      inner.locals[node.loop_exit] = Boolean(Bool(false));
     if (TextOutput(inner))
       SetOutput(inner, prior);
     Loop iteration{sequence,       metadata ? prior_index : ordinal,
@@ -1298,6 +1306,8 @@ void Lowering::EmitLoop(const Node &node, State &state) {
     NamespaceValues(NamespaceSubset(inner, changed), &yields, &yield_types);
     advanced = ChangedLoopProgress(incoming, inner, inner);
     LoopProgressValues(inner.loop_progress, advanced, &yields, &yield_types);
+    if (exits)
+      condition = Not(Truth(inner.locals.at(node.loop_exit)));
     if (track_accepted) {
       const auto any_accepted = Fresh();
       Line(any_accepted + " = scalar.ori " + prior_accepted + ", " + condition +
@@ -1328,6 +1338,13 @@ void Lowering::EmitLoop(const Node &node, State &state) {
         yields.push_back(previous_raw);
         yield_types.push_back("i64");
       }
+    }
+    if (exits) {
+      const auto next = Fresh();
+      Line(next + " = index.add " + position + ", " + one + " : index");
+      yields.push_back(next);
+      yields.push_back(condition);
+      yield_types.insert(yield_types.end(), {"index", "i1"});
     }
     EmitYield(yields, yield_types);
   });
@@ -1364,8 +1381,29 @@ void Lowering::EmitLoop(const Node &node, State &state) {
       header.push_back({prior_previous, I64(-1), "i64"});
     }
   }
-  body_->Emit(ForRegion{position, zero, extent, one, std::move(header),
-                        Bindings(outputs, types), std::move(loop_body)});
+  if (exits) {
+    outputs.insert(outputs.end(), {Fresh(), Fresh()});
+    types.insert(types.end(), {"index", "i1"});
+    header.insert(header.end(),
+                  {{position, zero, "index"}, {active, Bool(true), "i1"}});
+    auto before = CaptureBranch([&] {
+      const auto within = Fresh(), run = Fresh();
+      Line(within + " = index.cmp ult, " + position + ", " + extent +
+           " : index");
+      Line(run + " = scalar.andi " + within + ", " + active + " : i1");
+      std::vector<ValueId> values;
+      for (const auto &argument : header)
+        if (argument.carried)
+          values.push_back(argument.value);
+      Line("scf.condition " + run + ", " + Join(values) + " : i1, " +
+           Join(types));
+    });
+    body_->Emit(WhileRegion{std::move(header), Bindings(outputs, types),
+                            std::move(before), std::move(loop_body)});
+  } else {
+    body_->Emit(ForRegion{position, zero, extent, one, std::move(header),
+                          Bindings(outputs, types), std::move(loop_body)});
+  }
   if (TextOutput(state))
     SetOutput(state, output);
   MergeNamespaces(state, std::move(merged), state, inner);
@@ -1540,9 +1578,13 @@ void Lowering::EmitNodes(const std::vector<Node> &nodes, State &state) {
       } else {
         const auto value = Expression(node.expression, state);
         if (state.bindings.count(node.text)) {
-          Fail(node.offset,
-               "namespace and JSON rebinding has ambiguous identity");
-          break;
+          if (closed_region_demotions_.count(&node))
+            state.bindings.erase(node.text);
+          else {
+            Fail(node.offset,
+                 "namespace and JSON rebinding has ambiguous identity");
+            break;
+          }
         }
         state.locals[node.text] = value;
       }

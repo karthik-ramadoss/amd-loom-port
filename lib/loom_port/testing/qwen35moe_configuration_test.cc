@@ -1,6 +1,7 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 #include "lib/loom_port/testing/platform_fixture.h"
+#include "lib/loom_port/testing/qwen_routed_gdn_fixture.h"
 #include "lib/loom_port/testing/publication_fixture.h"
 #include "lib/loom_port/configuration.h"
 #include "lib/loom_port/linking.h"
@@ -14,132 +15,8 @@
 #include <memory>
 namespace hrx::loom_port {
 namespace {
-model::GgufCatalog Catalog(uint64_t E = 2048, uint64_t F = 0, uint64_t L = 0,
-                           uint32_t down_tag = 12,
-                           uint32_t shared_down_tag = 8) {
-  if (!F)
-    F = E == 3072 ? 1024 : 512;
-  if (!L)
-    L = E == 3072 ? 48 : 40;
-  const uint64_t Q = E == 3072 ? 32 : 16;
-  const uint64_t G = E == 3072 ? 64 : 32;
-  const uint64_t W = G * 128, QKV = 4096 + W;
-  model::GgufCatalog c;
-  c.architecture = "qwen35moe";
-  auto integer = [&](const char *key, uint64_t value) {
-    c.metadata.push_back({std::string("qwen35moe.") + key, 4, value});
-  };
-  for (auto [key, value] : std::vector<std::pair<const char *, uint64_t>>{
-           {"block_count", L},
-           {"embedding_length", E},
-           {"context_length", 262144},
-           {"vocab_size", 248320},
-           {"attention.head_count", Q},
-           {"attention.head_count_kv", 2},
-           {"attention.key_length", 256},
-           {"attention.value_length", 256},
-           {"expert_count", 256},
-           {"expert_used_count", 8},
-           {"expert_feed_forward_length", F},
-           {"expert_shared_feed_forward_length", F},
-           {"ssm.conv_kernel", 4},
-           {"ssm.inner_size", W},
-           {"ssm.state_size", 128},
-           {"ssm.group_count", 16},
-           {"ssm.time_step_rank", G},
-           {"rope.dimension_count", 64}})
-    integer(key, value);
-  c.metadata.push_back({"qwen35moe.attention.layer_norm_rms_epsilon", 6, 1e-6});
-  c.metadata.push_back({"qwen35moe.rope.freq_base", 6, 1e7});
-  model::MetadataRecord sections;
-  sections.key = "qwen35moe.rope.dimension_sections";
-  sections.source_type = 9;
-  sections.element_type = 4;
-  sections.element_count = 4;
-  for (uint64_t v : {11, 11, 10, 0})
-    sections.elements.push_back(v);
-  c.metadata.push_back(sections);
-  uint64_t next = 4096;
-  auto tensor = [&](std::string name, uint32_t tag, uint64_t k, uint64_t n = 1,
-                    uint64_t x = 1) {
-    model::TensorRecord t;
-    t.name = std::move(name);
-    t.rank = x != 1 ? 3 : n != 1 ? 2 : 1;
-    t.normalized_extents = {int64_t(k), int64_t(n), int64_t(x), 1};
-    t.storage_type = tag;
-    t.byte_size = tag == 0   ? k * n * x * 4
-                  : tag == 8 ? k / 32 * n * x * 34
-                             : k / 256 * n * x * (tag == 14 ? 210 : 144);
-    t.absolute_offset = next;
-    next += (t.byte_size + 31) / 32 * 32;
-    c.tensors.push_back(t);
-  };
-  tensor("token_embd.weight", 12, E, 248320);
-  tensor("output.weight", 8, E, 248320);
-  tensor("output_norm.weight", 0, E);
-  for (unsigned i = 0; i < L; ++i) {
-    auto p = "blk." + std::to_string(i) + ".";
-    tensor(p + "attn_norm.weight", 0, E);
-    tensor(p + "post_attention_norm.weight", 0, E);
-    tensor(p + "ffn_gate_inp.weight", 0, E, 256);
-    tensor(p + "ffn_gate_exps.weight", 12, E, F, 256);
-    tensor(p + "ffn_up_exps.weight", 12, E, F, 256);
-    tensor(p + "ffn_down_exps.weight", down_tag, F, E, 256);
-    tensor(p + "ffn_gate_shexp.weight", 8, E, F);
-    tensor(p + "ffn_up_shexp.weight", 8, E, F);
-    tensor(p + "ffn_down_shexp.weight", shared_down_tag, F, E);
-    tensor(p + "ffn_gate_inp_shexp.weight", 0, E);
-    if ((i + 1) % 4) {
-      tensor(p + "attn_qkv.weight", 8, E, QKV);
-      tensor(p + "attn_gate.weight", 8, E, W);
-      tensor(p + "ssm_conv1d.weight", 0, 4, QKV);
-      tensor(p + "ssm_dt.bias", 0, G);
-      tensor(p + "ssm_a", 0, G);
-      tensor(p + "ssm_alpha.weight", 8, E, G);
-      tensor(p + "ssm_beta.weight", 8, E, G);
-      tensor(p + "ssm_norm.weight", 0, 128);
-      tensor(p + "ssm_out.weight", 8, W, E);
-    } else {
-      tensor(p + "attn_q.weight", 8, E, 2 * Q * 256);
-      tensor(p + "attn_k.weight", 8, E, 512);
-      tensor(p + "attn_v.weight", 8, E, 512);
-      tensor(p + "attn_output.weight", 8, Q * 256, E);
-      tensor(p + "attn_q_norm.weight", 0, 256);
-      tensor(p + "attn_k_norm.weight", 0, 256);
-    }
-  }
-  return c;
-}
-void Relayout(model::GgufCatalog &c) {
-  uint64_t next = 4096;
-  for (auto &t : c.tensors) {
-    const auto elements = uint64_t(t.normalized_extents[0]) *
-                          uint64_t(t.normalized_extents[1]) *
-                          uint64_t(t.normalized_extents[2]);
-    switch (t.storage_type) {
-    case 0:
-      t.byte_size = elements * 4;
-      break;
-    case 8:
-      t.byte_size = elements / 32 * 34;
-      break;
-    case 12:
-      t.byte_size = elements / 256 * 144;
-      break;
-    case 13:
-      t.byte_size = elements / 256 * 176;
-      break;
-    case 14:
-      t.byte_size = elements / 256 * 210;
-      break;
-    default:
-      FAIL() << "unhandled fixture encoding";
-    }
-    t.absolute_offset = next;
-    next += (t.byte_size + 31) / 32 * 32;
-  }
-  c.file_size = next;
-}
+using testing::QwenRoutedGdnCatalog;
+using testing::RelayoutQwenRoutedGdn;
 
 class Qwen35MoePlatformMaterialization
     : public ::testing::TestWithParam<uint64_t> {};
@@ -147,7 +24,8 @@ TEST_P(Qwen35MoePlatformMaterialization, MaterializesActualRows) {
   const uint64_t rows = GetParam();
   std::string ir;
   // One cycle of recurrent and attention layers covers projection selection.
-  testing::CheckPlatformMaterialization(Catalog(2048, 512, 4), &ir, rows);
+  testing::CheckPlatformMaterialization(QwenRoutedGdnCatalog(2048, 512, 4), &ir,
+                                        rows);
   EXPECT_EQ(ir.find("kernel.launch @llm.platform.paired_projection[") !=
                 std::string::npos,
             rows > 16);
@@ -172,7 +50,8 @@ INSTANTIATE_TEST_SUITE_P(Geometries, Qwen35MoePlatformMaterialization,
 TEST(PlatformMaterialization, qwen35moeGroupedPrefillPreservesSmallDecode) {
   {
     std::string ir;
-    testing::CheckPlatformMaterialization(Catalog(2048, 512, 4, 14), &ir, 129);
+    testing::CheckPlatformMaterialization(
+        QwenRoutedGdnCatalog(2048, 512, 4, 14), &ir, 129);
     EXPECT_NE(ir.find("kernel.launch @llm.experts.indexed_r8_swiglu["),
               std::string::npos);
     EXPECT_NE(ir.find("kernel.launch @llm.experts.indexed_r8_down["),
@@ -182,7 +61,8 @@ TEST(PlatformMaterialization, qwen35moeGroupedPrefillPreservesSmallDecode) {
   }
   {
     std::string ir;
-    testing::CheckPlatformMaterialization(Catalog(2048, 512, 4, 14), &ir, 256);
+    testing::CheckPlatformMaterialization(
+        QwenRoutedGdnCatalog(2048, 512, 4, 14), &ir, 256);
     EXPECT_NE(ir.find("kernel.launch @llm.experts.group64_counts_large["),
               std::string::npos);
     EXPECT_NE(ir.find("kernel.launch @llm.experts.group64_scatter_large["),
@@ -192,7 +72,8 @@ TEST(PlatformMaterialization, qwen35moeGroupedPrefillPreservesSmallDecode) {
   }
   {
     std::string ir;
-    testing::CheckPlatformMaterialization(Catalog(2048, 512, 4), &ir, 256);
+    testing::CheckPlatformMaterialization(QwenRoutedGdnCatalog(2048, 512, 4),
+                                          &ir, 256);
     EXPECT_EQ(ir.find("kernel.launch @llm.experts.indexed_r8_down["),
               std::string::npos);
     EXPECT_NE(ir.find("kernel.launch @llm.experts.indexed_down_w1_small["),
@@ -200,7 +81,8 @@ TEST(PlatformMaterialization, qwen35moeGroupedPrefillPreservesSmallDecode) {
   }
   {
     std::string ir;
-    testing::CheckPlatformMaterialization(Catalog(3072, 1024, 4), &ir, 256);
+    testing::CheckPlatformMaterialization(QwenRoutedGdnCatalog(3072, 1024, 4),
+                                          &ir, 256);
     EXPECT_NE(ir.find("kernel.launch @llm.experts.group64_counts_large["),
               std::string::npos);
     EXPECT_NE(ir.find("kernel.launch @llm.experts.group64_scatter_large["),
@@ -214,7 +96,8 @@ TEST(PlatformMaterialization, qwen35moeGroupedPrefillPreservesSmallDecode) {
 
 TEST(PlatformMaterialization, IndexedR8AcceptsAlignedExpertWidth) {
   std::string ir;
-  testing::CheckPlatformMaterialization(Catalog(2048, 768, 4, 14), &ir, 129);
+  testing::CheckPlatformMaterialization(QwenRoutedGdnCatalog(2048, 768, 4, 14),
+                                        &ir, 129);
   EXPECT_NE(ir.find("kernel.launch @llm.experts.indexed_r8_swiglu["),
             std::string::npos);
   EXPECT_NE(ir.find("kernel.launch @llm.experts.indexed_r8_down["),
@@ -222,7 +105,7 @@ TEST(PlatformMaterialization, IndexedR8AcceptsAlignedExpertWidth) {
 }
 
 TEST(Qwen35Moe, WiderRoutedGeometryUsesExistingConfigurationFacts) {
-  auto c = Catalog(3072);
+  auto c = QwenRoutedGdnCatalog(3072);
   model::ModelDescriptor m;
   ConfigurationFacts f;
   std::string error;
@@ -244,7 +127,7 @@ TEST(Qwen35Moe, WiderRoutedGeometryUsesExistingConfigurationFacts) {
   EXPECT_TRUE(DeriveConfiguration(m, "fixture", {17, 128}, &f, &error));
   m.layers.back().index++;
   EXPECT_FALSE(DeriveConfiguration(m, "fixture", {17, 128}, &f, &error));
-  c = Catalog(3072);
+  c = QwenRoutedGdnCatalog(3072);
   for (auto &v : c.metadata)
     if (v.key == "qwen35moe.expert_shared_feed_forward_length")
       v.scalar = uint64_t(512);
@@ -261,7 +144,7 @@ TEST(Qwen35Moe, CorrelatedSiblingRoleTuplesRemainIndependentPerLayer) {
   const std::array<const char *, 6> roles = {
       "ffn_gate_exps.weight",  "ffn_up_exps.weight",  "ffn_down_exps.weight",
       "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"};
-  auto c = Catalog();
+  auto c = QwenRoutedGdnCatalog();
   for (unsigned layer = 0; layer < 40; ++layer)
     for (size_t role = 0; role < roles.size(); ++role) {
       const auto name = "blk." + std::to_string(layer) + "." + roles[role];
@@ -270,7 +153,7 @@ TEST(Qwen35Moe, CorrelatedSiblingRoleTuplesRemainIndependentPerLayer) {
       ASSERT_NE(it, c.tensors.end());
       it->storage_type = tuples[layer % tuples.size()][role];
     }
-  Relayout(c);
+  RelayoutQwenRoutedGdn(c);
   model::ModelDescriptor m;
   ConfigurationFacts f;
   std::string error;
@@ -291,7 +174,7 @@ TEST(Qwen35Moe, CorrelatedSiblingRoleTuplesRemainIndependentPerLayer) {
 TEST(Qwen35Moe, ReusedMtpExclusionPreservesOrdinaryLayers) {
   for (uint64_t width : {2048u, 3072u}) {
     const uint64_t layers = width == 3072 ? 48 : 40;
-    auto c = Catalog(width);
+    auto c = QwenRoutedGdnCatalog(width);
     for (auto &field : c.metadata)
       if (field.key == "qwen35moe.block_count")
         field.scalar = uint64_t(layers + 1);
@@ -304,7 +187,7 @@ TEST(Qwen35Moe, ReusedMtpExclusionPreservesOrdinaryLayers) {
         });
     tail.name = "blk." + std::to_string(layers) + ".ffn_down_exps.weight";
     c.tensors.push_back(tail);
-    Relayout(c);
+    RelayoutQwenRoutedGdn(c);
     model::ModelDescriptor m;
     ConfigurationFacts f;
     std::string error;
@@ -323,23 +206,24 @@ TEST(Qwen35Moe, ReusedMtpExclusionPreservesOrdinaryLayers) {
 
 TEST(Qwen35Moe, ValidEncodedBytesCannotBypassRoleSpecificTypePolicy) {
   const std::vector<std::pair<const char *, uint32_t>> invalid = {
-      {"ffn_gate_exps.weight", 8}, {"ffn_up_exps.weight", 13},
-      {"ffn_down_exps.weight", 0}, {"ffn_gate_shexp.weight", 13},
-      {"ffn_up_shexp.weight", 13}, {"ffn_down_shexp.weight", 13}};
+      {"ffn_gate_exps.weight", 0}, {"ffn_up_exps.weight", 0},
+      {"ffn_down_exps.weight", 0}, {"ffn_gate_shexp.weight", 0},
+      {"ffn_up_shexp.weight", 0},  {"ffn_down_shexp.weight", 0}};
   for (auto [suffix, tag] : invalid) {
-    auto c = Catalog();
+    auto c = QwenRoutedGdnCatalog();
     const auto name = "blk.39." + std::string(suffix);
     auto it = std::find_if(c.tensors.begin(), c.tensors.end(),
                            [&](const auto &t) { return t.name == name; });
     ASSERT_NE(it, c.tensors.end());
     it->storage_type = tag;
-    Relayout(c);
+    RelayoutQwenRoutedGdn(c);
     model::ModelDescriptor m;
     ConfigurationFacts f;
     std::string error;
     EXPECT_FALSE(model::LoadModelDescriptor(c, &m, &error)) << suffix;
     // Programmatic callers receive the same capability rejection.
-    ASSERT_TRUE(model::LoadModelDescriptor(Catalog(), &m, &error)) << error;
+    ASSERT_TRUE(model::LoadModelDescriptor(QwenRoutedGdnCatalog(), &m, &error))
+        << error;
     auto &bindings = m.layers.back().tensors;
     auto binding = std::find_if(bindings.begin(), bindings.end(),
                                 [&](auto &b) { return b.tensor.name == name; });
@@ -351,7 +235,7 @@ TEST(Qwen35Moe, ValidEncodedBytesCannotBypassRoleSpecificTypePolicy) {
 }
 
 TEST(Qwen35Moe, CompleteFactsPreserveHybridOrdinalsAndTrueExpertRanks) {
-  auto c = Catalog();
+  auto c = QwenRoutedGdnCatalog();
   model::ModelDescriptor m;
   std::string error;
   ConfigurationFacts f;
@@ -384,7 +268,7 @@ TEST(Qwen35Moe, CompleteFactsPreserveHybridOrdinalsAndTrueExpertRanks) {
   EXPECT_EQ(f.parameters.size(), 733u);
 }
 TEST(Qwen35Moe, MixedExpertDownFormatsPreserveEachLayerBinding) {
-  auto c = Catalog();
+  auto c = QwenRoutedGdnCatalog();
   const std::string suffix = ".ffn_down_exps.weight";
   for (auto &t : c.tensors) {
     if (t.name.size() >= suffix.size() &&
@@ -434,7 +318,7 @@ TEST(Qwen35Moe, RejectsMissingRankExtentAndPerLayerEncodingChanges) {
        {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight",
         "ffn_gate_inp.weight", "ffn_gate_shexp.weight", "ffn_up_shexp.weight",
         "ffn_down_shexp.weight", "ffn_gate_inp_shexp.weight"}) {
-    auto c = Catalog();
+    auto c = QwenRoutedGdnCatalog();
     auto name = std::string("blk.39.") + suffix;
     auto it = std::find_if(c.tensors.begin(), c.tensors.end(),
                            [&](auto &t) { return t.name == name; });
@@ -445,7 +329,7 @@ TEST(Qwen35Moe, RejectsMissingRankExtentAndPerLayerEncodingChanges) {
     EXPECT_FALSE(model::LoadModelDescriptor(c, &m, &error)) << name;
   }
   for (int mutation = 0; mutation < 4; ++mutation) {
-    auto c = Catalog();
+    auto c = QwenRoutedGdnCatalog();
     auto &t = *std::find_if(c.tensors.begin(), c.tensors.end(), [](auto &t) {
       return t.name == "blk.39.ffn_down_exps.weight";
     });
@@ -466,8 +350,36 @@ TEST(Qwen35Moe, RejectsMissingRankExtentAndPerLayerEncodingChanges) {
     EXPECT_FALSE(accepted) << mutation;
   }
 }
+TEST(Qwen35Moe, GroupedSharedRouterPreservesPerLayerStorage) {
+  auto c = QwenRoutedGdnCatalog(2048, 512, 4, 8, 8, true);
+  for (auto &tensor : c.tensors) {
+    if (tensor.name == "blk.0.ffn_gate_inp_shexp.weight")
+      tensor.storage_type = 0;
+    if (tensor.name == "blk.1.ffn_gate_inp_shexp.weight")
+      tensor.storage_type = 30;
+  }
+  testing::RelayoutQwenRoutedGdn(c);
+  model::ModelDescriptor m;
+  ConfigurationFacts f;
+  std::string error;
+  ASSERT_TRUE(model::LoadModelDescriptor(c, &m, &error)) << error;
+  ASSERT_TRUE(DeriveConfiguration(m, "fixture", {}, &f, &error)) << error;
+  const auto gate = [&](std::string_view name) {
+    return std::find_if(f.parameters.begin(), f.parameters.end(),
+                        [&](const auto &p) { return p.tensor.name == name; });
+  };
+  const auto first = gate("blk.0.ffn_gate_inp_shexp.weight");
+  const auto second = gate("blk.1.ffn_gate_inp_shexp.weight");
+  ASSERT_NE(first, f.parameters.end());
+  ASSERT_NE(second, f.parameters.end());
+  EXPECT_EQ(first->tensor.storage_type, 0u);
+  EXPECT_EQ(first->tensor.byte_size, 8192u);
+  EXPECT_EQ(second->tensor.storage_type, 30u);
+  EXPECT_EQ(second->tensor.byte_size, 4096u);
+}
+
 TEST(Qwen35Moe, AcceptsDescriptorNormalizedScalarGateMatrix) {
-  auto c = Catalog();
+  auto c = QwenRoutedGdnCatalog();
   for (auto &t : c.tensors)
     if (t.name == "blk.39.ffn_gate_inp_shexp.weight")
       t.rank = 2;
@@ -483,7 +395,7 @@ TEST(Qwen35Moe, RejectsEveryLateLayerRoleWithInvalidRankExtentTagOrRange) {
         "ffn_gate_inp.weight", "ffn_gate_shexp.weight", "ffn_up_shexp.weight",
         "ffn_down_shexp.weight", "ffn_gate_inp_shexp.weight"})
     for (int mutation = 0; mutation < 5; ++mutation) {
-      auto c = Catalog();
+      auto c = QwenRoutedGdnCatalog();
       auto name = std::string("blk.39.") + suffix;
       auto &t = *std::find_if(c.tensors.begin(), c.tensors.end(),
                               [&](auto &t) { return t.name == name; });
@@ -507,7 +419,7 @@ TEST(Qwen35Moe, RejectsEveryLateLayerRoleWithInvalidRankExtentTagOrRange) {
     }
 }
 TEST(Qwen35Moe, NonCheckpointLayerCountUsesActualOrdinalBounds) {
-  auto c = Catalog();
+  auto c = QwenRoutedGdnCatalog();
   model::ModelDescriptor m;
   ConfigurationFacts f;
   std::string error;
@@ -524,8 +436,8 @@ TEST(Qwen35Moe, CapabilityIntersectionDependsOnActualDownEncoding) {
       for (uint32_t tag : {8u, 12u, 13u, 14u}) {
         SCOPED_TRACE(std::to_string(E) + "/" + std::to_string(F) + "/" +
                      std::to_string(tag));
-        auto c = Catalog(E, F, 4, tag);
-        Relayout(c);
+        auto c = QwenRoutedGdnCatalog(E, F, 4, tag);
+        RelayoutQwenRoutedGdn(c);
         const bool expected =
             F % 256 == 0 &&
             (tag == 8 ? (F <= 1024 || (F == 1536 && E <= 2304))
@@ -544,7 +456,7 @@ TEST(Qwen35Moe, CapabilityIntersectionDependsOnActualDownEncoding) {
 }
 TEST(Qwen35Moe, RejectsMisalignedGeometryAndPreservesOutputs) {
   for (uint64_t E : {0u, 1792u, 2049u, 3328u}) {
-    auto c = Catalog();
+    auto c = QwenRoutedGdnCatalog();
     for (auto &f : c.metadata)
       if (f.key == "qwen35moe.embedding_length")
         f.scalar = E;
@@ -557,8 +469,8 @@ TEST(Qwen35Moe, RejectsMisalignedGeometryAndPreservesOutputs) {
   for (auto mutate : {0, 1, 2, 3, 4, 5}) {
     model::ModelDescriptor m;
     std::string error;
-    ASSERT_TRUE(
-        model::LoadModelDescriptor(Catalog(2304, 768, 4, 8), &m, &error))
+    ASSERT_TRUE(model::LoadModelDescriptor(
+        QwenRoutedGdnCatalog(2304, 768, 4, 8), &m, &error))
         << error;
     if (mutate == 0)
       m.routed_experts->shared_feed_forward_width++;
@@ -578,16 +490,16 @@ TEST(Qwen35Moe, RejectsMisalignedGeometryAndPreservesOutputs) {
         << mutate;
     EXPECT_EQ(facts.source, "unchanged");
   }
-  auto c = Catalog(2304, 640, 4, 8, 12);
-  Relayout(c);
+  auto c = QwenRoutedGdnCatalog(2304, 640, 4, 8, 12);
+  RelayoutQwenRoutedGdn(c);
   model::ModelDescriptor m;
   std::string error;
   EXPECT_FALSE(model::LoadModelDescriptor(c, &m, &error));
 }
 TEST(Qwen35Moe, LayerCountFollowsRecurrentAndAttentionConsumers) {
   for (uint64_t count : {4u, 8u, 64u}) {
-    auto c = Catalog(2048, 768, count);
-    Relayout(c);
+    auto c = QwenRoutedGdnCatalog(2048, 768, count);
+    RelayoutQwenRoutedGdn(c);
     model::ModelDescriptor m;
     ConfigurationFacts facts;
     std::string error;
@@ -596,8 +508,8 @@ TEST(Qwen35Moe, LayerCountFollowsRecurrentAndAttentionConsumers) {
         << error;
   }
   for (uint64_t count : {1u, 3u, 65u}) {
-    auto c = Catalog(2048, 768, count);
-    Relayout(c);
+    auto c = QwenRoutedGdnCatalog(2048, 768, count);
+    RelayoutQwenRoutedGdn(c);
     model::ModelDescriptor m;
     std::string error;
     EXPECT_FALSE(model::LoadModelDescriptor(c, &m, &error)) << count;
@@ -669,8 +581,9 @@ TEST_P(Qwen35MoeMaterialization, NonCheckpointShapeSelectsExpertDown) {
       workspace(raw_workspace, loomc_workspace_release);
   const auto root = std::filesystem::path(std::getenv("TEST_SRCDIR")) /
                     std::getenv("TEST_WORKSPACE");
-  auto c = Catalog(shape.hidden, shape.expert_width, 4, shape.down_tag);
-  Relayout(c);
+  auto c =
+      QwenRoutedGdnCatalog(shape.hidden, shape.expert_width, 4, shape.down_tag);
+  RelayoutQwenRoutedGdn(c);
   model::ModelDescriptor m;
   ConfigurationFacts facts;
   std::string error;

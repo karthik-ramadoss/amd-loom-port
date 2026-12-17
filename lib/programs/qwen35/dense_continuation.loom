@@ -15,7 +15,7 @@ command.decl @loom_port.qwen.ffn_gate_up_prefill(%rows: index, %schedule: index,
 
 command.decl @loom_port.qwen.ffn_down_prefill(%rows: index, %schedule: index, %layer: index, %verification: index, %spans: index, %flat_extent: i1) launch(%parameters: buffer, %count: buffer, %swiglu: buffer, %residual: buffer)
 
-command.def @loom_port.qwen.ffn_continuation(%rows: index, %schedule: index, %layer: index, %verification: index, %spans: index) launch(%parameters: buffer, %residual: buffer, %count: buffer) where [range(%rows, 1, 512), range(%schedule, 1, 512), range(%layer, 0, 63), eq(%verification, 0), range(%spans, 0, 64)] {
+command.def @loom_port.qwen.ffn_continuation(%rows: index, %schedule: index, %layer: index, %verification: index, %spans: index) launch(%parameters: buffer, %residual: buffer, %count: buffer) where [range(%rows, 1, 512), range(%schedule, 1, 512), range(%layer, 0, 127), eq(%verification, 0), range(%spans, 0, 64)] {
   %hidden = config.get @loom_port.model.hidden_size : index
   %hidden_capacity = config.get @qwen.model.hidden_capacity_bytes : index
   %ffn_capacity = config.get @qwen.model.ffn_capacity_bytes : index
@@ -57,7 +57,7 @@ kernel.decl @llm.platform.normalization.flat_post_add_scaled_f16_1024() launch(%
 
 // Dense complete-layer callers own a fully defined flat residual and addend
 // bank. The prepared pair reads the epoch count independently.
-command.def @loom_port.qwen.ffn_add_continuation(%rows: index, %schedule: index, %layer: index, %verification: index, %spans: index) launch(%parameters: buffer, %residual: buffer, %count: buffer, %addend: buffer) where [range(%rows, 1, 512), range(%schedule, 1, 512), range(%layer, 0, 63), eq(%verification, 0), range(%spans, 0, 64)] {
+command.def @loom_port.qwen.ffn_add_continuation(%rows: index, %schedule: index, %layer: index, %verification: index, %spans: index) launch(%parameters: buffer, %residual: buffer, %count: buffer, %addend: buffer) where [range(%rows, 1, 512), range(%schedule, 1, 512), range(%layer, 0, 127), eq(%verification, 0), range(%spans, 0, 64)] {
   %capacity = index.constant 512 : index
   %hidden = config.get @loom_port.model.hidden_size : index
   %target = config.get @llm.platform.normalization.flat_scaled_f16_prefill : index

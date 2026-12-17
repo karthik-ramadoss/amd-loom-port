@@ -12,6 +12,8 @@ config.def @ggml.linear_q8_0_q8_1_x4.output_capacity = 1025 : index
 
 kernel.decl @ggml_linear_q8_0_q8_1_x4(%rows$2: index, %width$3: index, %cols$4: index) launch(%rows$5: index, %width$6: index, %cols$7: index, %activation: buffer, %weight: buffer, %output: buffer)
 
+kernel.decl @llm.projection.block32_pair_q8_0(%columns$11: index) launch(%input_width: index, %columns$13: index, %row_bytes: offset, %packed: buffer, %weight: buffer, %output: buffer)
+
 func.def pure @q8_activation_code(%k: index, %row: index) -> (i32) {
   %five = index.constant 5 : index
   %seventeen = index.constant 17 : index
@@ -368,6 +370,48 @@ check.scenario @q8_0_large_output_tail {
       check.expect.bitwise actual(%activation_owner) expected(%activation_owner) : tensor<6272xi8>
       check.expect.bitwise actual(%weight_owner) expected(%weight_owner) : tensor<5576512xi8>
       check.expect.bitwise actual(%output_owner) expected(%output_owner) : tensor<1029xf32>
+    }
+  }
+  check.return
+}
+
+func.def @q8_init_paired_input_tail(%activation: buffer, %weight: buffer) {
+  %rows = index.constant 1 : index
+  %width = index.constant 544 : index
+  %cols = index.constant 258 : index
+  func.call @q8_encode_fixture(%rows, %width, %cols, %activation, %weight) : (index, index, index, buffer, buffer)
+  func.return
+}
+
+command.def @q8_actual_paired_input_tail() launch(%activation: buffer, %weight: buffer, %output: buffer) {
+  %width = index.constant 544 : index
+  %cols = index.constant 258 : index
+  %stride = index.constant 578 : offset
+  kernel.launch @llm.projection.block32_pair_q8_0[%cols](%width, %cols, %stride, %activation, %weight, %output) : [index](index, index, offset, buffer, buffer, buffer)
+  command.return
+}
+
+func.def @q8_expected_paired_input_tail(%activation: buffer, %weight: buffer, %output: buffer) {
+  %rows = index.constant 1 : index
+  %width = index.constant 544 : index
+  %cols = index.constant 258 : index
+  func.call @q8_logical_oracle(%rows, %width, %cols, %output) : (index, index, index, buffer)
+  func.return
+}
+
+check.scenario @q8_0_paired_input_tail {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %activation_owner = check.generate.fill value(81) : tensor<1232xi8>
+    %activation = check.tensor.view %activation_owner offset(256) : tensor<1232xi8> -> tensor<720xi8>
+    %weight_owner = check.generate.fill value(-67) : tensor<149636xi8>
+    %weight = check.tensor.view %weight_owner offset(256) : tensor<149636xi8> -> tensor<149124xi8>
+    check.generate<@q8_init_paired_input_tail>(%activation, %weight) : (tensor<720xi8>, tensor<149124xi8>) -> ()
+    %output_owner = check.generate.fill value(-999.0) : tensor<262xf32>
+    %output = check.tensor.view %output_owner offset(8) : tensor<262xf32> -> tensor<258xf32>
+    check.compare<@q8_actual_paired_input_tail, @q8_expected_paired_input_tail>(%activation, %weight, %output) : (tensor<720xi8>, tensor<149124xi8>, tensor<258xf32>) -> () {
+      check.expect.bitwise actual(%activation_owner) expected(%activation_owner) : tensor<1232xi8>
+      check.expect.bitwise actual(%weight_owner) expected(%weight_owner) : tensor<149636xi8>
+      check.expect.bitwise actual(%output_owner) expected(%output_owner) : tensor<262xf32>
     }
   }
   check.return

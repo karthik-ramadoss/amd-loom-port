@@ -68,38 +68,60 @@ def main():
             if "llama" not in report or "token_embd.weight" not in report:
                 raise RuntimeError("Inspector did not report the synthetic Llama model")
 
-            package = work / "exported package"
-            run(
-                wine,
-                bundle / converter.name,
-                f"--gguf={windows_path(gguf)}",
-                f"--tokenizer={windows_path(tokenizer)}",
-                f"--output-dir={windows_path(package)}",
-                "--format=bc",
-                "--platform=amdgpu:gfx11-generic",
-                "--prefill-capacity=8",
-                "--context-capacity=64",
-            )
-            definition = json.loads(
-                (package / "model.json").read_text(encoding="utf-8")
-            )["definition"]
-            if definition["sources"] != ["model.loombc"]:
-                raise RuntimeError(
-                    f"Unexpected package source: {definition['sources']}"
-                )
-            for name in (
-                "model.loombc",
-                "prepare.loom",
-                "control.loom",
-                "weights.loom",
+            for name, tokenizer_args in (
+                ("explicit tokenizer", [f"--tokenizer={windows_path(tokenizer)}"]),
+                ("reconstructed tokenizer", []),
             ):
-                if (package / name).stat().st_size == 0:
-                    raise RuntimeError(f"Empty package product: {name}")
-            weights = run(
-                wine, "winepath.exe", "-u", definition["weights"], capture=True
-            )
-            if not Path(weights.strip()).samefile(gguf):
-                raise RuntimeError("Package weights do not point to the synthetic GGUF")
+                package = work / name
+                run(
+                    wine,
+                    bundle / converter.name,
+                    f"--gguf={windows_path(gguf)}",
+                    f"--output-dir={windows_path(package)}",
+                    *tokenizer_args,
+                    "--format=bc",
+                    "--platform=amdgpu:gfx11-generic",
+                    "--prefill-capacity=8",
+                    "--context-capacity=64",
+                )
+                definition = json.loads(
+                    (package / "model.json").read_text(encoding="utf-8")
+                )["definition"]
+                if definition["sources"] != ["model.loombc"]:
+                    raise RuntimeError(
+                        f"Unexpected package source: {definition['sources']}"
+                    )
+                for product in (
+                    "model.loombc",
+                    "prepare.loom",
+                    "control.loom",
+                    "weights.loom",
+                ):
+                    if (package / product).stat().st_size == 0:
+                        raise RuntimeError(f"Empty package product: {product}")
+                weights = run(
+                    wine, "winepath.exe", "-u", definition["weights"], capture=True
+                )
+                if not Path(weights.strip()).samefile(gguf):
+                    raise RuntimeError(
+                        "Package weights do not point to the synthetic GGUF"
+                    )
+                if definition["tokenizer"] != "tokenizer.json":
+                    raise RuntimeError(
+                        "Package tokenizer does not use its relative path"
+                    )
+                exported_tokenizer = package / definition["tokenizer"]
+                if tokenizer_args:
+                    if exported_tokenizer.read_bytes() != tokenizer.read_bytes():
+                        raise RuntimeError("Package changed the explicit tokenizer")
+                else:
+                    data = json.loads(exported_tokenizer.read_text(encoding="utf-8"))
+                    if data["model"]["merges"] != [["a", "b"]]:
+                        raise RuntimeError("Package did not reconstruct the GGUF merge")
+                    if set(data["post_processor"]["special_tokens"]) != {"<s>", "</s>"}:
+                        raise RuntimeError(
+                            "Package did not reconstruct the GGUF framing"
+                        )
             print(
                 "Windows inspection and bytecode export passed under Wine", flush=True
             )

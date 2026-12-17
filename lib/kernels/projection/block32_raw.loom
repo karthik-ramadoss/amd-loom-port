@@ -130,6 +130,20 @@ kernel.def target(@llm.platform.target.wave32) @gemma4_dense_down_q5_0(%n: index
   kernel.return
 }
 
+kernel.def target(@llm.platform.target.wave32) @gemma4_dense_down_q4_0.selected(%n: index, %tokens: index, %launch_rows: index) {
+  %c1 = index.constant 1 : index
+  %lanes = index.constant 96 : index
+  %rows_per = index.constant 2 : index
+  %row_groups = index.div %n, %rows_per : index
+  kernel.launch.config workgroups(%launch_rows, %row_groups, %c1) workgroup_size(%lanes, %c1, %c1) : index
+} launch(%n_arg: index, %tokens_arg: index, %count: buffer, %x: buffer, %w: buffer, %y: buffer) {
+  %row_bytes = index.constant 1188 : offset
+  %block_bytes = index.constant 18 : offset
+  %encoding_tag = index.constant 2 : index
+  func.call @gemma4_dense_down_block32(%n_arg, %tokens_arg, %count, %x, %w, %y, %row_bytes, %block_bytes, %encoding_tag) : (index, index, buffer, buffer, buffer, buffer, offset, offset, index)
+  kernel.return
+}
+
 kernel.def target(@llm.platform.target.wave32) @gemma4_dense_down_q5_0.selected(%n: index, %tokens: index, %launch_rows: index) {
   %c1 = index.constant 1 : index
   %lanes = index.constant 96 : index

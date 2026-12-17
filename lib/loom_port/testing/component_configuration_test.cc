@@ -152,10 +152,15 @@ TEST(ComponentConfigurationTest, Q5ZeroEmbeddingUsesTrueBlock32Extent) {
       CheckOrdinaryEmbedding(Encoded(6, 32, 1), 33, 1, &facts, nullptr));
 }
 
-TEST(ComponentConfigurationTest, NewProjectionFormatsDoNotAdmitUnusedGathers) {
-  for (const auto tag : {11u, 20u, 21u}) {
-    const auto tensor = Encoded(tag, 256, 3);
+TEST(ComponentConfigurationTest, ThreeBitAndLowBitGathersKeepCodecIdentity) {
+  for (const auto tag : {11u, 21u, 22u}) {
+    SCOPED_TRACE(tag);
     OrdinaryEmbeddingFacts result{};
+    auto tensor = Encoded(tag, 256, 3);
+    ASSERT_TRUE(CheckOrdinaryEmbedding(tensor, 256, 3, &result, nullptr));
+    EXPECT_EQ(result.storage_tag, tag);
+    EXPECT_EQ(result.weight_bytes, tensor.byte_size);
+    --tensor.byte_size;
     EXPECT_FALSE(CheckOrdinaryEmbedding(tensor, 256, 3, &result, nullptr));
   }
   // Equal wire extents do not erase the identity of the two 3-bit codecs.
@@ -199,6 +204,22 @@ TEST(ComponentConfigurationTest,
   auto unsupported = Encoded(0, 256, 3);
   OrdinaryEmbeddingFacts result{};
   EXPECT_FALSE(CheckOrdinaryEmbedding(unsupported, 256, 3, &result, nullptr));
+}
+
+TEST(ComponentConfigurationTest, LowBitGatherChecksCodecAlignmentAndExtent) {
+  for (const auto [tag, width, bytes] : {std::array<uint32_t, 3>{20, 32, 18},
+                                         {21, 256, 110},
+                                         {22, 256, 82},
+                                         {23, 256, 136},
+                                         {39, 32, 17}}) {
+    auto tensor = Encoded(tag, width, 3);
+    OrdinaryEmbeddingFacts facts{};
+    ASSERT_TRUE(CheckOrdinaryEmbedding(tensor, width, 3, &facts, nullptr));
+    EXPECT_EQ(facts.weight_bytes, bytes * 3u);
+    EXPECT_FALSE(CheckOrdinaryEmbedding(tensor, width - 1, 3, &facts, nullptr));
+    --tensor.byte_size;
+    EXPECT_FALSE(CheckOrdinaryEmbedding(tensor, width, 3, &facts, nullptr));
+  }
 }
 
 TEST(ComponentConfigurationTest, F16EmbeddingPreservesConsumedGatherBounds) {

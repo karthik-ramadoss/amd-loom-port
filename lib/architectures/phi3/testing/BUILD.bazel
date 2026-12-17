@@ -12,15 +12,32 @@ genrule(
     cmd = "$(LOOM_PORT_PYTHON) $(location leaf_fixtures.py) $@",
 )
 
+genrule(
+    name = "attention_width_checks",
+    testonly = True,
+    srcs = [
+        "attention_width_fixtures.py",
+        "//lib/programs/projection/testing/matrix:canonical_fixtures.py",
+        "//lib/programs/projection/testing/matrix:preparation_subjects_fixtures.py",
+        "//lib/programs/projection/testing:fixture_config.py",
+    ],
+    outs = ["attention_width_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location attention_width_fixtures.py) $(location //lib/programs/projection/testing/matrix:preparation_subjects_fixtures.py) $@",
+)
+
 loom_provider_checks(
     name = "leaf",
-    checks = [":leaf_checks"],
+    checks = [
+        ":leaf_checks",
+        ":attention_width_checks",
+    ],
     execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
     provider_name = "leaf_provider",
     provider_srcs = [
         "//lib/kernels/decoder:implementation_sources",
         "//lib/kernels/epoch:chunk.loom",
         "//lib/programs/phi3:packet.loom",
+        "//lib/programs/attention:decode_scalar.loom",
         "//lib/kernels/attention:partial_factored_rows.loom",
         "//lib/kernels/elementwise:swiglu_launches.loom",
         "//lib/kernels/elementwise:swiglu_row.loom",

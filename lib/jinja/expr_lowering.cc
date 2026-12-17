@@ -1077,6 +1077,22 @@ Value Lowering::LoopAttribute(const Expr &expr, State &state) {
 }
 
 Value Lowering::Test(const Expr &expr, State &state) {
+  if (expr.text == "sameas") {
+    if (expr.args.size() != 2 ||
+        (!KeywordAt(expr, 1).empty() && KeywordAt(expr, 1) != "other") ||
+        (expr.args[1].kind != Expr::Kind::Boolean &&
+         expr.args[1].kind != Expr::Kind::None)) {
+      Fail(expr.offset, "unsupported value test: sameas");
+      return Undefined();
+    }
+    // Only Python singletons have identity represented by the runtime tag.
+    const auto &literal = expr.args[1];
+    const auto test = literal.kind == Expr::Kind::None ? "none"
+                      : literal.text == "true"         ? "true"
+                                                       : "false";
+    return ApplyTest(test, Expression(expr.args[0], state), nullptr,
+                     expr.offset, state);
+  }
   const bool equality = expr.text == "eq" || expr.text == "equalto";
   const bool membership = expr.text == "in";
   const bool divisible = expr.text == "divisibleby";
@@ -1287,13 +1303,16 @@ FilterArgumentSlots(const Expr &expr,
   return slots;
 }
 
-bool Lowering::PrepareStream(const Expr &expr, State &state, Stream *out) {
+bool Lowering::PrepareStream(const Expr &expr, State &state, Stream *out,
+                             bool allow_pair_items) {
   if (const auto mode = GetMappingView(expr)) {
     out->mapping_view = mode;
     out->input = MappingViewSubject(expr, state);
     return !failed_;
   }
   if (!IsStreamProducer(expr)) {
+    ScopedValue items(items_expression_,
+                      allow_pair_items ? &expr : items_expression_);
     out->input = Expression(expr, state);
     return true;
   }
@@ -1307,7 +1326,7 @@ bool Lowering::PrepareStream(const Expr &expr, State &state, Stream *out) {
       return false;
     }
     Stream upstream;
-    if (!PrepareStream(expr.args[0], state, &upstream))
+    if (!PrepareStream(expr.args[0], state, &upstream, allow_pair_items))
       return false;
     // A native sequence can be traversed backward directly. A generator
     // must finish at this lexical filter position, before arguments to the
@@ -1341,7 +1360,7 @@ bool Lowering::PrepareStream(const Expr &expr, State &state, Stream *out) {
     }
     return true;
   }
-  if (!PrepareStream(expr.args[0], state, out))
+  if (!PrepareStream(expr.args[0], state, out, allow_pair_items))
     return false;
 
   if (expr.text == "unique") {
@@ -2261,6 +2280,88 @@ Value Lowering::Replace(const Value &subject,
   return result;
 }
 
+Value Lowering::DictSequence(const Expr &expr, State &state) {
+  if (expr.kind == Expr::Kind::Filter && expr.text == "list" &&
+      expr.args.size() == 1) {
+    Stream pairs;
+    if (!PrepareStream(expr.args[0], state, &pairs, true))
+      return Undefined();
+    return MaterializeStream(pairs, state);
+  }
+
+  if (expr.kind != Expr::Kind::Binary || expr.text != "+")
+    return Expression(expr, state);
+  // Pair lists retain the row type through concatenation inside dict().
+  const auto left = DictSequence(expr.args[0], state);
+  const auto right = DictSequence(expr.args[1], state);
+  for (const auto &part : {left, right})
+    Call("jinja.check_dict_pairs", {Data(part), part.kind}, {"buffer", "i64"},
+         "i64");
+  return {Call("jinja.concat_packed_lists",
+               {Data(left), left.kind, Data(right), right.kind},
+               {"buffer", "i64", "buffer", "i64"}, "buffer"),
+          Tag(ValueTag::PackedList), KnownKind::PackedList};
+}
+
+Value Lowering::FormatLiteral(const Expr &method,
+                              const std::vector<Value> &args) {
+  const Expr &pattern = method.args[0];
+  if (pattern.kind != Expr::Kind::String || pattern.text.size() > 65536) {
+    Fail(method.offset, "format requires a string literal of at most 64 KiB");
+    return Undefined();
+  }
+  std::string literal;
+  auto output = EmptyBuffer();
+  size_t automatic = 0, fields = 0;
+  bool numbered = false;
+  for (size_t i = 0; i < pattern.text.size();) {
+    const char ch = pattern.text[i++];
+    if (ch != '{' && ch != '}') {
+      literal.push_back(ch);
+      continue;
+    }
+    if (i < pattern.text.size() && pattern.text[i] == ch) {
+      ++i;
+      literal.push_back(ch);
+      continue;
+    }
+    const size_t end = pattern.text.find('}', i);
+    if (ch == '}' || end == std::string::npos || ++fields > 256) {
+      Fail(method.offset, "format has unmatched braces or too many fields");
+      return Undefined();
+    }
+    size_t slot = 0;
+    if (end == i && !numbered) {
+      slot = automatic++;
+    } else if (end != i && automatic == 0) {
+      const auto *first = pattern.text.data() + i;
+      const auto *last = pattern.text.data() + end;
+      const auto parsed = std::from_chars(first, last, slot);
+      if (parsed.ec != std::errc{} || parsed.ptr != last) {
+        Fail(method.offset, "format supports plain positional fields only");
+        return Undefined();
+      }
+      numbered = true;
+    } else {
+      Fail(method.offset, "format cannot mix automatic and numbered fields");
+      return Undefined();
+    }
+    if (slot >= args.size()) {
+      Fail(method.offset, "format positional field has no matching argument");
+      return Undefined();
+    }
+    if (!literal.empty()) {
+      output = AppendBuffer(output, Literal(literal));
+      literal.clear();
+    }
+    output = AppendBuffer(output, ToString(args[slot]));
+    i = end + 1;
+  }
+  if (!literal.empty())
+    output = AppendBuffer(output, Literal(literal));
+  return {FinishBuffer(output), Tag(ValueTag::String), KnownKind::String};
+}
+
 Value Lowering::Function(const Expr &expr, State &state) {
   if (!expr.args.empty() && expr.args[0].kind == Expr::Kind::Name &&
       macros_.count(expr.args[0].text))
@@ -2282,6 +2383,8 @@ Value Lowering::Function(const Expr &expr, State &state) {
     std::vector<Value> args;
     for (size_t i = 1; i < expr.args.size(); ++i)
       args.push_back(Expression(expr.args[i], state));
+    if (method.text == "format")
+      return FormatLiteral(method, args);
     if (args.empty() && (method.text == "lower" || method.text == "upper")) {
       Require(Compare("eq", subject.kind, Tag(ValueTag::String)),
               Literal("string method requires a string"));
@@ -2396,6 +2499,16 @@ Value Lowering::Function(const Expr &expr, State &state) {
       Fail(expr.offset, "unsupported keyword argument to " + name + ": " +
                             std::string(keyword));
       return Undefined();
+    }
+  }
+  if (name == "dict") {
+    if (expr.args.size() == 1)
+      return {Literal("{}"), Tag(ValueTag::Mapping), KnownKind::Mapping};
+    if (expr.args.size() == 2) {
+      const auto pairs = DictSequence(expr.args[1], state);
+      return {Call("jinja.dict_from_pairs", {Data(pairs), pairs.kind},
+                   {"buffer", "i64"}, "buffer"),
+              Tag(ValueTag::PackedMapping), KnownKind::PackedMapping};
     }
   }
   if (name == "raise_exception" && expr.args.size() == 2) {

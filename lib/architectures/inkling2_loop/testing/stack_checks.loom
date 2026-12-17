@@ -1,0 +1,155 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// A scalar layer model observes the production stack's restart, previous-pass
+// bank, physical layer index and disjoint chronological state slots.
+kernel.def @inkling_stack_test.visit(%p: index, %slot: index, %pass: index) {
+  %one = index.constant 1 : index
+  kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%one, %one, %one) : index
+} launch(%p: index, %slot_arg: index, %pass: index, %residual: buffer, %cache: buffer, %previous: buffer) {
+  %zero = index.constant 0 : offset
+  %second = index.constant 18432 : offset
+  %p0 = index.constant 0 : index
+  %start = index.constant 6 : index
+  %one = index.constant 1 : index
+  %stride = index.constant 16 : index
+  %slot = index.assume %slot_arg [range(%slot_arg, 0, 83)] : index
+  %x = buffer.view %residual[%zero] : buffer -> view<2x2304xf32>
+  %trace = buffer.view %cache[%zero] : buffer -> view<85xi32>
+  %code = index.madd %p, %stride, %pass : index
+  %code32 = index.cast %code : index to i32
+  view.store %code32, %trace[%slot] : i32, view<85xi32>
+  %value = view.load %x[0, 0] : view<2x2304xf32> -> f32
+  %first_layer = index.cmp eq, %p, %start : index
+  %repeat = index.cmp ugt, %pass, %p0 : index
+  %use_bank = scalar.andi %first_layer, %repeat : i1
+  %input = scf.if %use_bank -> (f32) {
+    %middle = buffer.view %previous[%zero] : buffer -> view<2x2304xf32>
+    %final = buffer.view %previous[%second] : buffer -> view<2x2304xf32>
+    %a = view.load %middle[0, 0] : view<2x2304xf32> -> f32
+    %b = view.load %final[0, 0] : view<2x2304xf32> -> f32
+    %sum = scalar.addf %a, %b : f32
+    %mixed = scalar.addf %value, %sum : f32
+    scf.yield %mixed : f32
+  } else {
+    scf.yield %value : f32
+  }
+  %increment = index.add %p, %one : index
+  %integer = index.cast %increment : index to i32
+  %delta = scalar.uitofp %integer : i32 to f32
+  %next = scalar.addf %input, %delta : f32
+  view.store %next, %x[0, 0] : f32, view<2x2304xf32>
+  kernel.return
+}
+
+command.def @loom_port.inkling2.layer(%p: index, %slot: index, %pass: index, %T: index) launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %map: buffer, %cache: buffer, %count: buffer, %bank: buffer, %previous: buffer) {
+  kernel.launch @inkling_stack_test.visit[%p, %slot, %pass](%p, %slot, %pass, %residual, %cache, %previous) : [index, index, index](index, index, index, buffer, buffer, buffer)
+  command.return
+}
+
+command.decl @loom_port.inkling2.stack(%passes: index, %T: index, %row_bytes: offset) launch(%parameters: buffer, %residual: buffer, %checked: buffer, %map: buffer, %cache: buffer, %count: buffer, %bank: buffer)
+
+command.def @inkling_stack_test.run(%passes: index) launch(%count: buffer, %residual: buffer, %trace: buffer) {
+  %two = index.constant 2 : index
+  %row_bytes = index.constant 18432 : offset
+  %bank_bytes = index.constant 92160 : offset
+  %bank = buffer.alloca<global> align(256) %bank_bytes : buffer
+  command.launch @loom_port.inkling2.stack[%passes, %two, %row_bytes](%count, %residual, %count, %count, %trace, %count, %bank) : [index, index, offset](buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+// For a slot ordinal, the prefix and suffix each contain six layers.
+// A core ordinal encodes the visit number by quotient and layer by remainder.
+func.def @inkling_stack_test.expected(%passes: index, %output: f32, %count: buffer, %residual: buffer, %trace: buffer) {
+  %origin = index.constant 0 : offset
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %six = index.constant 6 : index
+  %twelve = index.constant 12 : index
+  %eighteen = index.constant 18 : index
+  %stride = index.constant 16 : index
+  %core_span = index.mul %passes, %twelve : index
+  %suffix = index.add %six, %core_span : index
+  %end = index.add %suffix, %six : index
+  %values = buffer.view %residual[%origin] : buffer -> view<2x2304xf32>
+  %slots = buffer.view %trace[%origin] : buffer -> view<85xi32>
+  view.store %output, %values[0, 0] : f32, view<2x2304xf32>
+  scf.for %slot = [%zero to %end step %one] {
+    %in_prefix = index.cmp ult, %slot, %six : index
+    %in_core = index.cmp ult, %slot, %suffix : index
+    %code = scf.if %in_prefix -> (index) {
+      %value = index.mul %slot, %stride : index
+      scf.yield %value : index
+    } else {
+      %value = scf.if %in_core -> (index) {
+        %ordinal = index.sub %slot, %six : index
+        %pass = index.div %ordinal, %twelve : index
+        %local = index.rem %ordinal, %twelve : index
+        %p = index.add %local, %six : index
+        %encoded = index.madd %p, %stride, %pass : index
+        scf.yield %encoded : index
+      } else {
+        %local = index.sub %slot, %suffix : index
+        %p = index.add %eighteen, %local : index
+        %encoded = index.mul %p, %stride : index
+        scf.yield %encoded : index
+      }
+      scf.yield %value : index
+    }
+    %encoded = index.cast %code : index to i32
+    view.store %encoded, %slots[%slot] : i32, view<85xi32>
+  }
+  func.return
+}
+
+command.def @inkling_stack_test.run_1() launch(%count: buffer, %residual: buffer, %trace: buffer) {
+  %passes = index.constant 1 : index
+  command.launch @inkling_stack_test.run[%passes](%count, %residual, %trace) : [index](buffer, buffer, buffer)
+  command.return
+}
+
+func.def @inkling_stack_test.expected_1(%count: buffer, %residual: buffer, %trace: buffer) {
+  %passes = index.constant 1 : index
+  %expected = scalar.constant 301.0 : f32
+  func.call @inkling_stack_test.expected(%passes, %expected, %count, %residual, %trace) : (index, f32, buffer, buffer, buffer)
+  func.return
+}
+
+check.scenario @inkling_stack_passes_1 {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %count = check.generate.fill value(1) : tensor<3xi32>
+    %residual = check.generate.fill value(1.0) : tensor<2x2304xf32>
+    %trace = check.generate.fill value(-913) : tensor<85xi32>
+    check.compare<@inkling_stack_test.run_1, @inkling_stack_test.expected_1>(%count, %residual, %trace) : (tensor<3xi32>, tensor<2x2304xf32>, tensor<85xi32>) -> () {
+      check.expect.bitwise actual(%residual) expected(%residual) : tensor<2x2304xf32>
+      check.expect.bitwise actual(%trace) expected(%trace) : tensor<85xi32>
+    }
+  }
+  check.return
+}
+
+command.def @inkling_stack_test.run_6() launch(%count: buffer, %residual: buffer, %trace: buffer) {
+  %passes = index.constant 6 : index
+  command.launch @inkling_stack_test.run[%passes](%count, %residual, %trace) : [index](buffer, buffer, buffer)
+  command.return
+}
+
+func.def @inkling_stack_test.expected_6(%count: buffer, %residual: buffer, %trace: buffer) {
+  %passes = index.constant 6 : index
+  %expected = scalar.constant 8082.0 : f32
+  func.call @inkling_stack_test.expected(%passes, %expected, %count, %residual, %trace) : (index, f32, buffer, buffer, buffer)
+  func.return
+}
+
+check.scenario @inkling_stack_passes_6 {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %count = check.generate.fill value(1) : tensor<3xi32>
+    %residual = check.generate.fill value(1.0) : tensor<2x2304xf32>
+    %trace = check.generate.fill value(-913) : tensor<85xi32>
+    check.compare<@inkling_stack_test.run_6, @inkling_stack_test.expected_6>(%count, %residual, %trace) : (tensor<3xi32>, tensor<2x2304xf32>, tensor<85xi32>) -> () {
+      check.expect.bitwise actual(%residual) expected(%residual) : tensor<2x2304xf32>
+      check.expect.bitwise actual(%trace) expected(%trace) : tensor<85xi32>
+    }
+  }
+  check.return
+}

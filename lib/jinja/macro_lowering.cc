@@ -63,7 +63,7 @@ bool Lowering::AnalyzeBindings(const Template &ast,
 
 bool Lowering::Reserved(const std::string &name) {
   return name == "loop" || name == "namespace" || name == "raise_exception" ||
-         name == "strftime_now" || name == "range";
+         name == "strftime_now" || name == "range" || name == "dict";
 }
 
 void Lowering::GatherModule(const std::vector<Node> &nodes) {
@@ -71,16 +71,21 @@ void Lowering::GatherModule(const std::vector<Node> &nodes) {
     if ((node.kind == Node::Kind::Set || node.kind == Node::Kind::Capture) &&
         node.text.find('.') == std::string::npos) {
       module_names_.insert(node.text);
+      std::optional<size_t> identity;
       if (Constructor(node) && !closed_region_constructors_.count(&node)) {
+        identity = NamespaceId(node);
+      } else if (node.expression.kind == Expr::Kind::Name) {
+        if (ambiguous_module_namespaces_.count(node.expression.text))
+          ambiguous_module_namespaces_.try_emplace(node.text, node.offset);
+        const auto alias = module_bindings_.find(node.expression.text);
+        if (alias != module_bindings_.end())
+          identity = alias->second;
+      }
+      if (identity) {
         const auto [it, inserted] =
-            module_bindings_.emplace(node.text, NamespaceId(node));
-        if (!inserted && !macros_.empty())
-          Fail(
-              node.offset,
-              "multiple module namespace identities cannot be captured by macros");
-      } else if (node.expression.kind == Expr::Kind::Name &&
-                 module_bindings_.count(node.expression.text)) {
-        module_bindings_[node.text] = module_bindings_.at(node.expression.text);
+            module_bindings_.emplace(node.text, *identity);
+        if (!inserted && it->second != *identity)
+          ambiguous_module_namespaces_.try_emplace(node.text, node.offset);
       }
     }
     if (node.kind == Node::Kind::If) {
@@ -179,9 +184,21 @@ bool Lowering::ClosedRootNodes(const std::vector<Node> &nodes,
       break;
     case Node::Kind::Set: {
       if (node.text == root) {
-        if (!Constructor(node) || &node != constructor)
-          return false;
-        *constructed = true;
+        if (Constructor(node) && &node == constructor) {
+          *constructed = true;
+        } else {
+          const auto direct_field =
+              (node.expression.kind == Expr::Kind::GetAttr ||
+               node.expression.kind == Expr::Kind::GetItem) &&
+              node.expression.args.size() >= 1 &&
+              node.expression.args[0].kind == Expr::Kind::Name &&
+              node.expression.args[0].text == root;
+          if (!*constructed || !direct_field)
+            return false;
+          // A final scalar extraction closes this branch-local namespace
+          // lifetime. The scalar local may safely continue after the join.
+          *constructed = false;
+        }
       } else if (node.text.substr(0, node.text.find('.')) == root &&
                  !*constructed) {
         return false;
@@ -316,28 +333,32 @@ void Lowering::RegionCandidates(
     const std::vector<Node> &nodes,
     std::map<std::string, std::vector<ClosedRegion>> *candidates) {
   for (const auto &node : nodes) {
-    // Only If arms in this lexical frame introduce candidate regions.
-    if (node.kind != Node::Kind::If)
+    if (node.kind == Node::Kind::Macro)
       continue;
-    for (bool yes : {true, false}) {
-      const auto &arm = yes ? node.body : node.otherwise;
-      const auto first =
-          std::find_if(arm.begin(), arm.end(), [](const Node &n) {
-            return n.kind != Node::Kind::Text ||
-                   n.text.find_first_not_of(" \t\r\n") != std::string::npos;
-          });
-      if (first != arm.end() && Constructor(*first) &&
-          first->text.find('.') == std::string::npos)
-        (*candidates)[first->text].push_back({&node, &*first, yes});
-      RegionCandidates(arm, candidates);
+    if (node.kind == Node::Kind::If) {
+      for (bool yes : {true, false}) {
+        const auto &arm = yes ? node.body : node.otherwise;
+        for (const auto &statement : arm)
+          if (Constructor(statement) &&
+              statement.text.find('.') == std::string::npos)
+            (*candidates)[statement.text].push_back({&node, &statement, yes});
+      }
     }
+    // A loop remains in the enclosing lexical frame: each iteration may use
+    // and then demote a branch-local namespace before the next statement.
+    RegionCandidates(node.body, candidates);
+    RegionCandidates(node.otherwise, candidates);
   }
 }
 
 bool Lowering::ClosedRegionFrame(const std::vector<Node> &nodes,
                                  const std::string &root,
                                  const std::vector<ClosedRegion> &regions,
-                                 bool *crossed) {
+                                 bool *crossed, size_t *remaining,
+                                 bool module_frame) {
+  const bool all_demoted =
+      std::all_of(regions.begin(), regions.end(),
+                  [](const ClosedRegion &region) { return region.demoted; });
   for (const auto &node : nodes) {
     if (node.kind == Node::Kind::Macro)
       continue;
@@ -347,24 +368,33 @@ bool Lowering::ClosedRegionFrame(const std::vector<Node> &nodes,
       });
     };
     // Check sibling arms/conditions too, even when textually before the arm.
-    if (region(true) || region(false))
+    const bool yes = region(true), no = region(false);
+    if (yes || no) {
       *crossed = true;
+      *remaining -= static_cast<size_t>(yes) + static_cast<size_t>(no);
+    }
     std::set<std::string> reads;
     ReferencedNames(node.expression, &reads);
     if (node.predicate)
       ReferencedNames(*node.predicate, &reads);
+    // A subsequent unconditional construction starts a fresh lifetime.
+    if (module_frame && *crossed && *remaining == 0 && node.text == root &&
+        Constructor(node) && !reads.count(root))
+      return true;
     const bool target =
         node.text == root || node.text.rfind(root + ".", 0) == 0;
-    if (!ClosedRootExpression(node.expression, root, true) ||
-        (node.predicate &&
-         !ClosedRootExpression(*node.predicate, root, true)) ||
-        reads.count(root) ||
-        (*crossed &&
-         ((target && (node.kind == Node::Kind::Set ||
-                      node.kind == Node::Kind::Capture)) ||
-          !RegionCallsSafe(node.expression, root) ||
-          (node.predicate && !RegionCallsSafe(*node.predicate, root)))) ||
-        LoopBindsRoot(node, root))
+    const bool scalar_after = all_demoted && *crossed && *remaining == 0;
+    if (*crossed &&
+        ((!scalar_after &&
+          !ClosedRootExpression(node.expression, root, true)) ||
+         (!scalar_after && node.predicate &&
+          !ClosedRootExpression(*node.predicate, root, true)) ||
+         (!scalar_after && reads.count(root)) ||
+         (!scalar_after && target &&
+          (node.kind == Node::Kind::Set || node.kind == Node::Kind::Capture)) ||
+         !RegionCallsSafe(node.expression, root) ||
+         (node.predicate && !RegionCallsSafe(*node.predicate, root)) ||
+         LoopBindsRoot(node, root)))
       return false;
     switch (node.kind) {
     case Node::Kind::Text:
@@ -375,10 +405,10 @@ bool Lowering::ClosedRegionFrame(const std::vector<Node> &nodes,
     case Node::Kind::For:
     case Node::Kind::Capture:
     case Node::Kind::Generation:
-      if ((!region(true) &&
-           !ClosedRegionFrame(node.body, root, regions, crossed)) ||
-          (!region(false) &&
-           !ClosedRegionFrame(node.otherwise, root, regions, crossed)))
+      if ((!region(true) && !ClosedRegionFrame(node.body, root, regions,
+                                               crossed, remaining, false)) ||
+          (!region(false) && !ClosedRegionFrame(node.otherwise, root, regions,
+                                                crossed, remaining, false)))
         return false;
       break;
     default:
@@ -393,22 +423,43 @@ void Lowering::DiscoverClosedRegions(
     const std::vector<std::string> &parameters) {
   std::map<std::string, std::vector<ClosedRegion>> candidates;
   RegionCandidates(nodes, &candidates);
-  for (const auto &[root, regions] : candidates) {
+  for (auto &[root, regions] : candidates) {
     if (std::find(parameters.begin(), parameters.end(), root) !=
         parameters.end())
       continue;
     bool valid = true, crossed = false;
-    for (const auto &region : regions) {
+    size_t remaining = regions.size();
+    for (auto &region : regions) {
       bool constructed = false;
       const auto &arm =
           region.yes ? region.owner->body : region.owner->otherwise;
       valid &= ClosedRootNodes(arm, root, region.constructor, &constructed) &&
                RegionCallsSafe(arm, root);
+      region.demoted = !constructed;
     }
-    if (!valid || !ClosedRegionFrame(nodes, root, regions, &crossed))
+    if (!valid ||
+        !ClosedRegionFrame(nodes, root, regions, &crossed, &remaining, true))
       continue;
     for (const auto &region : regions) {
       closed_region_constructors_.insert(region.constructor);
+      const auto gather_demotions = [&](const auto &self,
+                                        const std::vector<Node> &body) -> void {
+        for (const auto &statement : body) {
+          const auto direct_field =
+              statement.kind == Node::Kind::Set && statement.text == root &&
+              (statement.expression.kind == Expr::Kind::GetAttr ||
+               statement.expression.kind == Expr::Kind::GetItem) &&
+              !statement.expression.args.empty() &&
+              statement.expression.args[0].kind == Expr::Kind::Name &&
+              statement.expression.args[0].text == root;
+          if (direct_field)
+            closed_region_demotions_.insert(&statement);
+          self(self, statement.body);
+          self(self, statement.otherwise);
+        }
+      };
+      gather_demotions(gather_demotions, region.yes ? region.owner->body
+                                                    : region.owner->otherwise);
       auto &arms = closed_region_roots_[region.owner];
       (region.yes ? arms.first : arms.second).insert(root);
     }
@@ -474,6 +525,12 @@ void Lowering::AnalyzeCaptures(const std::string &name) {
       capture.workers.insert(used);
     if (module_names_.count(used))
       capture.values.insert(used);
+    if (const auto ambiguous = ambiguous_module_namespaces_.find(used);
+        ambiguous != ambiguous_module_namespaces_.end()) {
+      Fail(ambiguous->second,
+           "multiple module namespace identities cannot be captured by macros");
+      return;
+    }
     if (module_bindings_.count(used))
       capture.namespaces.insert(module_bindings_.at(used));
   }

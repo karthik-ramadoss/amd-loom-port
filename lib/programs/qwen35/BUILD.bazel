@@ -7,6 +7,7 @@ _PROGRAM_SOURCES = [
     "attention_interface.loom",
     "gdn.loom",
     "gdn_interface.loom",
+    "gdn_weights.loom",
     "output.loom",
     "output_interface.loom",
 ]

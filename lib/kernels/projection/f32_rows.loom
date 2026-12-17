@@ -171,7 +171,7 @@ func.def pure inline @llm.projection.raw_singleton_groups(%columns: index) -> (i
 template.decl @llm.projection.raw_singleton_body(%f16: i1, %bf16: i1, %input_width: index, %output_width: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %input: buffer, %weight: buffer, %output: buffer)
 
 kernel.def target(@llm.platform.target.tuned_wave32) @llm.projection.raw_singleton(%columns: index) {
-  %N = index.assume %columns [range(%columns, 256, 10752)] : index
+  %N = index.assume %columns [range(%columns, 256, 262208)] : index
   %one = index.constant 1 : index
   %wave = index.constant 32 : index
   %groups = func.call pure @llm.projection.raw_singleton_groups(%N) : (index) -> (index)
@@ -196,11 +196,11 @@ kernel.def target(@llm.platform.target.tuned_wave32) @llm.projection.raw_singlet
 }
 
 template.def<@llm.projection.raw_singleton_body> device @llm_projection_raw_singleton_body(%f16: i1, %bf16: i1, %input_width: index, %output_width: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
-  %K = index.assume %input_width [range(%input_width, 64, 2560), multiple_of(%input_width, 64)] : index
-  %N = index.assume %output_width [range(%output_width, 1, 10752)] : index
+  %K = index.assume %input_width [range(%input_width, 64, 8192), multiple_of(%input_width, 64)] : index
+  %N = index.assume %output_width [range(%output_width, 1, 262208)] : index
   %tile = func.call pure @llm.projection.raw_singleton_tile(%N) : (index) -> (index)
   %group0 = kernel.workgroup.id<x> : index
-  %group = index.assume %group0 [range(%group0, 0, 5390)] : index
+  %group = index.assume %group0 [range(%group0, 0, 32778)] : index
   %lane0 = kernel.workitem.id<x> : index
   %lane = index.assume %lane0 [range(%lane0, 0, 31)] : index
   %first = index.mul %group, %tile : index
@@ -209,7 +209,7 @@ template.def<@llm.projection.raw_singleton_body> device @llm_projection_raw_sing
   %in_width = index.cmp ult, %column0, %N : index
   %inside = scalar.andi %in_tile, %in_width : i1
   scf.if %inside {
-    %column = index.assume %column0 [range(%column0, 0, 10751), lt(%column0, %N)] : index
+    %column = index.assume %column0 [range(%column0, 0, 262207), lt(%column0, %N)] : index
     %zero = index.constant 0 : index
     %one = index.constant 1 : index
     %origin = index.constant 0 : offset
@@ -229,14 +229,26 @@ template.def<@llm.projection.raw_singleton_body> device @llm_projection_raw_sing
     %y = buffer.view %result[%origin] : buffer -> view<[%N]xf32>
     %value = scf.if %live -> (f32) {
       %x = buffer.view %activation[%origin] : buffer -> view<[%K]xf32>
-      %sum = scf.if %f16 -> (f32) {
-        %w = buffer.view %weights[%origin] : buffer -> view<[%N]x[%K]xf16>
+      %wide_min_n = index.constant 65536 : index
+      %wide = index.cmp uge, %N, %wide_min_n : index
+      %wide_bf16 = scalar.andi %wide, %bf16 : i1
+      %packetized = scalar.ori %wide_bf16, %f16 : i1
+      %sum = scf.if %packetized -> (f32) {
         %packet = index.constant 8 : index
         %dot = scf.for %k = [%zero to %K step %packet](%acc = %zero_f : f32) -> (f32) {
           %a = vector.load %x[%k] : view<[%K]xf32> -> vector<8xf32>
-          %b = vector.load %w[%column, %k] : view<[%N]x[%K]xf16> -> vector<8xf16>
-          %wide = vector.extf %b : vector<8xf16> to vector<8xf32>
-          %products = vector.mulf %a, %wide : vector<8xf32>
+          %values = scf.if %bf16 -> (vector<8xf32>) {
+            %w = buffer.view %weights[%origin] : buffer -> view<[%N]x[%K]xbf16>
+            %b = vector.load %w[%column, %k] : view<[%N]x[%K]xbf16> -> vector<8xbf16>
+            %extended = vector.extf %b : vector<8xbf16> to vector<8xf32>
+            scf.yield %extended : vector<8xf32>
+          } else {
+            %w = buffer.view %weights[%origin] : buffer -> view<[%N]x[%K]xf16>
+            %b = vector.load %w[%column, %k] : view<[%N]x[%K]xf16> -> vector<8xf16>
+            %extended = vector.extf %b : vector<8xf16> to vector<8xf32>
+            scf.yield %extended : vector<8xf32>
+          }
+          %products = vector.mulf %a, %values : vector<8xf32>
           // Keep F32 accumulation in the original ascending K order.
           %next = scf.for %i = [%zero to %packet step %one](%ordered = %acc : f32) -> (f32) unroll schedule(linear) {
             %product = vector.extract %products[%i] : vector<8xf32> -> f32

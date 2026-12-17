@@ -6,6 +6,7 @@
 #include "tools/model/model_descriptor.h"
 #include "lib/loom_port/publication.h"
 #include "tools/model/text_metadata.h"
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -36,6 +37,9 @@ struct GgufPackageOptions {
   std::optional<std::string> template_name;
   // Optional local Jinja source, mutually exclusive with a named GGUF entry.
   std::optional<std::string> template_file;
+  // Explicit local policy, considered only after an unsupported stock template.
+  std::optional<std::string> template_fallback_file;
+  std::function<void(std::string_view)> template_warning;
 };
 class GgufConfiguration;
 class BuiltGgufModule final {

@@ -14,8 +14,8 @@ func.decl pure @llm.experts.selected_launch_count(%groups: index, %M: index, %mi
 func.decl @llm.quantization.split_q8.pack_group(%rows: index, %width: index, %row: index, %group: index, %active: i1, %x: buffer, %xq: buffer)
 
 func.def inline @llm.experts.pack_split_q8_body(%rows_arg: index, %width_arg: index, %active_rows: index, %count: buffer, %x: buffer, %xq: buffer) {
-  %rows = index.assume %rows_arg [range(%rows_arg, 1, 5120)] : index
-  %width = index.assume %width_arg [range(%width_arg, 32, 4096), multiple_of(%width_arg, 32)] : index
+  %rows = index.assume %rows_arg [range(%rows_arg, 1, 8192)] : index
+  %width = index.assume %width_arg [range(%width_arg, 32, 16384), multiple_of(%width_arg, 32)] : index
   %c32 = index.constant 32 : index
   %c64 = index.constant 64 : index
   %groups = index.div %width, %c32 : index

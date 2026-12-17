@@ -141,7 +141,6 @@ command.def @loom_port.gemma4.ffn_prepared(%layer: index, %C: index, %scaled: i1
     %routed_kind = index.constant 1 : index
     %routed = index.cmp eq, %kind, %routed_kind : index
     scf.if %routed {
-      %q8 = index.constant 8 : index
       %arithmetic = index.constant 2 : index
       template.apply<@llm.projection.dense>(%arithmetic, %C, %F, %E, %dt, %db, %count, %active, %dw, %down) : (index, index, index, index, index, index, buffer, buffer, view<[%db]xi8>, buffer)
       %X = index.constant 128 : index
@@ -175,12 +174,7 @@ command.def @loom_port.gemma4.ffn_prepared(%layer: index, %C: index, %scaled: i1
       %ids_view = buffer.view %ids[%control_origin] : buffer -> view<[%C]x8xi32>
       %input_view = buffer.view %h2[%control_origin] : buffer -> view<[%C]x2816xf32>
       %products_view = buffer.view %eys[%control_origin] : buffer -> view<[%C]x8x2816xf32>
-      %expert_q8 = index.cmp eq, %edt, %q8 : index
-      scf.if %expert_q8 {
-        template.apply<@llm.ffn.grouped_half.q4_q8_experts_selected>(%C, %count_view, %ids_view, %input_view, %gu, %ed, %products_view) : (index, view<3xi32>, view<[%C]x8xi32>, view<[%C]x2816xf32>, view<[%gub]xi8>, view<[%edb]xi8>, view<[%C]x8x2816xf32>)
-      } else {
-        template.apply<@llm.ffn.grouped_half.q4_q5_experts_selected>(%C, %count_view, %ids_view, %input_view, %gu, %ed, %products_view) : (index, view<3xi32>, view<[%C]x8xi32>, view<[%C]x2816xf32>, view<[%gub]xi8>, view<[%edb]xi8>, view<[%C]x8x2816xf32>)
-      }
+      template.apply<@llm.ffn.fused_geglu_experts_selected>(%C, %gut, %edt, %gub, %edb, %count_view, %ids_view, %input_view, %gu, %ed, %products_view) : (index, index, index, index, index, view<3xi32>, view<[%C]x8xi32>, view<[%C]x2816xf32>, view<[%gub]xi8>, view<[%edb]xi8>, view<[%C]x8x2816xf32>)
       kernel.launch @llm.routing.weighted_topk[%C, %E, %T](%C, %E, %T, %count, %eys, %wts, %moe) : [index, index, index](index, index, index, buffer, buffer, buffer, buffer)
       kernel.launch @llm.decoder.rmsnorm_active[%C, %E](%C, %E, %epsilon, %count, %down, %dng, %dense_norm) : [index, index](index, index, f32, buffer, buffer, view<[%E]xf32>, buffer)
       kernel.launch @llm.decoder.rmsnorm_active[%C, %E](%C, %E, %epsilon, %count, %moe, %mng, %moe_norm) : [index, index](index, index, f32, buffer, buffer, view<[%E]xf32>, buffer)
@@ -249,9 +243,7 @@ command.def @loom_port.gemma4.ffn_prepared(%layer: index, %C: index, %scaled: i1
   command.return
 }
 
-template.decl @llm.ffn.grouped_half.q4_q8_experts_selected(%M: index, %count: view<3xi32>, %ids: view<[%M]x8xi32>, %input: view<[%M]x2816xf32>, %gate: view<285474816xi8>, %down: view<269615104xi8>, %output: view<[%M]x8x2816xf32>)
-
-template.decl @llm.ffn.grouped_half.q4_q5_experts_selected(%M: index, %count: view<3xi32>, %ids: view<[%M]x8xi32>, %input: view<[%M]x2816xf32>, %gate: view<285474816xi8>, %down: view<174456832xi8>, %output: view<[%M]x8x2816xf32>)
+template.decl @llm.ffn.fused_geglu_experts_selected(%M: index, %gt: index, %tag: index, %GB: index, %DB: index, %count: view<3xi32>, %ids: view<[%M]x8xi32>, %input: view<[%M]x2816xf32>, %gate: view<[%GB]xi8>, %down: view<[%DB]xi8>, %output: view<[%M]x8x2816xf32>)
 
 // Standalone FFN roots still own normalization of their original residual input.
 command.def @loom_port.gemma4.ffn(%layer: index, %C: index) launch(%parameters: buffer, %residual: buffer, %count: buffer) where [range(%C, 1, 512)] {

@@ -40,6 +40,70 @@ template.def<@ggml.q8_1_x4.word> device @ggml_q8_1_x4_word(%q8_input: buffer, %r
   template.return %values, %d : vector<4xi8>, f32
 }
 
+// A complete K32 consumer reads one scale and a contiguous payload.
+template.decl @ggml.q8_1_x4.block32(%input: buffer, %row: offset, %block: index) -> (vector<32xi8>, f32)
+
+template.def<@ggml.q8_1_x4.block32> device @ggml_q8_1_x4_block32(%input: buffer, %row: offset, %block: index) -> (vector<32xi8>, f32) {
+  %two = index.constant 2 : index
+  %four = index.constant 4 : index
+  %eight = index.constant 8 : index
+  %packet_bytes = index.constant 144 : offset
+  %header_bytes = index.constant 16 : offset
+  %packet = index.div %block, %four : index
+  %inner0 = index.rem %block, %four : index
+  %inner = index.assume %inner0 [range(%inner0, 0, 3)] : index
+  %offset = index.scale %packet, %packet_bytes : index, offset -> offset
+  %base = index.add %row, %offset : offset
+  %payload = index.add %base, %header_bytes : offset
+  %header = buffer.view %input[%base] : buffer -> view<8xf16>
+  %words = buffer.view %input[%payload] : buffer -> view<32xi32>
+  %scale_index = index.mul %inner, %two : index
+  %word_index = index.mul %inner, %eight : index
+  %half = view.load %header[%scale_index] : view<8xf16> -> f16
+  %scale = scalar.extf %half : f16 to f32
+  %packed = vector.load %words[%word_index] : view<32xi32> -> vector<8xi32>
+  %codes = vector.bitcast %packed : vector<8xi32> to vector<32xi8>
+  template.return %codes, %scale : vector<32xi8>, f32
+}
+
+func.def public inline @ggml.q8_1_x4.dot_products32(%weight: vector<32xi8>, %input: buffer, %row: offset, %block: index) -> (vector<8xi32>, f32) {
+  %codes, %input_scale = template.apply<@ggml.q8_1_x4.block32>(%input, %row, %block) : (buffer, offset, index) -> (vector<32xi8>, f32)
+  %empty = vector.splati 0 : vector<8xi32>
+  %products = vector.dot4i<s8s8> %weight, %codes, %empty : vector<32xi8>, vector<32xi8>, vector<8xi32>
+  func.return %products, %input_scale : vector<8xi32>, f32
+}
+
+func.def public inline @ggml.q8_1_x4.scaled_dot32(%weight: vector<32xi8>, %weight_scale: f32, %input: buffer, %row: offset, %block: index) -> (f32) {
+  %products, %input_scale = func.call @ggml.q8_1_x4.dot_products32(%weight, %input, %row, %block) : (vector<32xi8>, buffer, offset, index) -> (vector<8xi32>, f32)
+  %zero = scalar.constant 0 : i32
+  %sum = vector.reduce<addi> %products, %zero : vector<8xi32>, i32
+  %wide = scalar.sitofp %sum : i32 to f32
+  %weighted = scalar.mulf %wide, %weight_scale : f32
+  %result = scalar.mulf %weighted, %input_scale : f32
+  func.return %result : f32
+}
+
+// Some GGML blocks carry independent scales for the two K16 halves.
+func.def public inline @ggml.q8_1_x4.scale_dot_halves(%products: vector<8xi32>, %s0: f32, %s1: f32) -> (f32) {
+  %zero = scalar.constant 0 : i32
+  %lo = vector.slice %products[0] : vector<8xi32> -> vector<4xi32>
+  %hi = vector.slice %products[4] : vector<8xi32> -> vector<4xi32>
+  %dot0 = vector.reduce<addi> %lo, %zero : vector<4xi32>, i32
+  %dot1 = vector.reduce<addi> %hi, %zero : vector<4xi32>, i32
+  %a = scalar.sitofp %dot0 : i32 to f32
+  %b = scalar.sitofp %dot1 : i32 to f32
+  %scaled0 = scalar.mulf %a, %s0 : f32
+  %sum = scalar.fmaf %b, %s1, %scaled0 : f32
+  func.return %sum : f32
+}
+
+func.def public inline @ggml.q8_1_x4.scaled_dot16x2(%weight: vector<32xi8>, %s0: f32, %s1: f32, %input: buffer, %row: offset, %block: index) -> (f32) {
+  %products, %scale = func.call @ggml.q8_1_x4.dot_products32(%weight, %input, %row, %block) : (vector<32xi8>, buffer, offset, index) -> (vector<8xi32>, f32)
+  %sum = func.call @ggml.q8_1_x4.scale_dot_halves(%products, %s0, %s1) : (vector<8xi32>, f32, f32) -> (f32)
+  %result = scalar.mulf %sum, %scale : f32
+  func.return %result : f32
+}
+
 // Load one 128-value physical group using32 lanes. Each lane supplies four
 // consecutive values; eight lanes own each logical32-value Q8_1 block.
 template.decl @ggml.quantize_q8_1_x4.values_policy(%native_estimate: i1, %mmq_estimate: i1, %publish_output: i1, %participates: i1, %group_count0: index, %group0: index, %lane0: index, %input_values: vector<4xf32>, %output: buffer)

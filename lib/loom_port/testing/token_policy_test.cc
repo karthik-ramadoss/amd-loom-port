@@ -14,6 +14,7 @@
 #include <memory>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 namespace hrx::loom_port {
 namespace {
 void Number(std::string &s, uint64_t n, int width) {
@@ -384,6 +385,30 @@ TEST_F(TokenPolicyTest,
   EXPECT_EQ(prepared.helper_requirements,
             (std::vector<std::string>{"prior helper"}));
   EXPECT_EQ(prepared.roots, (std::vector<std::string>{"prior root"}));
+}
+TEST_F(TokenPolicyTest, TemporaryFallbackDoesNotAcceptMalformedPrimarySyntax) {
+  Open();
+  auto options = PreparationOptions(false);
+  const auto fallback = std::filesystem::path(options.scratch_parent) /
+                        "temporary-fallback.jinja";
+  ASSERT_TRUE(bool(std::ofstream(fallback) << PreparationSource()));
+  PreparedTextControl prepared;
+  const ChatTemplateSelection malformed{"stock", {}, "{{ unclosed tag"};
+  EXPECT_FALSE(PrepareGeneratedText(malformed, file.get(), text, {}, Json(),
+                                    options, &prepared, &error, {},
+                                    fallback.string()));
+  EXPECT_NE(error.find("unterminated template tag"), std::string::npos);
+  EXPECT_TRUE(prepared.fallback_warning.empty());
+  const ChatTemplateSelection unsupported{
+      "stock", {}, "{% include 'helpers' %}{{ x | wordwrap(8) }}"};
+  ASSERT_TRUE(PrepareGeneratedText(unsupported, file.get(), text, {}, Json(),
+                                   options, &prepared, &error, {},
+                                   fallback.string()))
+      << error;
+  EXPECT_NE(prepared.fallback_warning.find("WARNING"), std::string::npos);
+  EXPECT_NE(prepared.fallback_warning.find("Missing Jinja features (2)"),
+            std::string::npos);
+  EXPECT_EQ(prepared.fallback_source, PreparationSource());
 }
 TEST_F(TokenPolicyTest,
        NonEffortPreparationPublishesProductsWithoutLoadingHelpers) {

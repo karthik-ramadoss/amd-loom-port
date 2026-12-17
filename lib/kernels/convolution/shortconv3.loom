@@ -27,25 +27,25 @@ func.def public inline @llm.convolution.shortconv3_control(%rows: index, %contro
   func.return %valid, %n, %fresh : i1, index, i1
 }
 
-func.def inline @llm.convolution.shortconv3_row(%tokens: index, %token0: index, %ch: index, %history_origin: offset, %valid: i1, %length: index, %fresh: i1, %bcx: buffer, %weight: buffer, %state: buffer, %out: buffer) {
+func.def inline @llm.convolution.shortconv3_row(%tokens: index, %width: index, %token0: index, %ch: index, %history_origin: offset, %valid: i1, %length: index, %fresh: i1, %bcx: buffer, %weight: buffer, %state: buffer, %out: buffer) {
   %token = index.assume %token0 [range(%token0, 0, 511), lt(%token0, %tokens)] : index
   %zero = index.constant 0 : offset
   %zero_f = scalar.constant 0.0 : f32
   %inside = index.cmp ult, %token, %length : index
   %go = scalar.andi %valid, %inside : i1
-  %out_view = buffer.view %out[%zero] : buffer -> view<[%tokens]x2048xf32>
+  %out_view = buffer.view %out[%zero] : buffer -> view<[%tokens]x[%width]xf32>
   scf.if %go {
-    %hist_view = buffer.view %state[%history_origin] : buffer -> view<2x2048xf32>
-    %bcx_view = buffer.view %bcx[%zero] : buffer -> view<[%tokens]x3x2048xf32>
-    %w_view = buffer.view %weight[%zero] : buffer -> view<2048x3xf32>
-    %w0 = view.load %w_view[%ch, 0] : view<2048x3xf32> -> f32
+    %hist_view = buffer.view %state[%history_origin] : buffer -> view<2x[%width]xf32>
+    %bcx_view = buffer.view %bcx[%zero] : buffer -> view<[%tokens]x3x[%width]xf32>
+    %w_view = buffer.view %weight[%zero] : buffer -> view<[%width]x3xf32>
+    %w0 = view.load %w_view[%ch, 0] : view<[%width]x3xf32> -> f32
     %back0 = index.constant 2 : index
     %has0 = index.cmp uge, %token, %back0 : index
     %x0 = scf.if %has0 -> (f32) {
       %src0 = index.sub %token, %back0 : index
       %bsrc0 = index.assume %src0 [lt(%src0, %tokens)] : index
-      %bb0 = view.load %bcx_view[%bsrc0, 0, %ch] : view<[%tokens]x3x2048xf32> -> f32
-      %xx0 = view.load %bcx_view[%bsrc0, 2, %ch] : view<[%tokens]x3x2048xf32> -> f32
+      %bb0 = view.load %bcx_view[%bsrc0, 0, %ch] : view<[%tokens]x3x[%width]xf32> -> f32
+      %xx0 = view.load %bcx_view[%bsrc0, 2, %ch] : view<[%tokens]x3x[%width]xf32> -> f32
       %v0 = scalar.mulf %bb0, %xx0 : f32
       scf.yield %v0 : f32
     } else {
@@ -55,20 +55,20 @@ func.def inline @llm.convolution.shortconv3_row(%tokens: index, %token0: index, 
         %hk0a = index.constant 0 : index
         %hk0b = index.add %hk0a, %token : index
         %hk0 = index.assume %hk0b [range(%hk0b, 0, 1)] : index
-        %hv0 = view.load %hist_view[%hk0, %ch] : view<2x2048xf32> -> f32
+        %hv0 = view.load %hist_view[%hk0, %ch] : view<2x[%width]xf32> -> f32
         scf.yield %hv0 : f32
       }
       scf.yield %h0 : f32
     }
     %acc0 = scalar.fmaf %w0, %x0, %zero_f : f32
-    %w1 = view.load %w_view[%ch, 1] : view<2048x3xf32> -> f32
+    %w1 = view.load %w_view[%ch, 1] : view<[%width]x3xf32> -> f32
     %back1 = index.constant 1 : index
     %has1 = index.cmp uge, %token, %back1 : index
     %x1 = scf.if %has1 -> (f32) {
       %src1 = index.sub %token, %back1 : index
       %bsrc1 = index.assume %src1 [lt(%src1, %tokens)] : index
-      %bb1 = view.load %bcx_view[%bsrc1, 0, %ch] : view<[%tokens]x3x2048xf32> -> f32
-      %xx1 = view.load %bcx_view[%bsrc1, 2, %ch] : view<[%tokens]x3x2048xf32> -> f32
+      %bb1 = view.load %bcx_view[%bsrc1, 0, %ch] : view<[%tokens]x3x[%width]xf32> -> f32
+      %xx1 = view.load %bcx_view[%bsrc1, 2, %ch] : view<[%tokens]x3x[%width]xf32> -> f32
       %v1 = scalar.mulf %bb1, %xx1 : f32
       scf.yield %v1 : f32
     } else {
@@ -78,20 +78,20 @@ func.def inline @llm.convolution.shortconv3_row(%tokens: index, %token0: index, 
         %hk1a = index.constant 1 : index
         %hk1b = index.add %hk1a, %token : index
         %hk1 = index.assume %hk1b [range(%hk1b, 0, 1)] : index
-        %hv1 = view.load %hist_view[%hk1, %ch] : view<2x2048xf32> -> f32
+        %hv1 = view.load %hist_view[%hk1, %ch] : view<2x[%width]xf32> -> f32
         scf.yield %hv1 : f32
       }
       scf.yield %h1 : f32
     }
     %acc1 = scalar.fmaf %w1, %x1, %acc0 : f32
-    %w2 = view.load %w_view[%ch, 2] : view<2048x3xf32> -> f32
+    %w2 = view.load %w_view[%ch, 2] : view<[%width]x3xf32> -> f32
     %back2 = index.constant 0 : index
     %has2 = index.cmp uge, %token, %back2 : index
     %x2 = scf.if %has2 -> (f32) {
       %src2 = index.sub %token, %back2 : index
       %bsrc2 = index.assume %src2 [lt(%src2, %tokens)] : index
-      %bb2 = view.load %bcx_view[%bsrc2, 0, %ch] : view<[%tokens]x3x2048xf32> -> f32
-      %xx2 = view.load %bcx_view[%bsrc2, 2, %ch] : view<[%tokens]x3x2048xf32> -> f32
+      %bb2 = view.load %bcx_view[%bsrc2, 0, %ch] : view<[%tokens]x3x[%width]xf32> -> f32
+      %xx2 = view.load %bcx_view[%bsrc2, 2, %ch] : view<[%tokens]x3x[%width]xf32> -> f32
       %v2 = scalar.mulf %bb2, %xx2 : f32
       scf.yield %v2 : f32
     } else {
@@ -101,37 +101,37 @@ func.def inline @llm.convolution.shortconv3_row(%tokens: index, %token0: index, 
         %hk2a = index.constant 2 : index
         %hk2b = index.add %hk2a, %token : index
         %hk2 = index.assume %hk2b [range(%hk2b, 0, 1)] : index
-        %hv2 = view.load %hist_view[%hk2, %ch] : view<2x2048xf32> -> f32
+        %hv2 = view.load %hist_view[%hk2, %ch] : view<2x[%width]xf32> -> f32
         scf.yield %hv2 : f32
       }
       scf.yield %h2 : f32
     }
     %acc2 = scalar.fmaf %w2, %x2, %acc1 : f32
-    %cc = view.load %bcx_view[%token, 1, %ch] : view<[%tokens]x3x2048xf32> -> f32
+    %cc = view.load %bcx_view[%token, 1, %ch] : view<[%tokens]x3x[%width]xf32> -> f32
     %y = scalar.mulf %cc, %acc2 : f32
-    view.store %y, %out_view[%token, %ch] : f32, view<[%tokens]x2048xf32>
+    view.store %y, %out_view[%token, %ch] : f32, view<[%tokens]x[%width]xf32>
   } else {
-    view.store %zero_f, %out_view[%token, %ch] : f32, view<[%tokens]x2048xf32>
+    view.store %zero_f, %out_view[%token, %ch] : f32, view<[%tokens]x[%width]xf32>
   }
   func.return
 }
 
-func.def inline @llm.convolution.shortconv3_publish(%tokens: index, %ch: index, %history_origin: offset, %valid: i1, %length: index, %fresh: i1, %bcx: buffer, %state: buffer) {
+func.def inline @llm.convolution.shortconv3_publish(%tokens: index, %width: index, %ch: index, %history_origin: offset, %valid: i1, %length: index, %fresh: i1, %bcx: buffer, %state: buffer) {
   %zero = index.constant 0 : offset
   %zero_i = index.constant 0 : index
   %zero_f = scalar.constant 0.0 : f32
   scf.if %valid {
-    %old_view = buffer.view %state[%history_origin] : buffer -> view<2x2048xf32>
-    %new_view = buffer.view %state[%history_origin] : buffer -> view<2x2048xf32>
-    %bcx_view = buffer.view %bcx[%zero] : buffer -> view<[%tokens]x3x2048xf32>
+    %old_view = buffer.view %state[%history_origin] : buffer -> view<2x[%width]xf32>
+    %new_view = buffer.view %state[%history_origin] : buffer -> view<2x[%width]xf32>
+    %bcx_view = buffer.view %bcx[%zero] : buffer -> view<[%tokens]x3x[%width]xf32>
     %need0 = index.constant 2 : index
     %has0 = index.cmp uge, %length, %need0 : index
     %val0 = scf.if %has0 -> (f32) {
       %off0a = index.add %zero_i, %length : index
       %src0 = index.sub %off0a, %need0 : index
       %bsrc0 = index.assume %src0 [lt(%src0, %tokens)] : index
-      %bb0 = view.load %bcx_view[%bsrc0, 0, %ch] : view<[%tokens]x3x2048xf32> -> f32
-      %xx0 = view.load %bcx_view[%bsrc0, 2, %ch] : view<[%tokens]x3x2048xf32> -> f32
+      %bb0 = view.load %bcx_view[%bsrc0, 0, %ch] : view<[%tokens]x3x[%width]xf32> -> f32
+      %xx0 = view.load %bcx_view[%bsrc0, 2, %ch] : view<[%tokens]x3x[%width]xf32> -> f32
       %v0 = scalar.mulf %bb0, %xx0 : f32
       scf.yield %v0 : f32
     } else {
@@ -141,7 +141,7 @@ func.def inline @llm.convolution.shortconv3_publish(%tokens: index, %ch: index, 
         %hk0a = index.constant 0 : index
         %hk0b = index.add %hk0a, %length : index
         %hk0 = index.assume %hk0b [range(%hk0b, 0, 1)] : index
-        %hv0 = view.load %old_view[%hk0, %ch] : view<2x2048xf32> -> f32
+        %hv0 = view.load %old_view[%hk0, %ch] : view<2x[%width]xf32> -> f32
         scf.yield %hv0 : f32
       }
       scf.yield %o0 : f32
@@ -152,8 +152,8 @@ func.def inline @llm.convolution.shortconv3_publish(%tokens: index, %ch: index, 
       %off1a = index.add %zero_i, %length : index
       %src1 = index.sub %off1a, %need1 : index
       %bsrc1 = index.assume %src1 [lt(%src1, %tokens)] : index
-      %bb1 = view.load %bcx_view[%bsrc1, 0, %ch] : view<[%tokens]x3x2048xf32> -> f32
-      %xx1 = view.load %bcx_view[%bsrc1, 2, %ch] : view<[%tokens]x3x2048xf32> -> f32
+      %bb1 = view.load %bcx_view[%bsrc1, 0, %ch] : view<[%tokens]x3x[%width]xf32> -> f32
+      %xx1 = view.load %bcx_view[%bsrc1, 2, %ch] : view<[%tokens]x3x[%width]xf32> -> f32
       %v1 = scalar.mulf %bb1, %xx1 : f32
       scf.yield %v1 : f32
     } else {
@@ -163,24 +163,25 @@ func.def inline @llm.convolution.shortconv3_publish(%tokens: index, %ch: index, 
         %hk1a = index.constant 1 : index
         %hk1b = index.add %hk1a, %length : index
         %hk1 = index.assume %hk1b [range(%hk1b, 0, 1)] : index
-        %hv1 = view.load %old_view[%hk1, %ch] : view<2x2048xf32> -> f32
+        %hv1 = view.load %old_view[%hk1, %ch] : view<2x[%width]xf32> -> f32
         scf.yield %hv1 : f32
       }
       scf.yield %o1 : f32
     }
-    view.store %val0, %new_view[0, %ch] : f32, view<2x2048xf32>
-    view.store %val1, %new_view[1, %ch] : f32, view<2x2048xf32>
+    view.store %val0, %new_view[0, %ch] : f32, view<2x[%width]xf32>
+    view.store %val1, %new_view[1, %ch] : f32, view<2x[%width]xf32>
   }
   func.return
 }
 
-kernel.def @llm.convolution.shortconv3_compute(%rows0: index) {
+kernel.def @llm.convolution.shortconv3_compute(%rows0: index, %width0: index) {
   %rows = index.assume %rows0 [range(%rows0, 1, 512)] : index
   %one = index.constant 1 : index
   %threads = index.constant 256 : index
-  %blocks = index.constant 8 : index
+  %width = index.assume %width0 [range(%width0, 256, 8192), multiple_of(%width0, 256)] : index
+  %blocks = index.div %width, %threads : index
   kernel.launch.config workgroups(%rows, %blocks, %one) workgroup_size(%threads, %one, %one) : index
-} launch(%rows0: index, %history_origin: offset, %control_origin: offset, %count: buffer, %epoch: buffer, %bcx: buffer, %weight: buffer, %state: buffer, %out: buffer) {
+} launch(%rows0: index, %width: index, %history_origin: offset, %control_origin: offset, %count: buffer, %epoch: buffer, %bcx: buffer, %weight: buffer, %state: buffer, %out: buffer) {
   %tokens = index.assume %rows0 [range(%rows0, 1, 512)] : index
   %token0 = kernel.workgroup.id<x> : index
   %token = index.assume %token0 [range(%token0, 0, 511), lt(%token0, %tokens)] : index
@@ -189,42 +190,44 @@ kernel.def @llm.convolution.shortconv3_compute(%rows0: index) {
   %threads = index.constant 256 : index
   %block_start = index.mul %block, %threads : index
   %ch0 = index.add %block_start, %lane : index
-  %ch = index.assume %ch0 [range(%ch0, 0, 2047)] : index
+  %ch = index.assume %ch0 [lt(%ch0, %width)] : index
   %valid, %length, %fresh = func.call @llm.convolution.shortconv3_control(%tokens, %control_origin, %count, %epoch) : (index, offset, buffer, buffer) -> (i1, index, i1)
-  func.call @llm.convolution.shortconv3_row(%tokens, %token, %ch, %history_origin, %valid, %length, %fresh, %bcx, %weight, %state, %out) : (index, index, index, offset, i1, index, i1, buffer, buffer, buffer, buffer)
+  func.call @llm.convolution.shortconv3_row(%tokens, %width, %token, %ch, %history_origin, %valid, %length, %fresh, %bcx, %weight, %state, %out) : (index, index, index, index, offset, i1, index, i1, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
-kernel.def @llm.convolution.shortconv3_commit(%rows0: index) {
+kernel.def @llm.convolution.shortconv3_commit(%rows0: index, %width0: index) {
   %one = index.constant 1 : index
   %threads = index.constant 256 : index
-  %blocks = index.constant 8 : index
+  %width = index.assume %width0 [range(%width0, 256, 8192), multiple_of(%width0, 256)] : index
+  %blocks = index.div %width, %threads : index
   kernel.launch.config workgroups(%one, %blocks, %one) workgroup_size(%threads, %one, %one) : index
-} launch(%rows0: index, %history_origin: offset, %control_origin: offset, %count: buffer, %epoch: buffer, %bcx: buffer, %state: buffer) {
+} launch(%rows0: index, %width: index, %history_origin: offset, %control_origin: offset, %count: buffer, %epoch: buffer, %bcx: buffer, %state: buffer) {
   %tokens = index.assume %rows0 [range(%rows0, 1, 512)] : index
   %block = kernel.workgroup.id<y> : index
   %lane = kernel.workitem.id<x> : index
   %threads = index.constant 256 : index
   %block_start = index.mul %block, %threads : index
   %ch0 = index.add %block_start, %lane : index
-  %ch = index.assume %ch0 [range(%ch0, 0, 2047)] : index
+  %ch = index.assume %ch0 [lt(%ch0, %width)] : index
   %valid, %length, %fresh = func.call @llm.convolution.shortconv3_control(%tokens, %control_origin, %count, %epoch) : (index, offset, buffer, buffer) -> (i1, index, i1)
-  func.call @llm.convolution.shortconv3_publish(%tokens, %ch, %history_origin, %valid, %length, %fresh, %bcx, %state) : (index, index, offset, i1, index, i1, buffer, buffer)
+  func.call @llm.convolution.shortconv3_publish(%tokens, %width, %ch, %history_origin, %valid, %length, %fresh, %bcx, %state) : (index, index, index, offset, i1, index, i1, buffer, buffer)
   kernel.return
 }
 
 // Group zero processes both rows that can read incoming history. Within a
 // channel, the same lane completes both reads before publishing its history.
 // Remaining groups read only current input, so they can run concurrently.
-kernel.def @llm.convolution.shortconv3_in_place(%rows: index) {
+kernel.def @llm.convolution.shortconv3_in_place(%rows: index, %width0: index) {
   %capacity = index.assume %rows [range(%rows, 1, 64)] : index
   %one = index.constant 1 : index
   %other_rows = index.sub %capacity, %one : index
   %groups = index.max %one, %other_rows : index
   %threads = index.constant 256 : index
-  %blocks = index.constant 8 : index
+  %width = index.assume %width0 [range(%width0, 256, 8192), multiple_of(%width0, 256)] : index
+  %blocks = index.div %width, %threads : index
   kernel.launch.config workgroups(%groups, %blocks, %one) workgroup_size(%threads, %one, %one) : index
-} launch(%rows0: index, %history_origin: offset, %control_origin: offset, %count: buffer, %epoch: buffer, %bcx: buffer, %weight: buffer, %state: buffer, %out: buffer) {
+} launch(%rows0: index, %width: index, %history_origin: offset, %control_origin: offset, %count: buffer, %epoch: buffer, %bcx: buffer, %weight: buffer, %state: buffer, %out: buffer) {
   %tokens = index.assume %rows0 [range(%rows0, 1, 64)] : index
   %group = kernel.workgroup.id<x> : index
   %block = kernel.workgroup.id<y> : index
@@ -232,35 +235,35 @@ kernel.def @llm.convolution.shortconv3_in_place(%rows: index) {
   %threads = index.constant 256 : index
   %block_start = index.mul %block, %threads : index
   %channel = index.add %block_start, %lane : index
-  %ch = index.assume %channel [range(%channel, 0, 2047)] : index
+  %ch = index.assume %channel [lt(%channel, %width)] : index
   %zero = index.constant 0 : index
   %one = index.constant 1 : index
   %first = index.cmp eq, %group, %zero : index
   %shift = scf.select %first, %zero, %one : index
   %row = index.add %group, %shift : index
   %valid, %length, %fresh = func.call @llm.convolution.shortconv3_control(%tokens, %control_origin, %count, %epoch) : (index, offset, buffer, buffer) -> (i1, index, i1)
-  func.call @llm.convolution.shortconv3_row(%tokens, %row, %ch, %history_origin, %valid, %length, %fresh, %bcx, %weight, %state, %out) : (index, index, index, offset, i1, index, i1, buffer, buffer, buffer, buffer)
+  func.call @llm.convolution.shortconv3_row(%tokens, %width, %row, %ch, %history_origin, %valid, %length, %fresh, %bcx, %weight, %state, %out) : (index, index, index, index, offset, i1, index, i1, buffer, buffer, buffer, buffer)
   scf.if %first {
     %multiple = index.cmp ugt, %tokens, %one : index
     scf.if %multiple {
-      func.call @llm.convolution.shortconv3_row(%tokens, %one, %ch, %history_origin, %valid, %length, %fresh, %bcx, %weight, %state, %out) : (index, index, index, offset, i1, index, i1, buffer, buffer, buffer, buffer)
+      func.call @llm.convolution.shortconv3_row(%tokens, %width, %one, %ch, %history_origin, %valid, %length, %fresh, %bcx, %weight, %state, %out) : (index, index, index, index, offset, i1, index, i1, buffer, buffer, buffer, buffer)
     }
-    func.call @llm.convolution.shortconv3_publish(%tokens, %ch, %history_origin, %valid, %length, %fresh, %bcx, %state) : (index, index, offset, i1, index, i1, buffer, buffer)
+    func.call @llm.convolution.shortconv3_publish(%tokens, %width, %ch, %history_origin, %valid, %length, %fresh, %bcx, %state) : (index, index, index, offset, i1, index, i1, buffer, buffer)
   }
   kernel.return
 }
 
-command.def @llm.convolution.shortconv3(%rows: index, %history_origin: offset, %control_origin: offset) launch(%count: buffer, %epoch: buffer, %bcx: buffer, %weight: buffer, %state: buffer, %out: buffer) where [range(%rows, 1, 512)] {
+command.def @llm.convolution.shortconv3(%rows: index, %width: index, %history_origin: offset, %control_origin: offset) launch(%count: buffer, %epoch: buffer, %bcx: buffer, %weight: buffer, %state: buffer, %out: buffer) where [range(%rows, 1, 512), range(%width, 256, 8192), multiple_of(%width, 256)] {
   %one = index.constant 1 : index
   %block = index.constant 64 : index
   %singleton = index.cmp eq, %rows, %one : index
   %full_block = index.cmp eq, %rows, %block : index
   %fused = scalar.ori %singleton, %full_block : i1
   scf.if %fused {
-    kernel.launch @llm.convolution.shortconv3_in_place[%rows](%rows, %history_origin, %control_origin, %count, %epoch, %bcx, %weight, %state, %out) : [index](index, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer)
+    kernel.launch @llm.convolution.shortconv3_in_place[%rows, %width](%rows, %width, %history_origin, %control_origin, %count, %epoch, %bcx, %weight, %state, %out) : [index, index](index, index, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer)
   } else {
-    kernel.launch @llm.convolution.shortconv3_compute[%rows](%rows, %history_origin, %control_origin, %count, %epoch, %bcx, %weight, %state, %out) : [index](index, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer)
-    kernel.launch @llm.convolution.shortconv3_commit[%rows](%rows, %history_origin, %control_origin, %count, %epoch, %bcx, %state) : [index](index, offset, offset, buffer, buffer, buffer, buffer)
+    kernel.launch @llm.convolution.shortconv3_compute[%rows, %width](%rows, %width, %history_origin, %control_origin, %count, %epoch, %bcx, %weight, %state, %out) : [index, index](index, index, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer)
+    kernel.launch @llm.convolution.shortconv3_commit[%rows, %width](%rows, %width, %history_origin, %control_origin, %count, %epoch, %bcx, %state) : [index, index](index, index, offset, offset, buffer, buffer, buffer, buffer)
   }
   command.return
 }

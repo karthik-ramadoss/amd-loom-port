@@ -13,43 +13,45 @@
 
 namespace hrx::loom_port {
 namespace {
+// Plain message framing and generation prompt from llama.cpp's ChatML default.
+constexpr std::string_view kBuiltinChatMl =
+    "{%- for message in messages -%}"
+    "{{- '<|im_start|>' + message.role + '\\n' + message.content + '<|im_end|>\\n' -}}"
+    "{%- endfor -%}"
+    "{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\\n' -}}{%- endif -%}";
+constexpr std::string_view kBuiltinChatMlWarning =
+    "WARNING: GGUF has no chat template. Using the built-in plain ChatML template.";
+
 bool Fail(std::string *error, const std::string &message) {
   if (error)
     *error = message;
   return false;
 }
-bool TemplateError(const jinja::Diagnostic &diagnostic, std::string *error) {
-  return Fail(error, diagnostic.source_name + ":" +
-                         std::to_string(diagnostic.line) + ":" +
-                         std::to_string(diagnostic.column) + ": " +
-                         diagnostic.message);
-}
-} // namespace
-bool PrepareGeneratedText(
+bool PrepareTemplate(
     const ChatTemplateSelection &selected, FILE *gguf,
     const model::TextMetadata &metadata,
     const std::optional<PublicationTokenFacts> &publication,
     std::string_view tokenizer_json,
     const hrx::text::serve::TemplateAnalysisOptions &analysis_options,
     PreparedTextControl *out, std::string *error,
-    std::string_view gguf_tokenizer_source) {
+    std::string_view gguf_tokenizer_source, jinja::Diagnostic &diagnostic) {
   if (!out || !gguf)
     return Fail(error, "generated text preparation needs GGUF and output");
 
-  jinja::Diagnostic diagnostic;
   std::unique_ptr<jinja::SourceTemplate> source;
   jinja::GeneratedTemplate renderer;
   if (!hrx::text::serve::PrepareTextSource(selected.source_text,
                                            selected.source_key, &source,
                                            &renderer, &diagnostic))
-    return TemplateError(diagnostic, error);
+    return Fail(error, jinja::FormatDiagnostic(diagnostic));
 
   TokenConventions conventions;
   std::string derived_json;
   if (!ResolveTokenConventions(gguf, metadata, &conventions, error))
     return false;
-  if (!MaterializeTokenizer(tokenizer_json, conventions, &derived_json,
-                            error)) {
+  NativeTokenizer tokenizer;
+  if (!MaterializeTokenizer(tokenizer_json, conventions, &derived_json, error,
+                            &tokenizer)) {
     if (error && !gguf_tokenizer_source.empty())
       *error = std::string(gguf_tokenizer_source) + ": " + *error +
                "; supply --tokenizer to override";
@@ -64,14 +66,14 @@ bool PrepareGeneratedText(
   PreparedTokenBindings token_bindings;
   if (!PrepareTokenBindings(renderer.external_bindings, metadata,
                             tokenizer_json, &token_bindings, error,
-                            visible_controls))
+                            visible_controls, std::move(tokenizer)))
     return false;
   hrx::text::analysis::TextFormatBindings globals;
   globals.strings = token_bindings.globals();
   hrx::text::serve::AnalyzedTemplate analyzed;
   if (!hrx::text::serve::internal::AnalyzeTemplate(
           *source, renderer, globals, analysis_options, &analyzed, &diagnostic))
-    return TemplateError(diagnostic, error);
+    return Fail(error, jinja::FormatDiagnostic(diagnostic));
 
   std::vector<std::string> frame_suffixes;
   frame_suffixes.reserve(analyzed.format.alternatives.size());
@@ -79,10 +81,11 @@ bool PrepareGeneratedText(
     frame_suffixes.insert(frame_suffixes.end(), format.frame_endings.begin(),
                           format.frame_endings.end());
   BoundTokenPolicy tokens;
+  const bool builtin_chatml = selected.source_key == kBuiltinChatMlSourceKey;
   // The output parsers consume marker bytes, not individual token IDs. They
   // impose no additional atomic-token requirements on template literals.
   if (!FinalizeTokenPolicy(gguf, token_bindings, metadata, publication,
-                           frame_suffixes, {}, &tokens, error))
+                           frame_suffixes, {}, &tokens, error, builtin_chatml))
     return false;
 
   if (!publication) {
@@ -96,7 +99,8 @@ bool PrepareGeneratedText(
       host.effective_stops = conventions.stops;
       host.canonical_terminal = terminal;
       if (!FinalizeTokenPolicy(gguf, token_bindings, metadata, host,
-                               frame_suffixes, {}, &tokens, error))
+                               frame_suffixes, {}, &tokens, error,
+                               builtin_chatml))
         return false;
     }
   }
@@ -120,7 +124,7 @@ bool PrepareGeneratedText(
           tokens.common_frame_terminal ? std::string_view(tokens.terminal.piece)
                                        : std::string_view(),
           &combined, &diagnostic))
-    return TemplateError(diagnostic, error);
+    return Fail(error, jinja::FormatDiagnostic(diagnostic));
 
   PreparedTextControl prepared;
   conventions.terminal = tokens.terminal;
@@ -137,6 +141,57 @@ bool PrepareGeneratedText(
   prepared.roots = {"chat_begin",    "chat_message",   "chat_end",
                     "complete_text", "render_tool",    "output_next",
                     "parse_tools",   "chat_reasoning", "prepare_input"};
+  *out = std::move(prepared);
+  if (error)
+    error->clear();
+  return true;
+}
+
+} // namespace
+
+bool PrepareGeneratedText(
+    const ChatTemplateSelection &selected, FILE *gguf,
+    const model::TextMetadata &metadata,
+    const std::optional<PublicationTokenFacts> &publication,
+    std::string_view tokenizer_json,
+    const hrx::text::serve::TemplateAnalysisOptions &analysis_options,
+    PreparedTextControl *out, std::string *error,
+    std::string_view gguf_tokenizer_source,
+    const std::optional<std::string> &fallback_file) {
+  jinja::Diagnostic primary;
+  if (PrepareTemplate(selected, gguf, metadata, publication, tokenizer_json,
+                      analysis_options, out, error, gguf_tokenizer_source,
+                      primary)) {
+    if (selected.source_key == kBuiltinChatMlSourceKey) {
+      out->fallback_warning = kBuiltinChatMlWarning;
+      out->token_conventions_json.insert(
+          1, R"("missing_gguf_chat_template":true,)");
+    }
+    return true;
+  }
+  if (!fallback_file || !primary.unsupported)
+    return false;
+
+  ChatTemplateSelection fallback;
+  PreparedTextControl prepared;
+  jinja::Diagnostic fallback_diagnostic;
+  std::string fallback_error;
+  if (!SelectChatTemplateSource(metadata, {}, &fallback, &fallback_error,
+                                fallback_file) ||
+      !PrepareTemplate(fallback, gguf, metadata, publication, tokenizer_json,
+                       analysis_options, &prepared, &fallback_error,
+                       gguf_tokenizer_source, fallback_diagnostic))
+    return Fail(error,
+                jinja::FormatDiagnostic(primary) +
+                    "\nTemporary fallback also failed: " + fallback_error);
+
+  prepared.fallback_warning =
+      "WARNING: temporary chat-template fallback used. Output uses the explicit "
+      "local fallback template.\n" +
+      jinja::FormatDiagnostic(primary);
+  prepared.fallback_source = std::move(fallback.source_text);
+  prepared.token_conventions_json.insert(
+      1, R"("temporary_chat_template_fallback":true,)");
   *out = std::move(prepared);
   if (error)
     error->clear();
@@ -208,6 +263,14 @@ bool SelectChatTemplateSource(const model::TextMetadata &metadata,
                         "named chat templates require an explicit selection");
           selected = &candidate;
         }
+    }
+    if (!selected && metadata.templates.empty() &&
+        metadata.named_template_order.empty()) {
+      *out = {std::string(kBuiltinChatMlSourceKey), std::nullopt,
+              std::string(kBuiltinChatMl)};
+      if (error)
+        error->clear();
+      return true;
     }
     if (!selected)
       return Fail(error, "GGUF has no selectable chat template");

@@ -1,0 +1,35 @@
+{#- Copyright 2026 AMD ROCm™ Software
+    SPDX-License-Identifier: MIT -#}
+{%- macro flatten(value) -%}
+  {%- if value is string -%}
+    {{- value -}}
+  {%- else -%}
+    {%- for item in value -%}
+      {{- item.text -}}
+    {%- endfor -%}
+  {%- endif -%}
+{%- endmacro -%}
+{%- for entry in messages -%}
+  {{- '[' ~ entry.role ~ ']' -}}
+  {%- if entry.role == 'assistant' -%}
+    {%- if entry.content is defined -%}
+      {%- set result = flatten(entry.content) -%}
+      {%- if entry.tool_calls is defined and result.endswith('!') -%}
+        {{- result[:(result|length) - 1] -}}
+      {%- else -%}
+        {{- result -}}
+      {%- endif -%}
+    {%- endif -%}
+    {%- if entry.tool_calls is defined -%}
+      {%- for call in entry.tool_calls -%}
+        {{- '[call]' ~ call.function.name ~ '[args]' ~ call.function.arguments|tojson ~ '[/call]' -}}
+      {%- endfor -%}
+    {%- endif -%}
+  {%- else -%}
+    {{- flatten(entry.content) -}}
+  {%- endif -%}
+  {{- '[/' ~ entry.role ~ ']' -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+  {{- '[assistant]' -}}
+{%- endif -%}

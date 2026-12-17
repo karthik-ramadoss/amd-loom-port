@@ -154,6 +154,7 @@ genrule(
     srcs = [
         "h64_programs.loom",
         ":h64_reference_data",
+        "//lib/kernels/attention:qk_rope_store.loom",
         "//lib/kernels/decoder:implementation_sources",
     ],
     output_format = format,
@@ -756,6 +757,30 @@ genrule(
     "text",
     "bc",
 ]]
+
+genrule(
+    name = "repeated_stack_fixtures",
+    srcs = [
+        "qk_rope_store_fixtures.py",
+        "repeated_stack_fixture.py",
+    ],
+    outs = ["repeated_stack_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location repeated_stack_fixture.py) $@",
+)
+
+loom_provider_checks(
+    name = "repeated_stack",
+    checks = [":repeated_stack_fixtures"],
+    declarations = "//lib/serving:model_config.loom",
+    execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    parity = True,
+    provider_name = "repeated_stack_provider",
+    provider_srcs = [
+        "//lib/kernels/epoch:active_rows.loom",
+        "//lib/kernels/normalization:rmsnorm_row.loom",
+        "//lib/programs/decoder:repeated_stack.loom",
+    ],
+)
 
 # One donor-window case before production adapter/state qualification.
 genrule(
@@ -1624,3 +1649,51 @@ _GPU_PREFILL_CASES = {
     "text",
     "bc",
 ]]
+
+genrule(
+    name = "grouped_rmsnorm_fixtures",
+    testonly = True,
+    srcs = [
+        "grouped_rmsnorm_fixtures.py",
+        "qk_rope_store_fixtures.py",
+    ],
+    outs = ["grouped_rmsnorm_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) -B $(location grouped_rmsnorm_fixtures.py) $@",
+)
+
+loom_provider_checks(
+    name = "grouped_rmsnorm",
+    checks = [":grouped_rmsnorm_fixtures"],
+    execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    provider_name = "grouped_rmsnorm_provider",
+    provider_srcs = [
+        "//lib/kernels/normalization:grouped_rmsnorm.loom",
+        "//lib/kernels/normalization:rmsnorm_row.loom",
+    ],
+)
+
+genrule(
+    name = "kda_fixtures",
+    testonly = True,
+    srcs = [
+        "kda_fixtures.py",
+        "//lib/kernels/attention/testing/latent_prefix:fixtures.py",
+        "//lib/programs/ffn/testing/routed:real_weight_generator",
+    ],
+    outs = ["kda_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location kda_fixtures.py) $(location //lib/kernels/attention/testing/latent_prefix:fixtures.py) $(locations //lib/programs/ffn/testing/routed:real_weight_generator) $@",
+)
+
+loom_provider_checks(
+    name = "kda",
+    args = ["--sanitizer=access"],
+    checks = [":kda_fixtures"],
+    execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    parity = True,
+    provider_name = "kda_provider",
+    provider_srcs = [
+        "//lib/kernels/decoder:kda.loom",
+        "//lib/platforms/amdgpu/gfx11:targets.loom",
+        "//lib/programs/decoder:kda.loom",
+    ],
+)

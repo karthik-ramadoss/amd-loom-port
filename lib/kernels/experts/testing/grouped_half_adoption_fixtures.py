@@ -14,15 +14,30 @@ def generate(paths, destination):
 
     text = []
     with tempfile.TemporaryDirectory() as scratch:
-        for rows, counts in (
-            (2, (1,)),
-            (17, (0, 1, 8, 16, 17)),
-            (64, (0, 1, 8, 16, 17, 63, 64)),
-            (128, (65,)),
-        ):
+        cases = (
+            (2, (1, 2), None),
+            (4, (4,), ("mxfp4",)),
+            (7, (7,), ("mxfp4",)),
+            (8, (8,), ("mxfp4",)),
+            (15, (15,), ("mxfp4",)),
+            (16, (15, 16), ("mxfp4",)),
+            (17, (0, 1, 8, 16, 17), None),
+            (31, (16, 31), ("mxfp4",)),
+            (32, (2, 4, 7, 8, 15, 16), ("mxfp4",)),
+            (64, (0, 1, 8, 16, 17, 63, 64), None),
+            (128, (65,), None),
+        )
+        for rows, counts, families in cases:
             path = Path(scratch) / f"m{rows}.loom"
             composition.generate(
-                paths, path, tokens=rows, selected=True, active_cases=counts
+                paths,
+                path,
+                tokens=rows,
+                selected=True,
+                active_cases=counts,
+                families=families,
+                balanced_ids=rows == 31,
+                mxfp4_minimum=16 if 16 <= rows <= 32 else None,
             )
             text.extend(path.read_text().splitlines())
     # Every capacity calls the same typed APIs and weighted combine contract.

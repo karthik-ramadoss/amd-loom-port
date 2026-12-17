@@ -173,8 +173,10 @@ TEST(Qwen3MoeMaterialization, PublicEpochConsumesExpertsAndActualOutputPolicy) {
                   std::string::npos);
         const char *down = rows == 1 ? "llm.experts.indexed_down_w1_decode"
                                      : "llm.experts.indexed_down_w1_small";
-        for (const char *kernel : {"llm.experts.pack_split_q8_small",
-                                   "llm.experts.indexed_swiglu_w2_small", down})
+        const char *swiglu = rows == 1 ? "llm.experts.indexed_swiglu_split_q8"
+                                       : "llm.experts.indexed_swiglu_w2_small";
+        for (const char *kernel :
+             {"llm.experts.pack_split_q8_small", swiglu, down})
           EXPECT_NE(text.find(std::string("kernel.launch @") + kernel + "["),
                     std::string::npos)
               << kernel;
@@ -186,7 +188,19 @@ TEST(Qwen3MoeMaterialization, PublicEpochConsumesExpertsAndActualOutputPolicy) {
         EXPECT_EQ(
             text.find("kernel.launch @llm.routing.weighted_topk_residual[") !=
                 std::string::npos,
-            rows != 512);
+            rows != 1 && rows != 512);
+        constexpr const char *accumulate =
+            "llm.experts.indexed_down_accumulate";
+        if (rows == 1) {
+          EXPECT_TRUE(HasIndexedDownCodec(text, accumulate, q8 ? 12 : 14));
+          EXPECT_EQ(
+              text.find("kernel.launch @llm.experts.indexed_swiglu_w2_small["),
+              std::string::npos);
+        } else {
+          EXPECT_EQ(
+              text.find(std::string("kernel.launch @") + accumulate + "["),
+              std::string::npos);
+        }
         EXPECT_EQ(
             text.find("kernel.launch @llm.routing.softmax_top8_parallel(") !=
                 std::string::npos,
@@ -213,7 +227,7 @@ TEST(Qwen3MoeMaterialization, PublicEpochConsumesExpertsAndActualOutputPolicy) {
                       std::string::npos,
                   rows == 1);
         EXPECT_TRUE(HasIndexedDownCodec(text, down, 12));
-        if (!q8)
+        if (!q8 && rows != 1)
           EXPECT_TRUE(HasIndexedDownCodec(text, down, 14));
         EXPECT_EQ(text.find(".ffn_gate.weight\""), std::string::npos);
         EXPECT_EQ(text.find(".ffn_up.weight\""), std::string::npos);
