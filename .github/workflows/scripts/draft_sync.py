@@ -325,6 +325,7 @@ def process_checkpoint(
         record["revision"] = source["revision"]
 
         pkg_dir = model_work / "package"
+        export_started = time.monotonic()
         try:
             proc = export_fn(
                 loom_port,
@@ -347,6 +348,7 @@ def process_checkpoint(
         finally:
             shutil.rmtree(model_work / "source" / "checkpoint", ignore_errors=True)
 
+        record["export_seconds"] = round(time.monotonic() - export_started, 1)
         log_text = getattr(proc, "stdout", "") or ""
         (logs_dir / f"{name}.log").write_text(log_text, "utf-8")
         if proc.returncode != 0:
