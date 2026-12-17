@@ -63,6 +63,34 @@ class ClassifyTest(unittest.TestCase):
         )
 
 
+class FullSyncTest(unittest.TestCase):
+    def test_only_draft_sync_defaults_are_full(self):
+        full = dict(report_coverage.FULL_SYNC, models=[])
+        self.assertIsNone(report_coverage.not_full(full))
+        for change in (
+            {"dry_run": True},
+            {"target": 20},
+            {"sort": "trending_score"},
+            {"quant": "Q8_0"},
+        ):
+            with self.subTest(change=change):
+                self.assertIsNotNone(report_coverage.not_full(full | change))
+        only = {k: v for k, v in full.items() if k != "target"}
+        self.assertEqual(report_coverage.not_full(only), "target is None")
+
+    def test_check_full_exit_code(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "results.json"
+            for payload, code in (
+                (dict(report_coverage.FULL_SYNC, models=[]), 0),
+                (dict(report_coverage.FULL_SYNC, models=[], target=5), 1),
+            ):
+                path.write_text(json.dumps(payload), encoding="utf-8")
+                with self.assertRaises(SystemExit) as exit_:
+                    report_coverage.main(["--results", str(path), "--check-full"])
+                self.assertEqual(exit_.exception.code, code)
+
+
 class SummarizeTest(unittest.TestCase):
     def payload(self, **timing):
         return {

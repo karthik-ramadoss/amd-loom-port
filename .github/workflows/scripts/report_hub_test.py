@@ -71,6 +71,25 @@ class HubTest(unittest.TestCase):
         self.assertEqual(out["speedup_median"], 1.2)
         self.assertEqual([r["speedup"] for r in out["models"]], [2.0, 1.2, 0.5])
         self.assertEqual(out["baselines"], {"b1410": 2, "b1411": 1})
+        self.assertEqual(out["commits"], {"unknown": 3})
+
+    def test_summarize_counts_package_commits(self):
+        old, new = "a" * 40, "b" * 40
+        rows = [
+            {"speedup": 1.0, "baseline": "b1410", "commit": c}
+            for c in (old, new, new, None)
+        ]
+        commits = report_hub.summarize(rows, total=4)["commits"]
+        self.assertEqual(list(commits.items()), [(new, 2), (old, 1), ("unknown", 1)])
+
+    def test_package_commit_from_llm_config(self):
+        sha = "c78994a9570a94d0da032681a66503a79bf138f7"
+        config = {"generator": {"loom_port": {"commit": sha}}}
+        self.assertEqual(report_hub.package_commit(config), sha)
+        self.assertIsNone(report_hub.package_commit(None))
+        self.assertIsNone(
+            report_hub.package_commit({"generator": {"loom_port": {"commit": "local"}}})
+        )
 
     def test_checkpoint_from_card_data(self):
         model = types.SimpleNamespace(card_data={"base_model": ["o/c-GGUF"]})

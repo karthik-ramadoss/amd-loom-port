@@ -41,23 +41,26 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - name: Download the latest draft-sync results
+      # Only a full sync on main stands for the top 500: a dispatched run with --only,
+      # another limit, sort or quantization, or a dry run measures something else.
+      - name: Download the latest full draft-sync results
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          runs=$(gh run list -R "$GITHUB_REPOSITORY" -w draft-sync.yml -s completed -L 20 \
+          runs=$(gh run list -R "$GITHUB_REPOSITORY" -w draft-sync.yml -b main -s completed -L 20 \
             --json databaseId,createdAt,url --jq '.[] | [.databaseId, .createdAt, .url] | @tsv')
           while IFS=$'\t' read -r id created url; do
             rm -rf sync
             gh run download "$id" -R "$GITHUB_REPOSITORY" -n draft-sync -D sync 2>/dev/null || continue
             [[ -f sync/results.json ]] || continue
-            [[ $(jq -r '.dry_run' sync/results.json) == false ]] || continue
+            python3 .github/workflows/scripts/report_coverage.py --results sync/results.json --check-full \
+              || { echo "Skipping $url"; continue; }
             { echo "SYNC_URL=$url"; echo "SYNC_DATE=$created"; } >> "$GITHUB_ENV"
             echo "Using draft-sync run $url"
             exit 0
           done <<< "$runs"
-          echo "No recent draft-sync run uploaded a results.json." >&2
+          echo "None of the last 20 draft-sync runs on main is a full sync with a results.json." >&2
           exit 1
       - name: Summarize coverage
         run: |
