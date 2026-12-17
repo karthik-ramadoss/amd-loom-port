@@ -419,6 +419,18 @@ class DraftSyncTest(unittest.TestCase):
                     "org/Unsupported-GGUF": "unsupported",
                 },
             )
+            exported = {
+                r["checkpoint"] for r in results["models"] if "export_seconds" in r
+            }
+            self.assertEqual(
+                exported,
+                {
+                    "org/New-GGUF",
+                    "org/Same-GGUF",
+                    "org/Changed-GGUF",
+                    "org/Unsupported-GGUF",
+                },
+            )
             self.assertTrue((work / "logs" / "org-Unsupported-loom.log").is_file())
 
     def test_dry_run_never_uploads(self):

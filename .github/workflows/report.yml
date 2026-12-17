@@ -1,0 +1,93 @@
+# Copyright 2026 AMD ROCm™ Software
+# SPDX-License-Identifier: MIT
+name: Report data
+
+# Gather the data of the loom-port report, one artifact per job:
+#   coverage  report-coverage/coverage.json, from the latest draft-sync
+#             results.json: how many of the top Hugging Face GGUF models
+#             loom-port converts, why the rest fail, and how long each export
+#             takes
+#   hub       report-hub/hub.json: the loom-draft cards and their Strix Halo
+#             speed against llama.cpp
+# Runs after each draft-sync and every 6 hours, as DevLab measures cards.
+on:
+  workflow_run:
+    workflows: ["Sync top GGUF models to loom-draft"]
+    types: [completed]
+    branches: [main]
+  schedule:
+    - cron: "30 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: report-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  coverage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Download the latest draft-sync results
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          runs=$(gh run list -R "$GITHUB_REPOSITORY" -w draft-sync.yml -s completed -L 20 \
+            --json databaseId,createdAt,url --jq '.[] | [.databaseId, .createdAt, .url] | @tsv')
+          while IFS=$'\t' read -r id created url; do
+            rm -rf sync
+            gh run download "$id" -R "$GITHUB_REPOSITORY" -n draft-sync -D sync 2>/dev/null || continue
+            [[ -f sync/results.json ]] || continue
+            [[ $(jq -r '.dry_run' sync/results.json) == false ]] || continue
+            { echo "SYNC_URL=$url"; echo "SYNC_DATE=$created"; } >> "$GITHUB_ENV"
+            echo "Using draft-sync run $url"
+            exit 0
+          done <<< "$runs"
+          echo "No recent draft-sync run uploaded a results.json." >&2
+          exit 1
+      - name: Summarize coverage
+        run: |
+          mkdir -p coverage
+          python3 .github/workflows/scripts/report_coverage.py --results sync/results.json \
+            --run-url "$SYNC_URL" --run-date "$SYNC_DATE" -o coverage/coverage.json
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: report-coverage
+          path: coverage
+          retention-days: 30
+
+  hub:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Summarize the loom-draft cards
+        env:
+          HF_TOKEN: ${{ secrets.HF_LOOM_DRAFT_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q huggingface_hub
+          mkdir -p hub
+          "$RUNNER_TEMP/venv/bin/python" .github/workflows/scripts/report_hub.py -o hub/hub.json
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: report-hub
+          path: hub
+          retention-days: 30
