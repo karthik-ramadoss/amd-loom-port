@@ -9,7 +9,11 @@ name: Report data
 #             takes
 #   hub       report-hub/hub.json: the loom-draft cards and their Strix Halo
 #             speed against llama.cpp
-# Runs after each draft-sync and every 6 hours, as DevLab measures cards.
+# Runs after each draft-sync and every 6 hours, as DevLab measures cards. On
+# main, publish then commits the page to the gh-pages branch (the GitHub Pages
+# source): docs/ from this commit and the report data built from the artifacts.
+# The data lives only on gh-pages, so main has no data commits. A push to main
+# that changes docs/ republishes the page with the data gh-pages already holds.
 on:
   workflow_run:
     workflows: ["Sync top GGUF models to loom-draft"]
@@ -17,6 +21,9 @@ on:
     branches: [main]
   schedule:
     - cron: "30 */6 * * *"
+  push:
+    branches: [main]
+    paths: ["docs/**", ".github/workflows/report.yml"]
   workflow_dispatch:
 
 permissions:
@@ -32,6 +39,7 @@ concurrency:
 
 jobs:
   coverage:
+    if: ${{ github.event_name != 'push' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -74,6 +82,7 @@ jobs:
           retention-days: 30
 
   hub:
+    if: ${{ github.event_name != 'push' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -94,3 +103,62 @@ jobs:
           name: report-hub
           path: hub
           retention-days: 30
+
+  # Main only: a dispatch on another branch gathers the artifacts but leaves the
+  # published page alone. The concurrency group serializes the pushes to gh-pages.
+  publish:
+    needs: [coverage, hub]
+    if: ${{ always() && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          path: src
+          persist-credentials: false
+      - name: Check out gh-pages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git init -q site
+          cd site
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          if git fetch -q --depth=1 origin gh-pages; then
+            git checkout -q -B gh-pages FETCH_HEAD
+          else
+            echo "No gh-pages branch yet: starting it."
+            git checkout -q --orphan gh-pages
+          fi
+      - name: Copy the page from docs/
+        run: >-
+          rsync -a --delete --exclude /.git --exclude /.gitignore --exclude /build_data.py
+          --exclude /assets/report-data.js --exclude /assets/avatars/
+          src/docs/ site/
+      - if: ${{ github.event_name != 'push' }}
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: report-*
+          path: artifacts
+      - name: Build assets/report-data.js
+        if: ${{ github.event_name != 'push' }}
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RESULTS: coverage=${{ needs.coverage.result }},hub=${{ needs.hub.result }}
+        run: >-
+          python3 src/docs/build_data.py --artifacts artifacts --site site --run-url "$RUN_URL"
+          --commit "$GITHUB_SHA" --results "$RESULTS"
+      - name: Commit and push gh-pages
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          cd site
+          git add -A
+          if git diff --cached --quiet; then echo "No changes."; exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -q -m "Update the report page" -m "docs/ from ${GITHUB_SHA}" -m "$RUN_URL"
+          git push -q origin HEAD:gh-pages
