@@ -71,6 +71,21 @@ class LoomDraftTest(unittest.TestCase):
         )
         self.assertEqual(loom_draft.repo_name("org/Model-gguf"), "org-Model-loom")
 
+    def test_long_repository_name_fits_the_hub_limit(self):
+        checkpoint = (
+            "DavidAU/Qwen3.6-40B-Claude-4.6-Opus-Deckard-Heretic-Uncensored-"
+            "Thinking-NEO-CODE-Di-IMatrix-MAX-GGUF"
+        )
+        name = loom_draft.repo_name(checkpoint)
+        self.assertLessEqual(len(name), loom_draft.REPO_NAME_MAX)
+        self.assertTrue(name.startswith("DavidAU-Qwen3.6-40B-"))
+        self.assertTrue(name.endswith("-loom"))
+        self.assertNotIn("--", name)
+        self.assertEqual(name, loom_draft.repo_name(checkpoint))
+        self.assertNotEqual(name, loom_draft.repo_name(checkpoint[:-5] + "-v2-GGUF"))
+        fits = "org/" + "m" * (loom_draft.REPO_NAME_MAX - len("org--loom"))
+        self.assertEqual(loom_draft.repo_name(fits), fits.replace("/", "-") + "-loom")
+
     def test_quant_selects_one_file(self):
         files = [
             "Model-Q4_K_M.gguf",

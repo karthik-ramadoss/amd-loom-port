@@ -35,6 +35,8 @@ import urllib.parse
 import urllib.request
 
 ORG = "loom-draft"
+# The Hub rejects repository names (without the org) longer than this.
+REPO_NAME_MAX = 96
 SDK = {"hrx_loom": "0.3.0", "source": "pypi"}
 CARD_GPUS = "strix-halo"
 # The publisher runs without a GPU, where loom-port's auto platform is gfx11-generic.
@@ -129,7 +131,17 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
 
 def repo_name(checkpoint):
-    return re.sub(r"-GGUF$", "", checkpoint, flags=re.I).replace("/", "-") + "-loom"
+    """loom-draft repository name for CHECKPOINT, within the Hub's name limit.
+
+    Longer names are truncated and keep a hash of CHECKPOINT so they stay
+    unique and stable across syncs.
+    """
+    stem = re.sub(r"-GGUF$", "", checkpoint, flags=re.I).replace("/", "-")
+    if len(stem) + len("-loom") <= REPO_NAME_MAX:
+        return stem + "-loom"
+    digest = hashlib.sha256(checkpoint.encode()).hexdigest()[:8]
+    keep = REPO_NAME_MAX - len(f"-{digest}-loom")
+    return f"{stem[:keep].rstrip('-._')}-{digest}-loom"
 
 
 def _pick_gguf_set_for_quant(ggufs, quant, *, file_sizes=None, max_gb=None):
