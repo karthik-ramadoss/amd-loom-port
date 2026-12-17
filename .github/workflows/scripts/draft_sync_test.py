@@ -24,6 +24,13 @@ class FakeHubApi:
 
     def list_models(self, **kwargs):
         self.list_models_calls.append(kwargs)
+        if "author" in kwargs:
+            prefix = kwargs["author"] + "/"
+            return [
+                types.SimpleNamespace(id=repo)
+                for repo in sorted(self.repos)
+                if repo.startswith(prefix)
+            ]
         limit = kwargs.get("limit")
         return self.models[:limit] if limit is not None else self.models
 
@@ -568,6 +575,191 @@ class DraftSyncTest(unittest.TestCase):
         self.assertIn("skipped 1 candidates", md)
         self.assertIn("Skipped candidates (1)", md)
         self.assertIn("org/Big-GGUF", md)
+
+    def prune_records(self):
+        return [
+            {"repo": "loom-draft/org-Pushed-loom", "state": "pushed"},
+            {"repo": "loom-draft/org-Same-loom", "state": "unchanged"},
+            {"repo": "loom-draft/org-Flaky-loom", "state": "error"},
+            {"repo": "loom-draft/org-Broken-loom", "state": "unsupported"},
+        ]
+
+    def prune_api(self):
+        return FakeHubApi(
+            repos={
+                "loom-draft/org-Pushed-loom": {},
+                "loom-draft/org-Same-loom": {},
+                "loom-draft/org-Flaky-loom": {},
+                "loom-draft/org-Broken-loom": {},
+                "loom-draft/org-Dropped-loom": {},
+                "other-org/org-Pushed-loom": {},
+            }
+        )
+
+    def test_prune_deletes_unsupported_and_dropped_repos(self):
+        deleted = []
+        prune = draft_sync.prune_repos(
+            self.prune_records(),
+            api=self.prune_api(),
+            target=4,
+            delete_fn=deleted.append,
+        )
+        self.assertEqual(prune["status"], "ok")
+        self.assertEqual(
+            deleted, ["loom-draft/org-Broken-loom", "loom-draft/org-Dropped-loom"]
+        )
+        self.assertEqual([r["state"] for r in prune["repos"]], ["deleted", "deleted"])
+
+    def test_prune_dry_run_never_deletes(self):
+        deleted = []
+        prune = draft_sync.prune_repos(
+            self.prune_records(),
+            api=self.prune_api(),
+            target=4,
+            dry_run=True,
+            delete_fn=deleted.append,
+        )
+        self.assertEqual(deleted, [])
+        self.assertEqual(
+            prune["repos"],
+            [
+                {"repo": "loom-draft/org-Broken-loom", "state": "would delete"},
+                {"repo": "loom-draft/org-Dropped-loom", "state": "would delete"},
+            ],
+        )
+
+    def test_prune_refuses_short_runs_and_mass_deletion(self):
+        deleted = []
+        short = draft_sync.prune_repos(
+            self.prune_records(),
+            api=self.prune_api(),
+            target=5,
+            delete_fn=deleted.append,
+        )
+        self.assertEqual(short["status"], "refused")
+        self.assertIn("only 4 of 5", short["detail"])
+
+        mass = draft_sync.prune_repos(
+            self.prune_records(),
+            api=self.prune_api(),
+            target=4,
+            max_prune=1,
+            delete_fn=deleted.append,
+        )
+        self.assertEqual(mass["status"], "refused")
+        self.assertEqual([r["state"] for r in mass["repos"]], ["kept", "kept"])
+        self.assertEqual(deleted, [])
+
+    def test_prune_reports_delete_errors(self):
+        def failing_delete(repo):
+            raise RuntimeError("403 Forbidden")
+
+        prune = draft_sync.prune_repos(
+            self.prune_records(),
+            api=self.prune_api(),
+            target=4,
+            delete_fn=failing_delete,
+        )
+        self.assertEqual([r["state"] for r in prune["repos"]], ["error", "error"])
+        self.assertIn("403 Forbidden", prune["repos"][0]["detail"])
+
+    def run_prune_sync(self, checkpoints, *, target, api, deleted, **kwargs):
+        def fake_resolve(checkpoint, work, **kw):
+            work = Path(work)
+            (work / "checkpoint").mkdir(parents=True, exist_ok=True)
+            gguf = work / "checkpoint" / "m.gguf"
+            gguf.write_bytes(b"GGUF")
+            return {
+                "repository": checkpoint,
+                "revision": "a" * 40,
+                "file": "m.gguf",
+                "gguf": str(gguf),
+                "tokenizer": str(work / "tok.json"),
+                "context_capacity": 4096,
+                "name": loom_draft.repo_name(checkpoint),
+            }
+
+        def fake_export(loom_port, source, out, **kw):
+            if "Broken" in source["repository"]:
+                return types.SimpleNamespace(returncode=1, stdout="unsupported\n")
+            Path(out).mkdir(parents=True, exist_ok=True)
+            return types.SimpleNamespace(returncode=0, stdout="ok\n")
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        work = Path(tmp.name) / "sync"
+        rc = draft_sync.sync_checkpoints(
+            checkpoints,
+            api=api,
+            work=work,
+            loom_port="/bin/loom-port",
+            commit="c" * 40,
+            target=target,
+            prune=True,
+            resolve_fn=fake_resolve,
+            export_fn=fake_export,
+            card_fn=lambda source, pkg, out, **kw: write_tree(out, sample_repo_files()),
+            upload_fn=lambda out_dir, repo, message, api=None: types.SimpleNamespace(
+                commit_url=f"https://huggingface.co/{repo}/commit/1"
+            ),
+            delete_fn=deleted.append,
+            **kwargs,
+        )
+        return rc, json.loads((work / "results.json").read_text())
+
+    def test_sync_checkpoints_prunes_after_full_run(self):
+        api = FakeHubApi(
+            repos={
+                "loom-draft/org-Broken-loom": sample_repo_files(),
+                "loom-draft/org-Dropped-loom": sample_repo_files(),
+            }
+        )
+        deleted = []
+        rc, results = self.run_prune_sync(
+            iter(["org/New-GGUF", "org/Broken-GGUF"]),
+            target=2,
+            api=api,
+            deleted=deleted,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            deleted, ["loom-draft/org-Broken-loom", "loom-draft/org-Dropped-loom"]
+        )
+        self.assertEqual(results["prune"]["status"], "ok")
+
+    def test_sync_checkpoints_fails_when_prune_is_refused(self):
+        api = FakeHubApi(repos={"loom-draft/org-Dropped-loom": sample_repo_files()})
+        deleted = []
+        rc, results = self.run_prune_sync(
+            iter(["org/New-GGUF"]),
+            target=2,
+            api=api,
+            deleted=deleted,
+        )
+        self.assertEqual(rc, 1)
+        self.assertEqual(deleted, [])
+        self.assertEqual(results["prune"]["status"], "refused")
+
+    def test_sync_checkpoints_never_prunes_explicit_checkpoints(self):
+        api = FakeHubApi(repos={"loom-draft/org-Dropped-loom": sample_repo_files()})
+        deleted = []
+        rc, results = self.run_prune_sync(
+            ["org/New-GGUF"], target=None, api=api, deleted=deleted
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(deleted, [])
+        self.assertNotIn("prune", results)
+
+    def test_prune_flags(self):
+        base = ["--loom-port", "/bin/loom-port", "--work", "/tmp/work"]
+        args = draft_sync.build_parser().parse_args(base)
+        self.assertTrue(args.prune)
+        self.assertEqual(args.max_prune, draft_sync.DEFAULT_MAX_PRUNE)
+        args = draft_sync.build_parser().parse_args(
+            base + ["--no-prune", "--max-prune", "200"]
+        )
+        self.assertFalse(args.prune)
+        self.assertEqual(args.max_prune, 200)
 
     def test_default_limit_is_500(self):
         args = draft_sync.build_parser().parse_args(

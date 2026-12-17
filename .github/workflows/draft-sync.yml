@@ -7,8 +7,10 @@ name: Sync top GGUF models to loom-draft
 # (excluding audio, diffusion, embedding, and other non-LLM repositories),
 # compare each built repository against the live loom-draft repo, and upload
 # only the ones that are new or whose programs changed (so unchanged models
-# keep their DevLab measurements). Shares setup, acquire, resolve, export,
-# card rendering, and upload with loom-draft.yml.
+# keep their DevLab measurements). Then delete loom-draft repos that are no
+# longer converting members of the top N (unless prune is off or only is set).
+# Shares setup, acquire, resolve, export, card rendering, and upload with
+# loom-draft.yml.
 on:
   workflow_run:
     workflows: ["Nightly build"]
@@ -32,9 +34,16 @@ on:
         description: Maximum total GGUF size in GB to download (0 for no limit)
         default: "50"
       dry_run:
-        description: Build and compare without uploading to Hugging Face
+        description: Build and compare without uploading to or deleting from Hugging Face
         type: boolean
         default: false
+      prune:
+        description: Delete loom-draft repos that are not converting members of the top N (ignored with only)
+        type: boolean
+        default: true
+      max_prune:
+        description: Refuse to prune when more than this many repos would be deleted
+        default: "50"
       push:
         description: Comma-separated loom-draft repo names (no org) also uploaded when only non-program files differ (state package)
         default: ""
@@ -95,6 +104,8 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run }}
           PUSH_PACKAGE: ${{ inputs.push }}
           ONLY: ${{ inputs.only }}
+          PRUNE: ${{ github.event_name == 'workflow_run' || inputs.prune }}
+          MAX_PRUNE: ${{ inputs.max_prune || '50' }}
         run: |
           set -euo pipefail
           args=(
@@ -106,11 +117,13 @@ jobs:
             --sort "$SORT"
             --prefill-capacity "$PREFILL_CAPACITY"
             --max-gb "$MAX_GB"
+            --max-prune "$MAX_PRUNE"
           )
           [[ -n $QUANT ]] && args+=(--quant "$QUANT")
           [[ -n $LOOM_PORT_VERSION ]] && args+=(--generator-version "$LOOM_PORT_VERSION")
           [[ -n $LOOM_PORT_HRX_SYSTEM ]] && args+=(--hrx-system "$LOOM_PORT_HRX_SYSTEM")
           [[ $DRY_RUN == true ]] && args+=(--dry-run)
+          [[ $PRUNE != true ]] && args+=(--no-prune)
           [[ -n $PUSH_PACKAGE ]] && args+=(--push-package "$PUSH_PACKAGE")
           [[ -n $ONLY ]] && args+=(--only "$ONLY")
           "$PY" .github/workflows/scripts/draft_sync.py "${args[@]}"

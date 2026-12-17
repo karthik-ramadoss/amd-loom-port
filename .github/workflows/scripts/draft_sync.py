@@ -4,6 +4,7 @@
 
   draft_sync.py --loom-port BIN --work DIR [--limit 500] [--sort downloads]
                 [--quant Q4_K_XL,Q4_K_M] [--card-tools DIR] [--commit SHA] [--dry-run]
+                [--no-prune] [--max-prune 50]
 
 1. Queries Hugging Face for the top --limit LLM GGUF repositories (accepting
    text-generation, image-text-to-text, and untagged LLM repos while excluding
@@ -21,7 +22,12 @@
      unchanged  non-card files match byte-for-byte
 4. Uploads repositories in state new or programs (plus any repo named in
    --push-package whose state is package), leaving unchanged models and their
-   existing DevLab measurements untouched. Never deletes other loom-draft repos.
+   existing DevLab measurements untouched.
+5. After a full top-N run (not --only), deletes every loom-draft repository
+   that is no longer a converting member of the target list: its checkpoint
+   left the top N, was skipped, or loom-port now reports it unsupported. Repos
+   whose run ended in error are kept. Pruning is refused when the run fell
+   short of the target or would delete more than --max-prune repositories.
 """
 
 import argparse
@@ -45,6 +51,8 @@ import loom_draft  # noqa: E402
 
 CARD_FILES = frozenset({"README.md", "REPORT.md", "info.json"})
 DEFAULT_LIMIT = 500
+DEFAULT_MAX_PRUNE = 50
+PRUNE_STATES = frozenset({"unsupported"})
 DEFAULT_PUSH_STATES = frozenset({"new", "programs"})
 METADATA_JSON_FILES = frozenset({"model.json", "model.json.lock", "llm_config.json"})
 LLM_PIPELINE_TAGS = frozenset({None, "", "text-generation", "image-text-to-text"})
@@ -409,6 +417,65 @@ def process_checkpoint(
         shutil.rmtree(model_work, ignore_errors=True)
 
 
+def prune_repos(
+    records,
+    *,
+    api,
+    target,
+    dry_run=False,
+    max_prune=DEFAULT_MAX_PRUNE,
+    delete_fn=None,
+):
+    """Delete loom-draft repos outside the converting top-TARGET RECORDS.
+
+    Returns {"status": ..., "detail": ..., "repos": [{"repo", "state", ...}]}.
+    """
+    delete_fn = delete_fn or (lambda repo: api.delete_repo(repo, repo_type="model"))
+    if len(records) < target:
+        return {
+            "status": "refused",
+            "detail": f"only {len(records)} of {target} target models were attempted",
+            "repos": [],
+        }
+
+    keep = {r["repo"] for r in records if r["state"] not in PRUNE_STATES}
+    existing = {m.id for m in api.list_models(author=loom_draft.ORG)}
+    stale = sorted(existing - keep)
+    if len(stale) > max_prune:
+        return {
+            "status": "refused",
+            "detail": f"{len(stale)} stale repositories exceed --max-prune {max_prune}",
+            "repos": [{"repo": repo, "state": "kept"} for repo in stale],
+        }
+
+    pruned = []
+    for repo in stale:
+        if dry_run:
+            pruned.append({"repo": repo, "state": "would delete"})
+            continue
+        try:
+            delete_fn(repo)
+            pruned.append({"repo": repo, "state": "deleted"})
+        except Exception as exc:  # noqa: BLE001
+            pruned.append({"repo": repo, "state": "error", "detail": repr(exc)[:300]})
+    return {"status": "ok", "detail": "", "repos": pruned}
+
+
+def render_prune_summary(prune):
+    repos = prune["repos"]
+    lines = [f"### Pruned loom-draft repositories ({len(repos)})", ""]
+    if prune["status"] == "refused":
+        lines.extend([f"Pruning refused: {prune['detail']}.", ""])
+    if repos:
+        lines.extend(["| Repository | State | Detail |", "| --- | --- | --- |"])
+        for rec in repos:
+            lines.append(
+                f"| `{rec['repo']}` | `{rec['state']}` | {rec.get('detail', '')} |"
+            )
+        lines.append("")
+    return "\n".join(lines)
+
+
 def render_summary(
     records, *, dry_run=False, sort="downloads", limit=DEFAULT_LIMIT, skipped=None
 ):
@@ -495,11 +562,14 @@ def sync_checkpoints(
     sort="downloads",
     export_timeout=1800,
     target=None,
+    prune=False,
+    max_prune=DEFAULT_MAX_PRUNE,
     download_fn=None,
     export_fn=None,
     card_fn=None,
     upload_fn=None,
     resolve_fn=None,
+    delete_fn=None,
 ):
     work_path = Path(work)
     work_path.mkdir(parents=True, exist_ok=True)
@@ -592,17 +662,33 @@ def sync_checkpoints(
     if target is not None:
         payload["target"] = target
         payload["skipped"] = skipped_records
-    loom_draft.write_json(work_path / "results.json", payload)
-    append_summary(
-        render_summary(
+    prune_result = None
+    if prune and target is not None and target > 0:
+        prune_result = prune_repos(
             records,
+            api=api,
+            target=target,
             dry_run=dry_run,
-            sort=sort,
-            limit=target if target is not None else len(records),
-            skipped=skipped_records if target is not None else None,
+            max_prune=max_prune,
+            delete_fn=delete_fn,
         )
+        payload["prune"] = prune_result
+    loom_draft.write_json(work_path / "results.json", payload)
+    summary = render_summary(
+        records,
+        dry_run=dry_run,
+        sort=sort,
+        limit=target if target is not None else len(records),
+        skipped=skipped_records if target is not None else None,
     )
+    if prune_result is not None:
+        summary += "\n" + render_prune_summary(prune_result)
+    append_summary(summary)
     failed = [r for r in records if r["state"] == "error" or r.get("push_error")]
+    if prune_result is not None:
+        failed += [r for r in prune_result["repos"] if r["state"] == "error"]
+        if prune_result["status"] == "refused":
+            failed.append(prune_result)
     return 1 if failed else 0
 
 
@@ -669,7 +755,19 @@ def build_parser():
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="build and compare without uploading to Hugging Face",
+        help="build and compare without uploading to or deleting from Hugging Face",
+    )
+    parser.add_argument(
+        "--no-prune",
+        dest="prune",
+        action="store_false",
+        help="keep loom-draft repos outside the converting top-N list",
+    )
+    parser.add_argument(
+        "--max-prune",
+        type=int,
+        default=DEFAULT_MAX_PRUNE,
+        help="refuse to prune when more than this many repos would be deleted",
     )
     return parser
 
@@ -713,6 +811,8 @@ def main(argv=None):
         sort=args.sort,
         export_timeout=args.export_timeout,
         target=target,
+        prune=args.prune,
+        max_prune=args.max_prune,
     )
 
 
