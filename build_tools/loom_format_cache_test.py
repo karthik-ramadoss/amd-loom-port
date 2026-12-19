@@ -303,9 +303,11 @@ class FormatterCacheTest(unittest.TestCase):
         self.assertEqual(build[0:2], ["/canonical/bazel", "--ignore_all_rc_files"])
         self.assertIn("--repo_env=CC=/usr/bin/clang", build)
         self.assertIn("--@hrx_system//loom/config:shared_tools=false", build)
-        # Parsing the full maintained inventory needs the AMD compiler dialects,
-        # even though formatter execution needs only a host task driver.
-        self.assertIn("--@hrx_system//loom/config/arch:enable=amdgpu,vm,x86", build)
+        # The full inventory needs AMDGPU and SPIR-V dialects, while formatter
+        # execution needs only a host task driver.
+        self.assertIn(
+            "--@hrx_system//loom/config/arch:enable=amdgpu,spirv,vm,x86", build
+        )
         self.assertIn("--@hrx_system//runtime/config/hal:drivers=task", build)
         self.assertIn("--@hrx_system//loom/config/execute:enable=iree_vm", build)
         self.assertEqual(options["env"]["PYTHONPATH"], "")

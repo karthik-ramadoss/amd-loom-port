@@ -33,6 +33,7 @@ class FormatRunnerTest(unittest.TestCase):
             "loom_format_cache.py",
             "pre-commit.sh",
             "check_loom_duplicates.py",
+            "check_platform_routes.py",
             "check_copyright_headers.py",
         ):
             shutil.copyfile(
@@ -339,7 +340,11 @@ class FormatRunnerTest(unittest.TestCase):
 
     def test_hook_checks_loom_clone_growth_only_in_index(self):
         self.track("build_tools/format.sh", "#!/bin/bash\nexit 0\n")
-        self.git("add", "build_tools/check_loom_duplicates.py")
+        self.git(
+            "add",
+            "build_tools/check_loom_duplicates.py",
+            "build_tools/check_platform_routes.py",
+        )
         self.track("lib/original.loom")
         self.git(
             "-c",
