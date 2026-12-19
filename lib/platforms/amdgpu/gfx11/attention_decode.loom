@@ -177,6 +177,17 @@ kernel.def target(@llm.platform.target.wave32) @llm.platform.attention.decode_st
     }
     %pooled = index.cmp ne, %pool, %zero : index
     %physical = scf.select %pooled, %pool, %capacity : index
+    // A lane owns two or four adjacent half words. Packed loads require each
+    // plane origin and row stride to preserve packet alignment.
+    %ks_bits = index.cast %ko : offset to i64
+    %vs_bits = index.cast %vo : offset to i64
+    %stride_bits = index.cast %stride : offset to i64
+    %plane_bits = scalar.ori %ks_bits, %vs_bits : i64
+    %row_bits = scalar.ori %plane_bits, %stride_bits : i64
+    %align_mask = scalar.constant 7 : i64
+    %bits_zero = scalar.constant 0 : i64
+    %misalignment = scalar.andi %row_bits, %align_mask : i64
+    %packed = scalar.cmpi eq, %misalignment, %bits_zero : i64
     %empty_kv = vector.splatf 0.0 : vector<[%columns]xf32>
     %result = scf.for %token = [%start to %stop step %one](%bank = %initial : vector<[%share]x[%state_values]xf32>) -> (vector<[%share]x[%state_values]xf32>) {
       %logical = index.assume %token [range(%token, 0, 262143), lt(%token, %capacity)] : index
@@ -193,17 +204,29 @@ kernel.def target(@llm.platform.target.wave32) @llm.platform.attention.decode_st
       %keys = buffer.view %cache[%key_row] : buffer -> view<[%kvwidth]xf16>
       %values = buffer.view %cache[%value_row] : buffer -> view<[%kvwidth]xf16>
       // K/V loads are shared by every admitted query slot of this KV group.
-      %k, %v = scf.for %j = [%zero to %columns step %one](%ks = %empty_kv : vector<[%columns]xf32>, %vs = %empty_kv : vector<[%columns]xf32>) -> (vector<[%columns]xf32>, vector<[%columns]xf32>) unroll {
-        %col = index.add %lane_base, %j : index
-        %element0 = index.add %kv_base, %col : index
-        %element = index.assume %element0 [range(%element0, 0, 16383), lt(%element0, %kvwidth)] : index
-        %kh = view.load %keys[%element] : view<[%kvwidth]xf16> -> f16
-        %vh = view.load %values[%element] : view<[%kvwidth]xf16> -> f16
-        %kf = scalar.extf %kh : f16 to f32
-        %vf = scalar.extf %vh : f16 to f32
-        %kn = vector.insert %kf into %ks[%j] : f32, vector<[%columns]xf32>
-        %vn = vector.insert %vf into %vs[%j] : f32, vector<[%columns]xf32>
-        scf.yield %kn, %vn : vector<[%columns]xf32>, vector<[%columns]xf32>
+      %k, %v = scf.if %packed -> (vector<[%columns]xf32>, vector<[%columns]xf32>) {
+        %element0 = index.add %kv_base, %lane_base : index
+        %end = index.sub %kvwidth, %columns : index
+        %element = index.assume %element0 [range(%element0, 0, 16382), le(%element0, %end), multiple_of(%element0, %columns)] : index
+        %kh = vector.load %keys[%element] : view<[%kvwidth]xf16> -> vector<[%columns]xf16>
+        %vh = vector.load %values[%element] : view<[%kvwidth]xf16> -> vector<[%columns]xf16>
+        %kf = vector.extf %kh : vector<[%columns]xf16> to vector<[%columns]xf32>
+        %vf = vector.extf %vh : vector<[%columns]xf16> to vector<[%columns]xf32>
+        scf.yield %kf, %vf : vector<[%columns]xf32>, vector<[%columns]xf32>
+      } else {
+        %k_s, %v_s = scf.for %j = [%zero to %columns step %one](%ks = %empty_kv : vector<[%columns]xf32>, %vs = %empty_kv : vector<[%columns]xf32>) -> (vector<[%columns]xf32>, vector<[%columns]xf32>) unroll {
+          %col = index.add %lane_base, %j : index
+          %element0 = index.add %kv_base, %col : index
+          %element = index.assume %element0 [range(%element0, 0, 16383), lt(%element0, %kvwidth)] : index
+          %kh = view.load %keys[%element] : view<[%kvwidth]xf16> -> f16
+          %vh = view.load %values[%element] : view<[%kvwidth]xf16> -> f16
+          %kf = scalar.extf %kh : f16 to f32
+          %vf = scalar.extf %vh : f16 to f32
+          %kn = vector.insert %kf into %ks[%j] : f32, vector<[%columns]xf32>
+          %vn = vector.insert %vf into %vs[%j] : f32, vector<[%columns]xf32>
+          scf.yield %kn, %vn : vector<[%columns]xf32>, vector<[%columns]xf32>
+        }
+        scf.yield %k_s, %v_s : vector<[%columns]xf32>, vector<[%columns]xf32>
       }
       %updated = scf.for %slot = [%zero to %share step %one](%states = %bank : vector<[%share]x[%state_values]xf32>) -> (vector<[%share]x[%state_values]xf32>) unroll {
         %within = index.add %first, %slot : index

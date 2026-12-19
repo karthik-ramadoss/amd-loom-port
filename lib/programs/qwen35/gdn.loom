@@ -1,5 +1,7 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
+config.decl @llm.platform.normalization.portable_fusion : index
+
 template.decl @llm.projection.matrix_pair_prepacked(%C: index, %K: index, %LN: index, %RN: index, %lt: index, %rt: index, %LB: index, %RB: index, %count: buffer, %input: buffer, %canonical: buffer, %lw: view<[%LB]xi8>, %rw: view<[%RB]xi8>, %left: buffer, %right: buffer)
 
 func.decl pure @llm.projection.raw_tag(%tag: index) -> (i1)
@@ -53,6 +55,8 @@ config.decl @qwen.model.qkv_capacity_bytes : index
 config.decl @loom_port.model.rms_epsilon : f32
 
 config.def @llm.platform.normalization.fused_q8_prefill = 0 : %enabled: index where [range(%enabled, 0, 1)]
+
+kernel.decl @llm.rmsnorm.pack_canonical_q8_1_x4_singleton(%width: index) launch(%width_arg: index, %epsilon: f32, %count: buffer, %input: buffer, %gamma: buffer, %output: buffer)
 
 kernel.decl @llm.rmsnorm.weighted_f32_q8_1_x4(%rows: index) launch(%rows_arg: index, %width_arg: index, %epsilon: f32, %input: buffer, %gamma: buffer, %normalized: buffer, %packed: buffer)
 
@@ -161,13 +165,46 @@ template.def<@llm.gdn.project_inputs> @qwen_gdn_project_split(%embedding_input: 
   } else {
     %fused_q8_policy = config.get @llm.platform.normalization.fused_q8_prefill : index
     %enabled = index.cmp ne, %fused_q8_policy, %zero : index
-    %qualified_width = index.constant 5120 : index
-    %width_ok = index.cmp eq, %hidden_size, %qualified_width : index
-    %platform_shape = scalar.andi %enabled, %width_ok : i1
     %true = scalar.constant true : i1
     %needs_q8 = scalar.xori %unpacked, %true : i1
     %mixed_packets = scalar.andi %wide_matrix, %needs_q8 : i1
-    %fused_q8 = scalar.andi %platform_shape, %mixed_packets : i1
+    // The singleton consumers can share the counted canonical packet
+    // directly when no raw projection needs the normalized F32 row.
+    %one_row = index.constant 1 : index
+    %granularity = index.constant 128 : index
+    %maximum_width = index.constant 8192 : index
+    %remainder = index.rem %hidden_size, %granularity : index
+    %aligned = index.cmp eq, %remainder, %zero : index
+    %enough = index.cmp uge, %hidden_size, %granularity : index
+    %small = index.cmp ule, %hidden_size, %maximum_width : index
+    %bounded = scalar.andi %enough, %small : i1
+    %singleton = index.cmp eq, %token_count, %one_row : index
+    %qkv_raw = func.call pure @llm.projection.raw_tag(%qkv_tag) : (index) -> (i1)
+    %z_raw = func.call pure @llm.projection.raw_tag(%gate_tag) : (index) -> (i1)
+    %projection_raw = scalar.ori %qkv_raw, %z_raw : i1
+    %gates_raw = scalar.ori %alpha_raw, %beta_raw : i1
+    %raw = scalar.ori %projection_raw, %gates_raw : i1
+    %packet_only = scalar.xori %raw, %true : i1
+    %shape = scalar.andi %aligned, %bounded : i1
+    %geometry = scalar.andi %shape, %singleton : i1
+    %decode_packet = scalar.andi %geometry, %packet_only : i1
+    %decode = scalar.andi %enabled, %decode_packet : i1
+    %portable_mode = config.get @llm.platform.normalization.portable_fusion : index
+    %portable = index.cmp ne, %portable_mode, %zero : index
+    %packet_tile = index.constant 1024 : index
+    %packet_limit = index.constant 8192 : index
+    %tile_tail = index.rem %hidden_size, %packet_tile : index
+    %tile_aligned = index.cmp eq, %tile_tail, %zero : index
+    %tile_min = index.cmp uge, %hidden_size, %packet_tile : index
+    %tile_max = index.cmp ule, %hidden_size, %packet_limit : index
+    %tile_bounded = scalar.andi %tile_min, %tile_max : i1
+    %packet_shape = scalar.andi %tile_aligned, %tile_bounded : i1
+    %portable_path = scalar.andi %portable, %needs_q8 : i1
+    %portable_fusion = scalar.andi %portable_path, %packet_shape : i1
+    %native_shape = scalar.andi %enabled, %packet_shape : i1
+    %native_prefill = scalar.andi %native_shape, %mixed_packets : i1
+    %prefill = scalar.ori %native_prefill, %portable_fusion : i1
+    %fused_q8 = scalar.ori %decode, %prefill : i1
     %ordinary_norm = scalar.xori %fused_q8, %true : i1
     scf.if %ordinary_norm {
       kernel.launch @qwen38_rmsnorm_f32_prefill[%token_count](%token_capacity, %epsilon, %residual, %attention_norm_weight, %normalized) : [index](index, f32, buffer, view<[%shape_hidden_size]xf32>, buffer)
@@ -177,10 +214,14 @@ template.def<@llm.gdn.project_inputs> @qwen_gdn_project_split(%embedding_input: 
       scf.yield %normalized : buffer
     } else {
       %packed = buffer.alloca<global> align(256) %hidden_q8_bytes : buffer
-      scf.if %fused_q8 {
-        kernel.launch @llm.rmsnorm.weighted_f32_q8_1_x4[%token_count](%token_count, %hidden_size, %epsilon, %residual, %attention_norm_weight, %normalized, %packed) : [index](index, index, f32, buffer, view<[%shape_hidden_size]xf32>, buffer, buffer)
+      scf.if %decode {
+        kernel.launch @llm.rmsnorm.pack_canonical_q8_1_x4_singleton[%hidden_size](%hidden_size, %epsilon, %token_count_data, %residual, %attention_norm_weight, %packed) : [index](index, f32, buffer, buffer, view<[%shape_hidden_size]xf32>, buffer)
       } else {
-        template.apply<@llm.projection.pack_input>(%canonical, %token_count, %token_capacity, %hidden_size, %zero, %fixed_count, %origin, %token_count_data, %normalized, %packed) : (index, index, index, index, index, i32, offset, buffer, buffer, buffer)
+        scf.if %prefill {
+          kernel.launch @llm.rmsnorm.weighted_f32_q8_1_x4[%token_count](%token_count, %hidden_size, %epsilon, %residual, %attention_norm_weight, %normalized, %packed) : [index](index, index, f32, buffer, view<[%shape_hidden_size]xf32>, buffer, buffer)
+        } else {
+          template.apply<@llm.projection.pack_input>(%canonical, %token_count, %token_capacity, %hidden_size, %zero, %fixed_count, %origin, %token_count_data, %normalized, %packed) : (index, index, index, index, index, i32, offset, buffer, buffer, buffer)
+        }
       }
       scf.yield %packed : buffer
     }

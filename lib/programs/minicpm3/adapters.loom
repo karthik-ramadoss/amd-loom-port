@@ -142,14 +142,15 @@ kernel.def @minicpm3.compact_value(%rows0: index) {
 }
 
 // Q carries positional channels in each projected head. K shares one positional row across heads.
-template.decl @minicpm3.prepare_qk(%stride: index, %inline_positional: i1, %capacity: index, %step: f32, %control_origin: offset, %epoch: buffer, %input: buffer, %positional: buffer, %factors: buffer, %output: buffer)
+template.decl @minicpm3.prepare_qk_value(%stride: index, %inline_positional: i1, %capacity: index, %step: f32, %control_origin: offset, %epoch: buffer, %input: buffer, %positional: buffer, %factors: buffer, %head0: index) -> (f32, i1, index)
 
-template.def<@minicpm3.prepare_qk> device @minicpm3_prepare_qk(%stride: index, %inline_positional: i1, %capacity: index, %step: f32, %control_origin: offset, %epoch: buffer, %input: buffer, %positional: buffer, %factors: buffer, %output: buffer) {
+template.decl @llm.decoder.store_kv_values(%h: index, %heads: index, %head: index, %lane: index, %layer: index, %capacity: index, %pool: index, %position: index, %cache_base: offset, %map_origin: offset, %map: buffer, %key32: f32, %value32: f32, %cache: buffer)
+
+template.def<@minicpm3.prepare_qk_value> device @minicpm3_prepare_qk_value(%stride: index, %inline_positional: i1, %capacity: index, %step: f32, %control_origin: offset, %epoch: buffer, %input: buffer, %positional: buffer, %factors: buffer, %head0: index) -> (f32, i1, index) {
   %rows0 = kernel.workgroup.count<y> : index
   %rows = index.assume %rows0 [range(%rows0, 1, 512)] : index
   %row0 = kernel.workgroup.id<y> : index
   %row = index.assume %row0 [range(%row0, 0, 511), lt(%row0, %rows)] : index
-  %head0 = kernel.workgroup.id<x> : index
   %heads = config.get @loom_port.model.query_heads : index
   %head = index.assume %head0 [range(%head0, 0, 127), lt(%head0, %heads)] : index
   %lane0 = kernel.workitem.id<x> : index
@@ -164,12 +165,8 @@ template.def<@minicpm3.prepare_qk> device @minicpm3_prepare_qk(%stride: index, %
   %two = index.constant 2 : index
   %half = index.div %r, %two : index
   %input_width = index.mul %heads, %stride : index
-  %output_width = index.mul %heads, %h : index
   %base = index.mul %head, %stride : index
-  %outbase = index.mul %head, %h : index
-  %outcol = index.add %outbase, %lane : index
-  %out = buffer.view %output[%origin] : buffer -> view<[%rows]x[%output_width]xf32>
-  scf.if %valid {
+  %rotated = scf.if %valid -> (f32) {
     %in = buffer.view %input[%origin] : buffer -> view<[%rows]x[%input_width]xf32>
     %scratch_bytes = index.constant 512 : offset
     %scratch = buffer.alloca<workgroup> align(16) %scratch_bytes : buffer
@@ -211,11 +208,75 @@ template.def<@minicpm3.prepare_qk> device @minicpm3_prepare_qk(%stride: index, %
       }
       scf.yield %rotated : f32
     }
-    view.store %value, %out[%row, %outcol] : f32, view<[%rows]x[%output_width]xf32>
+    scf.yield %value : f32
   } else {
-    view.store %zero, %out[%row, %outcol] : f32, view<[%rows]x[%output_width]xf32>
+    scf.yield %zero : f32
   }
+  template.return %rotated, %valid, %position : f32, i1, index
+}
+
+template.decl @minicpm3.prepare_qk(%stride: index, %inline_positional: i1, %capacity: index, %step: f32, %control_origin: offset, %epoch: buffer, %input: buffer, %positional: buffer, %factors: buffer, %output: buffer)
+
+template.def<@minicpm3.prepare_qk> device @minicpm3_prepare_qk(%stride: index, %inline_positional: i1, %capacity: index, %step: f32, %control_origin: offset, %epoch: buffer, %input: buffer, %positional: buffer, %factors: buffer, %output: buffer) {
+  %head = kernel.workgroup.id<x> : index
+  %rows = kernel.workgroup.count<y> : index
+  %row = kernel.workgroup.id<y> : index
+  %lane = kernel.workitem.id<x> : index
+  %heads = config.get @loom_port.model.query_heads : index
+  %origin = index.constant 0 : offset
+  %out = buffer.view %output[%origin] : buffer -> view<[%rows]x[%heads]x128xf32>
+  %value, %valid, %position = template.apply<@minicpm3.prepare_qk_value>(%stride, %inline_positional, %capacity, %step, %control_origin, %epoch, %input, %positional, %factors, %head) : (index, i1, index, f32, offset, buffer, buffer, buffer, buffer, index) -> (f32, i1, index)
+  view.store %value, %out[%row, %head, %lane] : f32, view<[%rows]x[%heads]x128xf32>
   template.return
+}
+
+kernel.def @minicpm3.prepare_decode_qk_kv(%heads: index) {
+  %one = index.constant 1 : index
+  %h = index.constant 128 : index
+  %roles = index.add %heads, %heads : index
+  kernel.launch.config workgroups(%roles, %one, %one) workgroup_size(%h, %one, %one) : index
+} launch(%layer: index, %heads0: index, %capacity0: index, %pool0: index, %step: f32, %cache_base: offset, %control_origin: offset, %map_origin: offset, %epoch: buffer, %count: buffer, %map: buffer, %q: buffer, %kv: buffer, %positional: buffer, %factors: buffer, %query: buffer, %cache: buffer) {
+  %heads = index.assume %heads0 [range(%heads0, 1, 128)] : index
+  %capacity = index.assume %capacity0 [range(%capacity0, 1, 262144)] : index
+  %pool = index.assume %pool0 [range(%pool0, 0, 4194304)] : index
+  %role = kernel.workgroup.id<x> : index
+  %lane = kernel.workitem.id<x> : index
+  %query_role = index.cmp ult, %role, %heads : index
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %h = index.constant 128 : index
+  %origin = index.constant 0 : offset
+  %nonrot = config.get @loom_port.model.qk_nope_head_dim : index
+  %rope = config.get @loom_port.model.qk_rope_head_dim : index
+  %values = config.get @loom_port.model.value_head_size : index
+  scf.if %query_role {
+    %stride = index.add %nonrot, %rope : index
+    %value, %valid, %position = template.apply<@minicpm3.prepare_qk_value>(%stride, %query_role, %capacity, %step, %control_origin, %epoch, %q, %positional, %factors, %role) : (index, i1, index, f32, offset, buffer, buffer, buffer, buffer, index) -> (f32, i1, index)
+    %out = buffer.view %query[%origin] : buffer -> view<[%heads]x128xf32>
+    view.store %value, %out[%role, %lane] : f32, view<[%heads]x128xf32>
+  } else {
+    %head0 = index.sub %role, %heads : index
+    %head = index.assume %head0 [range(%head0, 0, 127), lt(%head0, %heads)] : index
+    %stride = index.add %nonrot, %values : index
+    %key, %valid, %position0 = template.apply<@minicpm3.prepare_qk_value>(%stride, %query_role, %capacity, %step, %control_origin, %epoch, %kv, %positional, %factors, %head) : (index, i1, index, f32, offset, buffer, buffer, buffer, buffer, index) -> (f32, i1, index)
+    scf.if %valid {
+      %position = index.assume %position0 [range(%position0, 0, 262143), lt(%position0, %capacity)] : index
+      %active = func.call @llm.decoder.active_row(%zero, %one, %count) : (index, index, buffer) -> (i1)
+      %in_range = index.cmp ult, %lane, %values : index
+      %readable = scalar.andi %active, %in_range : i1
+      %value = scf.if %readable -> (f32) {
+        %input = buffer.view %kv[%origin] : buffer -> view<[%heads]x[%stride]xf32>
+        %column = index.add %nonrot, %lane : index
+        %v = view.load %input[%head, %column] : view<[%heads]x[%stride]xf32> -> f32
+        scf.yield %v : f32
+      } else {
+        %padding = scalar.constant 0.0 : f32
+        scf.yield %padding : f32
+      }
+      template.apply<@llm.decoder.store_kv_values>(%h, %heads, %head, %lane, %layer, %capacity, %pool, %position, %cache_base, %map_origin, %map, %key, %value, %cache) : (index, index, index, index, index, index, index, index, offset, offset, buffer, f32, f32, buffer)
+    }
+  }
+  kernel.return
 }
 
 kernel.def @minicpm3.prepare_query(%rows0: index) {

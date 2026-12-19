@@ -134,7 +134,7 @@ protected:
   Module Link(uint64_t tokens, uint64_t capacity, bool bytecode,
               bool config = true, bool large = false,
               const model::ModelDescriptor *descriptor = nullptr,
-              bool dflash = false) {
+              uint64_t verification_rows = 0) {
     ConfigurationFacts facts;
     std::string error;
     if (!DeriveConfiguration(descriptor ? *descriptor : QwenModelFacts(large),
@@ -145,11 +145,12 @@ protected:
     }
     auto source_text =
         (config ? facts.source : "") + EmitTerminalMarkerSource("<|im_end|>");
-    if (dflash)
+    if (verification_rows) {
+      source_text += "config.def @loom_port.dflash.verification_rows = " +
+                     std::to_string(verification_rows) + " : index\n";
       source_text += R"loom(
 config.def @qwen38.packet_capacity = 256 : index
 config.def @loom_port.dflash.packet_capacity = 256 : index
-config.def @loom_port.dflash.verification_rows = 4 : index
 config.def @loom_port.dflash.layer_count = 6 : index
 config.def @loom_port.dflash.hidden = 5120 : index
 config.def @loom_port.dflash.feature_count = 5 : index
@@ -162,8 +163,9 @@ func.def @loom_port.dflash.weight_source() -> (i32) {
   func.return %source : i32
 }
 )loom";
+    }
     auto cfg = Parse(source_text);
-    auto prepare = Product(bytecode, dflash);
+    auto prepare = Product(bytecode, verification_rows != 0);
     if (!cfg || !prepare)
       return {nullptr, loomc_module_release};
     loomc_link_module_provider_t providers[] = {
@@ -316,8 +318,9 @@ TEST_F(QwenPrepareTest, CompleteRecordsAndRegistrationsFromSourceAndBytecode) {
   for (bool bc : {false, true})
     for (uint64_t T : {1, 2, 3, 64, 96, 128, 129, 256, 512})
       for (uint64_t minimum_pool : {0, 74880, 4194304}) {
-        for (uint64_t C : {std::max<uint64_t>(T, 64), std::max<uint64_t>(T, 65),
-                           uint64_t(513), uint64_t(262144)}) {
+        for (uint64_t C :
+             {(T + 63) / 64 * 64, std::max<uint64_t>((T + 63) / 64 * 64, 128),
+              uint64_t(576), uint64_t(262144)}) {
           SCOPED_TRACE(::testing::Message()
                        << "T=" << T << " C=" << C << " BC=" << bc);
           auto module = Link(T, C, bc);
@@ -339,11 +342,55 @@ TEST_F(QwenPrepareTest, CompleteRecordsAndRegistrationsFromSourceAndBytecode) {
         }
       }
 }
+TEST_F(QwenPrepareTest, StandaloneElasticPoolAboveFourMillionTokens) {
+  constexpr uint64_t kPage = 64;
+  constexpr uint64_t kBytesPerToken = 20480;
+  constexpr uint64_t kElasticLimitBytes = 88ull << 30;
+  constexpr uint64_t kElasticPool =
+      (kElasticLimitBytes / (kPage * kBytesPerToken)) * kPage;
+  for (bool bytecode : {false, true}) {
+    auto module = Link(128, 1024, bytecode);
+    ASSERT_TRUE(module);
+    PreparationRequest request;
+    request.context = 1024;
+    for (uint64_t pool : {kElasticPool, uint64_t{1 << 23}}) {
+      SCOPED_TRACE(pool);
+      request.pool = pool;
+      PreparationObservation out;
+      std::string error;
+      ASSERT_TRUE(RunPreparation(environment.get(), context.get(),
+                                 workspace.get(), module.get(), request, &out,
+                                 &error))
+          << error;
+      Records(request, out);
+    }
+  }
+}
+TEST_F(QwenPrepareTest, WideDFlashRequiresFifteenGuessesAndOneAnchor) {
+  for (bool bytecode : {false, true}) {
+    auto module = Link(128, 512, bytecode, true, true, nullptr, 16);
+    ASSERT_TRUE(module);
+    PreparationRequest request;
+    request.draft_depth = 15;
+    PreparationObservation observed;
+    std::string error;
+    ASSERT_TRUE(RunPreparation(environment.get(), context.get(),
+                               workspace.get(), module.get(), request,
+                               &observed, &error))
+        << error;
+    EXPECT_EQ(observed.stages[8].root, "loom_port.dflash.propose");
+    request.draft_depth = 7;
+    EXPECT_FALSE(RunPreparation(environment.get(), context.get(),
+                                workspace.get(), module.get(), request,
+                                &observed, &error));
+  }
+}
+
 TEST_F(QwenPrepareTest, DFlashBindsSeparateSidecarAndRejectsInvalidAdmission) {
   for (bool bytecode : {false, true}) {
     const auto execute = [&](const PreparationRequest &request,
                              PreparationObservation *out, std::string *error) {
-      auto module = Link(128, 512, bytecode, true, true, nullptr, true);
+      auto module = Link(128, 512, bytecode, true, true, nullptr, 4);
       if (!module)
         return false;
       return RunPreparation(environment.get(), context.get(), workspace.get(),
@@ -383,7 +430,8 @@ TEST_F(QwenPrepareTest, DFlashBindsSeparateSidecarAndRejectsInvalidAdmission) {
 TEST_F(QwenPrepareTest, Qwen27AllRecordsAcrossCapacityAndPoolBoundaries) {
   for (bool bc : {false, true})
     for (uint64_t T : {1, 128, 257, 512})
-      for (uint64_t C : {std::max<uint64_t>(T, 65), uint64_t(513)}) {
+      for (uint64_t C :
+           {std::max<uint64_t>((T + 63) / 64 * 64, 128), uint64_t(576)}) {
         SCOPED_TRACE(::testing::Message()
                      << "27B T=" << T << " C=" << C << " BC=" << bc);
         auto module = Link(T, C, bc, true, true);
@@ -465,11 +513,11 @@ TEST_F(QwenPrepareTest, IndependentEightLayerGgufControlsNativeStorageRecords) {
   ASSERT_TRUE(LoadAlternatingQwenFixture(&descriptor, nullptr, &error))
       << error;
   for (bool bytecode : {false, true}) {
-    auto module = Link(3, 65, bytecode, true, false, &descriptor);
+    auto module = Link(3, 128, bytecode, true, false, &descriptor);
     ASSERT_TRUE(module);
     PreparationRequest request;
     request.prefill = 3;
-    request.context = 65;
+    request.context = 128;
     request.pool = 128;
     request.span_capacity = 1;
     request.weights = "independent sparse fixture.gguf";
@@ -534,7 +582,7 @@ TEST_F(QwenPrepareTest,
         request.pool = 513;
         break;
       case 13:
-        request.pool = 4194368;
+        request.pool = (1 << 23) + 64;
         break;
       case 14:
         request.pool = -64;

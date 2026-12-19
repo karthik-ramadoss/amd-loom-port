@@ -22,7 +22,7 @@ inline constexpr char kEmbeddedTokenizerJson[] = "tokenizer.huggingface.json";
 int Seek(FILE *file, int64_t offset, int origin);
 
 struct GgufCatalog;
-class GgufInt32ArraySpan {
+template <typename T> class GgufArray32Span {
 public:
   uint64_t begin() const { return begin_; }
   uint64_t end() const { return end_; }
@@ -32,17 +32,22 @@ public:
 private:
   friend bool ReadGgufCatalog(FILE *, GgufCatalog *, std::string *,
                               const GgufCatalog *);
-  GgufInt32ArraySpan(uint64_t begin, uint64_t end, uint64_t count,
-                     uint64_t header_end)
+  GgufArray32Span(uint64_t begin, uint64_t end, uint64_t count,
+                  uint64_t header_end)
       : begin_(begin), end_(end), count_(count), header_end_(header_end) {}
   uint64_t begin_, end_, count_, header_end_;
 };
-// Streams signed I32 metadata inside the parser-admitted header and restores
+using GgufInt32ArraySpan = GgufArray32Span<int32_t>;
+using GgufFloat32ArraySpan = GgufArray32Span<float>;
+// Streams fixed-width metadata inside the parser-admitted header and restores
 // the caller's file position. The callback value is borrowed only for the call.
 bool VisitGgufInt32Array(
     FILE *, const GgufInt32ArraySpan &,
     const std::function<bool(uint64_t, int32_t, std::string *)> &,
     std::string *);
+bool VisitGgufFloat32Array(
+    FILE *, const GgufFloat32ArraySpan &,
+    const std::function<bool(uint64_t, float, std::string *)> &, std::string *);
 // Only the catalog parser can mint a range. Copies remain usable after the
 // catalog is destroyed, against the same immutable checkpoint.
 class GgufStringArraySpan {
@@ -75,6 +80,7 @@ struct MetadataRecord {
   std::vector<MetadataScalar> elements;
   std::optional<GgufStringArraySpan> string_array;
   std::optional<GgufInt32ArraySpan> int32_array;
+  std::optional<GgufFloat32ArraySpan> float32_array;
 };
 
 struct TensorRecord {

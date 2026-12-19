@@ -1,0 +1,83 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+target.decl @llm.platform.target.wave32
+
+func.decl @llm.epoch.recurrent_token_count(%epoch: buffer, %capacity: index) -> (index)
+
+func.decl @qwen4exp_hc_inverse_rms(%tokens: index, %streams: index, %width: index, %token: index, %stream: index, %residual: buffer) -> (f32)
+
+func.decl @llm.projection.pack_bf16_q8_pair_word(%values: vector<4xf32>, %group: index, %lane: index, %publish: i1, %first: buffer, %correction: buffer)
+
+// Both Q8_1 packet streams consume the rounded BF16 value published to the
+// other HC readers. Pack rows have their own extent: an inactive packed row
+// publishes zero packets, and live BF16 rows outside the pack still publish.
+kernel.def target(@llm.platform.target.wave32) @qwen4exp_hc_normalize_pack_narrow(%rows: index, %streams: index, %width: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 32 : index
+  kernel.launch.config workgroups(%rows, %streams, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%rows_arg: index, %streams_arg: index, %width_arg: index, %pack_rows: index, %bf16_gamma: i1, %count_arg: buffer, %residual_arg: buffer, %gamma_arg: buffer, %normalized_arg: buffer, %main_arg: buffer, %correction_arg: buffer) {
+  %count, %residual, %gamma, %normalized, %main, %correction = buffer.assume.noalias %count_arg, %residual_arg, %gamma_arg, %normalized_arg, %main_arg, %correction_arg : buffer, buffer, buffer, buffer, buffer, buffer
+  %rows = index.assume %rows_arg [range(%rows_arg, 1, 2048)] : index
+  %streams = index.assume %streams_arg [range(%streams_arg, 1, 4)] : index
+  %width = index.assume %width_arg [range(%width_arg, 128, 512), multiple_of(%width_arg, 128)] : index
+  %row_id = kernel.workgroup.id<x> : index
+  %row = index.assume %row_id [lt(%row_id, %rows)] : index
+  %stream_id = kernel.workgroup.id<y> : index
+  %stream = index.assume %stream_id [lt(%stream_id, %streams)] : index
+  %active = func.call @llm.epoch.recurrent_token_count(%count, %rows) : (buffer, index) -> (index)
+  %live = index.cmp ult, %row, %active : index
+  %publish = index.cmp ult, %row, %pack_rows : index
+  %used = scalar.ori %live, %publish : i1
+  scf.if %used {
+    %origin = index.constant 0 : offset
+    %zero_index = index.constant 0 : index
+    %one = index.constant 1 : index
+    %four = index.constant 4 : index
+    %packet_width = index.constant 128 : index
+    %packets = index.div %width, %packet_width : index
+    %stream_row = index.madd %row, %streams, %stream : index
+    %lane = kernel.subgroup.lane.id : index
+    %lane_channel = index.mul %lane, %four : index
+    %input = buffer.view %residual[%origin] : buffer -> view<[%rows]x[%streams]x[%width]xbf16>
+    %output = buffer.view %normalized[%origin] : buffer -> view<[%rows]x[%streams]x[%width]xbf16>
+    %inverse = scf.if %live -> (f32) {
+      %rms = func.call @qwen4exp_hc_inverse_rms(%rows, %streams, %width, %row, %stream, %residual) : (index, index, index, index, index, buffer) -> (f32)
+      scf.yield %rms : f32
+    } else {
+      %zero = scalar.constant 0.0 : f32
+      scf.yield %zero : f32
+    }
+    %inverse_vector = vector.splat %inverse : vector<4xf32>
+    scf.for %packet = [%zero_index to %packets step %one] {
+      %channel = index.madd %packet, %packet_width, %lane_channel : index
+      %values = scf.if %live -> (vector<4xf32>) {
+        %stored = vector.load %input[%row, %stream, %channel] : view<[%rows]x[%streams]x[%width]xbf16> -> vector<4xbf16>
+        %values = vector.extf %stored : vector<4xbf16> to vector<4xf32>
+        %scales = scf.if %bf16_gamma -> (vector<4xf32>) {
+          %gamma_view = buffer.view %gamma[%origin] : buffer -> view<[%streams]x[%width]xbf16>
+          %stored_gamma = vector.load %gamma_view[%stream, %channel] : view<[%streams]x[%width]xbf16> -> vector<4xbf16>
+          %scales = vector.extf %stored_gamma : vector<4xbf16> to vector<4xf32>
+          scf.yield %scales : vector<4xf32>
+        } else {
+          %gamma_view = buffer.view %gamma[%origin] : buffer -> view<[%streams]x[%width]xf32>
+          %scales = vector.load %gamma_view[%stream, %channel] : view<[%streams]x[%width]xf32> -> vector<4xf32>
+          scf.yield %scales : vector<4xf32>
+        }
+        %unit = vector.mulf %values, %inverse_vector : vector<4xf32>
+        %scaled = vector.mulf %unit, %scales : vector<4xf32>
+        %rounded = vector.fptrunc %scaled : vector<4xf32> to vector<4xbf16>
+        vector.store %rounded, %output[%row, %stream, %channel] : vector<4xbf16>, view<[%rows]x[%streams]x[%width]xbf16>
+        %packed_input = vector.extf %rounded : vector<4xbf16> to vector<4xf32>
+        scf.yield %packed_input : vector<4xf32>
+      } else {
+        %zero = vector.splatf 0.0 : vector<4xf32>
+        scf.yield %zero : vector<4xf32>
+      }
+      scf.if %publish {
+        %group = index.madd %stream_row, %packets, %packet : index
+        func.call @llm.projection.pack_bf16_q8_pair_word(%values, %group, %lane, %publish, %main, %correction) : (vector<4xf32>, index, index, i1, buffer, buffer)
+      }
+    }
+  }
+  kernel.return
+}

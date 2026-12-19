@@ -1,5 +1,8 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
+
+func.decl pure @llm.arithmetic.vector_mul_add_8(%a: vector<8xf32>, %b: vector<8xf32>, %c: vector<8xf32>) -> (vector<8xf32>)
+
 // Ordinary full-F32 coefficient policy; no matrix/predictor conversion.
 config.decl @loom_port.model.token_capacity : %v: index where [range(%v, 1, 32768)]
 
@@ -75,8 +78,8 @@ kernel.def target(@llm.platform.target.wave32) @qwen4exp_gdn_coefficients(%activ
         %values = vector.extf %packed : vector<8xbf16> to vector<8xf32>
         %alpha_values = vector.load %alpha_weight_view[%alpha_head, %channel] : view<[%alpha_rows]x[%width]xf32> -> vector<8xf32>
         %beta_values = vector.load %beta_weight_view[%head, %channel] : view<[%heads]x[%width]xf32> -> vector<8xf32>
-        %next_alpha = vector.fmaf %values, %alpha_values, %alpha_acc : vector<8xf32>
-        %next_beta = vector.fmaf %values, %beta_values, %beta_acc : vector<8xf32>
+        %next_alpha = func.call pure @llm.arithmetic.vector_mul_add_8(%values, %alpha_values, %alpha_acc) : (vector<8xf32>, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>)
+        %next_beta = func.call pure @llm.arithmetic.vector_mul_add_8(%values, %beta_values, %beta_acc) : (vector<8xf32>, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>)
         scf.yield %next_alpha, %next_beta : vector<8xf32>, vector<8xf32>
       }
       %alpha_lane_f32 = vector.reduce<addf> %alpha_partial, %c0 : vector<8xf32>, f32

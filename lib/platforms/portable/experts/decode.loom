@@ -1,0 +1,297 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+target.decl @llm.platform.target.wave32
+
+func.decl @llm.experts.active(%rows: index, %multiplier: index, %row: index, %count: buffer) -> (i1)
+
+func.decl pure @llm.portable.experts.wire_geometry(%tag: index) -> (index, offset)
+
+func.decl @llm.experts.load_indexed_activation(%x: buffer, %width: index, %cgroups: index, %tokens: index, %a: index, %input_repeat: index, %workitem: index) -> (i1, index, vector<32xi8>, f32, f32)
+
+template.decl @llm.experts.group_dot32(%tag: index, %weight: buffer, %row_origin: offset, %group32: index, %activation_codes: vector<32xi8>, %activation_scale: f32, %raw_activation_sum: f32) -> (f32)
+
+template.decl @llm.experts.combine_q6_halves(%high: f32, %scale: f32, %low: f32) -> (f32)
+
+template.def<@llm.experts.combine_q6_halves> device priority(10) @llm_portable_combine_q6_halves(%high: f32, %scale: f32, %low: f32) -> (f32) {
+  %product = scalar.mulf %high, %scale : f32
+  %combined = scalar.addf %product, %low : f32
+  template.return %combined : f32
+}
+
+func.def pure inline @llm_portable_expert_row_bytes(%width: index, %tag: index) -> (offset) {
+  %block, %bytes = func.call pure @llm.portable.experts.wire_geometry(%tag) : (index) -> (index, offset)
+  %blocks = index.div %width, %block : index
+  %stride = index.scale %blocks, %bytes : index, offset -> offset
+  func.return %stride : offset
+}
+
+func.def inline @llm_portable_expert_id(%ids: buffer, %T: index, %X: index, %slot: index) -> (index) {
+  %zero = index.constant 0 : offset
+  %zero32 = scalar.constant 0 : i32
+  %one = index.constant 1 : index
+  %ids_view = buffer.view %ids[%zero] : buffer -> view<[%T]xi32>
+  %id = view.load %ids_view[%slot] : view<[%T]xi32> -> i32
+  %last = index.sub %X, %one : index
+  %limit = index.cast %last : index to i32
+  %nonnegative = scalar.maxsi %id, %zero32 : i32
+  %safe_id = scalar.minsi %nonnegative, %limit : i32
+  %expert = index.cast %safe_id : i32 to index
+  func.return %expert : index
+}
+
+func.def inline @llm_portable_expert_down_dot(%tag: index, %down: buffer, %offset: offset, %g: index, %codes: vector<32xi8>, %scale: f32, %total: f32) -> (f32) {
+  %z = scalar.constant 0.0 : f32
+  %dot = scf.switch %tag -> (f32) {
+    case 8 {
+      %codec = index.constant 8 : index
+      %value = template.apply<@llm.experts.group_dot32>(%codec, %down, %offset, %g, %codes, %scale, %total) : (index, buffer, offset, index, vector<32xi8>, f32, f32) -> (f32)
+      scf.yield %value : f32
+    }
+    case 12 {
+      %codec = index.constant 12 : index
+      %value = template.apply<@llm.experts.group_dot32>(%codec, %down, %offset, %g, %codes, %scale, %total) : (index, buffer, offset, index, vector<32xi8>, f32, f32) -> (f32)
+      scf.yield %value : f32
+    }
+    case 14 {
+      %codec = index.constant 14 : index
+      %value = template.apply<@llm.experts.group_dot32>(%codec, %down, %offset, %g, %codes, %scale, %total) : (index, buffer, offset, index, vector<32xi8>, f32, f32) -> (f32)
+      scf.yield %value : f32
+    }
+    default {
+      scf.yield %z : f32
+    }
+  }
+  func.return %dot : f32
+}
+
+// Wider reductions use two subgroups per slot when the fanout leaves
+// room in the workgroup. The other case keeps one subgroup per slot.
+func.def pure inline @llm_portable_expert_parts(%F: index, %T: index, %wave: index) -> (index) {
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %four = index.constant 4 : index
+  %packet = index.constant 32 : index
+  %width = index.mul %wave, %packet : index
+  %wide = index.cmp ugt, %F, %width : index
+  %small_top = index.cmp ule, %T, %four : index
+  %split = scalar.andi %wide, %small_top : i1
+  %parts = scf.select %split, %two, %one : index
+  func.return %parts : index
+}
+
+func.def pure inline @llm_portable_expert_down_tile(%F: index, %T: index, %wave: index) -> (index) {
+  %two = index.constant 2 : index
+  %four = index.constant 4 : index
+  %eight = index.constant 8 : index
+  %packet = index.constant 32 : index
+  %width = index.mul %wave, %packet : index
+  %narrow = index.cmp ule, %F, %width : index
+  %fits = index.cmp ule, %T, %eight : index
+  %reuse = scalar.andi %narrow, %fits : i1
+  %tile = scf.select %reuse, %four, %two : index
+  func.return %tile : index
+}
+
+// Adjacent output rows share the workgroup and the same routing packet.
+// One barrier publishes partials before the output lanes fold slots in order.
+kernel.def target(@llm.platform.target.wave32) @llm.portable.experts.decode_down(%D: index, %F: index, %T: index) {
+  %one = index.constant 1 : index
+  %waves = index.constant 8 : index
+  %wave = target.subgroup.size : index
+  %tile = func.call pure @llm_portable_expert_down_tile(%F, %T, %wave) : (index, index, index) -> (index)
+  %threads = index.mul %waves, %wave : index
+  %groups = index.div %D, %tile : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%D: index, %F: index, %X: index, %T: index, %tag: index, %seeded: i1, %post_add: i1, %count: buffer, %ids: buffer, %weights: buffer, %hidden: buffer, %down: buffer, %output: buffer, %seed: buffer) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %waves = index.constant 8 : index
+  %wave = target.subgroup.size : index
+  %tile = func.call pure @llm_portable_expert_down_tile(%F, %T, %wave) : (index, index, index) -> (index)
+  %origin = index.constant 0 : offset
+  %word = index.constant 4 : offset
+  %thread = kernel.workitem.id<x> : index
+  %group = kernel.workgroup.id<x> : index
+  %base = index.mul %group, %tile : index
+  %writes = index.cmp ult, %thread, %tile : index
+  %out = buffer.view %output[%origin] : buffer -> view<[%D]xf32>
+  %z = scalar.constant 0.0 : f32
+  %active = func.call @llm.experts.active(%one, %one, %zero, %count) : (index, index, index, buffer) -> (i1)
+  scf.if %active {
+    %lane = kernel.subgroup.lane.id : index
+    %wave_id = kernel.subgroup.id : index
+    %first = index.cmp eq, %lane, %zero : index
+    %splits = func.call pure @llm_portable_expert_parts(%F, %T, %wave) : (index, index, index) -> (index)
+    %slots = index.div %waves, %splits : index
+    %first_slot = index.div %wave_id, %splits : index
+    %part = index.rem %wave_id, %splits : index
+    %partial_rows = index.mul %T, %splits : index
+    %cells = index.mul %partial_rows, %tile : index
+    %bytes = index.scale %cells, %word : index, offset -> offset
+    %shared = buffer.alloca<workgroup> align(16) %bytes : buffer
+    %parts = buffer.view %shared[%origin] : buffer -> view<[%T]x[%splits]x[%tile]xf32>
+    %stride = func.call pure @llm_portable_expert_row_bytes(%F, %tag) : (index, index) -> (offset)
+    %r = buffer.view %weights[%origin] : buffer -> view<[%T]xf32>
+    %packet = index.constant 32 : index
+    %groups = index.div %F, %packet : index
+    %begin = index.madd %part, %wave, %lane : index
+    %step = index.mul %wave, %splits : index
+    scf.for %slot0 = [%first_slot to %T step %slots] {
+      %slot = index.assume %slot0 [lt(%slot0, %T)] : index
+      %expert = func.call @llm_portable_expert_id(%ids, %T, %X, %slot) : (buffer, index, index, index) -> (index)
+      %flat = index.madd %expert, %D, %base : index
+      %offset0 = index.scale %flat, %stride : index, offset -> offset
+      %offset1 = index.add %offset0, %stride : offset
+      // Keep all rows in the tile in flight while the packed activation is live.
+      %wide = index.cmp ugt, %tile, %two : index
+      %sum0, %sum1, %sum2, %sum3 = scf.for %k = [%begin to %groups step %step](%a0 = %z : f32, %a1 = %z : f32, %a2 = %z : f32, %a3 = %z : f32) -> (f32, f32, f32, f32) {
+        %ok, %g, %codes, %scale, %total = func.call @llm.experts.load_indexed_activation(%hidden, %F, %groups, %T, %slot, %one, %k) : (buffer, index, index, index, index, index, index) -> (i1, index, vector<32xi8>, f32, f32)
+        %dot0 = func.call @llm_portable_expert_down_dot(%tag, %down, %offset0, %g, %codes, %scale, %total) : (index, buffer, offset, index, vector<32xi8>, f32, f32) -> (f32)
+        %dot1 = func.call @llm_portable_expert_down_dot(%tag, %down, %offset1, %g, %codes, %scale, %total) : (index, buffer, offset, index, vector<32xi8>, f32, f32) -> (f32)
+        %v0 = scalar.addf %dot0, %a0 : f32
+        %v1 = scalar.addf %dot1, %a1 : f32
+        %v2, %v3 = scf.if %wide -> (f32, f32) {
+          %offset2 = index.add %offset1, %stride : offset
+          %offset3 = index.add %offset2, %stride : offset
+          %dot2 = func.call @llm_portable_expert_down_dot(%tag, %down, %offset2, %g, %codes, %scale, %total) : (index, buffer, offset, index, vector<32xi8>, f32, f32) -> (f32)
+          %dot3 = func.call @llm_portable_expert_down_dot(%tag, %down, %offset3, %g, %codes, %scale, %total) : (index, buffer, offset, index, vector<32xi8>, f32, f32) -> (f32)
+          %w2 = scalar.addf %dot2, %a2 : f32
+          %w3 = scalar.addf %dot3, %a3 : f32
+          scf.yield %w2, %w3 : f32, f32
+        } else {
+          scf.yield %a2, %a3 : f32, f32
+        }
+        scf.yield %v0, %v1, %v2, %v3 : f32, f32, f32, f32
+      }
+      %r0 = kernel.subgroup.reduce<addf> %sum0 : f32
+      %r1 = kernel.subgroup.reduce<addf> %sum1 : f32
+      scf.if %first {
+        view.store %r0, %parts[%slot, %part, %zero] : f32, view<[%T]x[%splits]x[%tile]xf32>
+        view.store %r1, %parts[%slot, %part, %one] : f32, view<[%T]x[%splits]x[%tile]xf32>
+      }
+      scf.if %wide {
+        %three = index.constant 3 : index
+        %r2 = kernel.subgroup.reduce<addf> %sum2 : f32
+        %r3 = kernel.subgroup.reduce<addf> %sum3 : f32
+        scf.if %first {
+          view.store %r2, %parts[%slot, %part, %two] : f32, view<[%T]x[%splits]x[%tile]xf32>
+          view.store %r3, %parts[%slot, %part, %three] : f32, view<[%T]x[%splits]x[%tile]xf32>
+        }
+      }
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    scf.if %writes {
+      %column = index.assume %thread [range(%thread, 0, 3)] : index
+      %r0 = index.add %base, %column : index
+      %row = index.assume %r0 [lt(%r0, %D)] : index
+      %yes = scalar.constant true : i1
+      %no_residual = scalar.xori %post_add, %yes : i1
+      %use_seed = scalar.andi %seeded, %no_residual : i1
+      %start = scf.if %use_seed -> (f32) {
+        %values = buffer.view %seed[%origin] : buffer -> view<[%D]xf32>
+        %v = view.load %values[%row] : view<[%D]xf32> -> f32
+        scf.yield %v : f32
+      } else {
+        scf.yield %z : f32
+      }
+      %sum = scf.for %slot = [%zero to %T step %one](%acc = %start : f32) -> (f32) {
+        %folded = scf.for %i = [%zero to %splits step %one](%partial = %z : f32) -> (f32) {
+          %p = view.load %parts[%slot, %i, %column] : view<[%T]x[%splits]x[%tile]xf32> -> f32
+          %next = scalar.addf %partial, %p : f32
+          scf.yield %next : f32
+        }
+        %routing = view.load %r[%slot] : view<[%T]xf32> -> f32
+        %weighted = scalar.mulf %folded, %routing : f32
+        %next = scalar.addf %acc, %weighted : f32
+        scf.yield %next : f32
+      }
+      %result = scf.if %post_add -> (f32) {
+        %previous = view.load %out[%row] : view<[%D]xf32> -> f32
+        %next = scalar.addf %previous, %sum : f32
+        scf.yield %next : f32
+      } else {
+        scf.yield %sum : f32
+      }
+      view.store %result, %out[%row] : f32, view<[%D]xf32>
+    }
+  } else {
+    %yes = scalar.constant true : i1
+    %clear = scalar.xori %post_add, %yes : i1
+    %clear_row = scalar.andi %writes, %clear : i1
+    scf.if %clear_row {
+      %r0 = index.add %base, %thread : index
+      %row = index.assume %r0 [lt(%r0, %D)] : index
+      view.store %z, %out[%row] : f32, view<[%D]xf32>
+    }
+  }
+  kernel.return
+}
+
+func.def pure inline @llm_portable_expert_decode_codec(%tag: index) -> (i1) {
+  %yes = scalar.constant true : i1
+  %no = scalar.constant false : i1
+  %supported = scf.lookup %tag {
+    8 = (%yes),
+    12 = (%yes),
+    14 = (%yes)
+  } default(%no) : i1
+  func.return %supported : i1
+}
+
+template.decl @llm.ffn.pack_singleton_hidden(%C: index, %D: index, %F: index, %X: index, %T: index, %gate_tag: index, %up_tag: index, %gate_bytes: index, %up_bytes: index, %count: buffer, %input: buffer, %ids: buffer, %gate: view<[%gate_bytes]xi8>, %up: view<[%up_bytes]xi8>) -> (buffer)
+
+template.decl @llm.platform.experts.decode(%C: index, %D: index, %F: index, %X: index, %T: index, %gate_tag: index, %up_tag: index, %down_tag: index, %gate_bytes: index, %up_bytes: index, %down_bytes: index, %requested_minimum: index, %count: buffer, %input: buffer, %ids: buffer, %weights: buffer, %gate: view<[%gate_bytes]xi8>, %up: view<[%up_bytes]xi8>, %down: view<[%down_bytes]xi8>, %output: buffer, %seeded: i1, %post_add: i1, %seed: buffer) -> (i1)
+
+template.decl @llm.ffn.validate_selected_products(%hidden_width: index, %expert_width: index, %experts: index, %gate_tag: index, %up_tag: index, %down_tag: index, %gate_bytes: index, %up_bytes: index, %down_bytes: index, %requested_minimum: index)
+
+template.def<@llm.platform.experts.decode> priority(10) @llm_portable_expert_decode(%C: index, %D: index, %F: index, %X: index, %T: index, %gate_tag: index, %up_tag: index, %down_tag: index, %gate_bytes: index, %up_bytes: index, %down_bytes: index, %requested_minimum: index, %count: buffer, %input: buffer, %ids: buffer, %weights: buffer, %gate: view<[%gate_bytes]xi8>, %up: view<[%up_bytes]xi8>, %down: view<[%down_bytes]xi8>, %output: buffer, %seeded: i1, %post_add: i1, %seed: buffer) -> (i1) where [eq(%C, 1), ne(%requested_minimum, 1), range(%D, 2048, 8192), multiple_of(%D, 256), range(%F, 512, 16384), multiple_of(%F, 128), range(%X, 1, 512), range(%T, 1, 16), le(%T, %X)] {
+  %g = func.call pure @llm_portable_expert_decode_codec(%gate_tag) : (index) -> (i1)
+  %u = func.call pure @llm_portable_expert_decode_codec(%up_tag) : (index) -> (i1)
+  %d = func.call pure @llm_portable_expert_decode_codec(%down_tag) : (index) -> (i1)
+  %gu = scalar.andi %g, %u : i1
+  %supported = scalar.andi %gu, %d : i1
+  scf.if %supported {
+    template.apply<@llm.ffn.validate_selected_products>(%D, %F, %X, %gate_tag, %up_tag, %down_tag, %gate_bytes, %up_bytes, %down_bytes, %requested_minimum) : (index, index, index, index, index, index, index, index, index, index)
+    %hidden = template.apply<@llm.ffn.pack_singleton_hidden>(%C, %D, %F, %X, %T, %gate_tag, %up_tag, %gate_bytes, %up_bytes, %count, %input, %ids, %gate, %up) : (index, index, index, index, index, index, index, index, index, buffer, buffer, buffer, view<[%gate_bytes]xi8>, view<[%up_bytes]xi8>) -> (buffer)
+    kernel.launch @llm.portable.experts.decode_down[%D, %F, %T](%D, %F, %X, %T, %down_tag, %seeded, %post_add, %count, %ids, %weights, %hidden, %down, %output, %seed) : [index, index, index](index, index, index, index, index, i1, i1, buffer, buffer, buffer, buffer, view<[%down_bytes]xi8>, buffer, buffer)
+  }
+  template.return %supported : i1
+}
+
+template.decl @llm.experts.mxfp4_residual_accumulate(%weight: f32, %value: f32, %accumulator: f32) -> (f32)
+
+template.def<@llm.experts.mxfp4_residual_accumulate> device priority(10) @llm_portable_mxfp4_residual_accumulate(%weight: f32, %value: f32, %accumulator: f32) -> (f32) {
+  %weighted = scalar.mulf %weight, %value : f32
+  %next = scalar.addf %weighted, %accumulator : f32
+  template.return %next : f32
+}
+
+template.decl @llm.experts.mxfp4_dot32(%lhs: vector<32xf32>, %rhs: vector<32xf32>, %init: f32) -> (f32)
+
+template.def<@llm.experts.mxfp4_dot32> device priority(10) @llm_portable_mxfp4_dot32(%lhs: vector<32xf32>, %rhs: vector<32xf32>, %init: f32) -> (f32) {
+  %product = vector.mulf %lhs, %rhs : vector<32xf32>
+  %dot = vector.reduce<addf> %product, %init : vector<32xf32>, f32
+  template.return %dot : f32
+}
+
+template.decl @llm.ffn.grouped_half.mxfp4_experts_selected(%M: index, %count: view<3xi32>, %ids: view<[%M]x4xi32>, %input: view<[%M]x2880xf32>, %gate: view<141004800xi8>, %up: view<141004800xi8>, %down: view<141004800xi8>, %bg: view<32x2880xf32>, %bu: view<32x2880xf32>, %bd: view<32x2880xf32>, %output: view<[%M]x4x2880xf32>)
+
+template.decl @llm.ffn.mxfp4_biased_experts(%C: index, %count: view<3xi32>, %input: view<[%C]x2880xf32>, %ids: view<[%C]x4xi32>, %gate: view<141004800xi8>, %up: view<141004800xi8>, %down: view<141004800xi8>, %gate_bias: view<32x2880xf32>, %up_bias: view<32x2880xf32>, %down_bias: view<32x2880xf32>, %output: view<[%C]x4x2880xf32>)
+
+template.def<@llm.ffn.grouped_half.mxfp4_experts_selected> priority(10) @llm_portable_mxfp4_experts_selected(%M: index, %count: view<3xi32>, %ids: view<[%M]x4xi32>, %input: view<[%M]x2880xf32>, %gate: view<141004800xi8>, %up: view<141004800xi8>, %down: view<141004800xi8>, %bg: view<32x2880xf32>, %bu: view<32x2880xf32>, %bd: view<32x2880xf32>, %output: view<[%M]x4x2880xf32>) where [range(%M, 1, 512)] {
+  template.apply<@llm.ffn.mxfp4_biased_experts>(%M, %count, %input, %ids, %gate, %up, %down, %bg, %bu, %bd, %output) : (index, view<3xi32>, view<[%M]x2880xf32>, view<[%M]x4xi32>, view<141004800xi8>, view<141004800xi8>, view<141004800xi8>, view<32x2880xf32>, view<32x2880xf32>, view<32x2880xf32>, view<[%M]x4x2880xf32>)
+  template.return
+}
+
+config.def @llm.platform.experts.mxfp4_integer_gate_up = 1 : %enabled: index where [range(%enabled, 0, 1)]
+
+template.decl @llm.ffn.mxfp4_integer_gate_up() -> (i1)
+
+template.def<@llm.ffn.mxfp4_integer_gate_up> priority(10) @llm_portable_mxfp4_integer_gate_up() -> (i1) {
+  %mode = config.get @llm.platform.experts.mxfp4_integer_gate_up : index
+  %one = index.constant 1 : index
+  %enabled = index.cmp eq, %mode, %one : index
+  template.return %enabled : i1
+}

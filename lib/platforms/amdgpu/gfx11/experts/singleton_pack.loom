@@ -1,0 +1,46 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+target.decl @llm.platform.target.wave32
+
+func.decl @llm.experts.active(%rows: index, %multiplier: index, %row: index, %count: buffer) -> (i1)
+
+func.decl @llm.quantization.split_q8.pack_wave_value(%rows: index, %width: index, %row: index, %group: index, %lane: index, %value: f32, %packed: buffer)
+
+template.decl @llm.experts.pack_small(%rows: index, %width: index, %repeat: index, %minimum: index, %count: buffer, %input: buffer, %packed: buffer)
+
+// A singleton row has too little independent work for the token-parallel
+// packer. Distribute its split-Q8 groups across wave32 workgroups instead.
+kernel.def target(@llm.platform.target.wave32) @llm.experts.pack_singleton_wave32(%width: index) {
+  %one = index.constant 1 : index
+  %lanes = index.constant 32 : index
+  %groups = index.div %width, %lanes : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%lanes, %one, %one) : index
+} launch(%width_arg: index, %count: buffer, %input: buffer, %packed: buffer) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %lanes = index.constant 32 : index
+  %origin = index.constant 0 : offset
+  %width = index.assume %width_arg [range(%width_arg, 32, 16384), multiple_of(%width_arg, 32)] : index
+  %groups = index.div %width, %lanes : index
+  %group_id = kernel.workgroup.id<x> : index
+  %group = index.assume %group_id [lt(%group_id, %groups)] : index
+  %lane_id = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane_id [range(%lane_id, 0, 31)] : index
+  %active = func.call @llm.experts.active(%one, %one, %zero, %count) : (index, index, index, buffer) -> (i1)
+  %value = scf.if %active -> (f32) {
+    %source = buffer.view %input[%origin] : buffer -> view<[%groups]x32xf32>
+    %loaded = view.load %source[%group, %lane] : view<[%groups]x32xf32> -> f32
+    scf.yield %loaded : f32
+  } else {
+    %empty = scalar.constant 0.0 : f32
+    scf.yield %empty : f32
+  }
+  func.call @llm.quantization.split_q8.pack_wave_value(%one, %width, %zero, %group, %lane, %value, %packed) : (index, index, index, index, index, f32, buffer)
+  kernel.return
+}
+
+template.def<@llm.experts.pack_small> priority(10) @llm_experts_pack_wave32_singleton(%rows: index, %width: index, %repeat: index, %minimum: index, %count: buffer, %input: buffer, %packed: buffer) where [eq(%rows, 1), eq(%repeat, 1), eq(%minimum, 0), range(%width, 32, 16384), multiple_of(%width, 32)] {
+  kernel.launch @llm.experts.pack_singleton_wave32[%width](%width, %count, %input, %packed) : [index](index, buffer, buffer, buffer)
+  template.return
+}

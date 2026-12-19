@@ -5,7 +5,7 @@ target.decl @llm.platform.target.wave32
 
 template.decl @ggml.linear_q4k_q8_1_x4.body(%rows: index, %k: index, %n: index, %packed: buffer, %weight: buffer) -> (f32, index, index, i1, index, index)
 
-template.decl @ggml.linear_q6k_q8_1_x4.body(%publish: i1, %tile: index, %rows: index, %row: index, %k: index, %n: index, %packed: buffer, %weight: buffer) -> (f32, index, index, i1, index, index)
+template.decl @ggml.linear_q6k_q8_1_x4.body(%unroll: index, %publish: i1, %tile: index, %rows: index, %row: index, %k: index, %n: index, %packed: buffer, %weight: buffer) -> (f32, index, index, i1, index, index)
 
 func.decl @llm.decoder.active_row(%row: index, %rows: index, %count: buffer) -> (i1)
 
@@ -22,7 +22,8 @@ template.def<@llm.projection.canonical_residual.body> device @llm_projection_can
     %publish = scalar.constant true : i1
     %row0 = kernel.workgroup.id<y> : index
     %tile = index.constant 8 : index
-    %v, %r, %c, %ok, %h, %w = template.apply<@ggml.linear_q6k_q8_1_x4.body>(%publish, %tile, %rows, %row0, %k, %n, %packed_read, %weight_read) : (i1, index, index, index, index, index, buffer, buffer) -> (f32, index, index, i1, index, index)
+    %unroll = index.constant 1 : index
+    %v, %r, %c, %ok, %h, %w = template.apply<@ggml.linear_q6k_q8_1_x4.body>(%unroll, %publish, %tile, %rows, %row0, %k, %n, %packed_read, %weight_read) : (index, i1, index, index, index, index, index, buffer, buffer) -> (f32, index, index, i1, index, index)
     scf.yield %v, %r, %c, %ok, %h, %w : f32, index, index, i1, index, index
   }
   %active = func.call @llm.decoder.active_row(%row, %height, %count_read) : (index, index, buffer) -> (i1)
@@ -59,7 +60,8 @@ kernel.def target(@llm.platform.target.wave32) @llm.projection.q4k_add_residual(
   kernel.return
 }
 
-kernel.def @llm.projection.q6k_add_residual(%rows: index, %k: index, %n: index) {
+// The Q6_K dot assigns one output to each of eight 32-lane subgroups.
+kernel.def target(@llm.platform.target.wave32) @llm.projection.q6k_add_residual(%rows: index, %k: index, %n: index) {
   %one = index.constant 1 : index
   %threads = index.constant 256 : index
   %columns = index.assume %n [range(%n, 1, 262208)] : index

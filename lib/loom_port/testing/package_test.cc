@@ -964,8 +964,7 @@ TEST_F(GgufPackageTest, NumericalCliExportsBothFormatsUsingInspectedSource) {
     Reload(output);
   }
 }
-TEST_F(GgufPackageTest,
-       UnalignedContextKeepsNumericalModuleButCannotPublishServePackage) {
+TEST_F(GgufPackageTest, UnalignedContextRejectsNumericalModuleAndServePackage) {
   ASSERT_NE(Asset(false), nullptr);
   ASSERT_NE(Tokenizer(false), nullptr);
   std::unique_ptr<GgufModelBuilder> builder;
@@ -974,8 +973,9 @@ TEST_F(GgufPackageTest,
   auto build = BuildOptions();
   build.context_capacity = 513;
   std::unique_ptr<BuiltGgufModule> numerical;
-  ASSERT_TRUE(Build(*builder, build, &numerical, &error)) << error;
-  ASSERT_NE(numerical->module(), nullptr);
+  ASSERT_FALSE(Build(*builder, build, &numerical, &error));
+  EXPECT_EQ(numerical, nullptr);
+  EXPECT_NE(error.find("context aligned to 64 tokens"), std::string::npos);
   for (const auto format :
        {LOOMC_SOURCE_FORMAT_TEXT, LOOMC_SOURCE_FORMAT_BYTECODE}) {
     GgufPackageOptions package{

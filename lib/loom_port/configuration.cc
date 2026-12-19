@@ -3,7 +3,9 @@
 #include "lib/loom_port/architectures.h"
 #include "lib/loom_port/architectures/ordinary_decoder.h"
 #include "lib/loom_port/architectures/qwen4exp.h"
+#include "lib/loom_port/configuration_internal.h"
 #include "tools/model/architecture_spec.h"
+#include <algorithm>
 #include <sstream>
 namespace hrx::loom_port {
 namespace {
@@ -80,11 +82,20 @@ bool DeriveConfiguration(const model::ModelDescriptor &m,
   if (!architecture->execution_backbone ||
       std::string_view(architecture->execution_backbone) != spec->backbone)
     return Fail(error, "architecture spec and execution backbone disagree");
-  const auto limit = spec->context_limit;
-  const auto token_limit = m.qwen4exp ? kQwen4ExpMaxPrefillCapacity : 512;
-  if (!s.token_capacity || s.token_capacity > token_limit ||
-      s.context_capacity < s.token_capacity || s.context_capacity > limit)
-    return Fail(error, "unsupported configuration token/context capacities");
+  // The shared attention core assumes context positions below 262144.
+  // Inkling uses a separate kernel that supports the entire page-map range.
+  const auto provider_limit =
+      spec->mixer.repeated_loop ? internal::kPagedCacheContextLimit : 262144;
+  const auto kernel_limit =
+      std::min(provider_limit, spec->context_limit.value_or(provider_limit));
+  // The decision provider uses the capacity as a whole-question row count.
+  const bool decision =
+      spec->mixer.decision_policy &&
+      spec->publication == model::SourcePublication::kHostManaged;
+  if (!m.qwen4exp && !internal::ValidateContextCapacity(
+                         m, s, 512, kernel_limit,
+                         decision ? 1 : internal::kCachePageSize, error))
+    return false;
   if (!s.runtime_pool_keys.empty()) {
     std::vector<std::string> expected;
     for (const auto *key : architecture->runtime_pool_keys)
@@ -105,8 +116,13 @@ bool DeriveConfiguration(const model::ModelDescriptor &m,
     return Fail(
         error,
         "attention pool facts do not match architecture provider metadata");
-  if (!facts.pool_geometry_valid)
-    return Fail(error, "runtime pool geometry overflows native offsets");
+  if (!facts.pool_geometry_valid) {
+    if (error)
+      *error = "requested context=" + std::to_string(s.context_capacity) +
+               " overflows runtime pool geometry; allowed byte extent is " +
+               std::to_string(INT64_MAX);
+    return false;
+  }
   if (facts.runtime_pool_defaults.size() != s.runtime_pool_keys.size())
     return Fail(error, "runtime pool metadata does not match generated facts");
   facts.source += EmitWeightSourceConfiguration(s.weight_members);

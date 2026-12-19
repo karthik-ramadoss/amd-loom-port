@@ -37,7 +37,7 @@ std::vector<int64_t> Words(const std::vector<uint8_t> &bytes,
   }
   return out;
 }
-std::string Config(int64_t T, int64_t C, bool dflash = false) {
+std::string Config(int64_t T, int64_t C, int64_t dflash_depth = 0) {
 #ifdef LOOM_PORT_FLASH_REAL_ASSETS
   const char *dir = std::getenv("HRX_FLASH_NEXT_GGUF_DIR");
   if (!dir) {
@@ -76,7 +76,7 @@ std::string Config(int64_t T, int64_t C, bool dflash = false) {
   ConfigurationSettings settings;
   settings.token_capacity = T;
   settings.context_capacity = C;
-  (void)dflash;
+  (void)dflash_depth;
   settings.weight_members = {"primary", "part1", "part2", "part3"};
   ConfigurationFacts facts;
   if (!DeriveConfiguration(descriptor, "primary", settings, &facts, &error)) {
@@ -93,15 +93,15 @@ std::string Config(int64_t T, int64_t C, bool dflash = false) {
       << "config.def @qwen4exp.model.packet_capacity = 256 : index\n"
       << "config.def @qwen4exp.model.map_origin = 640 : offset\n"
       << "config.def @qwen4exp.model.predictor_enabled = 1 : index\n"
-      << "config.def @qwen4exp.model.dflash_depth = " << (dflash ? 3 : 0)
+      << "config.def @qwen4exp.model.dflash_depth = " << dflash_depth
       << " : index\n"
       << "config.def @qwen4exp.model.ple_table_rows = 320001536 : index\n"
       << "config.def @qwen4exp.model.ple_row_blocks = 5 : index\n"
       << "config.def @qwen4exp.model.ple_block_bytes = 18 : index\n";
   for (auto [name, n] : std::map<std::string, int64_t>{
            {"hidden_capacity_bytes", T * 20480},
-           {"dflash_feature_bytes", dflash ? T * 5 * 2048 * 4 : 0},
-           {"dflash_cache_bytes", dflash ? C * 5 * 2 * 256 * 2 : 0},
+           {"dflash_feature_bytes", dflash_depth ? T * 5 * 2048 * 4 : 0},
+           {"dflash_cache_bytes", dflash_depth ? C * 5 * 2 * 256 * 2 : 0},
            {"private_row_stride", 256 + recurrent + qsa + 2048 + 256},
            {"recurrent_origin", 256},
            {"recurrent_state_bytes", recurrent},
@@ -114,7 +114,7 @@ std::string Config(int64_t T, int64_t C, bool dflash = false) {
            {"token_history_origin", 256 + recurrent},
            {"progress_origin", 256 + recurrent + 2048}})
     out << "config.def @qwen4exp.model." << name << " = " << n << " : i64\n";
-  if (dflash)
+  if (dflash_depth)
     out << R"(template.decl @qwen4exp.dflash_weight_source() -> (i32)
 template.def<@qwen4exp.dflash_weight_source> priority(10) @test_dflash_weight_source() -> (i32) {
   %directory = buffer.constant utf8("") : buffer
@@ -291,37 +291,63 @@ TEST(FlashPreparation, LowBudgetDeclaresFileStagesAndRetainedBuffers) {
 
 #ifndef LOOM_PORT_FLASH_REAL_ASSETS
 TEST(FlashPreparation, DFlashBindsIndependentDraftStorageAndStages) {
-  for (bool bytecode : {false, true}) {
-    PreparationRequest request;
-    request.prefill = 8;
-    request.context = 128;
-    request.pool = 128;
-    request.draft_depth = 3;
-    request.memory_limit_bytes = int64_t{128} << 30;
-    request.weights = "primary";
-    PreparationObservation out;
-    std::string error;
-    const auto config = Config(8, 128, true);
-    ASSERT_TRUE(RunProfile(config, bytecode, request, &out, &error)) << error;
-    ASSERT_EQ(out.stages.size(), 28u);
-    ASSERT_EQ(out.parameters.size(), 28u);
-    EXPECT_EQ(out.stages[10].root, "loom_port.dflash.propose");
-    EXPECT_EQ(out.stages[11].root, "loom_port.dflash.warm");
-    EXPECT_EQ(out.stages[19].root, "qwen4exp_verify");
-    EXPECT_EQ(out.stages[27].root, "qwen4exp_continue");
-    EXPECT_EQ(out.parameters[10].policy, "proposal-target-weights.loom");
-    EXPECT_EQ(out.parameters[10].path, "primary");
-    EXPECT_EQ(out.parameters[11].policy, "proposal-draft-weights.loom");
-    EXPECT_EQ(out.parameters[11].path, "draft-external.gguf");
-    EXPECT_EQ(out.parameters[12].policy, "draft-weights.loom");
-    EXPECT_EQ(out.parameters[12].path, "draft-external.gguf");
-    const auto state = Words(out.buffers[0], 4);
-    EXPECT_EQ(state.at(4), 1);
-    const auto allocations = Words(out.buffers[2]);
-    EXPECT_EQ(allocations.at(0), 8 * 20480 + 8 * 5 * 2048 * 4);
-    EXPECT_EQ(allocations.at(9 * 3), 128 * 5 * 2 * 256 * 2);
-    request.draft_depth = 1;
-    EXPECT_FALSE(RunProfile(config, bytecode, request, &out, &error));
+  struct Case {
+    int64_t depth;
+    int64_t prefill;
+    int64_t context;
+    size_t shapes;
+  };
+  for (const auto [depth, prefill, context, shapes] :
+       {Case{3, 8, 128, 3}, Case{15, 16, 128, 4}, Case{3, 128, 4096, 7}}) {
+    for (bool bytecode : {false, true}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "depth=" << depth << " prefill=" << prefill
+                   << " context=" << context << " bytecode=" << bytecode);
+      PreparationRequest request;
+      request.prefill = prefill;
+      request.context = context;
+      request.pool = context;
+      request.draft_depth = depth;
+      request.memory_limit_bytes = int64_t{88} << 30;
+      request.weights = "primary";
+      PreparationObservation out;
+      std::string error;
+      const auto config = Config(prefill, context, depth);
+      ASSERT_TRUE(RunProfile(config, bytecode, request, &out, &error)) << error;
+      EXPECT_EQ(out.effective_prefill, prefill);
+      const size_t proposal = 2 + shapes;
+      const size_t warm = proposal + 1;
+      const size_t verify = warm + shapes;
+      const size_t continuation = verify + shapes;
+      ASSERT_EQ(out.stages.size(), continuation + 1);
+      ASSERT_EQ(out.parameters.size(), continuation + 1);
+      EXPECT_EQ(out.stages[proposal].root, "loom_port.dflash.propose");
+      EXPECT_EQ(out.stages[warm].root, "loom_port.dflash.warm");
+      EXPECT_EQ(out.stages[verify].root, "qwen4exp_verify");
+      EXPECT_EQ(out.stages[continuation].root, "qwen4exp_continue");
+      for (size_t ordinal = 0; ordinal < shapes; ++ordinal) {
+        const int64_t tag = int64_t{2} << ordinal;
+        EXPECT_EQ(out.stages[2 + ordinal].tag, tag);
+        EXPECT_EQ(out.stages[warm + ordinal].tag, tag);
+        EXPECT_EQ(out.stages[verify + ordinal].tag, tag);
+      }
+      EXPECT_EQ(out.parameters[proposal].policy,
+                "proposal-target-weights.loom");
+      EXPECT_EQ(out.parameters[proposal].path, "primary");
+      EXPECT_EQ(out.parameters[proposal + 1].policy,
+                "proposal-draft-weights.loom");
+      EXPECT_EQ(out.parameters[proposal + 1].path, "draft-external.gguf");
+      EXPECT_EQ(out.parameters[warm + 1].policy, "draft-weights.loom");
+      EXPECT_EQ(out.parameters[warm + 1].path, "draft-external.gguf");
+      const auto state = Words(out.buffers[0], 4);
+      EXPECT_EQ(state.at(2), shapes);
+      EXPECT_EQ(state.at(4), 1);
+      const auto allocations = Words(out.buffers[2]);
+      EXPECT_EQ(allocations.at(0), request.prefill * (20480 + 5 * 2048 * 4));
+      EXPECT_EQ(allocations.at(9 * 3), context * 5 * 2 * 256 * 2);
+      request.draft_depth = 1;
+      EXPECT_FALSE(RunProfile(config, bytecode, request, &out, &error));
+    }
   }
 }
 

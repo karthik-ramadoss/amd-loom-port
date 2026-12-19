@@ -1,0 +1,49 @@
+# Copyright 2026 AMD ROCm™ Software
+# SPDX-License-Identifier: MIT
+
+load("@hrx_system//loom/build_tools/bazel:defs.bzl", "loom_test")
+load("//build_tools:loom_merge.bzl", "loom_merge")
+load("//build_tools:loom_testing.bzl", "AMD_GPU_HARDWARE_PROFILE")
+
+package(default_visibility = ["//visibility:public"])
+
+loom_merge(
+    name = "implementation",
+    srcs = [
+        "mamba.loom",
+        "shortconv.loom",
+    ],
+)
+
+[loom_merge(
+    name = "goldens_" + form,
+    testonly = True,
+    srcs = [
+        ":implementation",
+        "//lib/architectures/nemotron_h:mamba.loom",
+        "//lib/architectures/nemotron_h/testing:mamba_checks_gfx11",
+        "//lib/architectures/nemotron_h/testing:mamba_contracts.loom",
+        "//lib/kernels/elementwise:decoder_residual.loom",
+        "//lib/kernels/epoch:active_rows.loom",
+        "//lib/kernels/normalization:grouped_rmsnorm.loom",
+        "//lib/kernels/convolution:shortconv3.loom",
+        "//lib/kernels/convolution/testing:shortconv3_width_checks_gfx11",
+        "//lib/platforms/amdgpu/gfx11:targets_gfx1151",
+    ],
+    output_format = form,
+) for form in [
+    "text",
+    "bc",
+]]
+
+[loom_test(
+    name = "goldens_" + form + "_test",
+    srcs = [":goldens_" + form],
+    args = ["--sanitizer=access"],
+    benchmark_smoke = False,
+    execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    tags = ["manual"] if form == "text" else [],
+) for form in [
+    "text",
+    "bc",
+]]

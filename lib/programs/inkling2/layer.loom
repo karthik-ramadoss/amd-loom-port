@@ -20,17 +20,17 @@ kernel.decl @llm.inkling2.controller_prepare(%T$46: index) launch(%T$47: index, 
 
 kernel.decl @llm.inkling2.controller_project(%T$52: index, %K$53: index, %N$54: index) launch(%T$55: index, %K$56: index, %N$57: index, %tag: index, %count: buffer, %input: buffer, %weight: buffer, %output: buffer)
 
+kernel.decl @llm.inkling2.controller_project_wave(%T$52: index, %K$53: index, %N$54: index) launch(%T$55: index, %K$56: index, %N$57: index, %tag: index, %count: buffer, %input: buffer, %weight: buffer, %output: buffer)
+
 kernel.decl @llm.inkling2.controller_finish(%T$62: index) launch(%T$63: index, %count: buffer, %input: buffer, %message: buffer, %gain: buffer, %forget: buffer, %output: buffer)
 
-kernel.decl @llm.inkling2.convolution(%T$70: index, %W$71: index) launch(%T$72: index, %W$73: index, %dynamic: i1, %history: offset, %origin: offset, %count: buffer, %epoch: buffer, %input: buffer, %weight: buffer, %taps: buffer, %state: buffer, %output: buffer)
-
-kernel.decl @llm.inkling2.convolution_commit(%T$84: index, %W$85: index) launch(%T$86: index, %W$87: index, %history: offset, %origin: offset, %count: buffer, %epoch: buffer, %input: buffer, %state: buffer)
+template.decl @llm.inkling2.convolve(%rows: index, %width: index, %dynamic: i1, %history_origin: offset, %control_origin: offset, %count: buffer, %epoch: buffer, %input: buffer, %weight: view<[%width]x4xf32>, %taps: buffer, %state: buffer, %output: buffer)
 
 kernel.decl @llm.inkling2.prepare_heads(%T$94: index, %heads$95: index, %H$96: index) launch(%T$97: index, %heads$98: index, %H$99: index, %mode: index, %limit: f32, %count: buffer, %input: buffer, %gamma: buffer, %output: buffer)
 
 kernel.decl @llm.inkling2.publish_kv(%T$106: index) launch(%T$107: index, %capacity: index, %pool: index, %ko: offset, %vo: offset, %mo: offset, %co: offset, %count: buffer, %epoch: buffer, %map: buffer, %key: buffer, %value: buffer, %cache: buffer)
 
-kernel.decl @llm.inkling2.attend(%T$120: index) launch(%T$121: index, %capacity: index, %pool: index, %window: index, %ko: offset, %vo: offset, %mo: offset, %co: offset, %count: buffer, %epoch: buffer, %map: buffer, %query: buffer, %relative: buffer, %table: buffer, %sink: buffer, %cache: buffer, %output: buffer)
+template.decl @llm.inkling2.relative_attention(%T$121: index, %capacity: index, %pool: index, %window: index, %ko: offset, %vo: offset, %mo: offset, %co: offset, %count: buffer, %epoch: buffer, %map: buffer, %query: buffer, %relative: buffer, %table: view<1024x16xf32>, %sink: buffer, %cache: buffer, %output: buffer)
 
 kernel.decl @llm.inkling2.gate_attention(%T$138: index) launch(%T$139: index, %count: buffer, %gate: buffer, %input: buffer, %output: buffer)
 
@@ -91,6 +91,18 @@ config.decl @inkling2.model.loop_query_rows : index
 
 command.decl @loom_port.inkling2.legacy_messages(%T: index, %query_rows: index, %query_row: index, %two_rows: offset) launch(%count: buffer, %previous: buffer, %queries: view<[%query_rows]x2304xf32>, %kv_queries: view<[%query_rows]x2304xf32>, %messages: buffer)
 
+template.decl @inkling2.controller_rank_projection(%T: index, %K: index, %N: index, %tag: index, %B: index, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer)
+
+template.def<@inkling2.controller_rank_projection> @inkling2_controller_rank_rows(%T: index, %K: index, %N: index, %tag: index, %B: index, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer) {
+  kernel.launch @llm.inkling2.controller_project[%T, %K, %N](%T, %K, %N, %tag, %count, %input, %weight, %output) : [index, index, index](index, index, index, index, buffer, buffer, view<[%B]xi8>, buffer)
+  template.return
+}
+
+template.def<@inkling2.controller_rank_projection> priority(10) @inkling2_controller_rank_wave(%T: index, %K: index, %N: index, %tag: index, %B: index, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer) where [eq(%T, 1), ge(%K, 1024), le(%N, 256), multiple_of(%N, 16), multiple_of(%K, 32)] {
+  kernel.launch @llm.inkling2.controller_project_wave[%T, %K, %N](%T, %K, %N, %tag, %count, %input, %weight, %output) : [index, index, index](index, index, index, index, buffer, buffer, view<[%B]xi8>, buffer)
+  template.return
+}
+
 command.def @loom_port.inkling2.control(%T: index, %dt: index, %gt: index, %ft: index, %DB: index, %GB: index, %FB: index) launch(%count: buffer, %input: buffer, %message: buffer, %wd: view<[%DB]xi8>, %wg: view<[%GB]xi8>, %wf: view<[%FB]xi8>, %output: buffer) {
   %E, %K, %R, %joined, %rank, %gain, %forget = template.apply<@loom_port.inkling2.controller_workspace>(%T) : (index) -> (index, index, index, buffer, buffer, buffer, buffer)
   kernel.launch @llm.inkling2.controller_prepare[%T](%T, %count, %input, %message, %joined) : [index](index, buffer, buffer, buffer, buffer)
@@ -99,7 +111,7 @@ command.def @loom_port.inkling2.control(%T: index, %dt: index, %gt: index, %ft: 
   scf.if %is_q4 {
     template.apply<@inkling2.narrow_projection>(%T, %K, %R, %dt, %DB, %count, %joined, %wd, %rank) : (index, index, index, index, index, buffer, buffer, view<[%DB]xi8>, buffer)
   } else {
-    kernel.launch @llm.inkling2.controller_project[%T, %K, %R](%T, %K, %R, %dt, %count, %joined, %wd, %rank) : [index, index, index](index, index, index, index, buffer, buffer, view<[%DB]xi8>, buffer)
+    template.apply<@inkling2.controller_rank_projection>(%T, %K, %R, %dt, %DB, %count, %joined, %wd, %rank) : (index, index, index, index, index, buffer, buffer, view<[%DB]xi8>, buffer)
   }
   kernel.launch @llm.inkling2.controller_project[%T, %R, %E](%T, %R, %E, %gt, %count, %rank, %wg, %gain) : [index, index, index](index, index, index, index, buffer, buffer, view<[%GB]xi8>, buffer)
   kernel.launch @llm.inkling2.controller_project[%T, %R, %E](%T, %R, %E, %ft, %count, %rank, %wf, %forget) : [index, index, index](index, index, index, index, buffer, buffer, view<[%FB]xi8>, buffer)
@@ -484,11 +496,9 @@ command.def @loom_port.inkling2.layer(%p: index, %slot: index, %pass: index, %T:
   %ahistory = index.add %history, %ahistory_add : offset
   %fhistory = index.add %history, %fhistory_add : offset
   %wk = command.parameter %parameters, "blk.{}.attn_k_conv.weight"[%p] : view<1024x4xf32>
-  kernel.launch @llm.inkling2.convolution[%T, %KV](%T, %KV, %dynamic, %khistory, %control_origin, %count, %epoch, %kraw, %wk, %ktaps, %cache, %kconv) : [index, index](index, index, i1, offset, offset, buffer, buffer, buffer, view<1024x4xf32>, buffer, buffer, buffer)
-  kernel.launch @llm.inkling2.convolution_commit[%T, %KV](%T, %KV, %khistory, %control_origin, %count, %epoch, %kraw, %cache) : [index, index](index, index, offset, offset, buffer, buffer, buffer, buffer)
+  template.apply<@llm.inkling2.convolve>(%T, %KV, %dynamic, %khistory, %control_origin, %count, %epoch, %kraw, %wk, %ktaps, %cache, %kconv) : (index, index, i1, offset, offset, buffer, buffer, buffer, view<1024x4xf32>, buffer, buffer, buffer)
   %wv = command.parameter %parameters, "blk.{}.attn_v_conv.weight"[%p] : view<1024x4xf32>
-  kernel.launch @llm.inkling2.convolution[%T, %KV](%T, %KV, %dynamic, %vhistory, %control_origin, %count, %epoch, %vraw, %wv, %vtaps, %cache, %vconv) : [index, index](index, index, i1, offset, offset, buffer, buffer, buffer, view<1024x4xf32>, buffer, buffer, buffer)
-  kernel.launch @llm.inkling2.convolution_commit[%T, %KV](%T, %KV, %vhistory, %control_origin, %count, %epoch, %vraw, %cache) : [index, index](index, index, offset, offset, buffer, buffer, buffer, buffer)
+  template.apply<@llm.inkling2.convolve>(%T, %KV, %dynamic, %vhistory, %control_origin, %count, %epoch, %vraw, %wv, %vtaps, %cache, %vconv) : (index, index, i1, offset, offset, buffer, buffer, buffer, view<1024x4xf32>, buffer, buffer, buffer)
 
   %qgamma = command.parameter %parameters, "blk.{}.attn_q_clip.weight"[%p] : view<24x128xf32>
   %rgamma = command.parameter %parameters, "blk.{}.attn_rel_clip.weight"[%p] : view<24x16xf32>
@@ -511,13 +521,12 @@ command.def @loom_port.inkling2.layer(%p: index, %slot: index, %pass: index, %T:
   %window = scf.select %local, %local_window, %zero : index
   %table = command.parameter %parameters, "blk.{}.attn_rel_bias.weight"[%p] : view<1024x16xf32>
   kernel.launch @llm.inkling2.publish_kv[%T](%T, %capacity, %pool, %ko, %vo, %mo, %control_origin, %count, %epoch, %map, %k, %v, %cache) : [index](index, index, index, offset, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer)
-  kernel.launch @llm.inkling2.attend[%T](%T, %capacity, %pool, %window, %ko, %vo, %mo, %control_origin, %count, %epoch, %map, %q, %r, %table, %sink, %cache, %attended) : [index](index, index, index, index, offset, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, view<1024x16xf32>, buffer, buffer, buffer)
+  template.apply<@llm.inkling2.relative_attention>(%T, %capacity, %pool, %window, %ko, %vo, %mo, %control_origin, %count, %epoch, %map, %q, %r, %table, %sink, %cache, %attended) : (index, index, index, index, offset, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, view<1024x16xf32>, buffer, buffer, buffer)
   kernel.launch @llm.inkling2.gate_attention[%T](%T, %count, %gate, %attended, %gated) : [index](index, buffer, buffer, buffer, buffer)
   template.apply<@llm.projection.dense>(%arithmetic, %T, %Q, %E, %ot, %ob, %count, %gated, %ow, %projected) : (index, index, index, index, index, index, buffer, buffer, view<[%ob]xi8>, buffer)
 
   %aw = command.parameter %parameters, "blk.{}.attn_post_conv.weight"[%p] : view<2304x4xf32>
-  kernel.launch @llm.inkling2.convolution[%T, %E](%T, %E, %no, %ahistory, %control_origin, %count, %epoch, %projected, %aw, %projected, %cache, %post) : [index, index](index, index, i1, offset, offset, buffer, buffer, buffer, view<2304x4xf32>, buffer, buffer, buffer)
-  kernel.launch @llm.inkling2.convolution_commit[%T, %E](%T, %E, %ahistory, %control_origin, %count, %epoch, %projected, %cache) : [index, index](index, index, offset, offset, buffer, buffer, buffer, buffer)
+  template.apply<@llm.inkling2.convolve>(%T, %E, %no, %ahistory, %control_origin, %count, %epoch, %projected, %aw, %projected, %cache, %post) : (index, index, i1, offset, offset, buffer, buffer, buffer, view<2304x4xf32>, buffer, buffer, buffer)
   kernel.launch @llm.inkling2.copy_rows[%T](%T, %origin, %origin, %no, %count, %post, %stream) : [index](index, offset, offset, i1, buffer, buffer, buffer)
 
   %boundary = index.cmp eq, %within, %zero : index
@@ -545,8 +554,7 @@ command.def @loom_port.inkling2.layer(%p: index, %slot: index, %pass: index, %T:
   command.launch @loom_port.inkling2.experts[%p, %T](%parameters, %count, %ffnin, %ffnout) : [index, index](buffer, buffer, buffer, buffer)
 
   %fw = command.parameter %parameters, "blk.{}.ffn_post_conv.weight"[%p] : view<2304x4xf32>
-  kernel.launch @llm.inkling2.convolution[%T, %E](%T, %E, %no, %fhistory, %control_origin, %count, %epoch, %ffnout, %fw, %ffnout, %cache, %ffnpost) : [index, index](index, index, i1, offset, offset, buffer, buffer, buffer, view<2304x4xf32>, buffer, buffer, buffer)
-  kernel.launch @llm.inkling2.convolution_commit[%T, %E](%T, %E, %fhistory, %control_origin, %count, %epoch, %ffnout, %cache) : [index, index](index, index, offset, offset, buffer, buffer, buffer, buffer)
+  template.apply<@llm.inkling2.convolve>(%T, %E, %no, %fhistory, %control_origin, %count, %epoch, %ffnout, %fw, %ffnout, %cache, %ffnpost) : (index, index, i1, offset, offset, buffer, buffer, buffer, view<2304x4xf32>, buffer, buffer, buffer)
   kernel.launch @llm.inkling2.copy_rows[%T](%T, %origin, %origin, %no, %count, %stream, %residual) : [index](index, offset, offset, i1, buffer, buffer, buffer)
   kernel.launch @llm.inkling2.copy_rows[%T](%T, %origin, %origin, %yes, %count, %ffnpost, %residual) : [index](index, offset, offset, i1, buffer, buffer, buffer)
 

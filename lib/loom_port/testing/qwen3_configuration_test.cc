@@ -381,7 +381,7 @@ TEST(Qwen3Configuration, IndependentQueryWidthAndDataOnlyBindings) {
     const auto m = testing::Qwen3ModelFacts(hidden);
     ConfigurationFacts f;
     std::string error;
-    ASSERT_TRUE(DeriveConfiguration(m, "asset", {17, 513}, &f, &error))
+    ASSERT_TRUE(DeriveConfiguration(m, "asset", {17, 576}, &f, &error))
         << error;
     EXPECT_NE(f.source.find("@loom_port.model.hidden_size = " +
                             std::to_string(hidden)),
@@ -477,7 +477,7 @@ TEST(Qwen3Configuration, MixedLayerTablesAndNeutralPreparationFacts) {
       }
   ConfigurationFacts out;
   std::string error;
-  ASSERT_TRUE(DeriveConfiguration(m, "fixture", {17, 513}, &out, &error))
+  ASSERT_TRUE(DeriveConfiguration(m, "fixture", {17, 576}, &out, &error))
       << error;
   for (const auto &[name, value] :
        std::vector<std::pair<const char *, uint64_t>>{{"hidden_size", 1024},
@@ -485,7 +485,7 @@ TEST(Qwen3Configuration, MixedLayerTablesAndNeutralPreparationFacts) {
                                                       {"kv_size", 1024},
                                                       {"history_capacity", 129},
                                                       {"token_capacity", 17},
-                                                      {"cache_capacity", 513},
+                                                      {"cache_capacity", 576},
                                                       {"pool_capacity", 576},
                                                       {"cache_base", 1284},
                                                       {"map_origin", 2048}}) {
@@ -542,7 +542,7 @@ TEST(Qwen3Configuration, MixedLayerTablesAndNeutralPreparationFacts) {
               {layer.feed_forward_width, g.storage_type, u.storage_type,
                d.storage_type, g.byte_size, u.byte_size, d.byte_size});
   }
-  ASSERT_TRUE(DeriveConfiguration(m, "fixture", {256, 513}, &out, &error))
+  ASSERT_TRUE(DeriveConfiguration(m, "fixture", {256, 576}, &out, &error))
       << error;
   EXPECT_NE(
       out.source.find("@loom_port.serving.history_capacity = 256 : index\n"),

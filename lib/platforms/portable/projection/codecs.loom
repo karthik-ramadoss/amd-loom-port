@@ -1,0 +1,453 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+template.decl @llm.portable.projection.weights16(%tag: index, %weight: buffer, %origin: offset, %column: index) -> (vector<16xf32>)
+
+func.decl @ggml.q8_0.codes16(%weight: buffer, %origin: offset, %column: index) -> (vector<16xi8>, f16)
+
+template.decl @ggml.q5k.column_values16(%weight: buffer, %origin: offset, %column: index) -> (vector<16xf32>)
+
+template.decl @ggml.q6k.f32_vector4(%weight: buffer, %origin: offset, %block: index, %group: index, %packet: index) -> (vector<4xf32>)
+
+template.def<@llm.portable.projection.weights16> device @llm_portable_q8_values16(%tag: index, %weight: buffer, %origin: offset, %column: index) -> (vector<16xf32>) where [eq(%tag, 8)] {
+  %codes, %d = func.call @ggml.q8_0.codes16(%weight, %origin, %column) : (buffer, offset, index) -> (vector<16xi8>, f16)
+  %values = vector.sitofp %codes : vector<16xi8> to vector<16xf32>
+  %scale = scalar.extf %d : f16 to f32
+  %scales = vector.splat %scale : vector<16xf32>
+  %decoded = vector.mulf %values, %scales : vector<16xf32>
+  template.return %decoded : vector<16xf32>
+}
+
+template.def<@llm.portable.projection.weights16> device @llm_portable_q5k_values16(%tag: index, %weight: buffer, %origin: offset, %column: index) -> (vector<16xf32>) where [eq(%tag, 13)] {
+  %decoded = template.apply<@ggml.q5k.column_values16>(%weight, %origin, %column) : (buffer, offset, index) -> (vector<16xf32>)
+  template.return %decoded : vector<16xf32>
+}
+
+template.def<@llm.portable.projection.weights16> device @llm_portable_q6k_values16(%tag: index, %weight: buffer, %origin: offset, %column: index) -> (vector<16xf32>) where [eq(%tag, 14)] {
+  %block_size = index.constant 256 : index
+  %group_size = index.constant 32 : index
+  %four = index.constant 4 : index
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %three = index.constant 3 : index
+  %block = index.div %column, %block_size : index
+  %local = index.rem %column, %block_size : index
+  %group = index.div %local, %group_size : index
+  %within = index.rem %local, %group_size : index
+  %p0 = index.div %within, %four : index
+  %p1 = index.add %p0, %one : index
+  %p2 = index.add %p0, %two : index
+  %p3 = index.add %p0, %three : index
+  %a = template.apply<@ggml.q6k.f32_vector4>(%weight, %origin, %block, %group, %p0) : (buffer, offset, index, index, index) -> (vector<4xf32>)
+  %b = template.apply<@ggml.q6k.f32_vector4>(%weight, %origin, %block, %group, %p1) : (buffer, offset, index, index, index) -> (vector<4xf32>)
+  %c = template.apply<@ggml.q6k.f32_vector4>(%weight, %origin, %block, %group, %p2) : (buffer, offset, index, index, index) -> (vector<4xf32>)
+  %d = template.apply<@ggml.q6k.f32_vector4>(%weight, %origin, %block, %group, %p3) : (buffer, offset, index, index, index) -> (vector<4xf32>)
+  %low = vector.concat<0> %a, %b : vector<4xf32>, vector<4xf32> -> vector<8xf32>
+  %high = vector.concat<0> %c, %d : vector<4xf32>, vector<4xf32> -> vector<8xf32>
+  %decoded = vector.concat<0> %low, %high : vector<8xf32>, vector<8xf32> -> vector<16xf32>
+  template.return %decoded : vector<16xf32>
+}
+
+template.def<@llm.portable.projection.weights16> device @llm_portable_f32_values16(%tag: index, %weight: buffer, %origin: offset, %column: index) -> (vector<16xf32>) where [eq(%tag, 0)] {
+  %word = index.constant 4 : offset
+  %relative = index.scale %column, %word : index, offset -> offset
+  %base = index.add %origin, %relative : offset
+  %values = buffer.view %weight[%base] : buffer -> view<16xf32>
+  %decoded = vector.load %values[0] : view<16xf32> -> vector<16xf32>
+  template.return %decoded : vector<16xf32>
+}
+
+// Use 16-bit storage for both half formats. BF16 shares the F32 high word,
+// including its sign and exponent, so no native BF16 type is needed.
+template.def<@llm.portable.projection.weights16> device @llm_portable_f16_values16(%tag: index, %weight: buffer, %origin: offset, %column: index) -> (vector<16xf32>) where [eq(%tag, 1)] {
+  %two = index.constant 2 : offset
+  %relative = index.scale %column, %two : index, offset -> offset
+  %base = index.add %origin, %relative : offset
+  %view = buffer.view %weight[%base] : buffer -> view<16xf16>
+  %half = vector.load %view[0] : view<16xf16> -> vector<16xf16>
+  %decoded = vector.extf %half : vector<16xf16> to vector<16xf32>
+  template.return %decoded : vector<16xf32>
+}
+
+template.def<@llm.portable.projection.weights16> device @llm_portable_bf16_values16(%tag: index, %weight: buffer, %origin: offset, %column: index) -> (vector<16xf32>) where [eq(%tag, 30)] {
+  %two = index.constant 2 : offset
+  %relative = index.scale %column, %two : index, offset -> offset
+  %base = index.add %origin, %relative : offset
+  %view = buffer.view %weight[%base] : buffer -> view<16xi16>
+  %bits = vector.load %view[0] : view<16xi16> -> vector<16xi16>
+  %wide = vector.extui %bits : vector<16xi16> to vector<16xi32>
+  %shift = vector.splati 16 : vector<16xi32>
+  %high = vector.shli %wide, %shift : vector<16xi32>
+  %decoded = vector.bitcast %high : vector<16xi32> to vector<16xf32>
+  template.return %decoded : vector<16xf32>
+}
+
+func.decl pure @ggml.q8_1_x4.groups_per_row(%width: index) -> (index)
+
+// Q8_1 x4 stores four (scale, scaled sum) pairs before the 128 signed codes.
+// Plain F32 multiplication by the scale needs no scaled-sum correction.
+func.def inline @llm_portable_q8_codes16(%input: buffer, %width: index, %row: index, %column: index) -> (vector<16xi8>, f16) {
+  %group_size = index.constant 128 : index
+  %block_size = index.constant 32 : index
+  %two = index.constant 2 : index
+  %group_bytes = index.constant 144 : offset
+  %header_bytes = index.constant 16 : offset
+  %groups = func.call pure @ggml.q8_1_x4.groups_per_row(%width) : (index) -> (index)
+  %group = index.div %column, %group_size : index
+  %index0 = index.madd %row, %groups, %group : index
+  %base = index.scale %index0, %group_bytes : index, offset -> offset
+  %within0 = index.rem %column, %group_size : index
+  %within = index.assume %within0 [range(%within0, 0, 112)] : index
+  %block = index.div %within, %block_size : index
+  %scale_index = index.mul %block, %two : index
+  %header = buffer.view %input[%base] : buffer -> view<8xf16>
+  %d = view.load %header[%scale_index] : view<8xf16> -> f16
+  %payload_base = index.add %base, %header_bytes : offset
+  %payload = buffer.view %input[%payload_base] : buffer -> view<128xi8>
+  %codes = vector.load %payload[%within] : view<128xi8> -> vector<16xi8>
+  func.return %codes, %d : vector<16xi8>, f16
+}
+
+func.def inline @llm_portable_q8_activation16(%input: buffer, %width: index, %row: index, %column: index) -> (vector<16xf32>) {
+  %codes, %d = func.call @llm_portable_q8_codes16(%input, %width, %row, %column) : (buffer, index, index, index) -> (vector<16xi8>, f16)
+  %scale = scalar.extf %d : f16 to f32
+  %values = vector.sitofp %codes : vector<16xi8> to vector<16xf32>
+  %scales = vector.splat %scale : vector<16xf32>
+  %decoded = vector.mulf %values, %scales : vector<16xf32>
+  func.return %decoded : vector<16xf32>
+}
+
+target.decl @llm.platform.target.wave32
+
+// Materialize the same F16 packets used by packed MMA. Each active packet is
+// written once here and reused by all of the projection's column tiles.
+kernel.def target(@llm.platform.target.wave32) @llm.portable.projection.stage_q8_1_f16(%M: index, %K: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 128 : index
+  %tile = index.constant 2048 : index
+  %tail = index.constant 2047 : index
+  %rounded = index.add %K, %tail : index
+  %groups = index.div %rounded, %tile : index
+  kernel.launch.config workgroups(%groups, %M, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%M: index, %K: index, %count: buffer, %packed: buffer, %staged: buffer) {
+  %origin = index.constant 0 : offset
+  %zero = scalar.constant 0 : i32
+  %packet = index.constant 16 : index
+  %tile = index.constant 2048 : index
+  %m32 = index.cast %M : index to i32
+  %control = buffer.view %count[%origin] : buffer -> view<1xi32>
+  %active = view.load %control[0] : view<1xi32> -> i32
+  %nonempty = scalar.cmpi sgt, %active, %zero : i32
+  %bounded = scalar.cmpi sle, %active, %m32 : i32
+  %valid = scalar.andi %nonempty, %bounded : i1
+  %row_id = kernel.workgroup.id<y> : index
+  %row = index.assume %row_id [lt(%row_id, %M)] : index
+  %row32 = index.cast %row : index to i32
+  %live = scalar.cmpi slt, %row32, %active : i32
+  %stage = scalar.andi %valid, %live : i1
+  scf.if %stage {
+    %group = kernel.workgroup.id<x> : index
+    %thread = kernel.workitem.id<x> : index
+    %tile_start = index.mul %group, %tile : index
+    %local = index.mul %thread, %packet : index
+    %column = index.add %tile_start, %local : index
+    %inside = index.cmp ult, %column, %K : index
+    scf.if %inside {
+      %last = index.sub %K, %packet : index
+      %at = index.assume %column [le(%column, %last), multiple_of(%column, 16)] : index
+      %decoded = func.call @llm_portable_q8_activation16(%packed, %K, %row, %at) : (buffer, index, index, index) -> (vector<16xf32>)
+      %half = vector.fptrunc %decoded : vector<16xf32> to vector<16xf16>
+      %out = buffer.view %staged[%origin] : buffer -> view<[%M]x[%K]xf16>
+      vector.store %half, %out[%row, %at] : vector<16xf16>, view<[%M]x[%K]xf16>
+    }
+  }
+  kernel.return
+}
+
+func.decl @ggml.q5_0.codes16(%weight: buffer, %row_origin: offset, %column: index) -> (vector<16xi8>, f16)
+
+template.def<@llm.portable.projection.weights16> device @llm_portable_q5_0_values16(%tag: index, %weight: buffer, %origin: offset, %column: index) -> (vector<16xf32>) where [eq(%tag, 6)] {
+  %codes, %d = func.call @ggml.q5_0.codes16(%weight, %origin, %column) : (buffer, offset, index) -> (vector<16xi8>, f16)
+  %values = vector.sitofp %codes : vector<16xi8> to vector<16xf32>
+  %scale = scalar.extf %d : f16 to f32
+  %scales = vector.splat %scale : vector<16xf32>
+  %decoded = vector.mulf %values, %scales : vector<16xf32>
+  template.return %decoded : vector<16xf32>
+}
+
+template.decl @llm.platform.projection.unsigned_qk.chunk(%tag: index, %weight: buffer, %weight_row: offset, %block: index, %group: index, %half: index) -> (vector<16xi8>, f32, f32)
+
+template.def<@llm.portable.projection.weights16> device @llm_portable_q4k_values16(%tag: index, %weight: buffer, %origin: offset, %column: index) -> (vector<16xf32>) where [eq(%tag, 12)] {
+  %block_size = index.constant 256 : index
+  %group_size = index.constant 32 : index
+  %packet_size = index.constant 16 : index
+  %two = index.constant 2 : index
+  %block = index.div %column, %block_size : index
+  %local = index.rem %column, %block_size : index
+  %group = index.div %local, %group_size : index
+  %packet = index.div %local, %packet_size : index
+  %half = index.rem %packet, %two : index
+  %codes, %scale, %minimum = template.apply<@llm.platform.projection.unsigned_qk.chunk>(%tag, %weight, %origin, %block, %group, %half) : (index, buffer, offset, index, index, index) -> (vector<16xi8>, f32, f32)
+  %values = vector.uitofp %codes : vector<16xi8> to vector<16xf32>
+  %scales = vector.splat %scale : vector<16xf32>
+  %minima = vector.splat %minimum : vector<16xf32>
+  %scaled = vector.mulf %values, %scales : vector<16xf32>
+  %decoded = vector.subf %scaled, %minima : vector<16xf32>
+  template.return %decoded : vector<16xf32>
+}
+
+func.decl @ggml_block32_values16(%tag: index, %weight: buffer, %row_origin: offset, %column: index) -> (vector<16xf32>)
+
+template.def<@llm.portable.projection.weights16> device @llm_portable_q4_values16(%tag: index, %weight: buffer, %origin: offset, %column: index) -> (vector<16xf32>) where [range(%tag, 2, 3)] {
+  %values = func.call @ggml_block32_values16(%tag, %weight, %origin, %column) : (index, buffer, offset, index) -> (vector<16xf32>)
+  template.return %values : vector<16xf32>
+}
+
+template.def<@llm.portable.projection.weights16> device @llm_portable_q5_1_values16(%tag: index, %weight: buffer, %origin: offset, %column: index) -> (vector<16xf32>) where [eq(%tag, 7)] {
+  %values = func.call @ggml_block32_values16(%tag, %weight, %origin, %column) : (index, buffer, offset, index) -> (vector<16xf32>)
+  template.return %values : vector<16xf32>
+}
+
+// These formats share the storage codecs used by tiled half projections.
+template.decl @ggml.qk.f16_fma16(%tag: index, %weight: buffer, %row_origin: offset, %column: index) -> (vector<16xf16>)
+
+func.def public pure inline @llm.portable.projection.lowbit_codec(%tag: index) -> (i1) {
+  %yes = scalar.constant true : i1
+  %no = scalar.constant false : i1
+  %supported = scf.lookup %tag {
+    10 = (%yes),
+    11 = (%yes),
+    16 = (%yes),
+    17 = (%yes),
+    18 = (%yes),
+    19 = (%yes),
+    20 = (%yes),
+    21 = (%yes),
+    22 = (%yes),
+    23 = (%yes),
+    29 = (%yes),
+    41 = (%yes),
+    42 = (%yes)
+  } default(%no) : i1
+  func.return %supported : i1
+}
+
+func.decl @ggml_iq2_values32_bound(%tag: index, %weight: buffer, %origin: offset, %group: index, %grid: buffer, %signs: buffer) -> (vector<32xf32>)
+
+func.decl @ggml.iq3_xxs.values_bound(%weight: buffer, %origin: offset, %group: index, %grid: buffer, %signs: buffer) -> (vector<32xf32>)
+
+func.decl @ggml_iq1_values_bound(%medium: i1, %weight: buffer, %origin: offset, %group: index, %grid: buffer) -> (vector<32xf32>)
+
+func.decl @ggml_iq3_s_values_bound(%weight: buffer, %origin: offset, %group: index, %grid: buffer) -> (vector<32xf32>)
+
+func.decl @ggml_iq2_s_values_bound(%weight: buffer, %origin: offset, %group: index, %grid: buffer) -> (vector<32xf32>)
+
+func.decl pure @ggml.qk.storage_geometry(%tag: index) -> (index, index)
+
+func.def inline @llm_portable_grid_half16(%tag: index, %weight: buffer, %row: offset, %column: index, %grid: buffer, %signs: buffer) -> (vector<16xf16>) {
+  %zero = index.constant 0 : index
+  %group_width = index.constant 32 : index
+  %block_width = index.constant 256 : index
+  %block = index.div %column, %block_width : index
+  %local = index.rem %column, %block_width : index
+  %group = index.div %local, %group_width : index
+  %position = index.rem %local, %group_width : index
+  %low = index.cmp eq, %position, %zero : index
+  %width, %bytes = func.call pure @ggml.qk.storage_geometry(%tag) : (index) -> (index, index)
+  %stride = index.cast %bytes : index to offset
+  %offset = index.scale %block, %stride : index, offset -> offset
+  %origin = index.add %row, %offset : offset
+  %values = scf.switch %tag -> (vector<32xf32>) {
+    case 16 {
+      %v = func.call @ggml_iq2_values32_bound(%tag, %weight, %origin, %group, %grid, %signs) : (index, buffer, offset, index, buffer, buffer) -> (vector<32xf32>)
+      scf.yield %v : vector<32xf32>
+    }
+    case 17 {
+      %v = func.call @ggml_iq2_values32_bound(%tag, %weight, %origin, %group, %grid, %signs) : (index, buffer, offset, index, buffer, buffer) -> (vector<32xf32>)
+      scf.yield %v : vector<32xf32>
+    }
+    case 18 {
+      %v = func.call @ggml.iq3_xxs.values_bound(%weight, %origin, %group, %grid, %signs) : (buffer, offset, index, buffer, buffer) -> (vector<32xf32>)
+      scf.yield %v : vector<32xf32>
+    }
+    case 19 {
+      %medium = scalar.constant false : i1
+      %v = func.call @ggml_iq1_values_bound(%medium, %weight, %origin, %group, %grid) : (i1, buffer, offset, index, buffer) -> (vector<32xf32>)
+      scf.yield %v : vector<32xf32>
+    }
+    case 21 {
+      %v = func.call @ggml_iq3_s_values_bound(%weight, %origin, %group, %grid) : (buffer, offset, index, buffer) -> (vector<32xf32>)
+      scf.yield %v : vector<32xf32>
+    }
+    case 22 {
+      %v = func.call @ggml_iq2_s_values_bound(%weight, %origin, %group, %grid) : (buffer, offset, index, buffer) -> (vector<32xf32>)
+      scf.yield %v : vector<32xf32>
+    }
+    case 29 {
+      %medium = scalar.constant true : i1
+      %v = func.call @ggml_iq1_values_bound(%medium, %weight, %origin, %group, %grid) : (i1, buffer, offset, index, buffer) -> (vector<32xf32>)
+      scf.yield %v : vector<32xf32>
+    }
+    default {
+      %z = vector.splatf 0.0 : vector<32xf32>
+      scf.yield %z : vector<32xf32>
+    }
+  }
+  %slice = scf.if %low -> (vector<16xf32>) {
+    %v = vector.slice %values[0] : vector<32xf32> -> vector<16xf32>
+    scf.yield %v : vector<16xf32>
+  } else {
+    %v = vector.slice %values[16] : vector<32xf32> -> vector<16xf32>
+    scf.yield %v : vector<16xf32>
+  }
+  %half = vector.fptrunc %slice : vector<16xf32> to vector<16xf16>
+  func.return %half : vector<16xf16>
+}
+
+// Each Q1_0 tile has 16 signs and one shared FP16 magnitude. Materialize
+// the tile directly in the half representation consumed by LDS staging.
+func.def inline @llm_portable_q1_half16(%weight: buffer, %origin: offset, %column: index) -> (vector<16xf16>) {
+  %block_width = index.constant 128 : index
+  %tile_width = index.constant 16 : index
+  %block_bytes = index.constant 18 : offset
+  %word_bytes = index.constant 2 : offset
+  %block = index.div %column, %block_width : index
+  %within = index.rem %column, %block_width : index
+  %tile = index.div %within, %tile_width : index
+  %relative = index.scale %block, %block_bytes : index, offset -> offset
+  %base = index.add %origin, %relative : offset
+  %payload = index.add %base, %word_bytes : offset
+  %tile_bytes = index.scale %tile, %word_bytes : index, offset -> offset
+  %sign_base = index.add %payload, %tile_bytes : offset
+  %scale_view = buffer.view %weight[%base] : buffer -> view<1xi16>
+  %sign_view = buffer.view %weight[%sign_base] : buffer -> view<1xi16>
+  %scale = view.load %scale_view[0] : view<1xi16> -> i16
+  %signs = view.load %sign_view[0] : view<1xi16> -> i16
+  %all = scalar.constant -1 : i16
+  %mask = scalar.xori %signs, %all : i16
+  %words = vector.splat %mask : vector<16xi16>
+  %last = scalar.constant 15 : i16
+  %minus_one = scalar.constant -1 : i16
+  %indices = vector.iota %last step %minus_one : vector<16xi16>
+  %shifted = vector.shli %words, %indices : vector<16xi16>
+  %sign_bit = vector.splati -32768 : vector<16xi16>
+  %flips = vector.andi %shifted, %sign_bit : vector<16xi16>
+  %scales = vector.splat %scale : vector<16xi16>
+  %bits = vector.xori %scales, %flips : vector<16xi16>
+  %values = vector.bitcast %bits : vector<16xi16> to vector<16xf16>
+  func.return %values : vector<16xf16>
+}
+
+func.def public inline @llm.portable.projection.lowbit_half16(%tag: index, %weight: buffer, %origin: offset, %column: index, %grid: buffer, %signs: buffer) -> (vector<16xf16>) {
+  %values = scf.switch %tag -> (vector<16xf16>) {
+    case 10 {
+      %codec = index.constant 10 : index
+      %packet = template.apply<@ggml.qk.f16_fma16>(%codec, %weight, %origin, %column) : (index, buffer, offset, index) -> (vector<16xf16>)
+      scf.yield %packet : vector<16xf16>
+    }
+    case 11 {
+      %codec = index.constant 11 : index
+      %packet = template.apply<@ggml.qk.f16_fma16>(%codec, %weight, %origin, %column) : (index, buffer, offset, index) -> (vector<16xf16>)
+      scf.yield %packet : vector<16xf16>
+    }
+    case 20 {
+      %codec = index.constant 20 : index
+      %packet = template.apply<@ggml.qk.f16_fma16>(%codec, %weight, %origin, %column) : (index, buffer, offset, index) -> (vector<16xf16>)
+      scf.yield %packet : vector<16xf16>
+    }
+    case 23 {
+      %codec = index.constant 23 : index
+      %packet = template.apply<@ggml.qk.f16_fma16>(%codec, %weight, %origin, %column) : (index, buffer, offset, index) -> (vector<16xf16>)
+      scf.yield %packet : vector<16xf16>
+    }
+    case 41 {
+      %packet = func.call @llm_portable_q1_half16(%weight, %origin, %column) : (buffer, offset, index) -> (vector<16xf16>)
+      scf.yield %packet : vector<16xf16>
+    }
+    case 42 {
+      %codec = index.constant 42 : index
+      %packet = template.apply<@ggml.qk.f16_fma16>(%codec, %weight, %origin, %column) : (index, buffer, offset, index) -> (vector<16xf16>)
+      scf.yield %packet : vector<16xf16>
+    }
+    default {
+      %packet = func.call @llm_portable_grid_half16(%tag, %weight, %origin, %column, %grid, %signs) : (index, buffer, offset, index, buffer, buffer) -> (vector<16xf16>)
+      scf.yield %packet : vector<16xf16>
+    }
+  }
+  func.return %values : vector<16xf16>
+}
+
+// Kernel bindings carry a runtime codec. Use concrete discriminator values
+// for device template selection before target-specific specialization.
+func.def public inline @llm.portable.projection.decode_weights16(%tag: index, %weight: buffer, %origin: offset, %column: index) -> (vector<16xf32>) {
+  %decoded = scf.switch %tag -> (vector<16xf32>) {
+    case 1 {
+      %codec = index.constant 1 : index
+      %packet = template.apply<@llm.portable.projection.weights16>(%codec, %weight, %origin, %column) : (index, buffer, offset, index) -> (vector<16xf32>)
+      scf.yield %packet : vector<16xf32>
+    }
+    case 2 {
+      %codec = index.constant 2 : index
+      %packet = template.apply<@llm.portable.projection.weights16>(%codec, %weight, %origin, %column) : (index, buffer, offset, index) -> (vector<16xf32>)
+      scf.yield %packet : vector<16xf32>
+    }
+    case 3 {
+      %codec = index.constant 3 : index
+      %packet = template.apply<@llm.portable.projection.weights16>(%codec, %weight, %origin, %column) : (index, buffer, offset, index) -> (vector<16xf32>)
+      scf.yield %packet : vector<16xf32>
+    }
+    case 6 {
+      %codec = index.constant 6 : index
+      %packet = template.apply<@llm.portable.projection.weights16>(%codec, %weight, %origin, %column) : (index, buffer, offset, index) -> (vector<16xf32>)
+      scf.yield %packet : vector<16xf32>
+    }
+    case 7 {
+      %codec = index.constant 7 : index
+      %packet = template.apply<@llm.portable.projection.weights16>(%codec, %weight, %origin, %column) : (index, buffer, offset, index) -> (vector<16xf32>)
+      scf.yield %packet : vector<16xf32>
+    }
+    case 8 {
+      %codec = index.constant 8 : index
+      %packet = template.apply<@llm.portable.projection.weights16>(%codec, %weight, %origin, %column) : (index, buffer, offset, index) -> (vector<16xf32>)
+      scf.yield %packet : vector<16xf32>
+    }
+    case 12 {
+      %codec = index.constant 12 : index
+      %packet = template.apply<@llm.portable.projection.weights16>(%codec, %weight, %origin, %column) : (index, buffer, offset, index) -> (vector<16xf32>)
+      scf.yield %packet : vector<16xf32>
+    }
+    case 13 {
+      %codec = index.constant 13 : index
+      %packet = template.apply<@llm.portable.projection.weights16>(%codec, %weight, %origin, %column) : (index, buffer, offset, index) -> (vector<16xf32>)
+      scf.yield %packet : vector<16xf32>
+    }
+    case 14 {
+      %codec = index.constant 14 : index
+      %packet = template.apply<@llm.portable.projection.weights16>(%codec, %weight, %origin, %column) : (index, buffer, offset, index) -> (vector<16xf32>)
+      scf.yield %packet : vector<16xf32>
+    }
+    case 30 {
+      %codec = index.constant 30 : index
+      %packet = template.apply<@llm.portable.projection.weights16>(%codec, %weight, %origin, %column) : (index, buffer, offset, index) -> (vector<16xf32>)
+      scf.yield %packet : vector<16xf32>
+    }
+    default {
+      %zero = vector.splatf 0.0 : vector<16xf32>
+      scf.yield %zero : vector<16xf32>
+    }
+  }
+  func.return %decoded : vector<16xf32>
+}
+
+func.def public inline @llm.portable.projection.decode_half16(%tag: index, %weight: buffer, %origin: offset, %column: index, %grid: buffer, %signs: buffer) -> (vector<16xf16>) {
+  %lowbit = func.call pure @llm.portable.projection.lowbit_codec(%tag) : (index) -> (i1)
+  %packet = scf.if %lowbit -> (vector<16xf16>) {
+    %values = func.call @llm.portable.projection.lowbit_half16(%tag, %weight, %origin, %column, %grid, %signs) : (index, buffer, offset, index, buffer, buffer) -> (vector<16xf16>)
+    scf.yield %values : vector<16xf16>
+  } else {
+    %values = func.call @llm.portable.projection.decode_weights16(%tag, %weight, %origin, %column) : (index, buffer, offset, index) -> (vector<16xf32>)
+    %half = vector.fptrunc %values : vector<16xf32> to vector<16xf16>
+    scf.yield %half : vector<16xf16>
+  }
+  func.return %packet : vector<16xf16>
+}

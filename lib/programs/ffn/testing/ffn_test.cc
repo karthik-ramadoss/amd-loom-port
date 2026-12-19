@@ -171,25 +171,36 @@ protected:
         << error;
     ASSERT_NE(*module, nullptr);
   }
+  void CheckCompiles(bool relocatable, const char *phase) {
+    const std::string family = GetParam() ? "llama" : "qwen";
+    const auto symbol = "test." + family + ".ffn." + phase;
+    loomc_module_t *module = nullptr;
+    Link(relocatable, phase, &module);
+    ASSERT_NE(module, nullptr);
+    Compile(context, workspace, environment, module, symbol.c_str());
+    loomc_module_release(module);
+  }
   loomc_target_environment_t *environment = nullptr;
   loomc_context_t *context = nullptr;
   loomc_workspace_t *workspace = nullptr;
   std::string root;
 };
-TEST_P(ConfiguredFfnTest, SourceAndRelocatableProfilesMaterializeAndCompile) {
-  const std::string family = GetParam() ? "llama" : "qwen";
-  for (bool relocatable : {false, true}) {
-    for (const std::string suffix : {"decode", "prefill"}) {
-      SCOPED_TRACE(family + (relocatable ? " bytecode " : " source ") + suffix);
-      loomc_module_t *module = nullptr;
-      Link(relocatable, suffix, &module);
-      ASSERT_NE(module, nullptr);
-      const auto symbol = "test." + family + ".ffn." + suffix;
-      Compile(context, workspace, environment, module, symbol.c_str());
-      loomc_module_release(module);
-    }
-  }
+TEST_P(ConfiguredFfnTest, SourceDecodeMaterializesAndCompiles) {
+  CheckCompiles(false, "decode");
 }
+
+TEST_P(ConfiguredFfnTest, SourcePrefillMaterializesAndCompiles) {
+  CheckCompiles(false, "prefill");
+}
+
+TEST_P(ConfiguredFfnTest, BytecodeDecodeMaterializesAndCompiles) {
+  CheckCompiles(true, "decode");
+}
+
+TEST_P(ConfiguredFfnTest, BytecodePrefillMaterializesAndCompiles) {
+  CheckCompiles(true, "prefill");
+}
+
 TEST_P(ConfiguredFfnTest, DecodeRejectsMoreThanOneRowDuringConstruction) {
   const std::string family = GetParam() ? "llama" : "qwen";
   const auto symbol = "test." + family + ".ffn.bad_decode_rows";

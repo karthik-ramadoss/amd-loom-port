@@ -19,3 +19,7 @@ config.def @qwen4exp.model.hyperconnection_rank = 320 : index
 config.def @loom_port.model.token_capacity = 17 : index
 
 config.def @loom_port.model.vocabulary_size = 257 : index
+
+config.def @qwen4exp.model.packet_capacity = 4 : index
+
+config.def @qwen4exp.model.verification_width = 4 : index

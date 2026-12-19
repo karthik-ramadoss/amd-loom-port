@@ -41,11 +41,11 @@ template.def<@llm.routing.sigmoid_bias_top8_scaled> priority(10) @llm_routing_si
   template.return
 }
 
-kernel.decl @llm.routing.sigmoid_pair_2048() launch(%top: index, %scale: f32, %biased: i1, %input: buffer, %router: buffer, %count: buffer, %bias: buffer, %ids: buffer, %weights: buffer)
+kernel.decl @llm.routing.sigmoid_prefill_pair() launch(%width: index, %experts: index, %top: index, %scale: f32, %biased: i1, %input: buffer, %router: buffer, %count: buffer, %bias: buffer, %ids: buffer, %weights: buffer)
 
-template.def<@llm.routing.sigmoid_bias_top8_scaled> priority(10) @llm_routing_sigmoid_bias_top8_pair(%C: index, %D: index, %X: index, %T: index, %scale: f32, %count: view<3xi32>, %input: view<[%C]x[%D]xf32>, %router: view<[%X]x[%D]xf32>, %bias: view<[%X]xf32>, %ids: view<[%C]x[%T]xi32>, %weights: view<[%C]x[%T]xf32>) where [eq(%C, 512), eq(%D, 2048), eq(%X, 256), eq(%T, 8)] {
+template.def<@llm.routing.sigmoid_bias_top8_scaled> priority(10) @llm_routing_sigmoid_bias_top8_pair(%C: index, %D: index, %X: index, %T: index, %scale: f32, %count: view<3xi32>, %input: view<[%C]x[%D]xf32>, %router: view<[%X]x[%D]xf32>, %bias: view<[%X]xf32>, %ids: view<[%C]x[%T]xi32>, %weights: view<[%C]x[%T]xf32>) where [eq(%C, 512), range(%D, 2048, 2304), multiple_of(%D, 256), range(%X, 64, 256), multiple_of(%X, 64), eq(%T, 8)] {
   %biased = scalar.constant true : i1
-  kernel.launch @llm.routing.sigmoid_pair_2048(%T, %scale, %biased, %input, %router, %count, %bias, %ids, %weights) : (index, f32, i1, view<[%C]x[%D]xf32>, view<[%X]x[%D]xf32>, view<3xi32>, view<[%X]xf32>, view<[%C]x[%T]xi32>, view<[%C]x[%T]xf32>)
+  kernel.launch @llm.routing.sigmoid_prefill_pair(%D, %X, %T, %scale, %biased, %input, %router, %count, %bias, %ids, %weights) : (index, index, index, f32, i1, view<[%C]x[%D]xf32>, view<[%X]x[%D]xf32>, view<3xi32>, view<[%X]xf32>, view<[%C]x[%T]xi32>, view<[%C]x[%T]xf32>)
   template.return
 }
 
@@ -81,6 +81,16 @@ template.def<@llm.routing.softmax_bias_top4> @llm_routing_softmax_bias_top4(%C: 
   %has_bias = index.constant 1 : index
   %biased = scalar.constant true : i1
   kernel.launch @llm.routing.softmax_selected_topk[%C, %X, %D, %T, %has_bias](%C, %X, %D, %T, %biased, %input, %router, %count, %bias, %ids, %weights) : [index, index, index, index, index](index, index, index, index, i1, view<[%C]x[%D]xf32>, view<[%X]x[%D]xf32>, view<3xi32>, view<[%X]xf32>, view<[%C]x[%T]xi32>, view<[%C]x[%T]xf32>)
+  template.return
+}
+
+kernel.decl @llm.decoder.rmsnorm_active(%rows: index, %width: index) launch(%rows_arg: index, %width_arg: index, %epsilon: f32, %count: buffer, %input: buffer, %gamma: buffer, %output: buffer)
+
+template.decl @llm.routing.rms_softmax_bias_topk(%C: index, %D: index, %X: index, %T: index, %epsilon: f32, %count: view<3xi32>, %input: buffer, %gamma: view<[%D]xf32>, %router: view<[%X]x[%D]xf32>, %bias: view<[%X]xf32>, %normalized: view<[%C]x[%D]xf32>, %ids: view<[%C]x[%T]xi32>, %weights: view<[%C]x[%T]xf32>)
+
+template.def<@llm.routing.rms_softmax_bias_topk> @llm_routing_rms_softmax_bias_topk(%C: index, %D: index, %X: index, %T: index, %epsilon: f32, %count: view<3xi32>, %input: buffer, %gamma: view<[%D]xf32>, %router: view<[%X]x[%D]xf32>, %bias: view<[%X]xf32>, %normalized: view<[%C]x[%D]xf32>, %ids: view<[%C]x[%T]xi32>, %weights: view<[%C]x[%T]xf32>) {
+  kernel.launch @llm.decoder.rmsnorm_active[%C, %D](%C, %D, %epsilon, %count, %input, %gamma, %normalized) : [index, index](index, index, f32, view<3xi32>, buffer, view<[%D]xf32>, view<[%C]x[%D]xf32>)
+  template.apply<@llm.routing.softmax_bias_top4>(%C, %D, %X, %T, %count, %normalized, %router, %bias, %ids, %weights) : (index, index, index, index, view<3xi32>, view<[%C]x[%D]xf32>, view<[%X]x[%D]xf32>, view<[%X]xf32>, view<[%C]x[%T]xi32>, view<[%C]x[%T]xf32>)
   template.return
 }
 

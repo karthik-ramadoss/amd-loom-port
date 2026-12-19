@@ -1,0 +1,47 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+target.decl @llm.platform.target.wave32
+
+func.decl pure @ggml.q8_0.panel16_offsets(%row: offset, %block: index) -> (offset, offset)
+
+// Copy the scale as an integer word, preserving all F16 bit patterns.
+kernel.def target(@llm.platform.target.wave32) @ggml.q8_0.load_panel16() {
+  // The stage header supplies the tensor extent. Use a bounded grid for all
+  // tensors and let each thread copy the remaining blocks in grid order.
+  %groups = index.constant 512 : index
+  %threads = index.constant 128 : index
+  %one = index.constant 1 : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%input_arg: buffer, %output_arg: buffer) {
+  %input, %output = buffer.assume.noalias %input_arg, %output_arg : buffer, buffer
+  %zero = index.constant 0 : offset
+  %header_bytes = index.constant 8 : offset
+  %header = buffer.view %input[%zero] : buffer -> view<2xi32>
+  %word = view.load %header[0] : view<2xi32> -> i32
+  %panels0 = index.cast %word : i32 to index
+  %panels = index.assume %panels0 [range(%panels0, 1, 1048576)] : index
+  %sixteen = index.constant 16 : index
+  %blocks = index.mul %panels, %sixteen : index
+  %records = buffer.view %input[%header_bytes] : buffer -> view<[%blocks]x17xi16>
+  %group = kernel.workgroup.id<x> : index
+  %lane = kernel.workitem.id<x> : index
+  %threads = index.constant 128 : index
+  %step = index.constant 65536 : index
+  %first = index.madd %group, %threads, %lane : index
+  scf.for %block = [%first to %blocks step %step] {
+    %i = index.assume %block [lt(%block, %blocks)] : index
+    %scale_origin, %code_origin = func.call pure @ggml.q8_0.panel16_offsets(%zero, %i) : (offset, index) -> (offset, offset)
+    %scale = view.load %records[%i, 0] : view<[%blocks]x17xi16> -> i16
+    %codes = vector.load %records[%i, 1] : view<[%blocks]x17xi16> -> vector<16xi16>
+    %scales = buffer.view %output[%scale_origin] : buffer -> view<1xi16>
+    %values = buffer.view %output[%code_origin] : buffer -> view<16xi16>
+    view.store %scale, %scales[0] : i16, view<1xi16>
+    vector.store %codes, %values[0] : vector<16xi16>, view<16xi16>
+  }
+  kernel.return
+}
+
+command.def public @llm.weights.prepare_q8_panel16() launch(%output: buffer, %input: buffer) {
+  kernel.launch @ggml.q8_0.load_panel16(%input, %output) : (buffer, buffer)
+  command.return
+}

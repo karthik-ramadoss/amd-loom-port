@@ -26,8 +26,22 @@ metadata reporting.
 Choose `--platform=amdgpu:gfx1100` for an explicit offline gfx1100 export,
 `amdgpu:gfx1151` for Strix Halo, or `amdgpu:gfx11-generic` for the generic
 recipe. The default `auto` falls back to the generic recipe when no AMD GPU
-is accessible. `--dflash=DRAFT.gguf` attaches a compatible draft sidecar to a
-supported target; see the [DFlash constraints](../../lib/docs/gguf-export.md#paired-dflash-export).
+is accessible. `amdgpu:gfx1201` is a compiler target used during hardware
+onboarding, not a maintained converter recipe. `--dflash=DRAFT.gguf` attaches a
+compatible draft sidecar to a supported target; see the
+[DFlash constraints](../../lib/docs/gguf-export.md#paired-dflash-export).
+
+`--platform=spirv` selects the portable Vulkan backend and probes the visible
+device for compatible cooperative-matrix prefill. Use
+`spirv:vulkan1.3` for an explicit scalar fallback,
+`spirv:vulkan1.3+coopmat` for cooperative projection prefill,
+`spirv:vulkan1.3+coop-matrix` for cooperative MLA attention,
+`spirv:vulkan1.3+coop-experts` for grouped-expert cooperative matrices, or
+`spirv:vulkan1.3+coopmat+coop-experts` for cooperative prefill and grouped
+experts. The explicit profiles require the corresponding device feature; they
+do not silently qualify unsupported hardware. See the
+[hardware contracts](../../lib/docs/hardware-support.md#portable-spir-v-and-vulkan)
+for the portable provider boundary and SPIR-V invariants.
 
 For GGUF files without an embedded chat template, pass
 `--chat-template-file=PATH` with the matching `--tokenizer=JSON` when exporting a

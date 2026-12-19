@@ -27,6 +27,7 @@ kernel.decl @minicpm3.split_latent(%rows:index) launch(%count:buffer,%input:buff
 kernel.decl @minicpm3.pad_value(%rows:index) launch(%count:buffer,%input:buffer,%output:buffer)
 kernel.decl @minicpm3.compact_value(%rows:index) launch(%count:buffer,%input:buffer,%output:buffer)
 kernel.decl @llm.decoder.scale_rows(%rows:index) launch(%width:index,%count_capacity:index,%factor:f32,%count:buffer,%input:buffer,%output:buffer)
+kernel.decl @minicpm3.prepare_decode_qk_kv(%heads:index) launch(%layer:index,%heads0:index,%capacity:index,%pool:index,%step:f32,%cache_base:offset,%origin:offset,%map_origin:offset,%epoch:buffer,%count:buffer,%map:buffer,%q:buffer,%kv:buffer,%positional:buffer,%factors:buffer,%query:buffer,%cache:buffer)
 kernel.decl @minicpm3.prepare_query(%rows:index) launch(%capacity:index,%step:f32,%origin:offset,%epoch:buffer,%input:buffer,%positional:buffer,%factors:buffer,%output:buffer)
 kernel.decl @minicpm3.prepare_key(%rows:index) launch(%capacity:index,%step:f32,%origin:offset,%epoch:buffer,%input:buffer,%positional:buffer,%factors:buffer,%output:buffer)
 kernel.decl @minicpm3.prepare_qk_phases(%rows:index) launch(%capacity:index,%step:f32,%origin:offset,%epoch:buffer,%positional:buffer,%factors:buffer,%phases:buffer,%rotated:buffer)
@@ -62,12 +63,20 @@ def copy_blob(label, arg, data):
 """
 
 
-def case(name, inputs, outputs, body, budget=0, tails=None):
+def case(name, inputs, outputs, body, budget=0, tails=None, half_outputs=()):
     init = "".join(
         copy_blob(name + "." + arg, arg, data) for arg, data in inputs.items()
     )
     expected = "".join(
-        copy_blob(name + "." + arg, arg, floats(values))
+        copy_blob(
+            name + "." + arg,
+            arg,
+            (
+                struct.pack(f"<{len(values)}e", *values)
+                if arg in half_outputs
+                else floats(values)
+            ),
+        )
         for arg, values in outputs.items()
     )
     signature = ",".join(f"%{arg}:buffer" for arg in [*inputs, *outputs])
@@ -105,14 +114,16 @@ check.scenario @{name}.case {{
     )
     for arg, values in outputs.items():
         n = len(values)
+        dtype, size = ("f16", 2) if arg in half_outputs else ("f32", 4)
+        guard = 16 // size
         text.append(
-            f"""  %{arg}_owner = check.generate.fill value(-99.0) : tensor<{n+8}xf32>
-  %{arg} = check.tensor.view %{arg}_owner offset(16) : tensor<{n+8}xf32> -> tensor<{n}xf32>
-  %{arg}_prefix = check.tensor.view %{arg}_owner offset(0) : tensor<{n+8}xf32> -> tensor<4xf32>
-  %{arg}_suffix = check.tensor.view %{arg}_owner offset({(n+4)*4}) : tensor<{n+8}xf32> -> tensor<4xf32>
+            f"""  %{arg}_owner = check.generate.fill value(-99.0) : tensor<{n + 2 * guard}x{dtype}>
+  %{arg} = check.tensor.view %{arg}_owner offset(16) : tensor<{n + 2 * guard}x{dtype}> -> tensor<{n}x{dtype}>
+  %{arg}_prefix = check.tensor.view %{arg}_owner offset(0) : tensor<{n + 2 * guard}x{dtype}> -> tensor<{guard}x{dtype}>
+  %{arg}_suffix = check.tensor.view %{arg}_owner offset({(n + guard) * size}) : tensor<{n + 2 * guard}x{dtype}> -> tensor<{guard}x{dtype}>
 """
         )
-        tensor_types.append(f"tensor<{n}xf32>")
+        tensor_types.append(f"tensor<{n}x{dtype}>")
     if tails:
         for ident, (arg, at, n) in enumerate(tails):
             text.append(
@@ -129,17 +140,18 @@ check.scenario @{name}.case {{
         )
     for arg, values in outputs.items():
         n = len(values)
-        if budget:
+        dtype, guard = ("f16", 8) if arg in half_outputs else ("f32", 4)
+        if budget and arg not in half_outputs:
             text.append(
                 f"   check.expect.approximate actual(%{arg}) expected(%{arg}) atol({budget:.17e}) rtol(0.0) nan(same) : tensor<{n}xf32>,tensor<{n}xf32>\n"
             )
         else:
             text.append(
-                f"   check.expect.bitwise actual(%{arg}) expected(%{arg}) : tensor<{n}xf32>\n"
+                f"   check.expect.bitwise actual(%{arg}) expected(%{arg}) : tensor<{n}x{dtype}>\n"
             )
-        for guard in ["prefix", "suffix"]:
+        for edge in ["prefix", "suffix"]:
             text.append(
-                f"   check.expect.bitwise actual(%{arg}_{guard}) expected(%{arg}_{guard}) : tensor<4xf32>\n"
+                f"   check.expect.bitwise actual(%{arg}_{edge}) expected(%{arg}_{edge}) : tensor<{guard}x{dtype}>\n"
             )
     if tails:
         for ident, (_, _, n) in enumerate(tails):
@@ -369,4 +381,41 @@ case(
  kernel.launch @llm.decoder.scale_rows[%rows](%width,%capacity,%factor,%count,%input,%output) : [index](index,index,f32,buffer,buffer,buffer)
 """,
 )
+if not ALTERNATE:
+    heads, _, rope, nonrot, values = GEOMETRY
+    prefix = [i / 64 for i in range(nonrot)]
+    # At position zero the exact NeoX result is the input, so cache half words
+    # and the untouched context row can be checked bitwise.
+    qpos = [-i / 256 for i in range(rope)]
+    kpos = [i / 512 for i in range(rope)]
+    v = [(i + 3) / 128 for i in range(values)]
+    case(
+        "decode_fused_qk_cache",
+        dict(
+            q=floats((prefix + qpos) * heads),
+            kv=floats((prefix + v) * heads),
+            pos=floats(kpos),
+            factors=floats([2] * (rope // 2)),
+            count=struct.pack("<3i", 1, 0, 0),
+            epoch=struct.pack("<5i", 1, 0, 0, 0, 0),
+            mapping=struct.pack("<i", -1),
+        ),
+        dict(
+            query=(prefix + qpos + [0.0] * (128 - nonrot - rope)) * heads,
+            cache=(prefix + kpos + [0.0] * (128 - nonrot - rope)) * heads
+            + [-99.0] * (heads * 128)
+            + (v + [0.0] * (128 - values)) * heads
+            + [-99.0] * (heads * 128),
+        ),
+        f""" %one = index.constant 1 : index
+ %two = index.constant 2 : index
+ %zero = index.constant 0 : index
+ %offset = index.constant 0 : offset
+ %heads = index.constant {heads} : index
+ %step = scalar.constant -0.2 : f32
+ kernel.launch @minicpm3.prepare_decode_qk_kv[%heads](%zero,%heads,%two,%zero,%step,%offset,%offset,%offset,%epoch,%count,%mapping,%q,%kv,%pos,%factors,%query,%cache) : [index](index,index,index,index,f32,offset,offset,offset,buffer,buffer,buffer,buffer,buffer,buffer,buffer,buffer,buffer)
+""",
+        budget=1e-6,
+        half_outputs=("cache",),
+    )
 Path(sys.argv[1]).write_text("".join(text))

@@ -1,0 +1,36 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+target.decl @llm.platform.target.wave32
+
+func.decl @nemotron.mamba_convolution_tile(%capacity_arg: index, %width_arg: index, %taps_arg: index, %history_origin: offset, %count: buffer, %projected: buffer, %weight: buffer, %bias: buffer, %state: buffer, %output: buffer, %tile_start: index, %tile_end: index, %publish: i1)
+
+template.decl @llm.platform.recurrent.mamba_convolution(%rows: index, %width: index, %taps: index, %weight_elements: index, %history_origin: offset, %count: buffer, %projected: buffer, %weight: view<[%weight_elements]xf32>, %bias: view<[%width]xf32>, %state: buffer, %output: buffer)
+
+kernel.def target(@llm.platform.target.wave32) @llm.gfx11.mamba_conv_tiled(%capacity: index, %width: index, %taps: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 64 : index
+  %pad = index.constant 63 : index
+  %rounded = index.add %width, %pad : index
+  %groups = index.div %rounded, %threads : index
+  %tile_rows = index.constant 8 : index
+  %tile_pad = index.constant 7 : index
+  %row_pad = index.add %capacity, %tile_pad : index
+  %tiles = index.div %row_pad, %tile_rows : index
+  kernel.launch.config workgroups(%groups, %tiles, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%capacity_arg: index, %width_arg: index, %taps_arg: index, %history_origin: offset, %count: buffer, %projected: buffer, %weight: buffer, %bias: buffer, %state: buffer, %output: buffer) {
+  %zero = index.constant 0 : index
+  %tile = kernel.workgroup.id<y> : index
+  %tile_rows = index.constant 8 : index
+  %start = index.mul %tile, %tile_rows : index
+  %end = index.add %start, %tile_rows : index
+  // All rows that can read incoming history are in the first tile.
+  %publish = index.cmp eq, %tile, %zero : index
+  func.call @nemotron.mamba_convolution_tile(%capacity_arg, %width_arg, %taps_arg, %history_origin, %count, %projected, %weight, %bias, %state, %output, %start, %end, %publish) : (index, index, index, offset, buffer, buffer, buffer, buffer, buffer, buffer, index, index, i1)
+  kernel.return
+}
+
+template.def<@llm.platform.recurrent.mamba_convolution> priority(20) @llm.gfx11.mamba_convolution_launch(%rows: index, %width: index, %taps: index, %weight_elements: index, %history_origin: offset, %count: buffer, %projected: buffer, %weight: view<[%weight_elements]xf32>, %bias: view<[%width]xf32>, %state: buffer, %output: buffer) where [range(%rows, 32, 512), range(%width, 1024, 16384), multiple_of(%width, 64), range(%taps, 2, 8)] {
+  kernel.launch @llm.gfx11.mamba_conv_tiled[%rows, %width, %taps](%rows, %width, %taps, %history_origin, %count, %projected, %weight, %bias, %state, %output) : [index, index, index](index, index, index, offset, buffer, buffer, view<[%weight_elements]xf32>, view<[%width]xf32>, buffer, buffer)
+  template.return
+}

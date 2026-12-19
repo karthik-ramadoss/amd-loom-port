@@ -176,7 +176,15 @@ template.def<@llm.platform.attention.flash_grouped_pass> device @llm_flash_group
   %key_count = index.assume %key_count_value [range(%key_count_value, 1, 262144)] : index
   %rounded = index.add %key_count, %c31 : index
   %key_tiles = index.div %rounded, %c32 : index
-  %stage_width = scf.select %cooperative_stage, %c16, %c64 : index
+  // With eight waves, H128 sinks stage one 16-column packet per lane.
+  // Other precise leaves keep the wider packets.
+  %c256 = index.constant 256 : index
+  %eight_waves = index.cmp eq, %threads, %c256 : index
+  %h128 = index.cmp eq, %h, %c128 : index
+  %wide_sink = scalar.andi %eight_waves, %seeded : i1
+  %sink_packets = scalar.andi %wide_sink, %h128 : i1
+  %narrow_stage = scalar.ori %cooperative_stage, %sink_packets : i1
+  %stage_width = scf.select %narrow_stage, %c16, %c64 : index
   %zero_stage = vector.splatf 0.0 : vector<[%stage_width]xf16>
   %segments = index.div %h, %stage_width : index
   %st_threads = index.mul %segments, %c32 : index
@@ -193,8 +201,7 @@ template.def<@llm.platform.attention.flash_grouped_pass> device @llm_flash_group
   %l0 = scf.select %has_initial, %fixed_l, %zero : f32
   %final_m, %final_l, %final_a = scf.for %kt = [%z to %key_tiles step %one](%m = %m0 : f32, %l = %l0 : f32, %a = %zero_bank : vector<8x8xf32>) -> (f32, f32, vector<8x8xf32>) {
     %key_first = index.madd %kt, %c32, %key_low : index
-    // Half-query leaves use eight contiguous 16-column loads per key.
-    // Other leaves keep the 64-column slot map and may stage in rounds.
+    // Each lane stages a contiguous packet before transposing the value tile.
     scf.for %stage_base = [%z to %st_threads step %threads] unroll {
       %slot0 = index.add %stage_base, %wi : index
       %st_live = index.cmp ult, %slot0, %st_threads : index
@@ -520,7 +527,10 @@ template.def<@llm.platform.attention.flash_grouped_body_window_policy> device @l
     %ordinary_gate = index.cmp eq, %gate_policy, %z : index
     %stage_gqa3 = scalar.andi %logical_group3, %ordinary_gate : i1
     %head_sigmoid = index.cmp eq, %gate_policy, %one : index
-    %stage_gqa4 = scalar.andi %logical_group4, %head_sigmoid : i1
+    %global_attention = index.cmp eq, %window, %z : index
+    %plain_global = scalar.andi %ordinary_gate, %global_attention : i1
+    %stage_gqa4_policy = scalar.ori %head_sigmoid, %plain_global : i1
+    %stage_gqa4 = scalar.andi %logical_group4, %stage_gqa4_policy : i1
     %stage_wide = scalar.ori %stage_softplus, %stage_sharded : i1
     %stage_gqa8 = scalar.andi %logical_group8, %ordinary_gate : i1
     %logical_group1 = index.cmp eq, %group, %one : index
@@ -549,7 +559,7 @@ template.def<@llm.platform.attention.flash_grouped_body_window_policy> device @l
     // The selected precise leaves stage some high fragments alongside the
     // query residuals. This shortens the live high-fragment bank across the
     // key loop while keeping each WMMA operand and accumulator unchanged.
-    // Four-wave head-sigmoid and six-wave leaves stage seven fragments.
+    // Plain global and head-sigmoid GQA4, and six-wave leaves, stage seven fragments.
     // Eight softplus waves stage three. Ordinary GQA8 stages one fragment
     // for both global and windowed attention, including denominator sinks.
     // These allocations stay within 64 KiB of workgroup LDS.
@@ -1857,13 +1867,15 @@ template.def<@llm.platform.attention.flash2_grouped_body> @llm_platform_attentio
     %m_final, %l_final, %o0, %o1, %o2, %o3, %o4, %o5, %o6, %o7 = scf.for %kt = [%c0 to %key_tiles step %c1](%m = %neg_big : f32, %l = %zero_f : f32, %a0 = %init : vector<8xf32>, %a1 = %init : vector<8xf32>, %a2 = %init : vector<8xf32>, %a3 = %init : vector<8xf32>, %a4 = %init : vector<8xf32>, %a5 = %init : vector<8xf32>, %a6 = %init : vector<8xf32>, %a7 = %init : vector<8xf32>) -> (f32, f32, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
       %tile_first = index.madd %kt, %ckt, %key_low : index
 
+      // A 32-key tile begins at a multiple of 32 and fits inside one
+      // 64-token cache page. The loop only visits tiles starting at or
+      // before pos_last, so resolve the page once before lane masking.
+      %physical_first = func.call @qwen38_kv_position(%context, %map, %mo, %tile_first, %pool) : (index, buffer, offset, index, index) -> (index)
       scf.if %st_live {
         %key_pos = index.add %tile_first, %st_key : index
         %key_valid = index.cmp ule, %key_pos, %pos_last : index
         %kvals, %vvals = scf.if %key_valid -> (vector<[%staging_width]xf16>, vector<[%staging_width]xf16>) {
-          %kp = index.assume %key_pos [range(%key_pos, 0, 262143)] : index
-          %bounded_position = index.assume %kp [lt(%kp, %context)] : index
-          %physical_position = func.call @qwen38_kv_position(%context, %map, %mo, %bounded_position, %pool) : (index, buffer, offset, index, index) -> (index)
+          %physical_position = index.add %physical_first, %st_key : index
           %position_bytes = index.scale %physical_position, %stride : index, offset -> offset
           %k_offset = index.add %ko, %position_bytes : offset
           %v_offset = index.add %vo, %position_bytes : offset

@@ -151,9 +151,9 @@ kernel.def target(@llm.platform.target.tuned_wave32) @llm.attention.qwen2_donor_
   kernel.return
 }
 
-template.decl @llm.qwen2.prepare_full_bias_attention(%allow_continuation: i1, %layer: index, %rows: index, %control_origin: offset, %capacity: index, %qwidth: index, %kv: index, %qh: index, %kh: index, %layers: index, %pool: index, %cache_base: offset, %map_origin: offset, %rope_step: f32, %epsilon: f32, %parameters: buffer, %q: buffer, %k: buffer, %v: buffer, %query: buffer, %count: buffer, %epoch: buffer, %map: buffer, %cache: buffer)
+template.decl @llm.attention.prepare_token_owned_bias(%layer: index, %rows: index, %control_origin: offset, %capacity: index, %qwidth: index, %kv: index, %qh: index, %kh: index, %layers: index, %pool: index, %cache_base: offset, %map_origin: offset, %rope_step: f32, %epsilon: f32, %parameters: buffer, %q: buffer, %k: buffer, %v: buffer, %query: buffer, %count: buffer, %epoch: buffer, %map: buffer, %cache: buffer)
 
-template.def<@llm.qwen2.prepare_full_bias_attention> @llm_qwen2_prepare_full_bias_attention(%allow_continuation: i1, %layer: index, %rows: index, %control_origin: offset, %capacity: index, %qwidth: index, %kv: index, %qh: index, %kh: index, %layers: index, %pool: index, %cache_base: offset, %map_origin: offset, %rope_step: f32, %epsilon: f32, %parameters: buffer, %q: buffer, %k: buffer, %v: buffer, %query: buffer, %count: buffer, %epoch: buffer, %map: buffer, %cache: buffer) {
+template.def<@llm.attention.prepare_token_owned_bias> @llm_attention_prepare_token_owned_bias(%layer: index, %rows: index, %control_origin: offset, %capacity: index, %qwidth: index, %kv: index, %qh: index, %kh: index, %layers: index, %pool: index, %cache_base: offset, %map_origin: offset, %rope_step: f32, %epsilon: f32, %parameters: buffer, %q: buffer, %k: buffer, %v: buffer, %query: buffer, %count: buffer, %epoch: buffer, %map: buffer, %cache: buffer) {
   %stride, %key_origin, %value_origin = func.call @llm.decoder.qk_store_cache_layout(%layer, %pool, %capacity, %kv, %cache_base) : (index, index, index, index, offset) -> (offset, offset, offset)
   %unused_index = index.constant 0 : index
   %mode = index.constant 0 : index
@@ -162,27 +162,19 @@ template.def<@llm.qwen2.prepare_full_bias_attention> @llm_qwen2_prepare_full_bia
   %kb = command.parameter %parameters, "blk.{}.attn_k.bias"[%layer] : view<[%kv]xf32>
   %vb = command.parameter %parameters, "blk.{}.attn_v.bias"[%layer] : view<[%kv]xf32>
   %enabled = template.apply<@llm.platform.attention.direct_flash2_enabled>() : () -> (i1)
-  %zero32 = scalar.constant 0 : i32
-  %rows32 = scalar.constant 512 : i32
+  %rows32 = index.cast %rows : index to i32
   %descriptor = buffer.view %epoch[%control_origin] : buffer -> view<2xi32>
   %count32 = view.load %descriptor[0] : view<2xi32> -> i32
-  %position32 = view.load %descriptor[1] : view<2xi32> -> i32
   %full = scalar.cmpi eq, %count32, %rows32 : i32
-  %valid = scf.if %allow_continuation -> (i1) {
-    // The generic fallback clears queries and preserves untouched cache rows.
-    // Admit the token-owned writer only if the entire span and V bias are live.
-    %last_row = index.constant 511 : index
-    %valid_span, %last_position = func.call @llm.decoder.position(%last_row, %rows, %capacity, %control_origin, %epoch) : (index, index, index, offset, buffer) -> (i1, index)
-    %zero_offset = index.constant 0 : offset
-    %count_words = buffer.view %count[%zero_offset] : buffer -> view<1xi32>
-    %v_count = view.load %count_words[0] : view<1xi32> -> i32
-    %all_v = scalar.cmpi eq, %v_count, %rows32 : i32
-    %valid_grouped = scalar.andi %valid_span, %all_v : i1
-    scf.yield %valid_grouped : i1
-  } else {
-    %fresh = scalar.cmpi eq, %position32, %zero32 : i32
-    scf.yield %fresh : i1
-  }
+  // The token-owned writer requires a full live query and value span.
+  %one = index.constant 1 : index
+  %last_row = index.sub %rows, %one : index
+  %valid_span, %last_position = func.call @llm.decoder.position(%last_row, %rows, %capacity, %control_origin, %epoch) : (index, index, index, offset, buffer) -> (i1, index)
+  %zero_offset = index.constant 0 : offset
+  %count_words = buffer.view %count[%zero_offset] : buffer -> view<1xi32>
+  %v_count = view.load %count_words[0] : view<1xi32> -> i32
+  %all_v = scalar.cmpi eq, %v_count, %rows32 : i32
+  %valid = scalar.andi %valid_span, %all_v : i1
   %eligible = scalar.andi %enabled, %valid : i1
   %use_donor = scalar.andi %eligible, %full : i1
   %donor_rows = scf.select %use_donor, %rows, %unused_index : index
@@ -194,15 +186,19 @@ template.def<@llm.qwen2.prepare_full_bias_attention> @llm_qwen2_prepare_full_bia
   template.return
 }
 
-template.def<@llm.decoder.prepare_attention> priority(20) @llm_qwen2_prepare_attention_bias_fresh(%variant: index, %layer: index, %rows: index, %control_origin: offset, %capacity: index, %qwidth: index, %kv: index, %qh: index, %kh: index, %layers: index, %pool: index, %cache_base: offset, %map_origin: offset, %rope_step: f32, %epsilon: f32, %parameters: buffer, %q: buffer, %k: buffer, %v: buffer, %query: buffer, %count: buffer, %epoch: buffer, %map: buffer, %cache: buffer) where [eq(%variant, 1), eq(%rows, 512), eq(%capacity, 4096), eq(%pool, 4096), eq(%qh, 12), eq(%kh, 2), eq(%qwidth, 1536), eq(%kv, 256)] {
-  %allow_continuation = scalar.constant false : i1
-  template.apply<@llm.qwen2.prepare_full_bias_attention>(%allow_continuation, %layer, %rows, %control_origin, %capacity, %qwidth, %kv, %qh, %kh, %layers, %pool, %cache_base, %map_origin, %rope_step, %epsilon, %parameters, %q, %k, %v, %query, %count, %epoch, %map, %cache) : (i1, index, index, offset, index, index, index, index, index, index, index, offset, offset, f32, f32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
-  template.return
-}
+template.decl @llm.decoder.prepare_attention_bias_fallback(%layer: index, %rows: index, %control_origin: offset, %capacity: index, %qwidth: index, %kv: index, %qh: index, %kh: index, %pool: index, %cache_base: offset, %map_origin: offset, %rope_step: f32, %epsilon: f32, %parameters: buffer, %q: buffer, %k: buffer, %v: buffer, %query: buffer, %count: buffer, %epoch: buffer, %map: buffer, %cache: buffer)
 
-// Eight waves each process four heads for the H128 GQA7 prefill geometry.
-template.def<@llm.decoder.prepare_attention> priority(20) @llm_qwen2_prepare_attention_bias_gqa7(%variant: index, %layer: index, %rows: index, %control_origin: offset, %capacity: index, %qwidth: index, %kv: index, %qh: index, %kh: index, %layers: index, %pool: index, %cache_base: offset, %map_origin: offset, %rope_step: f32, %epsilon: f32, %parameters: buffer, %q: buffer, %k: buffer, %v: buffer, %query: buffer, %count: buffer, %epoch: buffer, %map: buffer, %cache: buffer) where [eq(%variant, 1), eq(%rows, 512), range(%capacity, 512, 262144), eq(%qh, 28), eq(%kh, 4), eq(%qwidth, 3584), eq(%kv, 512)] {
-  %allow_continuation = scalar.constant true : i1
-  template.apply<@llm.qwen2.prepare_full_bias_attention>(%allow_continuation, %layer, %rows, %control_origin, %capacity, %qwidth, %kv, %qh, %kh, %layers, %pool, %cache_base, %map_origin, %rope_step, %epsilon, %parameters, %q, %k, %v, %query, %count, %epoch, %map, %cache) : (i1, index, index, offset, index, index, index, index, index, index, index, offset, offset, f32, f32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+template.def<@llm.decoder.prepare_attention> priority(20) @llm_prepare_attention_bias_token_owned(%variant: index, %layer: index, %rows: index, %control_origin: offset, %capacity: index, %qwidth: index, %kv: index, %qh: index, %kh: index, %layers: index, %pool: index, %cache_base: offset, %map_origin: offset, %rope_step: f32, %epsilon: f32, %parameters: buffer, %q: buffer, %k: buffer, %v: buffer, %query: buffer, %count: buffer, %epoch: buffer, %map: buffer, %cache: buffer) where [eq(%variant, 1), eq(%rows, 512), range(%capacity, 512, 262144), range(%qh, 12, 28), range(%kh, 2, 4)] {
+  %head = index.constant 128 : index
+  %q_extent = index.mul %qh, %head : index
+  %kv_extent = index.mul %kh, %head : index
+  %q_matches = index.cmp eq, %qwidth, %q_extent : index
+  %kv_matches = index.cmp eq, %kv, %kv_extent : index
+  %h128 = scalar.andi %q_matches, %kv_matches : i1
+  scf.if %h128 {
+    template.apply<@llm.attention.prepare_token_owned_bias>(%layer, %rows, %control_origin, %capacity, %qwidth, %kv, %qh, %kh, %layers, %pool, %cache_base, %map_origin, %rope_step, %epsilon, %parameters, %q, %k, %v, %query, %count, %epoch, %map, %cache) : (index, index, offset, index, index, index, index, index, index, index, offset, offset, f32, f32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  } else {
+    template.apply<@llm.decoder.prepare_attention_bias_fallback>(%layer, %rows, %control_origin, %capacity, %qwidth, %kv, %qh, %kh, %pool, %cache_base, %map_origin, %rope_step, %epsilon, %parameters, %q, %k, %v, %query, %count, %epoch, %map, %cache) : (index, index, offset, index, index, index, index, index, index, offset, offset, f32, f32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  }
   template.return
 }

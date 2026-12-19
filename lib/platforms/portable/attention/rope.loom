@@ -1,0 +1,193 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+target.decl @llm.platform.target.wave32
+
+template.decl @llm.attention.rope_frequency(%log_frequency: f32) -> (f32)
+
+func.decl @llm.attention.descriptor_position(%row: index, %rows: index, %capacity: index, %origin: offset, %epoch: buffer) -> (i1, index)
+
+func.decl @qwen38_kv_position(%capacity: index, %map: buffer, %origin: offset, %position: index, %pool: index) -> (index)
+
+func.def inline @llm.portable.rope.phase_sincos(%phase: f32) -> (f32, f32) {
+  // The high term has eight significant bits. Its product is exact
+  // throughout the admitted position range for frequencies up to 1.0.
+  %inv_two_pi = scalar.constant 0.15915494309189535 : f32
+  %two_pi_high = scalar.constant 6.28125 : f32
+  %two_pi_mid = scalar.constant 0.001934051513671875 : f32
+  %two_pi_low = scalar.constant 1.2556659144769252e-06 : f32
+  %scaled = scalar.mulf %phase, %inv_two_pi : f32
+  %turns = scalar.roundf %scaled : f32
+  %high = scalar.mulf %turns, %two_pi_high : f32
+  %mid = scalar.mulf %turns, %two_pi_mid : f32
+  %low = scalar.mulf %turns, %two_pi_low : f32
+  %after_high = scalar.subf %phase, %high : f32
+  %after_mid = scalar.subf %after_high, %mid : f32
+  %angle = scalar.subf %after_mid, %low : f32
+  %sine = scalar.sinf<afn> %angle : f32
+  %cosine = scalar.cosf<afn> %angle : f32
+  func.return %sine, %cosine : f32, f32
+}
+
+template.decl @llm.attention.rope_phase_sincos(%phase: f32) -> (f32, f32)
+
+template.def<@llm.attention.rope_phase_sincos> device priority(10) @llm_portable_rope_phase(%phase: f32) -> (f32, f32) {
+  %sine, %cosine = func.call @llm.portable.rope.phase_sincos(%phase) : (f32) -> (f32, f32)
+  template.return %sine, %cosine : f32, f32
+}
+
+// Absolute angular frequencies (radians per position) are a read-only
+// storage-buffer binding. The command may source them from immutable model
+// rodata, but the device never loads a global symbol.
+func.def inline @llm.portable.rope.coefficients(%half: index, %pair: index, %position: index, %frequencies: buffer, %origin: offset, %use_table: i1, %step: f32) -> (f32, f32) {
+  %frequency = scf.if %use_table -> (f32) {
+    %table = buffer.view %frequencies[%origin] : buffer -> view<[%half]xf32>
+    %bounded = index.assume %pair [lt(%pair, %half)] : index
+    %loaded = view.load %table[%bounded] : view<[%half]xf32> -> f32
+    scf.yield %loaded : f32
+  } else {
+    %pair32 = index.cast %pair : index to i32
+    %depth = scalar.uitofp %pair32 : i32 to f32
+    %log_frequency = scalar.mulf %depth, %step : f32
+    %derived = template.apply<@llm.attention.rope_frequency>(%log_frequency) : (f32) -> (f32)
+    scf.yield %derived : f32
+  }
+  %p32 = index.cast %position : index to i32
+  %p = scalar.uitofp %p32 : i32 to f32
+  %phase = scalar.mulf %p, %frequency : f32
+  %sine, %cosine = func.call @llm.portable.rope.phase_sincos(%phase) : (f32) -> (f32, f32)
+  func.return %sine, %cosine : f32, f32
+}
+
+// One workgroup owns a query or key head. It publishes F32 Q and directly
+// stores F16 K/V using the same dense/Map64 layout consumed by attention.
+// With normalization enabled, gamma is a shared per-channel F32 vector for
+// each projection. %pairs selects the rotated prefix (NeoX or interleaved).
+kernel.def target(@llm.platform.target.wave32) @llm.portable.rope.publish(%rows: index, %QH: index, %KH: index) {
+  %heads = index.add %QH, %KH : index
+  %one = index.constant 1 : index
+  %threads = index.constant 512 : index
+  kernel.launch.config workgroups(%heads, %rows, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%H: index, %C: index, %QH: index, %KH: index, %capacity: index, %pool: index, %pairs: index, %interleaved: i1, %normalize: i1, %epsilon: f32, %use_table: i1, %step: f32, %stride: offset, %ko: offset, %vo: offset, %mo: offset, %co: offset, %fo: offset, %control: buffer, %map: buffer, %q: buffer, %k: buffer, %v: buffer, %q_gamma: buffer, %k_gamma: buffer, %frequencies: buffer, %query: buffer, %cache: buffer) {
+  %r = kernel.workgroup.id<y> : index
+  %g = kernel.workgroup.id<x> : index
+  %i = kernel.workitem.id<x> : index
+  %row_limit = index.constant 512 : index
+  %row_id = index.rem %r, %row_limit : index
+  %row = index.assume %row_id [range(%row_id, 0, 511), lt(%row_id, %C)] : index
+  %lane = index.assume %i [range(%i, 0, 511)] : index
+  %zero = index.constant 0 : offset
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %word = index.constant 4 : offset
+  %empty = scalar.constant 0.0 : f32
+  %is_query = index.cmp ult, %g, %QH : index
+  %key = index.sub %g, %QH : index
+  %head = scf.select %is_query, %g, %key : index
+  %heads = scf.select %is_query, %QH, %KH : index
+  %width = index.mul %heads, %H : index
+  %source = scf.select %is_query, %q, %k : buffer
+  %gamma = scf.select %is_query, %q_gamma, %k_gamma : buffer
+  %element0 = index.madd %head, %H, %lane : index
+  %inside = index.cmp ult, %lane, %H : index
+  %valid, %position = func.call @llm.attention.descriptor_position(%row, %C, %capacity, %co, %control) : (index, index, index, offset, buffer) -> (i1, index)
+  scf.if %valid {
+    %raw = scf.if %inside -> (f32) {
+      %element = index.assume %element0 [lt(%element0, %width)] : index
+      %input = buffer.view %source[%zero] : buffer -> view<[%C]x[%width]xf32>
+      %loaded = view.load %input[%row, %element] : view<[%C]x[%width]xf32> -> f32
+      scf.yield %loaded : f32
+    } else {
+      scf.yield %empty : f32
+    }
+    %factor = scf.if %normalize -> (f32) {
+      %squared = scalar.mulf %raw, %raw : f32
+      %sum = kernel.workgroup.reduce<addf> %squared : f32
+      %h32 = index.cast %H : index to i32
+      %count = scalar.uitofp %h32 : i32 to f32
+      %mean = scalar.divf %sum, %count : f32
+      %adjusted = scalar.addf %mean, %epsilon : f32
+      %factor = scalar.rsqrtf<afn> %adjusted : f32
+      scf.yield %factor : f32
+    } else {
+      %unit = scalar.constant 1.0 : f32
+      scf.yield %unit : f32
+    }
+    %bytes = index.scale %H, %word : index, offset -> offset
+    %scratch = buffer.alloca<workgroup> align(16) %bytes : buffer
+    %values = buffer.view %scratch[%zero] : buffer -> view<[%H]xf32>
+    %own = scf.if %inside -> (f32) {
+      %normalized = scf.if %normalize -> (f32) {
+        %weights = buffer.view %gamma[%zero] : buffer -> view<[%H]xf32>
+        %gain = view.load %weights[%lane] : view<[%H]xf32> -> f32
+        %scaled = scalar.mulf %raw, %factor : f32
+        %weighted = scalar.mulf %scaled, %gain : f32
+        scf.yield %weighted : f32
+      } else {
+        scf.yield %raw : f32
+      }
+      view.store %normalized, %values[%lane] : f32, view<[%H]xf32>
+      scf.yield %normalized : f32
+    } else {
+      scf.yield %empty : f32
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    scf.if %inside {
+      %element = index.assume %element0 [lt(%element0, %width)] : index
+      %rotary = index.mul %pairs, %two : index
+      %rotate = index.cmp ult, %lane, %rotary : index
+      %result = scf.if %rotate -> (f32) {
+        %low = index.cmp ult, %lane, %pairs : index
+        %neox_pair = index.rem %lane, %pairs : index
+        %neox_upper = index.add %neox_pair, %pairs : index
+        %neox_partner = scf.select %low, %neox_upper, %neox_pair : index
+        %adjacent_pair = index.div %lane, %two : index
+        %adjacent_base = index.mul %adjacent_pair, %two : index
+        %is_odd = index.cmp ne, %lane, %adjacent_base : index
+        %is_even = index.cmp eq, %lane, %adjacent_base : index
+        %adjacent_upper = index.add %adjacent_base, %one : index
+        %adjacent_partner = scf.select %is_odd, %adjacent_base, %adjacent_upper : index
+        %pair = scf.select %interleaved, %adjacent_pair, %neox_pair : index
+        %partner = scf.select %interleaved, %adjacent_partner, %neox_partner : index
+        %subtract = scf.select %interleaved, %is_even, %low : i1
+        %neighbor = index.assume %partner [lt(%partner, %H)] : index
+        %other = view.load %values[%neighbor] : view<[%H]xf32> -> f32
+        %sine, %cosine = func.call @llm.portable.rope.coefficients(%pairs, %pair, %position, %frequencies, %fo, %use_table, %step) : (index, index, index, buffer, offset, i1, f32) -> (f32, f32)
+        %a = scalar.mulf %own, %cosine : f32
+        %b = scalar.mulf %other, %sine : f32
+        %signed = scalar.negf %b : f32
+        %term = scf.select %subtract, %signed, %b : f32
+        %rotated = scalar.addf %a, %term : f32
+        scf.yield %rotated : f32
+      } else {
+        scf.yield %own : f32
+      }
+      scf.if %is_query {
+        %prepared = buffer.view %query[%zero] : buffer -> view<[%C]x[%width]xf32>
+        view.store %result, %prepared[%row, %element] : f32, view<[%C]x[%width]xf32>
+      } else {
+        %logical = index.assume %position [range(%position, 0, 262143), lt(%position, %capacity)] : index
+        %physical = func.call @qwen38_kv_position(%capacity, %map, %mo, %logical, %pool) : (index, buffer, offset, index, index) -> (index)
+        %delta = index.scale %physical, %stride : index, offset -> offset
+        %key_at = index.add %ko, %delta : offset
+        %value_at = index.add %vo, %delta : offset
+        %keys = buffer.view %cache[%key_at] : buffer -> view<[%width]xf16>
+        %values_out = buffer.view %cache[%value_at] : buffer -> view<[%width]xf16>
+        %values_in = buffer.view %v[%zero] : buffer -> view<[%C]x[%width]xf32>
+        %v32 = view.load %values_in[%row, %element] : view<[%C]x[%width]xf32> -> f32
+        %k16 = scalar.fptrunc %result : f32 to f16
+        %v16 = scalar.fptrunc %v32 : f32 to f16
+        view.store %k16, %keys[%element] : f16, view<[%width]xf16>
+        view.store %v16, %values_out[%element] : f16, view<[%width]xf16>
+      }
+    }
+  } else {
+    %zero_query = scalar.andi %is_query, %inside : i1
+    scf.if %zero_query {
+      %element = index.assume %element0 [lt(%element0, %width)] : index
+      %prepared = buffer.view %query[%zero] : buffer -> view<[%C]x[%width]xf32>
+      view.store %empty, %prepared[%row, %element] : f32, view<[%C]x[%width]xf32>
+    }
+  }
+  kernel.return
+}

@@ -129,6 +129,41 @@ func.def readonly inline @llm.platform.projection.q6_m256_prefetch(%w: buffer, %
   func.return %ql, %qh, %sc8, %dh : vector<4xi32>, vector<4xi32>, i8, f16
 }
 
+// Pair K16 packets from adjacent quarters of one K64 slice. Pairing
+// equal lane offsets makes the high bits and block scale common to both.
+func.def public readonly inline @llm.platform.projection.q6k_prefetch_packet_pair(%w: buffer, %row: offset, %column: index) -> (vector<4xi32>, vector<4xi32>, i8, f16, vector<4xi32>, i8) {
+  %lo, %hi, %scale, %d = func.call readonly @llm.platform.projection.q6_m256_prefetch(%w, %row, %column) : (buffer, offset, index) -> (vector<4xi32>, vector<4xi32>, i8, f16)
+  %block_width = index.constant 256 : index
+  %block_bytes = index.constant 210 : offset
+  %half_width = index.constant 128 : index
+  %low_half_bytes = index.constant 64 : index
+  %packet_width = index.constant 16 : index
+  %quarter_width = index.constant 32 : index
+  %scale_bank = index.constant 192 : index
+  %scale_step = index.constant 2 : index
+  %block = index.div %column, %block_width : index
+  %inside = index.rem %column, %block_width : index
+  %half = index.div %inside, %half_width : index
+  %lane_offset = index.rem %inside, %quarter_width : index
+  %low_half = index.mul %half, %low_half_bytes : index
+  %next_quarter = index.add %low_half, %quarter_width : index
+  %low_next_column = index.add %next_quarter, %lane_offset : index
+  %scale_slot = index.div %inside, %packet_width : index
+  %scale_index = index.add %scale_bank, %scale_slot : index
+  %scale_next_column = index.add %scale_index, %scale_step : index
+  %block_delta = index.scale %block, %block_bytes : index, offset -> offset
+  %origin = index.add %row, %block_delta : offset
+  %low_delta = index.cast %low_next_column : index to offset
+  %scale_delta = index.cast %scale_next_column : index to offset
+  %low_offset = index.add %origin, %low_delta : offset
+  %scale_offset = index.add %origin, %scale_delta : offset
+  %low_view = buffer.view %w[%low_offset] : buffer -> view<4xi32>
+  %scale_view = buffer.view %w[%scale_offset] : buffer -> view<1xi8>
+  %lo_next = vector.load %low_view[0] : view<4xi32> -> vector<4xi32>
+  %scale_next = view.load %scale_view[0] : view<1xi8> -> i8
+  func.return %lo, %hi, %scale, %d, %lo_next, %scale_next : vector<4xi32>, vector<4xi32>, i8, f16, vector<4xi32>, i8
+}
+
 func.def inline @llm.platform.projection.q6_m256_decode(%ql: vector<4xi32>, %qh: vector<4xi32>, %scale_code: i8, %block_scale: f16, %quarter: index, %high_half: index) -> (vector<16xf16>) {
   %c2 = index.constant 2 : index
   %c4 = index.constant 4 : index
@@ -256,14 +291,10 @@ func.def pure inline @llm.platform.projection.q6_m256_shape(%C: index, %P: index
   %unpadded = index.cmp eq, %C, %P : index
   %p256 = index.cmp eq, %P, %rows256 : index
   %p512 = index.cmp eq, %P, %rows512 : index
-  %k2560 = index.constant 2560 : index
-  %k9728 = index.constant 9728 : index
-  %width2560 = index.cmp eq, %K, %k2560 : index
-  %wide = index.cmp eq, %K, %k9728 : index
-  %down = index.cmp eq, %N, %k2560 : index
-  %qualified_down = scalar.andi %wide, %down : i1
-  %qualified_256_shape = scalar.ori %width2560, %qualified_down : i1
-  %qualified_256 = scalar.andi %p256, %qualified_256_shape : i1
+  // One row tile needs enough inner work to amortize the donor's staging.
+  %min_one_tile_width = index.constant 2560 : index
+  %enough_inner = index.cmp uge, %K, %min_one_tile_width : index
+  %qualified_256 = scalar.andi %p256, %enough_inner : i1
   %packet = scalar.ori %p512, %qualified_256 : i1
   %k_rem = index.rem %K, %inner_tile : index
   %n_rem = index.rem %N, %outer_tile : index

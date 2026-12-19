@@ -1,5 +1,9 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
+config.decl @loom_port.model.hidden_size : index
+
+config.decl @loom_port.shortconv.history_base : offset
+
 func.decl pure @llm.projection.matrix_output_rows(%C: index) -> (index)
 
 func.decl pure @llm.projection.regular_eligible(%C: index, %K: index, %N: index, %tag: index) -> (i1)
@@ -11,6 +15,13 @@ template.decl @llm.projection.canonical_rows(%rows: index, %input_width: index, 
 func.decl pure @loom_port.config.layer_conv(%layer: index) -> (index, index, index, index)
 
 command.decl @llm.convolution.shortconv3(%rows: index, %width: index, %history_origin: offset, %control_origin: offset) launch(%count: buffer, %epoch: buffer, %bcx: buffer, %weight: buffer, %state: buffer, %out: buffer)
+
+template.decl @llm.platform.recurrent.shortconv3(%rows: index, %width: index, %weight_elements: index, %history_origin: offset, %control_origin: offset, %count: buffer, %epoch: buffer, %input: buffer, %weight: view<[%weight_elements]xf32>, %state: buffer, %output: buffer)
+
+template.def<@llm.platform.recurrent.shortconv3> @llm_recurrent_shortconv3_stock(%rows: index, %width: index, %weight_elements: index, %history_origin: offset, %control_origin: offset, %count: buffer, %epoch: buffer, %input: buffer, %weight: view<[%weight_elements]xf32>, %state: buffer, %output: buffer) {
+  command.launch @llm.convolution.shortconv3[%rows, %width, %history_origin, %control_origin](%count, %epoch, %input, %weight, %state, %output) : [index, index, offset, offset](buffer, buffer, buffer, view<[%weight_elements]xf32>, buffer, buffer)
+  template.return
+}
 
 command.def @loom_port.lfm2.shortconv(%layer: index, %ordinal: index, %rows: index, %control_origin: offset) launch(%parameters: buffer, %normalized: buffer, %count: buffer, %epoch: buffer, %cache: buffer, %output: buffer) where [range(%rows, 1, 512)] {
   %hidden = config.get @loom_port.model.hidden_size : index
@@ -40,7 +51,7 @@ command.def @loom_port.lfm2.shortconv(%layer: index, %ordinal: index, %rows: ind
   } else {
     template.apply<@llm.projection.canonical_rows>(%rows, %hidden, %triple, %it, %ib, %count, %normalized, %in_weight, %bcx) : (index, index, index, index, index, buffer, buffer, view<[%ib]xi8>, buffer)
   }
-  command.launch @llm.convolution.shortconv3[%rows, %hidden, %history_origin, %control_origin](%count, %epoch, %bcx, %conv_weight, %cache, %convolved) : [index, index, offset, offset](buffer, buffer, buffer, view<[%triple]xf32>, buffer, buffer)
+  template.apply<@llm.platform.recurrent.shortconv3>(%rows, %hidden, %triple, %history_origin, %control_origin, %count, %epoch, %bcx, %conv_weight, %cache, %convolved) : (index, index, index, offset, offset, buffer, buffer, buffer, view<[%triple]xf32>, buffer, buffer)
   %output_regular = func.call pure @llm.projection.regular_eligible(%rows, %hidden, %hidden, %ot) : (index, index, index, index) -> (i1)
   scf.if %output_regular {
     template.apply<@llm.projection.matrix>(%rows, %hidden, %hidden, %ot, %ob, %count, %convolved, %out_weight, %output) : (index, index, index, index, index, buffer, buffer, view<[%ob]xi8>, buffer)

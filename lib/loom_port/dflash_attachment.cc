@@ -154,13 +154,27 @@ std::string DFlashConfigurationSource(const model::DFlashDescriptor &draft) {
   integer("convolution_group", draft.convolution_group);
   integer("selector_rank", draft.selector_rank);
   integer("selector_top_k", draft.selector_top_k);
+  integer("confidence_floor_milli", draft.confidence_floor_milli);
   integer("sample_from_anchor", draft.sample_from_anchor);
   real("epsilon", draft.rms_epsilon);
+  real("logit_scale", draft.logit_scale);
+  real("logit_softcap", draft.logit_softcap);
   real("rope_log_step", -2 * std::log(draft.rope_base) / draft.head_width);
   real("attention_scale", 1 / std::sqrt(double(draft.head_width)));
   for (const auto &binding : draft.globals) {
     integer(binding.role + ".tag", binding.tensor.storage_type);
     integer(binding.role + ".bytes", binding.tensor.byte_size);
+  }
+  if (!draft.selector_rank) {
+    // Template selection precedes constant folding of the disabled selector
+    // branch. Give its zero-byte views a valid provider codec.
+    for (const char *name :
+         {"selector_hidden.weight.tag", "selector_hidden.weight.bytes",
+          "selector_predecessor.weight.tag",
+          "selector_predecessor.weight.bytes",
+          "selector_successor.weight.bytes"})
+      integer(name,
+              std::string(name) == "selector_predecessor.weight.tag" ? 12 : 0);
   }
   const auto layer_integer = [&](const char *name,
                                  const std::vector<uint64_t> &values) {
@@ -193,6 +207,13 @@ std::string DFlashConfigurationSource(const model::DFlashDescriptor &draft) {
     }
     layer_integer((role + ".tag").c_str(), tags);
     layer_integer((role + ".bytes").c_str(), bytes);
+  }
+  if (!draft.convolution_kernel) {
+    const std::vector<uint64_t> zeros(draft.layers.size(), 0);
+    for (const char *role : {"attn_conv_proj.weight", "ffn_conv_proj.weight"}) {
+      layer_integer((std::string(role) + ".tag").c_str(), zeros);
+      layer_integer((std::string(role) + ".bytes").c_str(), zeros);
+    }
   }
   std::vector<uint64_t> causal, sliding;
   for (const auto &layer : draft.layers) {

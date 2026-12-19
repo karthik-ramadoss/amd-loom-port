@@ -20,6 +20,8 @@ config.decl @qwen.model.target_kv_planes : index
 
 config.decl @qwen.model.target_kv_token_bytes : index
 
+config.decl @qwen.model.max_pool_capacity : index
+
 config.decl @loom_port.attention.cache_capacity : index
 
 config.decl @loom_port.serving.token_capacity : index
@@ -271,7 +273,8 @@ func.def public @prepare(%prefill: i64, %context: i64, %pool: i64, %rows: i64, %
   %rounded_context = scalar.addi %expected_context, %page_bias : i64
   %pages = scalar.divui %rounded_context, %page_size : i64
   %minimum_pool = scalar.muli %pages, %page_size : i64
-  %maximum_pool = scalar.constant 4194304 : i64
+  %maximum_pool_index = config.get @qwen.model.max_pool_capacity : index
+  %maximum_pool = index.cast %maximum_pool_index : index to i64
   %pool_min = scalar.cmpi uge, %pool, %minimum_pool : i64
   %pool_max = scalar.cmpi ule, %pool, %maximum_pool : i64
   %remainder = scalar.remui %pool, %page_size : i64

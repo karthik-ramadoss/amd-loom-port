@@ -8,7 +8,7 @@ config.decl @qwen.model.kv_plane_token_bytes : index
 
 config.decl @loom_port.attention.cache_capacity : %value: index where [range(%value, 1, 262144)]
 
-config.decl @loom_port.attention.pool_capacity : %value: index where [range(%value, 0, 4194304)]
+config.decl @loom_port.attention.pool_capacity : %value: index where [range(%value, 0, 8388608)]
 
 func.decl @qwen38_span_active(%epoch: buffer, %span: index) -> (i1)
 

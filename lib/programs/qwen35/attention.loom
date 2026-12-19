@@ -43,6 +43,10 @@ config.decl @loom_port.attention.pool_capacity : index
 
 kernel.decl @qwen38_rmsnorm_f32_prefill(%token_count: index) launch(%token_capacity: index, %epsilon: f32, %input: buffer, %weight: buffer, %output: buffer)
 
+config.decl @llm.platform.attention.portable_fused_prepare : index
+
+kernel.decl @qwen38_attention_prepare_spans(%token_capacity: index, %span_capacity: index) launch(%epoch: buffer, %rows: buffer, %layer_origin: offset, %epsilon: f32, %projection: buffer, %key_projection: buffer, %value_projection: buffer, %q_weight: buffer, %k_weight: buffer, %query: buffer, %gate: buffer, %state: buffer)
+
 kernel.decl @qwen38_attention_query_prepare_spans(%token_capacity: index, %span_capacity: index) launch(%epoch: buffer, %epsilon: f32, %projection: buffer, %weight: buffer, %query: buffer, %gate: buffer)
 
 kernel.decl @qwen38_attention_kv_prepare_spans(%token_capacity: index, %span_capacity: index) launch(%epoch: buffer, %rows: buffer, %layer_origin: offset, %epsilon: f32, %key_projection: buffer, %value_projection: buffer, %weight: buffer, %state: buffer)
@@ -134,9 +138,15 @@ command.def public @qwen38_attention_layer_prefill(%token_count: index, %schedul
   %layer_stride = index.mul %plane_bytes0, %two : index
   %layer_stride_offset = index.cast %layer_stride : index to offset
   %layer_origin = index.scale %attention_ordinal, %layer_stride_offset : index, offset -> offset
-  command.concurrent {
-    kernel.launch @qwen38_attention_query_prepare_spans[%token_count, %span_capacity](%control, %epsilon, %query_gate_projection, %query_norm_weight, %query, %gate) : [index, index](buffer, f32, buffer, view<[%head_size]xf32>, buffer, buffer)
-    kernel.launch @qwen38_attention_kv_prepare_spans[%token_count, %span_capacity](%control, %rows, %layer_origin, %epsilon, %key_projection, %value_projection, %key_norm_weight, %attention_cache) : [index, index](buffer, buffer, offset, f32, buffer, buffer, view<[%head_size]xf32>, buffer)
+  %setting = config.get @llm.platform.attention.portable_fused_prepare : index
+  %portable = index.cmp ne, %setting, %zero : index
+  scf.if %portable {
+    kernel.launch @qwen38_attention_prepare_spans[%token_count, %span_capacity](%control, %rows, %layer_origin, %epsilon, %query_gate_projection, %key_projection, %value_projection, %query_norm_weight, %key_norm_weight, %query, %gate, %attention_cache) : [index, index](buffer, buffer, offset, f32, buffer, buffer, buffer, view<[%head_size]xf32>, view<[%head_size]xf32>, buffer, buffer, buffer)
+  } else {
+    command.concurrent {
+      kernel.launch @qwen38_attention_query_prepare_spans[%token_count, %span_capacity](%control, %epsilon, %query_gate_projection, %query_norm_weight, %query, %gate) : [index, index](buffer, f32, buffer, view<[%head_size]xf32>, buffer, buffer)
+      kernel.launch @qwen38_attention_kv_prepare_spans[%token_count, %span_capacity](%control, %rows, %layer_origin, %epsilon, %key_projection, %value_projection, %key_norm_weight, %attention_cache) : [index, index](buffer, buffer, offset, f32, buffer, buffer, view<[%head_size]xf32>, buffer)
+    }
   }
   // The complete evaluator owns full-capacity attended publication. Preparation
   // writes disjoint query/gate and cache banks, and never reads attended output.

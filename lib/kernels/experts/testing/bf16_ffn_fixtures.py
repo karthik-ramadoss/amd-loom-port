@@ -45,6 +45,80 @@ def q4_0_block(expert, channel, block, up=False):
     return struct.pack("<e", scale) + payload, [scale * code for code in codes]
 
 
+def short_q8_plan_checks(out, raw, fanout):
+    out.add(
+        "kernel.decl @llm.experts.short_q8_plan(%C: index, %count: view<3xi32>) "
+        "launch(%capacity: index, %header: buffer, %ids: buffer, %plan: buffer, %size: buffer)"
+    )
+    capacity = 5
+    disjoint = list(range(4 * fanout))
+    partial = disjoint.copy()
+    # Three occurrences make one pair and one leftover, in different slots.
+    partial[fanout + 2] = partial[3]
+    partial[3 * fanout + 1] = partial[3]
+    partial[fanout - 1] = -1
+    for mode, active, ids in (
+        ("disjoint", 4, disjoint),
+        ("partial", 4, partial),
+        ("singleton", 1, partial),
+    ):
+        name = "short_q8_plan_" + mode
+        ids = [*ids, *([0] * fanout)]
+        args = ["count", "ids", "plan", "size"]
+        raw.blob_initializer(
+            out, name + ".ids", [(0, struct.pack(f"<{len(ids)}i", *ids))]
+        )
+        out.func(name + ".init", args)
+        out.view("count", 3, "i32")
+        out.put("count", 0, active, 3, "i32")
+        out.add(f"  func.call @{name}.ids(%ids) : (buffer)")
+        out.end()
+
+        # Independent grouping in grid order, then restore original slots.
+        groups = {}
+        if active > 1:
+            for slot in range(fanout):
+                for token in range(active):
+                    assignment = token * fanout + slot
+                    if ids[assignment] >= 0:
+                        groups.setdefault(ids[assignment], []).append(assignment)
+        entries = sorted(
+            (
+                (expert, members[i], members[i + 1] if i + 1 < len(members) else -1)
+                for expert, members in groups.items()
+                for i in range(0, len(members), 2)
+            ),
+            key=lambda record: (record[1] % fanout, record[1] // fanout),
+        )
+        out.func(name + ".expected", args)
+        if entries:
+            out.view("plan", 384, "i32")
+            out.view("size", 1, "i32")
+            out.put("size", 0, len(entries), 1, "i32")
+            for item, entry in enumerate(entries):
+                for field, value in enumerate(entry):
+                    out.put("plan", item * 3 + field, value, 384, "i32")
+        out.end()
+        out.command(
+            name + ".actual",
+            args,
+            f"""  %C = index.constant {capacity} : index
+  %origin = index.constant 0 : offset
+  %header = buffer.view %count[%origin] : buffer -> view<3xi32>
+  kernel.launch @llm.experts.short_q8_plan[%C, %header](%C, %count, %ids, %plan, %size) : [index, view<3xi32>](index, buffer, buffer, buffer, buffer)""",
+        )
+        out.scenario(
+            name,
+            [
+                ("count", 3, "i32", 0),
+                ("ids", len(ids), "i32", 0),
+                ("plan", 384, "i32", -77),
+                ("size", 1, "i32", -77),
+            ],
+            ["plan", "size"],
+        )
+
+
 def main():
     qwen4 = "--qwen4" in sys.argv
     paths = {Path(p).name: p for p in sys.argv[1:-1] if p != "--qwen4"}
@@ -110,6 +184,7 @@ def main():
                 (2, 2, 2),
             )
         )
+        cases += ((5, 3, 8, 8, 8), (5, 4, 8, 8, 8))
     for capacity, active, gt, ut, dt in cases:
         name = f"ffn_bf16_c{capacity}_a{'negative' if active < 0 else active}_g{gt}_u{ut}_d{dt}"
         shared_tags = (2, 2, 2) if gt == 2 else (12, 13, 14) if qwen4 else (8, 8, 8)
@@ -132,8 +207,12 @@ def main():
             block_bytes.update(
                 {tag: stride for tag, (_, stride) in lowbit.BLOCKS.items()}
             )
-        gate_row = E // (32 if gt == 2 else 64 if gt == 42 else 256) * block_bytes[gt]
-        up_row = E // (32 if ut == 2 else 64 if ut == 42 else 256) * block_bytes[ut]
+        gate_row = (
+            E // (32 if gt in (2, 8) else 64 if gt == 42 else 256) * block_bytes[gt]
+        )
+        up_row = (
+            E // (32 if ut in (2, 8) else 64 if ut == 42 else 256) * block_bytes[ut]
+        )
         down_block = 32 if dt in (2, 7, 8) else 64 if dt == 42 else 256
         down_row = F // down_block * block_bytes[dt]
         shared_gate_row = E // (32 if sg in (2, 8) else 256) * block_bytes[sg]
@@ -439,6 +518,8 @@ def main():
                         "expected(%output_bf16) atol(0.0) rtol(0.0078125) nan(same) : "
                         f"tensor<{size}xbf16>, tensor<{size}xbf16>\n"
                     )
+    if qwen4:
+        short_q8_plan_checks(out, raw, fanout)
     Path(sys.argv[-1]).write_text("".join(out.lines))
 
 

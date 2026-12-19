@@ -387,13 +387,28 @@ The CLI defaults to `--platform=auto`. It selects the gfx1151 recipe for a
 visible gfx1151 device, uses the generic recipe for other supported gfx11
 devices, and falls back to the generic recipe when no AMD GPU is accessible.
 If visible devices report different targets, choose an explicit recipe.
-All three explicit recipes work offline.
+The explicit recipes work offline.
 
 | Generation selector | Use |
 | --- | --- |
 | `amdgpu:gfx11-generic` | Generic gfx11 generation and offline fallback |
 | `amdgpu:gfx1100` | Explicit offline export for gfx1100 |
 | `amdgpu:gfx1151` | Explicit Strix Halo generation |
+| `spirv:vulkan1.3` | Portable Vulkan scalar/vector fallback |
+| `spirv:vulkan1.3+coopmat` | Portable projection with cooperative-matrix prefill |
+| `spirv:vulkan1.3+coop-matrix` | Portable MLA attention cooperative-matrix profile |
+| `spirv:vulkan1.3+coop-experts` | Portable grouped experts with cooperative matrices |
+| `spirv:vulkan1.3+coopmat+coop-experts` | Cooperative prefill and grouped experts |
+
+The short selector `--platform=spirv` probes visible Vulkan devices and selects
+cooperative projection prefill only when the required cooperative-matrix row is
+available. Use a full selector for deterministic offline generation. The
+portable products currently cover dense projections and QKV composition,
+ordinary and latent attention, normalization and rotary work, routed experts,
+and GDN, KDA, Mamba and short-convolution recurrent blocks. Admission still
+depends on the architecture and codec combinations listed in
+[component coverage](coverage.md); choosing SPIR-V does not broaden GGUF
+admission.
 
 The C++ selection is `GgufBuildOptions::platform`; prepared configurations
 and built modules expose `platform()`. Inspection records the selection
@@ -426,8 +441,9 @@ The converter validates the sidecar against the target. The maintained
 profiles cover the Qwen3.5 GDN geometry with state width 128, 16 key heads,
 48 value heads and a four-tap convolution, plus supported Qwen4Exp targets.
 The draft must satisfy the head, proposal, context and tensor-layout checks
-in the builder. In particular, the maximum proposal width is eight rows;
-prefill capacity must fit that width and be at most 256 for the Qwen3.5
+in the builder. A 16-row proposal uses the full verifier tile. Smaller
+proposals use up to four verifier rows. Prefill capacity must fit the proposal
+width and be at most 256 for the Qwen3.5
 profile or 128 for Qwen4Exp. Context is capped by both the draft and 8192
 tokens. The optional rank-256/top-16 DFlash2 selector has additional codec
 constraints. Export preserves external weight references for both files.

@@ -2,6 +2,38 @@
 // SPDX-License-Identifier: MIT
 // kind0: down; kind1: biased down; kind2: biased OAI; kind3: GeGLU; kind4: SwiGLU.
 // Restore is performed by the schedule before these operations, in F32.
+func.def public pure inline @llm.experts.relu2_bf16(%value: f32) -> (f32) {
+  %scale = scalar.constant 16.0 : f32
+  %inverse = scalar.constant 0.0625 : f32
+  %scaled = scalar.mulf %value, %inverse : f32
+  %bounded0 = scalar.tanhf<afn> %scaled : f32
+  %bounded = scalar.mulf %bounded0, %scale : f32
+  // Match the reference's .to(input_dtype) boundary without requiring native
+  // BF16 in SPIR-V: round the F32 bits to BF16 RNE, then widen again.
+  %bits = scalar.bitcast %bounded : f32 to i32
+  %shift = scalar.constant 16 : i32
+  %one = scalar.constant 1 : i32
+  %bias = scalar.constant 32767 : i32
+  %absolute_mask = scalar.constant 2147483647 : i32
+  %infinity = scalar.constant 2139095040 : i32
+  %quiet_bit = scalar.constant 64 : i32
+  %high = scalar.shrui %bits, %shift : i32
+  %tie = scalar.andi %high, %one : i32
+  %rounded0 = scalar.addi %bits, %bias : i32
+  %rounded1 = scalar.addi %rounded0, %tie : i32
+  %finite = scalar.shrui %rounded1, %shift : i32
+  %absolute = scalar.andi %bits, %absolute_mask : i32
+  %nan = scalar.cmpi ugt, %absolute, %infinity : i32
+  %quiet_nan = scalar.ori %high, %quiet_bit : i32
+  %packed = scf.select %nan, %quiet_nan, %finite : i32
+  %restored_bits = scalar.shli %packed, %shift : i32
+  %rounded = scalar.bitcast %restored_bits : i32 to f32
+  %zero = scalar.constant 0.0 : f32
+  %positive = scalar.maxnumf %rounded, %zero : f32
+  %square = scalar.mulf %positive, %positive : f32
+  func.return %square : f32
+}
+
 func.def public pure inline @llm.experts.grouped_half.epilogue(%kind: index, %gate: vector<8xf32>, %up: vector<8xf32>, %gate_bias: vector<8xf32>, %up_bias: vector<8xf32>, %activation_limit: f32) -> (vector<8xf32>) {
   %one = index.constant 1 : index
   %two = index.constant 2 : index

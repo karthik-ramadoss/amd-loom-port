@@ -31,6 +31,10 @@ command.def @loom_port.decoder.ffn_input(%layer: index, %phase: index, %rows: in
 
 config.decl @llm.platform.normalization.post_add : index
 
+config.decl @llm.platform.normalization.portable_fusion : index
+
+func.decl pure @llm.rmsnorm.singleton_width_supported(%width: index) -> (i1)
+
 func.decl pure @llm.platform.projection.split_q8_pair_eligible(%C: index, %K: index, %N: index, %gt: index, %ut: index) -> (i1)
 
 kernel.decl @llm.rmsnorm.decoder_split_q8(%width: index) launch(%width_arg: index, %epsilon: f32, %count: buffer, %residual: buffer, %gamma: buffer, %packed: buffer)
@@ -91,6 +95,8 @@ template.def<@llm.decoder.split_q8_input> @llm_decoder_split_q8_input(%hidden: i
 
 template.decl @llm.decoder.attention_input_f32(%rows: index, %hidden: index, %epsilon: f32, %count: buffer, %residual: buffer, %gamma: view<[%hidden]xf32>) -> (buffer)
 
+func.decl pure @llm.projection.canonical_qkv_norm_eligible(%capacity: index, %input_width: index, %query_width: index, %kv_width: index, %query_tag: index, %key_tag: index, %value_tag: index, %query_bytes: index, %key_bytes: index, %value_bytes: index) -> (i1)
+
 template.decl @llm.decoder.attention_input(%layer: index, %rows: index, %hidden: index, %epsilon: f32, %count: buffer, %residual: buffer, %gamma: view<[%hidden]xf32>) -> (i1, buffer)
 
 template.def<@llm.decoder.attention_input> priority(10) @llm_decoder_attention_input_dense(%layer: index, %rows: index, %hidden: index, %epsilon: f32, %count: buffer, %residual: buffer, %gamma: view<[%hidden]xf32>) -> (i1, buffer) {
@@ -110,7 +116,9 @@ template.def<@llm.decoder.attention_input> priority(10) @llm_decoder_attention_i
   %shape = scalar.andi %width, %bounded : i1
   %admitted = scalar.andi %scope, %shape : i1
   %packet = scalar.andi %admitted, %projection : i1
-  %canonical = template.apply<@llm.decoder.q1_qkv_norm_eligible>(%rows, %hidden, %qwidth, %kv, %qt, %kt, %vt) : (index, index, index, index, index, index, index) -> (i1)
+  %q1 = template.apply<@llm.decoder.q1_qkv_norm_eligible>(%rows, %hidden, %qwidth, %kv, %qt, %kt, %vt) : (index, index, index, index, index, index, index) -> (i1)
+  %canonical_decode = func.call pure @llm.projection.canonical_qkv_norm_eligible(%rows, %hidden, %qwidth, %kv, %qt, %kt, %vt, %qb, %kb, %vb) : (index, index, index, index, index, index, index, index, index, index) -> (i1)
+  %canonical = scalar.ori %q1, %canonical_decode : i1
   %input = scf.if %canonical -> (buffer) {
     %storage = template.apply<@llm.decoder.canonical_q8_input>(%hidden, %epsilon, %count, %residual, %gamma) : (index, f32, buffer, buffer, view<[%hidden]xf32>) -> (buffer)
     scf.yield %storage : buffer
@@ -170,18 +178,21 @@ template.def<@llm.decoder.attention_ffn_input> priority(10) @llm_decoder_attenti
   %width = func.call pure @llm.projection.rmsnorm_packet_eligible(%hidden) : (index) -> (i1)
   %hardware = scalar.andi %target, %width : i1
   %workload = scalar.andi %shape, %separate_projection : i1
-  %use = scalar.andi %hardware, %workload : i1
-  // The biased singleton decoder keeps its existing projection epilogue.
-  // The FFN pair then consumes the fused RMS/split-Q8 packet directly.
-  %preparation = config.get @loom_port.model.qk_prep_mode : index
-  %biased = index.cmp eq, %preparation, %one : index
+  %hardware_use = scalar.andi %hardware, %workload : i1
+  %portable_mode = config.get @llm.platform.normalization.portable_fusion : index
+  %portable = index.cmp eq, %portable_mode, %one : index
+  %portable_width = func.call pure @llm.rmsnorm.singleton_width_supported(%hidden) : (index) -> (i1)
+  // Portable projection returns a separate F32 addend for all storage tags.
+  %portable_use = scalar.andi %portable, %portable_width : i1
+  %use = scalar.ori %hardware_use, %portable_use : i1
+  // The projection has already accumulated into the residual. Publish
+  // the same split-Q8 packet used by the standalone FFN preparation.
   %max_split_width = index.constant 4096 : index
   %bounded = index.cmp ule, %hidden, %max_split_width : index
   %split_pair = func.call pure @llm.platform.projection.split_q8_pair_eligible(%rows, %hidden, %ffn, %gt, %ut) : (index, index, index, index, index) -> (i1)
   %split_shape = scalar.andi %singleton, %bounded : i1
-  %split_scope = scalar.andi %biased, %already_fused : i1
   %split_layout = scalar.andi %split_pair, %hardware : i1
-  %split_workload = scalar.andi %split_shape, %split_scope : i1
+  %split_workload = scalar.andi %split_shape, %already_fused : i1
   %split = scalar.andi %split_layout, %split_workload : i1
   %destination = scf.if %use -> (buffer) {
     %word = index.constant 4 : offset

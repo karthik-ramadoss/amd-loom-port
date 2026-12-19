@@ -259,6 +259,14 @@ func.def @text_json.string_end(%text: buffer, %start: offset) -> (offset) {
 
 // Requote decoded UTF-8. Only JSON syntax and ASCII controls are escaped;
 // non-ASCII, slash, apostrophe, ampersand and angle brackets remain literal.
+// The quote sizing pass reserves both quotes and the full escaped payload.
+func.def inline @text_json.store_quoted_byte(%output: buffer, %position: offset, %byte: i32) {
+  %capacity = buffer.length %output
+  %at = index.assume %position [lt(%position, %capacity)] : offset
+  buffer.store.i8 %byte, %output[%at]
+  func.return
+}
+
 func.def @text_json.quote(%decoded: buffer, %size: offset, %output: buffer, %start: offset) -> (offset) {
   %zero = index.constant 0 : offset
   %one = index.constant 1 : offset
@@ -282,7 +290,7 @@ func.def @text_json.quote(%decoded: buffer, %size: offset, %output: buffer, %sta
   %uchar = scalar.constant 117 : i32
   %zerochar = scalar.constant 48 : i32
   %hex = global.load @text_json.hex : buffer
-  buffer.store.i8 %quote8, %output[%start]
+  func.call @text_json.store_quoted_byte(%output, %start, %quote8) : (buffer, offset, i32)
   %first = index.add %start, %one : offset
   %end = scf.for %i = [%zero to %size step %one](%p = %first : offset) -> (offset) {
     %b = buffer.load.i8.u %decoded[%i]
@@ -308,8 +316,8 @@ func.def @text_json.quote(%decoded: buffer, %size: offset, %output: buffer, %sta
       %escaped_f = scf.select %is_f, %fchar, %escaped_n : i32
       %escaped = scf.select %is_r, %rchar, %escaped_f : i32
       %p1 = index.add %p, %one : offset
-      buffer.store.i8 %slash8, %output[%p]
-      buffer.store.i8 %escaped, %output[%p1]
+      func.call @text_json.store_quoted_byte(%output, %p, %slash8) : (buffer, offset, i32)
+      func.call @text_json.store_quoted_byte(%output, %p1, %escaped) : (buffer, offset, i32)
       %next = index.add %p, %two : offset
       scf.yield %next : offset
     } else {
@@ -331,16 +339,16 @@ func.def @text_json.quote(%decoded: buffer, %size: offset, %output: buffer, %sta
         %p3 = index.add %p, %three : offset
         %p4 = index.add %p, %four : offset
         %p5 = index.add %p, %five : offset
-        buffer.store.i8 %slash8, %output[%p]
-        buffer.store.i8 %uchar, %output[%p1]
-        buffer.store.i8 %zerochar, %output[%p2]
-        buffer.store.i8 %zerochar, %output[%p3]
-        buffer.store.i8 %h, %output[%p4]
-        buffer.store.i8 %l, %output[%p5]
+        func.call @text_json.store_quoted_byte(%output, %p, %slash8) : (buffer, offset, i32)
+        func.call @text_json.store_quoted_byte(%output, %p1, %uchar) : (buffer, offset, i32)
+        func.call @text_json.store_quoted_byte(%output, %p2, %zerochar) : (buffer, offset, i32)
+        func.call @text_json.store_quoted_byte(%output, %p3, %zerochar) : (buffer, offset, i32)
+        func.call @text_json.store_quoted_byte(%output, %p4, %h) : (buffer, offset, i32)
+        func.call @text_json.store_quoted_byte(%output, %p5, %l) : (buffer, offset, i32)
         %next = index.add %p, %six : offset
         scf.yield %next : offset
       } else {
-        buffer.store.i8 %b, %output[%p]
+        func.call @text_json.store_quoted_byte(%output, %p, %b) : (buffer, offset, i32)
         %next = index.add %p, %one : offset
         scf.yield %next : offset
       }
@@ -348,7 +356,7 @@ func.def @text_json.quote(%decoded: buffer, %size: offset, %output: buffer, %sta
     }
     scf.yield %next : offset
   }
-  buffer.store.i8 %quote8, %output[%end]
+  func.call @text_json.store_quoted_byte(%output, %end, %quote8) : (buffer, offset, i32)
   %next = index.add %end, %one : offset
   func.return %next : offset
 }

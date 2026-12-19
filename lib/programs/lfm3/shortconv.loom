@@ -12,6 +12,13 @@ func.decl pure @loom_port.config.layer_conv(%layer: index) -> (index, index, ind
 
 kernel.decl @llm.convolution.shortconv7(%rows$16: index, %width$17: index) launch(%rows$18: index, %width$19: index, %history_origin: offset, %control_origin: offset, %count: buffer, %epoch: buffer, %input: buffer, %weight: buffer, %state: buffer, %output: buffer)
 
+template.decl @llm.platform.recurrent.shortconv7(%rows: index, %width: index, %weight_elements: index, %history_origin: offset, %control_origin: offset, %count: buffer, %epoch: buffer, %input: buffer, %weight: view<[%weight_elements]xf32>, %state: buffer, %output: buffer)
+
+template.def<@llm.platform.recurrent.shortconv7> @llm_recurrent_shortconv7_stock(%rows: index, %width: index, %weight_elements: index, %history_origin: offset, %control_origin: offset, %count: buffer, %epoch: buffer, %input: buffer, %weight: view<[%weight_elements]xf32>, %state: buffer, %output: buffer) {
+  kernel.launch @llm.convolution.shortconv7[%rows, %width](%rows, %width, %history_origin, %control_origin, %count, %epoch, %input, %weight, %state, %output) : [index, index](index, index, offset, offset, buffer, buffer, buffer, view<[%weight_elements]xf32>, buffer, buffer)
+  template.return
+}
+
 command.def @loom_port.lfm3.shortconv(%layer: index, %ordinal: index, %rows: index, %control_origin: offset) launch(%parameters: buffer, %normalized: buffer, %count: buffer, %epoch: buffer, %cache: buffer, %output: buffer) where [range(%rows, 1, 512)] {
   %hidden = config.get @loom_port.model.hidden_size : index
   %it, %ib, %ot, %ob = func.call pure @loom_port.config.layer_conv(%layer) : (index) -> (index, index, index, index)
@@ -42,7 +49,7 @@ command.def @loom_port.lfm3.shortconv(%layer: index, %ordinal: index, %rows: ind
   } else {
     template.apply<@llm.projection.canonical_rows>(%rows, %hidden, %triple, %it, %ib, %count, %normalized, %in_weight, %bcx) : (index, index, index, index, index, buffer, buffer, view<[%ib]xi8>, buffer)
   }
-  kernel.launch @llm.convolution.shortconv7[%rows, %hidden](%rows, %hidden, %history_origin, %control_origin, %count, %epoch, %bcx, %conv_weight, %cache, %convolved) : [index, index](index, index, offset, offset, buffer, buffer, buffer, view<[%conv_elements]xf32>, buffer, buffer)
+  template.apply<@llm.platform.recurrent.shortconv7>(%rows, %hidden, %conv_elements, %history_origin, %control_origin, %count, %epoch, %bcx, %conv_weight, %cache, %convolved) : (index, index, index, offset, offset, buffer, buffer, buffer, view<[%conv_elements]xf32>, buffer, buffer)
   %output_regular = func.call pure @llm.projection.regular_eligible(%rows, %hidden, %hidden, %ot) : (index, index, index, index) -> (i1)
   scf.if %output_regular {
     template.apply<@llm.projection.matrix>(%rows, %hidden, %hidden, %ot, %ob, %count, %convolved, %out_weight, %output) : (index, index, index, index, index, buffer, buffer, view<[%ob]xi8>, buffer)

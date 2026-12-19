@@ -22,6 +22,14 @@ loom_merge(
 )
 
 loom_merge(
+    name = "dflash_implementation",
+    srcs = [
+        ":implementation_sources",
+        "//lib/architectures/qwen35:dflash_overlay_sources",
+    ],
+)
+
+loom_merge(
     name = "implementation_text",
     testonly = True,
     srcs = [":implementation_sources"],

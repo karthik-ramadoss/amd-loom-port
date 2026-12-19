@@ -2,27 +2,114 @@
 // SPDX-License-Identifier: MIT
 func.decl pure @ggml.q8_1_x4.groups_per_row(%width: index) -> (index) where [range(%width, 128, 36864), multiple_of(%width, 32)]
 
-template.decl @ggml.quantize_q8_1_x4.values_policy(%native_estimate: i1, %mmq_estimate: i1, %publish_output: i1, %participates: i1, %group_count: index, %group: index, %lane: index, %input_values: vector<4xf32>, %output: buffer)
+target.decl @llm.platform.target.wave32
 
-kernel.def @llm.projection.pack_counted_bf16_q8(%rows: index, %width: index) {
+// Eight lanes own one GGML block of 32. Both max and integer-code sum
+// are order-independent. The scale, reciprocal and rounding are canonical.
+func.def inline @llm.projection.pack_bf16_q8_word(%values: vector<4xf32>, %group: index, %lane: index, %publish: i1, %output: buffer) -> (vector<4xf32>) {
+  %zero = scalar.constant 0.0 : f32
+  %one = scalar.constant 1.0 : f32
+  %qmax = scalar.constant 127.0 : f32
+  %xor4 = scalar.constant 4 : i32
+  %xor2 = scalar.constant 2 : i32
+  %xor1 = scalar.constant 1 : i32
+  %wave = scalar.constant 32 : i32
+  %magnitudes = vector.absf %values : vector<4xf32>
+  %local_max = vector.reduce<maxnumf> %magnitudes, %zero : vector<4xf32>, f32
+  %peer4, %valid4 = kernel.subgroup.shuffle<xor> %local_max, %xor4, %wave : f32, i32, i32
+  %max4 = scalar.maxnumf %local_max, %peer4 : f32
+  %peer2, %valid2 = kernel.subgroup.shuffle<xor> %max4, %xor2, %wave : f32, i32, i32
+  %max2 = scalar.maxnumf %max4, %peer2 : f32
+  %peer1, %valid1 = kernel.subgroup.shuffle<xor> %max2, %xor1, %wave : f32, i32, i32
+  %maximum = scalar.maxnumf %max2, %peer1 : f32
+  %scale = scalar.divf %maximum, %qmax : f32
+  %nonzero = scalar.cmpf one, %scale, %zero : f32
+  %inverse = scf.if %nonzero -> (f32) {
+    %reciprocal = scalar.divf %one, %scale : f32
+    scf.yield %reciprocal : f32
+  } else {
+    scf.yield %zero : f32
+  }
+  %inverses = vector.splat %inverse : vector<4xf32>
+  %scaled = vector.mulf %values, %inverses : vector<4xf32>
+  %rounded = vector.roundf %scaled : vector<4xf32>
+  %codes = vector.fptosi %rounded : vector<4xf32> to vector<4xi8>
+  %local_sum = vector.reduce<addf> %rounded, %zero : vector<4xf32>, f32
+  %sum_peer4, %sum_valid4 = kernel.subgroup.shuffle<xor> %local_sum, %xor4, %wave : f32, i32, i32
+  %sum4 = scalar.addf %local_sum, %sum_peer4 : f32
+  %sum_peer2, %sum_valid2 = kernel.subgroup.shuffle<xor> %sum4, %xor2, %wave : f32, i32, i32
+  %sum2 = scalar.addf %sum4, %sum_peer2 : f32
+  %sum_peer1, %sum_valid1 = kernel.subgroup.shuffle<xor> %sum2, %xor1, %wave : f32, i32, i32
+  %sum = scalar.addf %sum2, %sum_peer1 : f32
+  %half_scale = scalar.fptrunc %scale : f32 to f16
+  scf.if %publish {
+    %packet_bytes = index.constant 144 : offset
+    %header_bytes = index.constant 16 : offset
+    %payload_base = index.scale %group, %packet_bytes : index, offset -> offset
+    %payload = index.add %payload_base, %header_bytes : offset
+    %words = buffer.view %output[%payload] : buffer -> view<32xi32>
+    %word = vector.bitcast %codes : vector<4xi8> to vector<1xi32>
+    %lane_in_packet = index.assume %lane [range(%lane, 0, 31)] : index
+    vector.store %word, %words[%lane_in_packet] : vector<1xi32>, view<32xi32>
+    %eight = index.constant 8 : index
+    %zero_index = index.constant 0 : index
+    %word_in_block = index.rem %lane_in_packet, %eight : index
+    %leader = index.cmp eq, %word_in_block, %zero_index : index
+    scf.if %leader {
+      %block = index.div %lane_in_packet, %eight : index
+      %headers = buffer.view %output[%payload_base] : buffer -> view<4x2xf16>
+      %weighted_sum = scalar.mulf %sum, %scale : f32
+      %half_sum = scalar.fptrunc %weighted_sum : f32 to f16
+      %header = vector.from_elements %half_scale, %half_sum : vector<2xf16>
+      vector.store %header, %headers[%block, %zero_index] : vector<2xf16>, view<4x2xf16>
+    }
+  }
+  // The residual uses the stored half scale, not the unrounded F32 scale.
+  %stored_scale = scalar.extf %half_scale : f16 to f32
+  %stored_scales = vector.splat %stored_scale : vector<4xf32>
+  %converted_codes = vector.sitofp %codes : vector<4xi8> to vector<4xf32>
+  %decoded = vector.mulf %converted_codes, %stored_scales : vector<4xf32>
+  func.return %decoded : vector<4xf32>
+}
+
+func.def inline @llm.projection.pack_bf16_q8_pair_word(%values: vector<4xf32>, %group: index, %lane: index, %publish: i1, %first: buffer, %correction: buffer) {
+  %decoded = func.call @llm.projection.pack_bf16_q8_word(%values, %group, %lane, %publish, %first) : (vector<4xf32>, index, index, i1, buffer) -> (vector<4xf32>)
+  %error = vector.subf %values, %decoded : vector<4xf32>
+  %unused = func.call @llm.projection.pack_bf16_q8_word(%error, %group, %lane, %publish, %correction) : (vector<4xf32>, index, index, i1, buffer) -> (vector<4xf32>)
+  func.return
+}
+
+kernel.def target(@llm.platform.target.wave32) @llm.projection.pack_counted_bf16_q8_pair(%rows: index, %width: index) {
   %one = index.constant 1 : index
-  %wave = index.constant 32 : index
+  %threads = index.constant 128 : index
+  %slots = index.constant 4 : index
   %per_row = func.call pure @ggml.q8_1_x4.groups_per_row(%width) : (index) -> (index)
+  %tail = index.constant 3 : index
+  %rounded = index.add %per_row, %tail : index
+  %tiles = index.div %rounded, %slots : index
   %active_rows = index.assume %rows [range(%rows, 0, 2048)] : index
-  kernel.launch.config workgroups(%per_row, %active_rows, %one) workgroup_size(%wave, %one, %one) : index
-} launch(%rows_arg: index, %width_arg: index, %count: buffer, %input: buffer, %first_pack: buffer, %output: buffer, %refine: i1) {
+  kernel.launch.config workgroups(%tiles, %active_rows, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%rows_arg: index, %width_arg: index, %count: buffer, %input: buffer, %first_pack: buffer, %output: buffer) {
   %rows = index.assume %rows_arg [range(%rows_arg, 1, 2048)] : index
   %width = index.assume %width_arg [range(%width_arg, 256, 32768), multiple_of(%width_arg, 256)] : index
   %per_row = func.call pure @ggml.q8_1_x4.groups_per_row(%width) : (index) -> (index)
   %groups = index.mul %rows, %per_row : index
-  %packet_id = kernel.workgroup.id<x> : index
+  %tile = kernel.workgroup.id<x> : index
+  %thread = kernel.workitem.id<x> : index
+  %wave = index.constant 32 : index
+  %slots = index.constant 4 : index
+  %slot = index.div %thread, %wave : index
+  %lane = index.rem %thread, %wave : index
+  %slot_base = index.mul %tile, %slots : index
+  %packet_id = index.add %slot_base, %slot : index
+  %packet_live = index.cmp ult, %packet_id, %per_row : index
+  %zero_packet = index.constant 0 : index
+  %safe_packet = scf.select %packet_live, %packet_id, %zero_packet : index
   %row_id = kernel.workgroup.id<y> : index
   %row = index.assume %row_id [lt(%row_id, %rows)] : index
-  %packet = index.assume %packet_id [lt(%packet_id, %per_row)] : index
+  %packet = index.assume %safe_packet [lt(%safe_packet, %per_row)] : index
   %group_id = index.madd %row, %per_row, %packet : index
   %group = index.assume %group_id [lt(%group_id, %groups)] : index
-  %lane = kernel.workitem.id<x> : index
-  %wave = index.constant 32 : index
   %four = index.constant 4 : index
   %word_id = index.madd %packet, %wave, %lane : index
   %words = index.div %width, %four : index
@@ -33,54 +120,30 @@ kernel.def @llm.projection.pack_counted_bf16_q8(%rows: index, %width: index) {
   %active = index.cast %active_i32 : i32 to index
   %row_live = index.cmp ult, %row, %active : index
   %word_live = index.cmp ult, %word_id, %words : index
-  %live = scalar.andi %row_live, %word_live : i1
+  %valid = scalar.andi %row_live, %word_live : i1
+  %live = scalar.andi %valid, %packet_live : i1
   %values = scf.if %live -> (vector<4xf32>) {
     %word = index.assume %word_id [lt(%word_id, %words)] : index
     %source = buffer.view %input[%origin] : buffer -> view<[%rows]x[%words]x4xbf16>
     %bf16 = vector.load %source[%row, %word, %zero] : view<[%rows]x[%words]x4xbf16> -> vector<4xbf16>
     %f32 = vector.extf %bf16 : vector<4xbf16> to vector<4xf32>
-    %values = scf.if %refine -> (vector<4xf32>) {
-      // The residual captures the error of the first canonical Q8_1 packet.
-      %packet_bytes = index.constant 144 : offset
-      %header_bytes = index.constant 16 : offset
-      %group_base = index.scale %group, %packet_bytes : index, offset -> offset
-      %payload = index.add %group_base, %header_bytes : offset
-      %scales = buffer.view %first_pack[%group_base] : buffer -> view<8xf16>
-      %codes = buffer.view %first_pack[%payload] : buffer -> view<32x4xi8>
-      %eight = index.constant 8 : index
-      %two = index.constant 2 : index
-      %block = index.div %lane, %eight : index
-      %scale_index = index.mul %block, %two : index
-      %scale16 = view.load %scales[%scale_index] : view<8xf16> -> f16
-      %scale = scalar.extf %scale16 : f16 to f32
-      %scale_vector = vector.splat %scale : vector<4xf32>
-      %codes_i8 = vector.load %codes[%lane, %zero] : view<32x4xi8> -> vector<4xi8>
-      %codes_f32 = vector.sitofp %codes_i8 : vector<4xi8> to vector<4xf32>
-      %decoded = vector.mulf %codes_f32, %scale_vector : vector<4xf32>
-      %error = vector.subf %f32, %decoded : vector<4xf32>
-      scf.yield %error : vector<4xf32>
-    } else {
-      scf.yield %f32 : vector<4xf32>
-    }
-    scf.yield %values : vector<4xf32>
+    scf.yield %f32 : vector<4xf32>
   } else {
     %empty = vector.splatf 0.0 : vector<4xf32>
     scf.yield %empty : vector<4xf32>
   }
-  %estimate = scalar.constant false : i1
-  %publish = scalar.constant true : i1
-  template.apply<@ggml.quantize_q8_1_x4.values_policy>(%estimate, %estimate, %publish, %publish, %groups, %group, %lane, %values, %output) : (i1, i1, i1, i1, index, index, index, vector<4xf32>, buffer)
+  func.call @llm.projection.pack_bf16_q8_pair_word(%values, %group, %lane, %packet_live, %first_pack, %output) : (vector<4xf32>, index, index, i1, buffer, buffer)
   kernel.return
 }
 
 kernel.def @llm.projection.publish_bf16_rows(%rows: index, %width: index) {
   %one = index.constant 1 : index
-  %wave = index.constant 32 : index
-  %tile = index.constant 128 : index
-  %tail = index.constant 127 : index
+  %threads = index.constant 128 : index
+  %tile = index.constant 512 : index
+  %tail = index.constant 511 : index
   %rounded = index.add %width, %tail : index
   %groups = index.div %rounded, %tile : index
-  kernel.launch.config workgroups(%groups, %rows, %one) workgroup_size(%wave, %one, %one) : index
+  kernel.launch.config workgroups(%groups, %rows, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%rows_arg: index, %width_arg: index, %count: buffer, %input: buffer, %residual: buffer, %output: buffer) {
   %rows = index.assume %rows_arg [range(%rows_arg, 1, 2048)] : index
   %width = index.assume %width_arg [range(%width_arg, 512, 262208), multiple_of(%width_arg, 4)] : index
@@ -92,10 +155,10 @@ kernel.def @llm.projection.publish_bf16_rows(%rows: index, %width: index) {
   %active_i32 = view.load %control[%zero] : view<3xi32> -> i32
   %active = index.cast %active_i32 : i32 to index
   %row = kernel.workgroup.id<y> : index
-  %wave = index.constant 32 : index
+  %threads = index.constant 128 : index
   %group = kernel.workgroup.id<x> : index
   %lane = kernel.workitem.id<x> : index
-  %word = index.madd %group, %wave, %lane : index
+  %word = index.madd %group, %threads, %lane : index
   %active_row = index.cmp ult, %row, %active : index
   %row_in_bounds = index.cmp ult, %row, %rows : index
   %row_live = scalar.andi %active_row, %row_in_bounds : i1

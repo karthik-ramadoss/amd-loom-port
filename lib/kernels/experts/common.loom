@@ -71,14 +71,9 @@ func.def public inline @llm.experts.q6_codes(%w: buffer, %origin: offset, %group
   %c8 = index.constant 8 : index
   %c32 = index.constant 32 : index
   %c64 = index.constant 64 : index
-  %c8q6 = index.constant 8 : index
   %qh_base = index.constant 128 : index
   %sc_base = index.constant 192 : index
   %d_bytes = index.constant 208 : offset
-  %thirty_two = vector.splati 32 : vector<32xi8>
-  %low_mask = vector.splati 15 : vector<32xi8>
-  %two_bits = vector.splati 3 : vector<32xi8>
-  %four8 = vector.splati 4 : vector<32xi8>
   %bounded = index.assume %group [range(%group, 0, 7)] : index
   %half = index.div %bounded, %c4 : index
   %j = index.rem %bounded, %c4 : index
@@ -113,17 +108,28 @@ func.def public inline @llm.experts.q6_codes(%w: buffer, %origin: offset, %group
   %shift_high = index.mul %j, %c2 : index
   %shift_low32 = index.cast %shift_low : index to i32
   %shift_high32 = index.cast %shift_high : index to i32
-  %shift_low8 = scalar.trunci %shift_low32 : i32 to i8
-  %shift_high8 = scalar.trunci %shift_high32 : i32 to i8
-  %shift_low_v = vector.splat %shift_low8 : vector<32xi8>
-  %shift_high_v = vector.splat %shift_high8 : vector<32xi8>
-  %ql_shifted = vector.shrui %ql, %shift_low_v : vector<32xi8>
-  %low = vector.andi %ql_shifted, %low_mask : vector<32xi8>
-  %qh_shifted = vector.shrui %qh, %shift_high_v : vector<32xi8>
-  %qh_bits = vector.andi %qh_shifted, %two_bits : vector<32xi8>
-  %high = vector.shli %qh_bits, %four8 : vector<32xi8>
-  %combined = vector.ori %low, %high : vector<32xi8>
-  %signed = vector.subi %combined, %thirty_two : vector<32xi8>
+  // The byte loads retain the two-byte wire alignment. Work in dwords
+  // after loading, and mask off bits shifted in from neighboring bytes.
+  %ql_words = vector.bitcast %ql : vector<32xi8> to vector<8xi32>
+  %qh_words = vector.bitcast %qh : vector<32xi8> to vector<8xi32>
+  %shift_low_v = vector.splat %shift_low32 : vector<8xi32>
+  %shift_high_v = vector.splat %shift_high32 : vector<8xi32>
+  %nibble_mask = vector.splati 252645135 : vector<8xi32>
+  %high_mask = vector.splati 808464432 : vector<8xi32>
+  %four = vector.splati 4 : vector<8xi32>
+  %byte_high = vector.splati -2139062144 : vector<8xi32>
+  %bias = vector.splati 538976288 : vector<8xi32>
+  %ql_shifted = vector.shrui %ql_words, %shift_low_v : vector<8xi32>
+  %low = vector.andi %ql_shifted, %nibble_mask : vector<8xi32>
+  %qh_shifted = vector.shrui %qh_words, %shift_high_v : vector<8xi32>
+  %qh_positioned = vector.shli %qh_shifted, %four : vector<8xi32>
+  %high = vector.andi %qh_positioned, %high_mask : vector<8xi32>
+  %combined = vector.ori %low, %high : vector<8xi32>
+  // Set the byte sign bits before subtracting 32 to prevent cross-byte borrow.
+  %guarded = vector.ori %combined, %byte_high : vector<8xi32>
+  %centered = vector.subi %guarded, %bias : vector<8xi32>
+  %signed_words = vector.xori %centered, %byte_high : vector<8xi32>
+  %signed = vector.bitcast %signed_words : vector<8xi32> to vector<32xi8>
   %s0_i8 = vector.extract %sc[0] : vector<2xi8> -> i8
   %s1_i8 = vector.extract %sc[1] : vector<2xi8> -> i8
   %s0f = scalar.sitofp %s0_i8 : i8 to f32
@@ -220,4 +226,21 @@ func.def public pure inline @llm.experts.selected_launch_count(%groups_arg: inde
   }
   %bounded_result = index.assume %result [range(%result, 0, 65535)] : index
   func.return %bounded_result : index
+}
+
+// OAI gate has an upper clamp only; up is clamped on both sides.
+func.def public inline @llm.experts.oai_swiglu(%gate: f32, %up: f32) -> (f32) {
+  %oa_lim = scalar.constant 7.0 : f32
+  %oa_nlim = scalar.constant -7.0 : f32
+  %oa_alpha = scalar.constant 1.702 : f32
+  %oa_one = scalar.constant 1.0 : f32
+  %oa_x = scalar.minnumf %gate, %oa_lim : f32
+  %oa_y0 = scalar.minnumf %up, %oa_lim : f32
+  %oa_y = scalar.maxnumf %oa_y0, %oa_nlim : f32
+  %oa_ax = scalar.mulf %oa_x, %oa_alpha : f32
+  %oa_sg = scalar.logisticf<afn> %oa_ax : f32
+  %oa_glu = scalar.mulf %oa_x, %oa_sg : f32
+  %oa_y1 = scalar.addf %oa_y, %oa_one : f32
+  %value = scalar.mulf %oa_glu, %oa_y1 : f32
+  func.return %value : f32
 }

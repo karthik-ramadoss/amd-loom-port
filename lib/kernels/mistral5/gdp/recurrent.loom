@@ -1,0 +1,223 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+target.decl @llm.platform.target.wave32
+
+func.decl @qwen38_span_active(%epoch: buffer, %span: index) -> (i1)
+
+func.decl @llm.mistral5.gdp.span(%epoch: buffer, %rows: buffer, %span: index, %layer: offset) -> (index, index, offset, offset, i1)
+
+// A workgroup owns a value column of the recurrent matrix. A span's first
+// token consumes the fork anchor; subsequent tokens consume the writer.
+// Each token decays once, then applies every update before it reads with Q.
+kernel.def @llm.mistral5.gdp.recurrent(%heads: index, %vd: index, %spans: index) {
+  %one = index.constant 1 : index
+  kernel.launch.config workgroups(%heads, %vd, %spans) workgroup_size(%one, %one, %one) : index
+} launch(%tokens: index, %heads: index, %kd: index, %vd: index, %updates: index, %layer: offset, %epoch: buffer, %rows: buffer, %query: buffer, %key: buffer, %value: buffer, %decays: buffer, %betas: buffer, %state: buffer, %output: buffer) {
+  %span = kernel.workgroup.id<z> : index
+  %live = func.call @qwen38_span_active(%epoch, %span) : (buffer, index) -> (i1)
+  scf.if %live {
+    %begin, %end, %read, %write, %fresh = func.call @llm.mistral5.gdp.span(%epoch, %rows, %span, %layer) : (buffer, buffer, index, offset) -> (index, index, offset, offset, i1)
+    %head_id = kernel.workgroup.id<x> : index
+    %head = index.assume %head_id [lt(%head_id, %heads)] : index
+    %column_id = kernel.workgroup.id<y> : index
+    %column = index.assume %column_id [lt(%column_id, %vd)] : index
+    %zero = index.constant 0 : index
+    %one = index.constant 1 : index
+    %origin = index.constant 0 : offset
+    %empty = scalar.constant 0.0 : f32
+    %eps = scalar.constant 9.999999975e-07 : f32
+    %width_word = index.cast %kd : index to i32
+    %width = scalar.uitofp %width_word : i32 to f32
+    %scale = scalar.rsqrtf<afn> %width : f32
+    %q = buffer.view %query[%origin] : buffer -> view<[%tokens]x[%heads]x[%kd]xf32>
+    %k = buffer.view %key[%origin] : buffer -> view<[%tokens]x[%heads]x[%updates]x[%kd]xf32>
+    %v = buffer.view %value[%origin] : buffer -> view<[%tokens]x[%heads]x[%updates]x[%vd]xf32>
+    %decay = buffer.view %decays[%origin] : buffer -> view<[%tokens]x[%heads]xf32>
+    %beta = buffer.view %betas[%origin] : buffer -> view<[%tokens]x[%heads]x[%updates]xf32>
+    %out = buffer.view %output[%origin] : buffer -> view<[%tokens]x[%heads]x[%vd]xf32>
+    %head_base = index.mul %head, %vd : index
+    %state_column = index.add %head_base, %column : index
+    %state_index = index.mul %state_column, %kd : index
+    %word = index.constant 4 : offset
+    %state_offset = index.scale %state_index, %word : index, offset -> offset
+    %read_column = index.add %read, %state_offset : offset
+    %write_column = index.add %write, %state_offset : offset
+    %src = buffer.view %state[%read_column] : buffer -> view<[%kd]xf32>
+    %dst = buffer.view %state[%write_column] : buffer -> view<[%kd]xf32>
+    scf.for %token_iter = [%begin to %end step %one] {
+      %token = index.assume %token_iter [lt(%token_iter, %tokens)] : index
+      %first = index.cmp eq, %token, %begin : index
+      %retain = view.load %decay[%token, %head] : view<[%tokens]x[%heads]xf32> -> f32
+      scf.for %i = [%zero to %kd step %one] {
+        %old = scf.if %first -> (f32) {
+          %initial = scf.if %fresh -> (f32) {
+            scf.yield %empty : f32
+          } else {
+            %x = view.load %src[%i] : view<[%kd]xf32> -> f32
+            scf.yield %x : f32
+          }
+          scf.yield %initial : f32
+        } else {
+          %x = view.load %dst[%i] : view<[%kd]xf32> -> f32
+          scf.yield %x : f32
+        }
+        %next = scalar.mulf %old, %retain : f32
+        view.store %next, %dst[%i] : f32, view<[%kd]xf32>
+      }
+      scf.for %update = [%zero to %updates step %one] {
+        %dot, %norm_square = scf.for %i = [%zero to %kd step %one](%acc = %empty : f32, %sq = %empty : f32) -> (f32, f32) {
+          %key_i = view.load %k[%token, %head, %update, %i] : view<[%tokens]x[%heads]x[%updates]x[%kd]xf32> -> f32
+          %old_i = view.load %dst[%i] : view<[%kd]xf32> -> f32
+          %product = scalar.mulf %key_i, %old_i : f32
+          %square = scalar.mulf %key_i, %key_i : f32
+          %next_acc = scalar.addf %acc, %product : f32
+          %next_sq = scalar.addf %sq, %square : f32
+          scf.yield %next_acc, %next_sq : f32, f32
+        }
+        %biased_norm = scalar.addf %norm_square, %eps : f32
+        %inverse = scalar.rsqrtf<afn> %biased_norm : f32
+        %predicted = scalar.mulf %dot, %inverse : f32
+        %expected = view.load %v[%token, %head, %update, %column] : view<[%tokens]x[%heads]x[%updates]x[%vd]xf32> -> f32
+        %error = scalar.subf %expected, %predicted : f32
+        %logit = view.load %beta[%token, %head, %update] : view<[%tokens]x[%heads]x[%updates]xf32> -> f32
+        %strength = scalar.logisticf<afn> %logit : f32
+        %delta = scalar.mulf %strength, %error : f32
+        %scaled = scalar.mulf %delta, %inverse : f32
+        scf.for %i = [%zero to %kd step %one] {
+          %key_i = view.load %k[%token, %head, %update, %i] : view<[%tokens]x[%heads]x[%updates]x[%kd]xf32> -> f32
+          %old_i = view.load %dst[%i] : view<[%kd]xf32> -> f32
+          %change = scalar.mulf %scaled, %key_i : f32
+          %next = scalar.addf %old_i, %change : f32
+          view.store %next, %dst[%i] : f32, view<[%kd]xf32>
+        }
+      }
+      %dot, %norm_square = scf.for %i = [%zero to %kd step %one](%acc = %empty : f32, %sq = %empty : f32) -> (f32, f32) {
+        %query_i = view.load %q[%token, %head, %i] : view<[%tokens]x[%heads]x[%kd]xf32> -> f32
+        %state_i = view.load %dst[%i] : view<[%kd]xf32> -> f32
+        %product = scalar.mulf %query_i, %state_i : f32
+        %square = scalar.mulf %query_i, %query_i : f32
+        %next_acc = scalar.addf %acc, %product : f32
+        %next_sq = scalar.addf %sq, %square : f32
+        scf.yield %next_acc, %next_sq : f32, f32
+      }
+      %biased_norm = scalar.addf %norm_square, %eps : f32
+      %inverse = scalar.rsqrtf<afn> %biased_norm : f32
+      %normalized = scalar.mulf %dot, %inverse : f32
+      %result = scalar.mulf %normalized, %scale : f32
+      view.store %result, %out[%token, %head, %column] : f32, view<[%tokens]x[%heads]x[%vd]xf32>
+    }
+  }
+  kernel.return
+}
+
+// Compute both reductions in the wave that owns a value column. Lanes past
+// the key width provide zero vectors and still take part in the reductions.
+func.def inline @llm.mistral5.gdp.register_dot(%input: vector<4xf32>, %state: vector<4xf32>) -> (f32, f32) {
+  %zero = scalar.constant 0.0 : f32
+  %eps = scalar.constant 9.999999975e-07 : f32
+  %products = vector.mulf %input, %state : vector<4xf32>
+  %squares = vector.mulf %input, %input : vector<4xf32>
+  %local_dot = vector.reduce<addf> %products, %zero : vector<4xf32>, f32
+  %local_norm = vector.reduce<addf> %squares, %zero : vector<4xf32>, f32
+  %dot = kernel.subgroup.reduce<addf> %local_dot : f32
+  %norm = kernel.subgroup.reduce<addf> %local_norm : f32
+  %adjusted = scalar.addf %norm, %eps : f32
+  %inverse = scalar.rsqrtf<afn> %adjusted : f32
+  %projected = scalar.mulf %dot, %inverse : f32
+  func.return %projected, %inverse : f32, f32
+}
+
+// One wave owns a column and one lane owns four consecutive keys. Carry the
+// decayed and updated state through the span, publishing it only at the end.
+kernel.def target(@llm.platform.target.wave32) @llm.mistral5.gdp.recurrent_register(%heads: index, %vd: index, %spans: index) {
+  %lanes = target.subgroup.size : index
+  %one = index.constant 1 : index
+  kernel.launch.config workgroups(%heads, %vd, %spans) workgroup_size(%lanes, %one, %one) : index
+} launch(%tokens: index, %heads: index, %kd: index, %vd: index, %updates: index, %layer: offset, %epoch: buffer, %rows: buffer, %query: buffer, %key: buffer, %value: buffer, %decays: buffer, %betas: buffer, %state: buffer, %output: buffer) {
+  %span = kernel.workgroup.id<z> : index
+  %live = func.call @qwen38_span_active(%epoch, %span) : (buffer, index) -> (i1)
+  scf.if %live {
+    %begin, %end, %read, %write, %fresh = func.call @llm.mistral5.gdp.span(%epoch, %rows, %span, %layer) : (buffer, buffer, index, offset) -> (index, index, offset, offset, i1)
+    %head_id = kernel.workgroup.id<x> : index
+    %head = index.assume %head_id [lt(%head_id, %heads)] : index
+    %column_id = kernel.workgroup.id<y> : index
+    %column = index.assume %column_id [lt(%column_id, %vd)] : index
+    %zero = index.constant 0 : index
+    %one = index.constant 1 : index
+    %four = index.constant 4 : index
+    %origin = index.constant 0 : offset
+    %lane = kernel.workitem.id<x> : index
+    %first_key = index.mul %lane, %four : index
+    %in_width = index.cmp ult, %first_key, %kd : index
+    %nonempty = index.cmp ult, %begin, %end : index
+    %inside = scalar.andi %in_width, %nonempty : i1
+    %leader = index.cmp eq, %lane, %zero : index
+    %width_word = index.cast %kd : index to i32
+    %width = scalar.uitofp %width_word : i32 to f32
+    %scale = scalar.rsqrtf<afn> %width : f32
+    %q = buffer.view %query[%origin] : buffer -> view<[%tokens]x[%heads]x[%kd]xf32>
+    %k = buffer.view %key[%origin] : buffer -> view<[%tokens]x[%heads]x[%updates]x[%kd]xf32>
+    %v = buffer.view %value[%origin] : buffer -> view<[%tokens]x[%heads]x[%updates]x[%vd]xf32>
+    %decay = buffer.view %decays[%origin] : buffer -> view<[%tokens]x[%heads]xf32>
+    %beta = buffer.view %betas[%origin] : buffer -> view<[%tokens]x[%heads]x[%updates]xf32>
+    %out = buffer.view %output[%origin] : buffer -> view<[%tokens]x[%heads]x[%vd]xf32>
+    %src = buffer.view %state[%read] : buffer -> view<[%heads]x[%vd]x[%kd]xf32>
+    %dst = buffer.view %state[%write] : buffer -> view<[%heads]x[%vd]x[%kd]xf32>
+    %zeros = vector.splatf 0.0 : vector<4xf32>
+    %no = scalar.constant false : i1
+    %has_history = scalar.cmpi eq, %fresh, %no : i1
+    %read_state = scalar.andi %inside, %has_history : i1
+    %initial = scf.if %read_state -> (vector<4xf32>) {
+      %d = index.assume %first_key [lt(%first_key, %kd), multiple_of(%first_key, 4)] : index
+      %old = vector.load %src[%head, %column, %d] : view<[%heads]x[%vd]x[%kd]xf32> -> vector<4xf32>
+      scf.yield %old : vector<4xf32>
+    } else {
+      scf.yield %zeros : vector<4xf32>
+    }
+    %final = scf.for %row = [%begin to %end step %one](%prior = %initial : vector<4xf32>) -> (vector<4xf32>) {
+      %token = index.assume %row [lt(%row, %tokens)] : index
+      %retain = view.load %decay[%token, %head] : view<[%tokens]x[%heads]xf32> -> f32
+      %retain4 = vector.splat %retain : vector<4xf32>
+      %decayed = vector.mulf %prior, %retain4 : vector<4xf32>
+      %updated = scf.for %update = [%zero to %updates step %one](%current = %decayed : vector<4xf32>) -> (vector<4xf32>) {
+        %key4 = scf.if %inside -> (vector<4xf32>) {
+          %d = index.assume %first_key [lt(%first_key, %kd), multiple_of(%first_key, 4)] : index
+          %elements = vector.load %k[%token, %head, %update, %d] : view<[%tokens]x[%heads]x[%updates]x[%kd]xf32> -> vector<4xf32>
+          scf.yield %elements : vector<4xf32>
+        } else {
+          scf.yield %zeros : vector<4xf32>
+        }
+        %predicted, %inverse = func.call @llm.mistral5.gdp.register_dot(%key4, %current) : (vector<4xf32>, vector<4xf32>) -> (f32, f32)
+        %expected = view.load %v[%token, %head, %update, %column] : view<[%tokens]x[%heads]x[%updates]x[%vd]xf32> -> f32
+        %error = scalar.subf %expected, %predicted : f32
+        %logit = view.load %beta[%token, %head, %update] : view<[%tokens]x[%heads]x[%updates]xf32> -> f32
+        %strength = scalar.logisticf<afn> %logit : f32
+        %delta = scalar.mulf %strength, %error : f32
+        %scaled = scalar.mulf %delta, %inverse : f32
+        %scaled4 = vector.splat %scaled : vector<4xf32>
+        %change = vector.mulf %scaled4, %key4 : vector<4xf32>
+        %next = vector.addf %current, %change : vector<4xf32>
+        scf.yield %next : vector<4xf32>
+      }
+      %query4 = scf.if %inside -> (vector<4xf32>) {
+        %d = index.assume %first_key [lt(%first_key, %kd), multiple_of(%first_key, 4)] : index
+        %elements = vector.load %q[%token, %head, %d] : view<[%tokens]x[%heads]x[%kd]xf32> -> vector<4xf32>
+        scf.yield %elements : vector<4xf32>
+      } else {
+        scf.yield %zeros : vector<4xf32>
+      }
+      %normalized, %unused = func.call @llm.mistral5.gdp.register_dot(%query4, %updated) : (vector<4xf32>, vector<4xf32>) -> (f32, f32)
+      scf.if %leader {
+        %result = scalar.mulf %normalized, %scale : f32
+        view.store %result, %out[%token, %head, %column] : f32, view<[%tokens]x[%heads]x[%vd]xf32>
+      }
+      scf.yield %updated : vector<4xf32>
+    }
+    scf.if %inside {
+      %d = index.assume %first_key [lt(%first_key, %kd), multiple_of(%first_key, 4)] : index
+      vector.store %final, %dst[%head, %column, %d] : vector<4xf32>, view<[%heads]x[%vd]x[%kd]xf32>
+    }
+  }
+  kernel.return
+}

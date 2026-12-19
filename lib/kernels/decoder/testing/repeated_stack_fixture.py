@@ -63,7 +63,7 @@ config.def @loom_port.attention.cache_base = 8 : offset
 config.def @loom_port.decoder.stack_passes = 2 : index
 config.def @loom_port.decoder.stack_norm_between = 1 : index
 
-template.decl @loom_port.decoder.run_stack(%rows: index, %hidden: index, %phase: index, %descriptor_origin: offset, %parameters: buffer, %residual: buffer, %epoch: buffer, %map: buffer, %cache: buffer, %count: buffer, %gamma: view<[%hidden]xf32>)
+template.decl @loom_port.decoder.run_stack(%rows: index, %hidden: index, %phase: index, %descriptor_origin: offset, %first_prepared: i1, %first_input: buffer, %parameters: buffer, %residual: buffer, %epoch: buffer, %map: buffer, %cache: buffer, %count: buffer, %gamma: view<[%hidden]xf32>)
 
 kernel.def @repeated_stack.layer() {{
   %one = index.constant 1 : index
@@ -107,7 +107,8 @@ command.def @{name}.actual() launch(%values: buffer, %weights: buffer, %count: b
   %zero = index.constant 0 : index
   %origin = index.constant 0 : offset
   %gamma = buffer.view %weights[%origin] : buffer -> view<[%width]xf32>
-  template.apply<@loom_port.decoder.run_stack>(%rows, %width, %zero, %origin, %weights, %values, %count, %count, %cache, %count, %gamma) : (index, index, index, offset, buffer, buffer, buffer, buffer, buffer, buffer, view<[%width]xf32>)
+  %not_prepared = scalar.constant false : i1
+  template.apply<@loom_port.decoder.run_stack>(%rows, %width, %zero, %origin, %not_prepared, %values, %weights, %values, %count, %count, %cache, %count, %gamma) : (index, index, index, offset, i1, buffer, buffer, buffer, buffer, buffer, buffer, buffer, view<[%width]xf32>)
   command.return
 }}
 {inp}

@@ -2,9 +2,26 @@
 // SPDX-License-Identifier: MIT
 // Dense addressing/publication adapters over the shared matrix panel.
 
+func.decl pure @ggml.qk.storage_geometry(%tag: index) -> (index, index)
+
+template.decl @ggml.qk.row_bytes(%tag: index, %width: index) -> (offset)
+
+// The masked K64 panel also accepts a single packed Q8_0 block.
+template.def<@ggml.qk.row_bytes> priority(10) @llm_gfx11_q8_row_bytes(%tag: index, %width: index) -> (offset) where [eq(%tag, 8)] {
+  %block, %size = func.call pure @ggml.qk.storage_geometry(%tag) : (index) -> (index, index)
+  %block_width = index.assume %block [eq(%block, 32)] : index
+  %k = index.assume %width [range(%width, 32, 65536), multiple_of(%width, %block_width)] : index
+  %blocks = index.div %k, %block_width : index
+  %block_bytes = index.cast %size : index to offset
+  %bytes = index.scale %blocks, %block_bytes : index, offset -> offset
+  template.return %bytes : offset
+}
+
+func.decl pure @llm.platform.matrix.f16.double_buffer(%tag: index, %width: index, %products: index, %m: index, %n: index, %gathered: index, %total_rows: index, %total_columns: index) -> (i1)
+
 template.decl @llm.platform.matrix.f16.panel_contract(%products: index, %tag: index, %up_tag: index, %depth: index, %factor: index, %accumulation: index, %tile_rows_arg: index, %tile_cols_arg: index, %rrep: index, %crep: index, %rows_arg: index, %k_arg: index, %n_arg: index, %row_bytes: offset, %up_row_bytes: offset, %x: buffer, %w: buffer, %up: buffer, %x_stage: buffer, %w_stage: buffer, %up_stage: buffer, %gathered: index, %source_rows: index, %source_row: index, %source_live: i1, %weight_base: offset, %up_base: offset) -> (vector<[%products]x[%rrep]x[%crep]x2x8xf32>)
 
-template.decl @llm.platform.matrix.f16.panel_contract_bound(%codec_binding: index, %products: index, %tag: index, %up_tag: index, %depth: index, %factor: index, %accumulation: index, %tile_rows_arg: index, %tile_cols_arg: index, %rrep: index, %crep: index, %rows_arg: index, %k_arg: index, %n_arg: index, %row_bytes: offset, %up_row_bytes: offset, %x: buffer, %w: buffer, %up: buffer, %x_stage: buffer, %w_stage: buffer, %up_stage: buffer, %gathered: index, %source_rows: index, %source_row: index, %source_live: i1, %weight_base: offset, %up_base: offset, %compute_wave: i1) -> (vector<[%products]x[%rrep]x[%crep]x2x8xf32>)
+template.decl @llm.platform.matrix.f16.panel_contract_bound(%codec_binding: index, %products: index, %tag: index, %up_tag: index, %depth: index, %factor: index, %accumulation: index, %tile_rows_arg: index, %tile_cols_arg: index, %rrep: index, %crep: index, %rows_arg: index, %k_arg: index, %n_arg: index, %row_bytes: offset, %up_row_bytes: offset, %x: buffer, %w: buffer, %up: buffer, %x_stage: buffer, %w_stage: buffer, %up_stage: buffer, %gathered: index, %source_rows: index, %source_row: index, %source_live: i1, %weight_base: offset, %up_base: offset, %compute_wave: i1, %second_source: index, %second_live: i1, %second_wave: i1) -> (vector<[%products]x[%rrep]x[%crep]x2x8xf32>)
 
 template.decl @llm.platform.projection.scaled_f16.panel_contract(%products: index, %tag: index, %up_tag: index, %depth: index, %factor: index, %accumulation: index, %tile_rows_arg: index, %tile_cols_arg: index, %rrep: index, %crep: index, %rows_arg: index, %k_arg: index, %n_arg: index, %row_bytes: offset, %up_row_bytes: offset, %x: buffer, %w: buffer, %up: buffer, %x_stage: buffer, %w_stage: buffer, %up_stage: buffer) -> (vector<[%products]x[%rrep]x[%crep]x2x8xf32>)
 
@@ -22,7 +39,7 @@ template.def<@llm.platform.projection.scaled_f16.panel_contract_bound> device @l
   %base = index.constant 0 : offset
   %live = scalar.constant true : i1
   %compute_wave = scalar.constant true : i1
-  %all = template.apply<@llm.platform.matrix.f16.panel_contract_bound>(%codec_binding, %products, %tag, %up_tag, %depth, %factor, %accumulation, %tile_rows_arg, %tile_cols_arg, %rrep, %crep, %rows, %k_arg, %n_arg, %row_bytes, %up_row_bytes, %x, %w, %up, %x_stage, %w_stage, %up_stage, %direct, %rows, %direct, %live, %base, %base, %compute_wave) : (index, index, index, index, index, index, index, index, index, index, index, index, index, index, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, index, index, index, i1, offset, offset, i1) -> (vector<[%products]x[%rrep]x[%crep]x2x8xf32>)
+  %all = template.apply<@llm.platform.matrix.f16.panel_contract_bound>(%codec_binding, %products, %tag, %up_tag, %depth, %factor, %accumulation, %tile_rows_arg, %tile_cols_arg, %rrep, %crep, %rows, %k_arg, %n_arg, %row_bytes, %up_row_bytes, %x, %w, %up, %x_stage, %w_stage, %up_stage, %direct, %rows, %direct, %live, %base, %base, %compute_wave, %direct, %live, %compute_wave) : (index, index, index, index, index, index, index, index, index, index, index, index, index, index, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, index, index, index, i1, offset, offset, i1, index, i1, i1) -> (vector<[%products]x[%rrep]x[%crep]x2x8xf32>)
   template.return %all : vector<[%products]x[%rrep]x[%crep]x2x8xf32>
 }
 
@@ -157,8 +174,12 @@ template.def<@llm.platform.projection.scaled_f16.panel_epilogue_product_store_bo
     }
   }
   scf.if %live {
-    %x_bytes = index.scale %M, %lds_row_bytes : index, offset -> offset
-    %w_bytes = index.scale %N, %lds_row_bytes : index, offset -> offset
+    %buffered = func.call pure @llm.platform.matrix.f16.double_buffer(%tag, %k, %products, %M, %N, %c0, %rows, %n) : (index, index, index, index, index, index, index, index) -> (i1)
+    %bank_rows = scf.select %buffered, %c2, %c1 : index
+    %x_rows = index.mul %M, %bank_rows : index
+    %w_rows = index.mul %N, %bank_rows : index
+    %x_bytes = index.scale %x_rows, %lds_row_bytes : index, offset -> offset
+    %w_bytes = index.scale %w_rows, %lds_row_bytes : index, offset -> offset
     %x_stage = buffer.alloca<workgroup> align(16) %x_bytes : buffer
     %w_stage = buffer.alloca<workgroup> align(16) %w_bytes : buffer
     %up_stage = scf.if %paired -> (buffer) {
@@ -177,7 +198,7 @@ template.def<@llm.platform.projection.scaled_f16.panel_epilogue_product_store_bo
     %final = scf.if %single_panel -> (vector<[%products]x[%rrep]x[%crep]x2x8xf32>) {
       %wave_start = index.add %row_origin, %wave_row : index
       %wave_live = index.cmp ult, %wave_start, %active : index
-      %masked = template.apply<@llm.platform.matrix.f16.panel_contract_bound>(%codec_binding, %products, %tag, %up_tag, %depth, %factor, %accumulation, %M, %N, %rrep, %crep, %rows, %k, %n, %row_bytes, %up_row_bytes, %x, %w, %up, %x_stage, %w_stage, %up_stage, %c0, %rows, %c0, %live, %origin, %origin, %wave_live) : (index, index, index, index, index, index, index, index, index, index, index, index, index, index, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, index, index, index, i1, offset, offset, i1) -> (vector<[%products]x[%rrep]x[%crep]x2x8xf32>)
+      %masked = template.apply<@llm.platform.matrix.f16.panel_contract_bound>(%codec_binding, %products, %tag, %up_tag, %depth, %factor, %accumulation, %M, %N, %rrep, %crep, %rows, %k, %n, %row_bytes, %up_row_bytes, %x, %w, %up, %x_stage, %w_stage, %up_stage, %c0, %rows, %c0, %live, %origin, %origin, %wave_live, %c0, %live, %wave_live) : (index, index, index, index, index, index, index, index, index, index, index, index, index, index, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, index, index, index, i1, offset, offset, i1, index, i1, i1) -> (vector<[%products]x[%rrep]x[%crep]x2x8xf32>)
       scf.yield %masked : vector<[%products]x[%rrep]x[%crep]x2x8xf32>
     } else {
       %full = template.apply<@llm.platform.projection.scaled_f16.panel_contract_bound>(%codec_binding, %products, %tag, %up_tag, %depth, %factor, %accumulation, %M, %N, %rrep, %crep, %rows, %k, %n, %row_bytes, %up_row_bytes, %x, %w, %up, %x_stage, %w_stage, %up_stage) : (index, index, index, index, index, index, index, index, index, index, index, index, index, index, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer) -> (vector<[%products]x[%rrep]x[%crep]x2x8xf32>)

@@ -1,0 +1,136 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+func.decl @llm.portable.attention.position(%row: index, %start: index, %active: i1, %admitted: index, %capacity: index, %co: offset, %control: buffer) -> (i1, index)
+
+template.decl @llm.portable.attention.bindings(%span_layout: i1, %capacity: index, %ko: offset, %vo: offset, %mo: offset, %co: offset, %control: buffer, %map: buffer) -> (i1, index, offset, offset, offset, offset)
+
+target.decl @llm.platform.target.wave32
+
+func.decl @llm.attention.descriptor_position(%row: index, %rows: index, %capacity: index, %origin: offset, %epoch: buffer) -> (i1, index)
+
+template.decl @llm.attention.row_padded_window_capped_f32(%query_heads: index, %key_heads: index, %head_size: index, %query_width: index, %cache_width: index, %row_stride: offset, %logical_capacity: index, %window: index, %pool_capacity: index, %map_origin: offset, %query_origin: offset, %output_origin: offset, %key_origin: offset, %value_origin: offset, %map: buffer, %scale: f32, %position_i32: i32, %head0: index, %lane0: index, %has_gate: i1, %query: buffer, %gate: buffer, %key_cache: buffer, %value_cache: buffer, %output: buffer, %initial_max: f32, %initial_sum: f32, %cap: f32)
+
+// Phase-0 descriptor, row-major F32 Q/O and F16 KV. The caller supplies
+// disjoint writable storage, an even stride covering KH*H halves, and, for
+// paged storage, a valid Map64 table. count=1 also covers singleton decode.
+template.decl @llm.portable.attention.rows_body(%H: index, %C: index, %QH: index, %KH: index, %capacity: index, %window: index, %pool: index, %scale: f32, %cap: f32, %stride: offset, %ko_arg: offset, %vo_arg: offset, %mo_arg: offset, %co_arg: offset, %qo: offset, %oo: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %out: buffer, %strict_count: i1, %head_gate: i1, %gate_origin: offset, %gate: buffer, %with_sink: i1, %sinks: buffer, %element_gate: i1, %span_layout: i1)
+
+template.def<@llm.portable.attention.rows_body> device @llm_portable_attention_rows_body(%H: index, %C: index, %QH: index, %KH: index, %capacity: index, %window: index, %pool: index, %scale: f32, %cap: f32, %stride: offset, %ko_arg: offset, %vo_arg: offset, %mo_arg: offset, %co_arg: offset, %qo: offset, %oo: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %out: buffer, %strict_count: i1, %head_gate: i1, %gate_origin: offset, %gate: buffer, %with_sink: i1, %sinks: buffer, %element_gate: i1, %span_layout: i1) {
+  %active_span, %first_token, %ko, %vo, %mo, %co = template.apply<@llm.portable.attention.bindings>(%span_layout, %capacity, %ko_arg, %vo_arg, %mo_arg, %co_arg, %control, %map) : (i1, index, offset, offset, offset, offset, buffer, buffer) -> (i1, index, offset, offset, offset, offset)
+  %r = kernel.workgroup.id<y> : index
+  %q = kernel.workgroup.id<x> : index
+  %i = kernel.workitem.id<x> : index
+  %row_limit = index.constant 512 : index
+  %row_id = index.rem %r, %row_limit : index
+  %row = index.assume %row_id [range(%row_id, 0, 511), lt(%row_id, %C)] : index
+  %head_limit = index.constant 128 : index
+  %head_id = index.rem %q, %head_limit : index
+  %head = index.assume %head_id [range(%head_id, 0, 127), lt(%head_id, %QH)] : index
+  %lane = index.assume %i [range(%i, 0, 511)] : index
+  %word = index.constant 4 : offset
+  %qwidth = index.mul %QH, %H : index
+  %kvwidth = index.mul %KH, %H : index
+  %delta = index.scale %row, %word : index, offset -> offset
+  %row_bytes = index.scale %qwidth, %delta : index, offset -> offset
+  %q_at = index.add %qo, %row_bytes : offset
+  %o_at = index.add %oo, %row_bytes : offset
+  %max_count = index.constant 2147483647 : index
+  %admitted_rows = scf.select %strict_count, %C, %max_count : index
+  %valid, %position = func.call @llm.portable.attention.position(%row, %first_token, %active_span, %admitted_rows, %capacity, %co, %control) : (index, index, i1, index, index, offset, buffer) -> (i1, index)
+  %inside = index.cmp ult, %lane, %H : index
+  scf.if %valid {
+    %p32 = index.cast %position : index to i32
+    %no = scalar.constant false : i1
+    %initial_max, %initial_sum = scf.if %with_sink -> (f32, f32) {
+      %sink_origin = index.constant 0 : offset
+      %sink_view = buffer.view %sinks[%sink_origin] : buffer -> view<[%QH]xf32>
+      %sink = view.load %sink_view[%head] : view<[%QH]xf32> -> f32
+      %one = scalar.constant 1.0 : f32
+      scf.yield %sink, %one : f32, f32
+    } else {
+      %minimum = scalar.constant -3.4028234663852886e+38 : f32
+      %zero = scalar.constant 0.0 : f32
+      scf.yield %minimum, %zero : f32, f32
+    }
+    template.apply<@llm.attention.row_padded_window_capped_f32>(%QH, %KH, %H, %qwidth, %kvwidth, %stride, %capacity, %window, %pool, %mo, %q_at, %o_at, %ko, %vo, %map, %scale, %p32, %head, %lane, %no, %query, %query, %cache, %cache, %out, %initial_max, %initial_sum, %cap) : (index, index, index, index, index, offset, index, index, index, offset, offset, offset, offset, offset, buffer, f32, i32, index, index, i1, buffer, buffer, buffer, buffer, buffer, f32, f32, f32)
+    %gated = scalar.andi %head_gate, %inside : i1
+    scf.if %gated {
+      %gates = buffer.view %gate[%gate_origin] : buffer -> view<[%C]x[%QH]xf32>
+      %logit = view.load %gates[%row, %head] : view<[%C]x[%QH]xf32> -> f32
+      %negative = scalar.negf %logit : f32
+      %exp = scalar.expf<afn> %negative : f32
+      %one = scalar.constant 1.0 : f32
+      %sum = scalar.addf %one, %exp : f32
+      %destination = buffer.view %out[%o_at] : buffer -> view<[%qwidth]xf32>
+      %column0 = index.madd %head, %H, %lane : index
+      %column = index.assume %column0 [lt(%column0, %qwidth)] : index
+      %attention = view.load %destination[%column] : view<[%qwidth]xf32> -> f32
+      %value = scalar.divf %attention, %sum : f32
+      view.store %value, %destination[%column] : f32, view<[%qwidth]xf32>
+    }
+    %channel_gated = scalar.andi %element_gate, %inside : i1
+    scf.if %channel_gated {
+      %gate_at = index.add %gate_origin, %row_bytes : offset
+      %gates = buffer.view %gate[%gate_at] : buffer -> view<[%qwidth]xf32>
+      %destination = buffer.view %out[%o_at] : buffer -> view<[%qwidth]xf32>
+      %column0 = index.madd %head, %H, %lane : index
+      %column = index.assume %column0 [lt(%column0, %qwidth)] : index
+      %g = view.load %gates[%column] : view<[%qwidth]xf32> -> f32
+      %attention = view.load %destination[%column] : view<[%qwidth]xf32> -> f32
+      %value = scalar.mulf %attention, %g : f32
+      view.store %value, %destination[%column] : f32, view<[%qwidth]xf32>
+    }
+  } else {
+    scf.if %inside {
+      %destination = buffer.view %out[%o_at] : buffer -> view<[%qwidth]xf32>
+      %column = index.madd %head, %H, %lane : index
+      %empty = scalar.constant 0.0 : f32
+      view.store %empty, %destination[%column] : f32, view<[%qwidth]xf32>
+    }
+  }
+  template.return
+}
+
+kernel.def target(@llm.platform.target.wave32) @llm.portable.attention.rows(%rows: index, %heads: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 512 : index
+  kernel.launch.config workgroups(%heads, %rows, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%H: index, %C: index, %QH: index, %KH: index, %capacity: index, %window: index, %pool: index, %scale: f32, %cap: f32, %stride: offset, %ko_arg: offset, %vo_arg: offset, %mo_arg: offset, %co_arg: offset, %qo: offset, %oo: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %out: buffer, %strict_count: i1, %head_gate: i1, %gate_origin: offset, %gate: buffer, %with_sink: i1, %sinks: buffer, %element_gate: i1, %span_layout: i1) {
+  template.apply<@llm.portable.attention.rows_body>(%H, %C, %QH, %KH, %capacity, %window, %pool, %scale, %cap, %stride, %ko_arg, %vo_arg, %mo_arg, %co_arg, %qo, %oo, %control, %map, %query, %cache, %out, %strict_count, %head_gate, %gate_origin, %gate, %with_sink, %sinks, %element_gate, %span_layout) : (index, index, index, index, index, index, index, f32, f32, offset, offset, offset, offset, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, i1, i1, offset, buffer, i1, buffer, i1, i1)
+  kernel.return
+}
+
+kernel.def target(@llm.platform.target.wave32) @llm.portable.attention.rows_narrow(%rows: index, %heads: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 64 : index
+  kernel.launch.config workgroups(%heads, %rows, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%H: index, %C: index, %QH: index, %KH: index, %capacity: index, %window: index, %pool: index, %scale: f32, %cap: f32, %stride: offset, %ko_arg: offset, %vo_arg: offset, %mo_arg: offset, %co_arg: offset, %qo: offset, %oo: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %out: buffer, %strict_count: i1, %head_gate: i1, %gate_origin: offset, %gate: buffer, %with_sink: i1, %sinks: buffer, %element_gate: i1, %span_layout: i1) {
+  template.apply<@llm.portable.attention.rows_body>(%H, %C, %QH, %KH, %capacity, %window, %pool, %scale, %cap, %stride, %ko_arg, %vo_arg, %mo_arg, %co_arg, %qo, %oo, %control, %map, %query, %cache, %out, %strict_count, %head_gate, %gate_origin, %gate, %with_sink, %sinks, %element_gate, %span_layout) : (index, index, index, index, index, index, index, f32, f32, offset, offset, offset, offset, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, i1, i1, offset, buffer, i1, buffer, i1, i1)
+  kernel.return
+}
+
+// This selection boundary leaves prefill free to choose a different
+// workgroup schedule without changing cache layout or the singleton evaluator.
+template.decl @llm.portable.attention.evaluate_variant(%H: index, %C: index, %QH: index, %KH: index, %capacity: index, %window: index, %pool: index, %scale: f32, %cap: f32, %stride: offset, %ko: offset, %vo: offset, %mo: offset, %co: offset, %qo: offset, %oo: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %out: buffer, %strict_count: i1, %head_gate: i1, %gate_origin: offset, %gate: buffer, %with_sink: i1, %sinks: view<[%QH]xf32>, %element_gate: i1, %span_layout: i1)
+
+template.def<@llm.portable.attention.evaluate_variant> @llm_portable_attention_evaluate_variant(%H: index, %C: index, %QH: index, %KH: index, %capacity: index, %window: index, %pool: index, %scale: f32, %cap: f32, %stride: offset, %ko: offset, %vo: offset, %mo: offset, %co: offset, %qo: offset, %oo: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %out: buffer, %strict_count: i1, %head_gate: i1, %gate_origin: offset, %gate: buffer, %with_sink: i1, %sinks: view<[%QH]xf32>, %element_gate: i1, %span_layout: i1) where [range(%H, 16, 512), multiple_of(%H, 16), range(%C, 1, 512), range(%QH, 1, 128), range(%KH, 1, 64), multiple_of(%QH, %KH), range(%capacity, 1, 262144), range(%window, 0, 262144), range(%pool, 0, 8388608), multiple_of(%pool, 64)] {
+  %narrow_limit = index.constant 64 : index
+  %narrow = index.cmp ule, %H, %narrow_limit : index
+  scf.if %narrow {
+    kernel.launch @llm.portable.attention.rows_narrow[%C, %QH](%H, %C, %QH, %KH, %capacity, %window, %pool, %scale, %cap, %stride, %ko, %vo, %mo, %co, %qo, %oo, %control, %map, %query, %cache, %out, %strict_count, %head_gate, %gate_origin, %gate, %with_sink, %sinks, %element_gate, %span_layout) : [index, index](index, index, index, index, index, index, index, f32, f32, offset, offset, offset, offset, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, i1, i1, offset, buffer, i1, view<[%QH]xf32>, i1, i1)
+  } else {
+    kernel.launch @llm.portable.attention.rows[%C, %QH](%H, %C, %QH, %KH, %capacity, %window, %pool, %scale, %cap, %stride, %ko, %vo, %mo, %co, %qo, %oo, %control, %map, %query, %cache, %out, %strict_count, %head_gate, %gate_origin, %gate, %with_sink, %sinks, %element_gate, %span_layout) : [index, index](index, index, index, index, index, index, index, f32, f32, offset, offset, offset, offset, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, i1, i1, offset, buffer, i1, view<[%QH]xf32>, i1, i1)
+  }
+  template.return
+}
+
+template.decl @llm.portable.attention.evaluate(%H: index, %C: index, %QH: index, %KH: index, %capacity: index, %window: index, %pool: index, %scale: f32, %cap: f32, %stride: offset, %ko: offset, %vo: offset, %mo: offset, %co: offset, %qo: offset, %oo: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %out: buffer, %strict_count: i1, %head_gate: i1, %gate_origin: offset, %gate: buffer)
+
+template.def<@llm.portable.attention.evaluate> @llm_portable_attention_evaluate(%H: index, %C: index, %QH: index, %KH: index, %capacity: index, %window: index, %pool: index, %scale: f32, %cap: f32, %stride: offset, %ko: offset, %vo: offset, %mo: offset, %co: offset, %qo: offset, %oo: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %out: buffer, %strict_count: i1, %head_gate: i1, %gate_origin: offset, %gate: buffer) where [range(%H, 16, 512), multiple_of(%H, 16), range(%C, 1, 512), range(%QH, 1, 128), range(%KH, 1, 64), multiple_of(%QH, %KH), range(%capacity, 1, 262144), range(%window, 0, 262144), range(%pool, 0, 4194304), multiple_of(%pool, 64)] {
+  %plain = scalar.constant false : i1
+  %zero = index.constant 0 : offset
+  %unused_sinks = buffer.view %out[%zero] : buffer -> view<[%QH]xf32>
+  template.apply<@llm.portable.attention.evaluate_variant>(%H, %C, %QH, %KH, %capacity, %window, %pool, %scale, %cap, %stride, %ko, %vo, %mo, %co, %qo, %oo, %control, %map, %query, %cache, %out, %strict_count, %head_gate, %gate_origin, %gate, %plain, %unused_sinks, %plain, %plain) : (index, index, index, index, index, index, index, f32, f32, offset, offset, offset, offset, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, i1, i1, offset, buffer, i1, view<[%QH]xf32>, i1, i1)
+  template.return
+}

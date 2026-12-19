@@ -1,5 +1,8 @@
 # Copyright 2026 AMD ROCm™ Software
 # SPDX-License-Identifier: MIT
+
+load("@hrx_system//loom/build_tools/bazel:defs.bzl", "loom_test")
+load("@hrx_system//loom/target/vm:execution_profiles.bzl", "VM_REFERENCE_PROFILE")
 load("//build_tools:loom_merge.bzl", "loom_merge")
 load("//build_tools:loom_testing.bzl", "AMD_GPU_HARDWARE_PROFILE", "loom_checks")
 
@@ -12,6 +15,17 @@ genrule(
     ],
     outs = ["nvfp4_codec_checks.loom"],
     cmd = "$(LOOM_PORT_PYTHON) $(location nvfp4_fixtures.py) $(locations //lib/programs/ffn/testing/routed:real_weight_generator) $@",
+)
+
+genrule(
+    name = "nvfp4_codec_cpu_fixtures",
+    testonly = True,
+    srcs = [
+        "nvfp4_fixtures.py",
+        "//lib/programs/ffn/testing/routed:real_weight_generator",
+    ],
+    outs = ["nvfp4_codec_cpu_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location nvfp4_fixtures.py) $(locations //lib/programs/ffn/testing/routed:real_weight_generator) $@ --cpu",
 )
 
 [loom_merge(
@@ -33,6 +47,19 @@ loom_checks(
     execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
     provider_name = "nvfp4_provider",
 )
+
+[loom_test(
+    name = "nvfp4_codec_cpu_" + format + "_test",
+    srcs = [
+        ":nvfp4_codec_cpu_fixtures",
+        ":nvfp4_provider_" + format,
+    ],
+    benchmark_smoke = False,
+    execution_profiles = [VM_REFERENCE_PROFILE],
+) for format in [
+    "text",
+    "bc",
+]]
 
 package(default_visibility = ["//visibility:public"])
 
@@ -200,6 +227,7 @@ genrule(
 loom_checks(
     name = "inkling_attention",
     checks = [":inkling_attention_fixtures"],
+    config = {"llm.platform.attention.inkling2_packed_decode": "1"},
     execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
     provider_name = "inkling_attention_provider",
 )
@@ -347,6 +375,17 @@ genrule(
     ],
     outs = ["mxfp4_decode_residual_checks.loom"],
     cmd = "$(LOOM_PORT_PYTHON) $(location mxfp4_fixtures.py) $(locations //lib/programs/ffn/testing/routed:real_weight_generator) $@ decode_residual",
+)
+
+genrule(
+    name = "mxfp4_decode_residual_packed_fixtures",
+    testonly = True,
+    srcs = [
+        "mxfp4_fixtures.py",
+        "//lib/programs/ffn/testing/routed:real_weight_generator",
+    ],
+    outs = ["mxfp4_decode_residual_packed_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location mxfp4_fixtures.py) $(locations //lib/programs/ffn/testing/routed:real_weight_generator) $@ decode_residual_packed",
 )
 
 loom_checks(
@@ -731,6 +770,7 @@ genrule(
     srcs = [
         "//lib/kernels/experts:common.loom",
         "//lib/kernels/inkling2:depth_mix.loom",
+        "//lib/kernels/elementwise:portable_arithmetic.loom",
     ],
     output_format = format,
 ) for format in [
@@ -958,6 +998,7 @@ genrule(
         "//lib/kernels/experts:bf16_sources",
         "//lib/kernels/projection:block32_launch_sources",
         "//lib/kernels/quantization:q8_1_x4.loom",
+        "//lib/kernels/quantization:split_q8.loom",
         "//lib/platforms/amdgpu/gfx11:targets.loom",
         "//lib/platforms/amdgpu/gfx11:wmma_abi.loom",
         "//lib/platforms/amdgpu/gfx11/experts:grouped_generic_sources",
@@ -973,6 +1014,7 @@ genrule(
 loom_checks(
     name = "grouped_generic",
     checks = [":grouped_generic_fixtures"],
+    config = {"llm.platform.experts.reuse_weight_panels": "1"},
     execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
     provider_name = "grouped_generic_provider",
 )
@@ -1010,6 +1052,24 @@ genrule(
     "text",
     "bc",
 ]]
+
+genrule(
+    name = "bucket_q8_fixtures",
+    testonly = True,
+    srcs = [
+        "bucket_q8_fixtures.py",
+        "//lib/programs/projection/testing/matrix:scenario_helpers",
+    ],
+    outs = ["bucket_q8_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location bucket_q8_fixtures.py) $(locations //lib/programs/projection/testing/matrix:scenario_helpers) $@",
+)
+
+loom_checks(
+    name = "bucket_q8",
+    checks = [":bucket_q8_fixtures"],
+    execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    provider_name = "core_benchmark_provider",
+)
 
 loom_checks(
     name = "core_benchmark",

@@ -4,7 +4,7 @@ config.def @llm.platform.projection.decode_rows_enabled = 0 : %enabled: index wh
 
 kernel.decl @llm.platform.projection.pack_split_q8_pair(%C: index, %K: index, %policy$3: index) launch(%C0: index, %K0: index, %policy$6: index, %count: buffer, %input: buffer, %packed: buffer)
 
-kernel.decl @llm.platform.projection.q6k_k9728_t16(%N: index, %C: index) launch(%N0: index, %C0: index, %accumulate: i32, %packed: buffer, %weight: buffer, %output: buffer)
+kernel.decl @llm.platform.projection.q6k_decode_tile16(%N: index, %C: index) launch(%N0: index, %C0: index, %K0: index, %accumulate: i32, %packed: buffer, %weight: buffer, %output: buffer)
 
 template.decl @llm.platform.projection.decode_rows(%C: index, %K: index, %N: index, %tag: index, %B: index, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer)
 
@@ -12,27 +12,41 @@ func.def public pure inline @llm.platform.projection.decode_rows_eligible(%C: in
   %one = index.constant 1 : index
   %q6 = index.constant 14 : index
   %t16 = index.constant 16 : index
-  %k9728 = index.constant 9728 : index
+  %q6_block = index.constant 256 : index
+  %zero = index.constant 0 : index
+  // Each lane owns 32 K values. Use the regular route below four full
+  // wave32 groups, where the fixed workgroup's pack and reduction dominate.
+  %group_width = index.constant 32 : index
+  %minimum_lanes = index.constant 128 : index
+  %maximum_lanes = index.constant 320 : index
+  %groups = index.div %K, %group_width : index
   %n2560 = index.constant 2560 : index
   %block = index.constant 32 : index
-  %zero = index.constant 0 : index
   %enabled = config.get @llm.platform.projection.decode_rows_enabled : index
   %target = index.cmp eq, %enabled, %one : index
   %is_q6 = index.cmp eq, %tag, %q6 : index
   %is_t16 = index.cmp eq, %C, %t16 : index
-  %is_k9728 = index.cmp eq, %K, %k9728 : index
+  %k_low = index.cmp uge, %groups, %minimum_lanes : index
+  %k_high = index.cmp ule, %groups, %maximum_lanes : index
+  %k_range = scalar.andi %k_low, %k_high : i1
+  %k_tail = index.rem %K, %q6_block : index
+  %k_aligned = index.cmp eq, %k_tail, %zero : index
+  %supported_k = scalar.andi %k_range, %k_aligned : i1
   %minimum_n = index.cmp uge, %N, %n2560 : index
   %remainder = index.rem %N, %block : index
   %aligned_n = index.cmp eq, %remainder, %zero : index
-  %supported_n = scalar.andi %minimum_n, %aligned_n : i1
+  %max_columns = index.constant 262144 : index
+  %maximum_n = index.cmp ule, %N, %max_columns : index
+  %n_range = scalar.andi %minimum_n, %maximum_n : i1
+  %supported_n = scalar.andi %n_range, %aligned_n : i1
   %shape0 = scalar.andi %is_q6, %is_t16 : i1
-  %shape1 = scalar.andi %is_k9728, %supported_n : i1
+  %shape1 = scalar.andi %supported_k, %supported_n : i1
   %shape = scalar.andi %shape0, %shape1 : i1
   %eligible = scalar.andi %target, %shape : i1
   func.return %eligible : i1
 }
 
-template.def<@llm.platform.projection.decode_rows> @llm_platform_projection_decode_rows(%C: index, %K: index, %N: index, %tag: index, %B: index, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer) where [eq(%C, 16), eq(%K, 9728), range(%N, 2560, 262144), multiple_of(%N, 32), eq(%tag, 14)] {
+template.def<@llm.platform.projection.decode_rows> @llm_platform_projection_decode_rows(%C: index, %K: index, %N: index, %tag: index, %B: index, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer) where [eq(%C, 16), range(%K, 256, 10240), multiple_of(%K, 256), range(%N, 2560, 262144), multiple_of(%N, 32), eq(%tag, 14)] {
   %group = index.constant 32 : index
   %packet = index.constant 40 : offset
   %groups_per_row = index.div %K, %group : index
@@ -42,6 +56,6 @@ template.def<@llm.platform.projection.decode_rows> @llm_platform_projection_deco
   %raw = index.constant 0 : index
   %overwrite = scalar.constant 0 : i32
   kernel.launch @llm.platform.projection.pack_split_q8_pair[%C, %K, %raw](%C, %K, %raw, %count, %input, %packed) : [index, index, index](index, index, index, buffer, buffer, buffer)
-  kernel.launch @llm.platform.projection.q6k_k9728_t16[%N, %C](%N, %C, %overwrite, %packed, %weight, %output) : [index, index](index, index, i32, buffer, view<[%B]xi8>, buffer)
+  kernel.launch @llm.platform.projection.q6k_decode_tile16[%N, %C](%N, %C, %K, %overwrite, %packed, %weight, %output) : [index, index](index, index, index, i32, buffer, view<[%B]xi8>, buffer)
   template.return
 }

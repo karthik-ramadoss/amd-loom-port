@@ -4,7 +4,10 @@ load("//build_tools:loom_testing.bzl", "AMD_GPU_HARDWARE_PROFILE", "loom_provide
 
 exports_files(
     ["fixtures.py"],
-    visibility = ["//lib/kernels/decoder/testing:__pkg__"],
+    visibility = [
+        "//lib/kernels/decoder/testing:__pkg__",
+        "//lib/platforms/portable/attention/testing:__pkg__",
+    ],
 )
 
 genrule(
@@ -29,7 +32,7 @@ loom_provider_checks(
         "//lib/kernels/attention:core.loom",
         "//lib/kernels/attention:descriptor.loom",
         "//lib/kernels/attention:kv_position.loom",
-        "//lib/kernels/attention:latent_prefix.loom",
+        "//lib/platforms/portable/attention:latent_prefix.loom",
         "//lib/kernels/attention:latent_prepare.loom",
         "//lib/kernels/attention:rotary.loom",
         "//lib/kernels/embedding:q6k_rows.loom",
@@ -38,6 +41,7 @@ loom_provider_checks(
         "//lib/kernels/projection:classic_q4.loom",
         "//lib/kernels/quantization:q8_1_x4.loom",
         "//lib/kernels/experts:common.loom",
+        "//lib/kernels/projection:iq2.loom",
         "//lib/kernels/projection:iq4_nl.loom",
         "//lib/kernels/projection:iq4_xs.loom",
         "//lib/kernels/projection:per_head.loom",

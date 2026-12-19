@@ -10,8 +10,7 @@ func.decl @ggml_iq4_q8_values32(%input: buffer, %row: offset, %block: index) -> 
 // IQ3_S codebook (ggml iq3s_grid): 512 little-endian words of four odd magnitudes.
 global.rodata.def @ggml_iq3s_grid_data = align(64) bytes("0101010103010101050101010b0101010f010101010301010303010105030101090301010d03010101050101030501010b0501010707010101090101050901010b0901010f090101030b0101070b0101010d0101050d0101030f0101090f01010f0f01010101030103010301050103010901030101030301030303010b03030101050301070503010f050301030703010b07030109090301030d03010b0d0301050f030101010501030105010b0105010f01050101030501070305010d030501030505010b0505010107050109070501050905010b0905010f090501030b0501070b0501010f0501070f050107010701030307010b030701010507010505070103070701070707010d07070109090701010b0701050b07010f0d0701030f07010b0f070101010901070309010f0309010305090109050901050709010109090107090901030b0901010f090105010b0109010b0101050b0105050b010d050b0107070b0103090b010b090b010f090b010d0d0b01070f0b010d010d0103030d0107030d0103070d01050b0d01030f0d0101010f0105010f0109010f0101050f0105050f010d050f0107070f01010b0f01090b0f01010101030301010305010103090101030103010303030103070301030b0301030f030103010501030505010303070103090701030d070103090b01030d0b0103030d0103050f01030101030303010303070103030d010303010303030903030303050303010703030707030303090303010b0303050b0303010f03030d0f030301010503050305030b0305030f03050301050503090505030507050301090503070905030b0b0503010d0503050f050303010703090107030f0107030103070307030703030507030f050703010707030907070303090703050d0703010f0703070109030b01090305030903090309030307090307070903050909030d090903010b0903090b090303010b0301030b0307030b0303050b0301070b0305070b03030b0b0301050d0309050d030f050d0309090d030d090d0303010f0307010f0301030f0305030f0303050f030b070f0303090f03050d0f03010f0f030101010503010105070101050b0101050f0101050103010505030105090301050d03010503050105070501050f050105010701050507010503090105070901050b090105010b0105050b01050f0d0105010f0105070f01050b0f0105010103050501030501030305070303050f030305050503050b050305030703050907030505090305030b030503010505090105050f0105050305050507050505010705050f07050503090505070b05050f0b0505030f0505090f050501010705050107050b010705030307050505070509050705030707050707070505090705010b07050d0d0705030109050f0109050105090507050905050709050b07090503090905050f09050b0f090509010b0503030b0505050b050f070b0501090b05070b0b05010f0b0501010d0505010d050f010d0503050d050b0b0d05030d0d050b010f0503030f050d050f0501070f0507090f05010b0f050501010703030107070301070b0301070f0301070505010703070107070701070b07010705090107090901070f090107030b0107070d0107030f010703010307070103070b01030709030307030503070705030701090307010d0307050f03070d0f03070101050705030507010505070507050709070507010b050703010707010307070903070703050707070507070f0507070107070703090707070907070f0907070b0b0707070f070707010907030309070d0309070505090703070907050b0907010d0907090d090703010b0701030b0705030b070b050b0705070b0709090b070d0b0b07070f0b070d030d0703090d0703010f0707010f0701050f0705050f070b070f0701010109090101090503010901050109090501090f0501090507010903090109010b0109010f0109050103090f010309030303090703030905050309010703090b07030907090309030b03090b0b03090301050907010509010305090b0305090305050907070509010905090f0b0509050d0509010f05090901070903030709070307090105070905050709030707090b0707090101090905010909090509090f07090901090909030f09090b010b090f010b0903050b09050d0b0907030d0909070d09010d0d0901030f090b030f0901070f0907090f09030b0f090501010b0103010b0903010b0505010b0109010b0909010b0f09010b050b010b0d0d010b090f010b0301030b0701030b0b01030b0503030b0305030b0507030b050f030b0101050b0303050b0705050b0107050b0d07050b070b050b0501070b0f01070b0103070b0f05070b0909070b030b070b0b0d070b070f070b0301090b0901090b0105090b0507090b0d09090b05030b0b0d050b0b030b0b0b070b0b0b05090d0b05010f0b09010f0b05050f0b0303010d0703010d0b03010d0307010d0707010d010d010d0101030d0105030d0f05030d090d030d0503050d0907050d0509050d0b0b050d050d050d010f050d0101070d0903070d0305070d0109070d0b05090d0709090d050d090d01010b0d07010b0d09070b0d010d0b0d0b010d0d01090d0d03030f0d07030f0d0101010f0901010f0f01010f0105010f0505010f0d07010f0109010f090b010f050d010f0501030f0303030f0905030f0709030f0b09030f0301050f0901050f0103050f0d03050f0305050f0107050f030b050f0501070f0507070f0b07070f070b070f0301090f0b01090f0703090f0105090f010b090f05050b0f05090b0f05010d0f03070d0f01010f0f")
 
-func.def inline @ggml_iq3s_grid(%index: i32) -> (i32) {
-  %data = global.load @ggml_iq3s_grid_data : buffer
+func.def inline @ggml_iq3s_grid(%index: i32, %data: buffer) -> (i32) {
   %zero = index.constant 0 : offset
   %view = buffer.view %data[%zero] : buffer -> view<512xi32>
   %bounded = scalar.assume %index [range(%index, 0, 511)] : i32
@@ -49,7 +48,7 @@ func.def inline @ggml_iq3_s_scale(%w: buffer, %origin: offset, %group: index) ->
   func.return %db : f32
 }
 
-func.def inline @ggml.iq3_s.codes32(%w: buffer, %origin: offset, %group: index) -> (vector<32xi8>, f32) {
+func.def public inline @ggml.iq3_s.codes32_bound(%w: buffer, %origin: offset, %group: index, %data: buffer) -> (vector<32xi8>, f32) {
   %g = index.assume %group [range(%group, 0, 7)] : index
   %c8 = index.constant 8 : index
   %c4 = index.constant 4 : index
@@ -83,7 +82,7 @@ func.def inline @ggml.iq3_s.codes32(%w: buffer, %origin: offset, %group: index) 
   %hb0 = scalar.andi %hb0s, %one : i32
   %hh0 = scalar.shli %hb0, %c8_i32 : i32
   %ix0 = scalar.ori %q0, %hh0 : i32
-  %e0 = func.call @ggml_iq3s_grid(%ix0) : (i32) -> (i32)
+  %e0 = func.call @ggml_iq3s_grid(%ix0, %data) : (i32, buffer) -> (i32)
   %q1b = vector.extract %qs[1] : vector<8xi8> -> i8
   %q1 = scalar.extui %q1b : i8 to i32
   %hs1 = scalar.constant 1 : i32
@@ -91,7 +90,7 @@ func.def inline @ggml.iq3_s.codes32(%w: buffer, %origin: offset, %group: index) 
   %hb1 = scalar.andi %hb1s, %one : i32
   %hh1 = scalar.shli %hb1, %c8_i32 : i32
   %ix1 = scalar.ori %q1, %hh1 : i32
-  %e1 = func.call @ggml_iq3s_grid(%ix1) : (i32) -> (i32)
+  %e1 = func.call @ggml_iq3s_grid(%ix1, %data) : (i32, buffer) -> (i32)
   %q2b = vector.extract %qs[2] : vector<8xi8> -> i8
   %q2 = scalar.extui %q2b : i8 to i32
   %hs2 = scalar.constant 2 : i32
@@ -99,7 +98,7 @@ func.def inline @ggml.iq3_s.codes32(%w: buffer, %origin: offset, %group: index) 
   %hb2 = scalar.andi %hb2s, %one : i32
   %hh2 = scalar.shli %hb2, %c8_i32 : i32
   %ix2 = scalar.ori %q2, %hh2 : i32
-  %e2 = func.call @ggml_iq3s_grid(%ix2) : (i32) -> (i32)
+  %e2 = func.call @ggml_iq3s_grid(%ix2, %data) : (i32, buffer) -> (i32)
   %q3b = vector.extract %qs[3] : vector<8xi8> -> i8
   %q3 = scalar.extui %q3b : i8 to i32
   %hs3 = scalar.constant 3 : i32
@@ -107,7 +106,7 @@ func.def inline @ggml.iq3_s.codes32(%w: buffer, %origin: offset, %group: index) 
   %hb3 = scalar.andi %hb3s, %one : i32
   %hh3 = scalar.shli %hb3, %c8_i32 : i32
   %ix3 = scalar.ori %q3, %hh3 : i32
-  %e3 = func.call @ggml_iq3s_grid(%ix3) : (i32) -> (i32)
+  %e3 = func.call @ggml_iq3s_grid(%ix3, %data) : (i32, buffer) -> (i32)
   %q4b = vector.extract %qs[4] : vector<8xi8> -> i8
   %q4 = scalar.extui %q4b : i8 to i32
   %hs4 = scalar.constant 4 : i32
@@ -115,7 +114,7 @@ func.def inline @ggml.iq3_s.codes32(%w: buffer, %origin: offset, %group: index) 
   %hb4 = scalar.andi %hb4s, %one : i32
   %hh4 = scalar.shli %hb4, %c8_i32 : i32
   %ix4 = scalar.ori %q4, %hh4 : i32
-  %e4 = func.call @ggml_iq3s_grid(%ix4) : (i32) -> (i32)
+  %e4 = func.call @ggml_iq3s_grid(%ix4, %data) : (i32, buffer) -> (i32)
   %q5b = vector.extract %qs[5] : vector<8xi8> -> i8
   %q5 = scalar.extui %q5b : i8 to i32
   %hs5 = scalar.constant 5 : i32
@@ -123,7 +122,7 @@ func.def inline @ggml.iq3_s.codes32(%w: buffer, %origin: offset, %group: index) 
   %hb5 = scalar.andi %hb5s, %one : i32
   %hh5 = scalar.shli %hb5, %c8_i32 : i32
   %ix5 = scalar.ori %q5, %hh5 : i32
-  %e5 = func.call @ggml_iq3s_grid(%ix5) : (i32) -> (i32)
+  %e5 = func.call @ggml_iq3s_grid(%ix5, %data) : (i32, buffer) -> (i32)
   %q6b = vector.extract %qs[6] : vector<8xi8> -> i8
   %q6 = scalar.extui %q6b : i8 to i32
   %hs6 = scalar.constant 6 : i32
@@ -131,7 +130,7 @@ func.def inline @ggml.iq3_s.codes32(%w: buffer, %origin: offset, %group: index) 
   %hb6 = scalar.andi %hb6s, %one : i32
   %hh6 = scalar.shli %hb6, %c8_i32 : i32
   %ix6 = scalar.ori %q6, %hh6 : i32
-  %e6 = func.call @ggml_iq3s_grid(%ix6) : (i32) -> (i32)
+  %e6 = func.call @ggml_iq3s_grid(%ix6, %data) : (i32, buffer) -> (i32)
   %q7b = vector.extract %qs[7] : vector<8xi8> -> i8
   %q7 = scalar.extui %q7b : i8 to i32
   %hs7 = scalar.constant 7 : i32
@@ -139,7 +138,7 @@ func.def inline @ggml.iq3_s.codes32(%w: buffer, %origin: offset, %group: index) 
   %hb7 = scalar.andi %hb7s, %one : i32
   %hh7 = scalar.shli %hb7, %c8_i32 : i32
   %ix7 = scalar.ori %q7, %hh7 : i32
-  %e7 = func.call @ggml_iq3s_grid(%ix7) : (i32) -> (i32)
+  %e7 = func.call @ggml_iq3s_grid(%ix7, %data) : (i32, buffer) -> (i32)
   %words = vector.from_elements %e0, %e1, %e2, %e3, %e4, %e5, %e6, %e7 : vector<8xi32>
   %bytes = vector.bitcast %words : vector<8xi32> to vector<32xi8>
   %sw = vector.bitcast %sg : vector<4xi8> to vector<1xi32>
@@ -160,12 +159,24 @@ func.def inline @ggml.iq3_s.codes32(%w: buffer, %origin: offset, %group: index) 
   func.return %codes, %db : vector<32xi8>, f32
 }
 
-func.def inline @ggml_iq3_s_values(%w: buffer, %origin: offset, %group: index) -> (vector<32xf32>) {
-  %codes, %db = func.call @ggml.iq3_s.codes32(%w, %origin, %group) : (buffer, offset, index) -> (vector<32xi8>, f32)
+func.def inline @ggml.iq3_s.codes32(%w: buffer, %origin: offset, %group: index) -> (vector<32xi8>, f32) {
+  %data = global.load @ggml_iq3s_grid_data : buffer
+  %result0, %result1 = func.call @ggml.iq3_s.codes32_bound(%w, %origin, %group, %data) : (buffer, offset, index, buffer) -> (vector<32xi8>, f32)
+  func.return %result0, %result1 : vector<32xi8>, f32
+}
+
+func.def public inline @ggml_iq3_s_values_bound(%w: buffer, %origin: offset, %group: index, %data: buffer) -> (vector<32xf32>) {
+  %codes, %db = func.call @ggml.iq3_s.codes32_bound(%w, %origin, %group, %data) : (buffer, offset, index, buffer) -> (vector<32xi8>, f32)
   %signed = vector.sitofp %codes : vector<32xi8> to vector<32xf32>
   %dbv = vector.splat %db : vector<32xf32>
   %values = vector.mulf %signed, %dbv : vector<32xf32>
   func.return %values : vector<32xf32>
+}
+
+func.def inline @ggml_iq3_s_values(%w: buffer, %origin: offset, %group: index) -> (vector<32xf32>) {
+  %data = global.load @ggml_iq3s_grid_data : buffer
+  %result0 = func.call @ggml_iq3_s_values_bound(%w, %origin, %group, %data) : (buffer, offset, index, buffer) -> (vector<32xf32>)
+  func.return %result0 : vector<32xf32>
 }
 
 template.decl @ggml.iq256.values(%tag: index, %weight: buffer, %origin: offset, %group: index) -> (vector<32xf32>)

@@ -90,7 +90,10 @@ iree_cc_library(
     srcs = [
         "template_analysis.cc",
         "cold_discovery.cc",
+        "turn_control_emitter.cc",
         "turn_controls.cc",
+        "turn_controls_internal.h",
+        "turn_reflow.cc",
     ],
     hdrs = [],
     cxxopts = CXX17_OPTS,
@@ -107,6 +110,7 @@ iree_cc_library(
         "//lib/jinja/native:template_runner",
         "//lib/text/analysis:format_analysis",
         "//lib/text/analysis:selector",
+        "//lib/text/analysis:syntax_queries",
         "@hrx_system//runtime/src/iree/base",
     ],
 )

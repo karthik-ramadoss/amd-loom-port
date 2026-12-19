@@ -1,0 +1,158 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+func.decl @qwen38_packet_options_origin(%capacity: index) -> (offset)
+
+func.decl @qwen38_packet_selection_origin(%capacity: index) -> (offset)
+
+func.decl @qwen38_packet_identity_origin(%capacity: index) -> (offset)
+
+// A prefix survives while the product of selected tokens' shortlist
+// probabilities meets the floor. Scores are the draft head's unary logits,
+// so confidence cannot change the existing transition-corrected token choice.
+func.def public inline @loom_port.dflash.confident_prefix(%slots: index, %drafts: index, %top: index, %slot: index, %limit: index, %floor: f32, %scores: buffer, %ids: buffer, %proposals: buffer) -> (index) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %origin = index.constant 0 : offset
+  %unity = scalar.constant 1.0 : f32
+  %zero_f = scalar.constant 0.0 : f32
+  %false = scalar.constant false : i1
+  %true = scalar.constant true : i1
+  %logits = buffer.view %scores[%origin] : buffer -> view<[%slots]x[%drafts]x[%top]xf32>
+  %candidates = buffer.view %ids[%origin] : buffer -> view<[%slots]x[%drafts]x[%top]xi32>
+  %chosen = buffer.view %proposals[%origin] : buffer -> view<[%slots]x[%drafts]xi32>
+  %kept, %probability, %live = scf.for %row = [%zero to %limit step %one](%count = %zero : index, %confidence = %unity : f32, %continues = %true : i1) -> (index, f32, i1) {
+    %next_count, %next_confidence, %next_live = scf.if %continues -> (index, f32, i1) {
+      %selected = view.load %chosen[%slot, %row] : view<[%slots]x[%drafts]xi32> -> i32
+      // The merged top-k is sorted in descending score order.
+      %max = view.load %logits[%slot, %row, 0] : view<[%slots]x[%drafts]x[%top]xf32> -> f32
+      %normalizer, %numerator = scf.for %candidate = [%zero to %top step %one](%sum = %zero_f : f32, %mass = %zero_f : f32) -> (f32, f32) {
+        %logit = view.load %logits[%slot, %row, %candidate] : view<[%slots]x[%drafts]x[%top]xf32> -> f32
+        %id = view.load %candidates[%slot, %row, %candidate] : view<[%slots]x[%drafts]x[%top]xi32> -> i32
+        %shifted = scalar.subf %logit, %max : f32
+        %weight = scalar.expf %shifted : f32
+        %next_sum = scalar.addf %sum, %weight : f32
+        %matches = scalar.cmpi eq, %id, %selected : i32
+        %next_mass = scf.select %matches, %weight, %mass : f32
+        scf.yield %next_sum, %next_mass : f32, f32
+      }
+      %chance = scalar.divf %numerator, %normalizer : f32
+      %cumulative = scalar.mulf %confidence, %chance : f32
+      %above = scalar.cmpf oge, %cumulative, %floor : f32
+      %increased = index.add %count, %one : index
+      %retained = scf.select %above, %increased, %count : index
+      scf.yield %retained, %cumulative, %above : index, f32, i1
+    } else {
+      scf.yield %count, %confidence, %false : index, f32, i1
+    }
+    scf.yield %next_count, %next_confidence, %next_live : index, f32, i1
+  }
+  func.return %kept : index
+}
+
+// Compact the plain-I32 verifier packet in place before any target snapshot.
+// Packed begins and selected-output indices move left. Session identity,
+// positions, stop policy and descriptor order are invariant. The original
+// anchor remains live even if confidence rejects every proposal.
+func.def public inline @loom_port.dflash.compact_verifier(%capacity: index, %slots: index, %drafts: index, %top: index, %floor: f32, %epoch: buffer, %tokens: buffer, %scores: buffer, %ids: buffer, %proposals: buffer) {
+  %origin = index.constant 0 : offset
+  %descriptor_origin = index.constant 12 : offset
+  %options_origin = func.call @qwen38_packet_options_origin(%capacity) : (index) -> (offset)
+  %selection_origin = func.call @qwen38_packet_selection_origin(%capacity) : (index) -> (offset)
+  %identity_origin = func.call @qwen38_packet_identity_origin(%capacity) : (index) -> (offset)
+  %header = buffer.view %epoch[%origin] : buffer -> view<3xi32>
+  %descriptors = buffer.view %epoch[%descriptor_origin] : buffer -> view<[%capacity]x6xi32>
+  %options = buffer.view %epoch[%options_origin] : buffer -> view<[%capacity]x2xi32>
+  %selections = buffer.view %epoch[%selection_origin] : buffer -> view<[%capacity]xi32>
+  %identities = buffer.view %epoch[%identity_origin] : buffer -> view<[%capacity]x2xi32>
+  %inputs = buffer.view %tokens[%origin] : buffer -> view<[%capacity]xi32>
+  %chosen = buffer.view %proposals[%origin] : buffer -> view<[%slots]x[%drafts]xi32>
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %zero32 = scalar.constant 0 : i32
+  %generated_flag = scalar.constant 2 : i32
+  %absent = scalar.constant -1 : i32
+  %span_word = view.load %header[1] : view<3xi32> -> i32
+  %span_value = index.cast %span_word : i32 to index
+  %spans = index.assume %span_value [range(%span_value, 0, %capacity)] : index
+  %total, %outputs, %used_slots = scf.for %span = [%zero to %spans step %one](%cursor = %zero : index, %output = %zero : index, %slot_arg = %zero : index) -> (index, index, index) {
+    %mode = view.load %options[%span, 0] : view<[%capacity]x2xi32> -> i32
+    %generated = scalar.cmpi eq, %mode, %generated_flag : i32
+    %speculative = scalar.cmpi ne, %mode, %zero32 : i32
+    %length_word = view.load %descriptors[%span, 0] : view<[%capacity]x6xi32> -> i32
+    %length_value = index.cast %length_word : i32 to index
+    %length = index.assume %length_value [range(%length_value, 1, %capacity)] : index
+    %old_begin_word = view.load %descriptors[%span, 2] : view<[%capacity]x6xi32> -> i32
+    %old_begin = index.cast %old_begin_word : i32 to index
+    %old_selection_word = view.load %descriptors[%span, 5] : view<[%capacity]x6xi32> -> i32
+    %has_selection = scalar.cmpi sge, %old_selection_word, %zero32 : i32
+    %retained, %next_slot = scf.if %generated -> (index, index) {
+      %slot = index.assume %slot_arg [ge(%slot_arg, 0), lt(%slot_arg, %slots)] : index
+      %reserved = index.sub %length, %one : index
+      %limit = index.min %reserved, %drafts : index
+      %prefix = func.call @loom_port.dflash.confident_prefix(%slots, %drafts, %top, %slot, %limit, %floor, %scores, %ids, %proposals) : (index, index, index, index, index, f32, buffer, buffer, buffer) -> (index)
+      %live_length = index.add %prefix, %one : index
+      %next = index.add %slot, %one : index
+      scf.yield %live_length, %next : index, index
+    } else {
+      scf.yield %length, %slot_arg : index, index
+    }
+    scf.for %i = [%zero to %retained step %one] {
+      %source_value = index.add %old_begin, %i : index
+      %source = index.assume %source_value [ge(%source_value, 0), lt(%source_value, %capacity)] : index
+      %destination_value = index.add %cursor, %i : index
+      %destination = index.assume %destination_value [ge(%destination_value, 0), lt(%destination_value, %capacity)] : index
+      %nonanchor = index.cmp ne, %i, %zero : index
+      %is_proposal = scalar.andi %generated, %nonanchor : i1
+      %token = scf.if %is_proposal -> (i32) {
+        %slot = index.assume %slot_arg [ge(%slot_arg, 0), lt(%slot_arg, %slots)] : index
+        %candidate_value = index.sub %i, %one : index
+        %candidate = index.assume %candidate_value [ge(%candidate_value, 0), lt(%candidate_value, %drafts)] : index
+        %value = view.load %chosen[%slot, %candidate] : view<[%slots]x[%drafts]xi32> -> i32
+        scf.yield %value : i32
+      } else {
+        %value = view.load %inputs[%source] : view<[%capacity]xi32> -> i32
+        scf.yield %value : i32
+      }
+      view.store %token, %inputs[%destination] : i32, view<[%capacity]xi32>
+    }
+    %end = index.add %cursor, %retained : index
+    %selections_if_enabled = scf.select %speculative, %retained, %one : index
+    %selection_count = scf.select %has_selection, %selections_if_enabled, %zero : index
+    %selection_first = index.sub %end, %selection_count : index
+    %old_selection = index.cast %old_selection_word : i32 to index
+    scf.for %i = [%zero to %selection_count step %one] {
+      %src_value = index.add %old_selection, %i : index
+      %src = index.assume %src_value [ge(%src_value, 0), lt(%src_value, %capacity)] : index
+      %dst_value = index.add %output, %i : index
+      %dst = index.assume %dst_value [ge(%dst_value, 0), lt(%dst_value, %capacity)] : index
+      %identity = vector.load %identities[%src, 0] : view<[%capacity]x2xi32> -> vector<2xi32>
+      vector.store %identity, %identities[%dst, 0] : vector<2xi32>, view<[%capacity]x2xi32>
+      %position = index.add %selection_first, %i : index
+      %position_word = index.cast %position : index to i32
+      view.store %position_word, %selections[%dst] : i32, view<[%capacity]xi32>
+    }
+    %new_length = index.cast %retained : index to i32
+    %new_begin = index.cast %cursor : index to i32
+    %output_word = index.cast %output : index to i32
+    %new_selection = scf.select %has_selection, %output_word, %absent : i32
+    view.store %new_length, %descriptors[%span, 0] : i32, view<[%capacity]x6xi32>
+    view.store %new_begin, %descriptors[%span, 2] : i32, view<[%capacity]x6xi32>
+    view.store %new_selection, %descriptors[%span, 5] : i32, view<[%capacity]x6xi32>
+    %next_output = index.add %output, %selection_count : index
+    scf.yield %end, %next_output, %next_slot : index, index, index
+  }
+  %total_word = index.cast %total : index to i32
+  %output_word = index.cast %outputs : index to i32
+  view.store %total_word, %header[0] : i32, view<3xi32>
+  view.store %output_word, %header[2] : i32, view<3xi32>
+  func.return
+}
+
+kernel.def @loom_port.dflash.publish_compacted() {
+  %one = index.constant 1 : index
+  kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%one, %one, %one) : index
+} launch(%capacity: index, %slots: index, %drafts: index, %top: index, %floor: f32, %epoch: buffer, %tokens: buffer, %scores: buffer, %ids: buffer, %proposals: buffer) {
+  func.call @loom_port.dflash.compact_verifier(%capacity, %slots, %drafts, %top, %floor, %epoch, %tokens, %scores, %ids, %proposals) : (index, index, index, index, f32, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}

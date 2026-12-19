@@ -1,10 +1,11 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
-template.decl @llm.normalization.centered_row(%width: index, %capacity: index, %row: index, %epsilon: f32, %input: buffer, %gamma: buffer, %bias: buffer, %affine: i1, %output_origin: offset, %output: buffer)
+template.decl @llm.normalization.centered_row_topology(%threads: index, %subgroup_only: i1, %width: index, %capacity: index, %row: index, %epsilon: f32, %input: buffer, %gamma: buffer, %bias: buffer, %affine: i1, %output_origin: offset, %output: buffer)
 
-template.def<@llm.normalization.centered_row> device @llm_normalization_centered_row(%width: index, %capacity: index, %row: index, %epsilon: f32, %input: buffer, %gamma: buffer, %bias: buffer, %affine: i1, %output_origin: offset, %output: buffer) {
+template.def<@llm.normalization.centered_row_topology> device @llm_normalization_centered_row_topology(%threads: index, %subgroup_only: i1, %width: index, %capacity: index, %row: index, %epsilon: f32, %input: buffer, %gamma: buffer, %bias: buffer, %affine: i1, %output_origin: offset, %output: buffer) {
   %lane = kernel.workitem.id<x> : index
-  %step = index.constant 256 : index
+  %one = index.constant 1 : index
+  %single = index.cmp eq, %threads, %one : index
   %zero = scalar.constant 0.0 : f32
   %origin = index.constant 0 : offset
   %input_view = buffer.view %input[%origin] : buffer -> view<[%capacity]x[%width]xf32>
@@ -12,25 +13,53 @@ template.def<@llm.normalization.centered_row> device @llm_normalization_centered
   %output_view = buffer.view %output[%output_origin] : buffer -> view<[%width]xf32>
   %n32 = index.cast %width : index to i32
   %n = scalar.uitofp %n32 : i32 to f32
-  %partial_sum = scf.for %col = [%lane to %width step %step](%sum = %zero : f32) -> (f32) {
+  %partial_sum = scf.for %col = [%lane to %width step %threads](%sum = %zero : f32) -> (f32) {
     %v = view.load %input_view[%row, %col] : view<[%capacity]x[%width]xf32> -> f32
     %next = scalar.addf %sum, %v : f32
     scf.yield %next : f32
   }
-  %sum = kernel.workgroup.reduce<addf> %partial_sum : f32
+  %sum = scf.if %single -> (f32) {
+    scf.yield %partial_sum : f32
+  } else {
+    %reduced = scf.if %subgroup_only -> (f32) {
+      %value = kernel.subgroup.reduce<addf> %partial_sum : f32
+      scf.yield %value : f32
+    } else {
+      %value = kernel.workgroup.reduce<addf> %partial_sum : f32
+      scf.yield %value : f32
+    }
+    scf.yield %reduced : f32
+  }
   %mean = scalar.divf %sum, %n : f32
-  %partial_variance = scf.for %col = [%lane to %width step %step](%sum = %zero : f32) -> (f32) {
+  %partial_variance = scf.for %col = [%lane to %width step %threads](%sum = %zero : f32) -> (f32) {
     %v = view.load %input_view[%row, %col] : view<[%capacity]x[%width]xf32> -> f32
     %centered = scalar.subf %v, %mean : f32
     %square = scalar.mulf %centered, %centered : f32
     %next = scalar.addf %sum, %square : f32
     scf.yield %next : f32
   }
-  %total_variance = kernel.workgroup.reduce<addf> %partial_variance : f32
+  %total_variance = scf.if %single -> (f32) {
+    scf.yield %partial_variance : f32
+  } else {
+    %reduced = scf.if %subgroup_only -> (f32) {
+      %value = kernel.subgroup.reduce<addf> %partial_variance : f32
+      scf.yield %value : f32
+    } else {
+      %value = kernel.workgroup.reduce<addf> %partial_variance : f32
+      scf.yield %value : f32
+    }
+    scf.yield %reduced : f32
+  }
   %variance = scalar.divf %total_variance, %n : f32
   %biased = scalar.addf %variance, %epsilon : f32
-  %inverse = scalar.rsqrtf %biased : f32
-  scf.for %col = [%lane to %width step %step] {
+  %inverse = scf.if %subgroup_only -> (f32) {
+    %value = scalar.rsqrtf<afn> %biased : f32
+    scf.yield %value : f32
+  } else {
+    %value = scalar.rsqrtf %biased : f32
+    scf.yield %value : f32
+  }
+  scf.for %col = [%lane to %width step %threads] {
     %v = view.load %input_view[%row, %col] : view<[%capacity]x[%width]xf32> -> f32
     %g = view.load %gamma_view[%col] : view<[%width]xf32> -> f32
     %centered = scalar.subf %v, %mean : f32
@@ -46,6 +75,15 @@ template.def<@llm.normalization.centered_row> device @llm_normalization_centered
     }
     view.store %scaled, %output_view[%col] : f32, view<[%width]xf32>
   }
+  template.return
+}
+
+template.decl @llm.normalization.centered_row(%width: index, %capacity: index, %row: index, %epsilon: f32, %input: buffer, %gamma: buffer, %bias: buffer, %affine: i1, %output_origin: offset, %output: buffer)
+
+template.def<@llm.normalization.centered_row> device @llm_normalization_centered_row(%width: index, %capacity: index, %row: index, %epsilon: f32, %input: buffer, %gamma: buffer, %bias: buffer, %affine: i1, %output_origin: offset, %output: buffer) {
+  %threads = index.constant 256 : index
+  %subgroup_only = scalar.constant false : i1
+  template.apply<@llm.normalization.centered_row_topology>(%threads, %subgroup_only, %width, %capacity, %row, %epsilon, %input, %gamma, %bias, %affine, %output_origin, %output) : (index, i1, index, index, index, f32, buffer, buffer, buffer, i1, offset, buffer)
   template.return
 }
 

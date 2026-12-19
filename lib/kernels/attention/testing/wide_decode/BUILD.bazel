@@ -17,7 +17,7 @@ filegroup(
         "//lib/kernels/qwen:common/spans.loom",
         "//lib/kernels/qwen/attention:clear.loom",
         "//lib/kernels/qwen/attention:attention_spans.loom",
-        "//lib/kernels/qwen/attention:attention_split.loom",
+        "//lib/platforms/amdgpu/gfx11:attention_decode_qwen.loom",
         "//lib/kernels/qwen/attention:attention_prefill_wmma.loom",
         "//lib/programs/attention:decode_qwen.loom",
     ],

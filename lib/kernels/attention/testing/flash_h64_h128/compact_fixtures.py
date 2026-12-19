@@ -9,18 +9,31 @@ from pathlib import Path
 import sys
 
 
-def emit_case(out, width, visible, decode, paged=True, valid=True):
-    rows = 1 if decode else 17
-    active = (1 if decode else min(rows, visible)) if valid else 0
+def emit_case(
+    out,
+    width,
+    visible,
+    decode,
+    paged=True,
+    valid=True,
+    *,
+    prefill=17,
+    capacity=None,
+    heads=(4, 2),
+):
+    rows = 1 if decode else prefill
+    active = min(rows, visible, 17) if valid else 0
     base = visible - active
-    capacity = (visible + 63) // 64 * 64
-    kh, qh = 2, 4
+    qh, kh = heads
+    capacity = capacity if capacity is not None else (visible + 63) // 64 * 64
     kv_width = kh * width
     plane = capacity * kv_width
     args = ["control", "map", "query", "cache", "output"]
     mode = "decode" if decode else "prefill"
     layout = "mapped" if paged else "dense"
     name = f"compact_{mode}_h{width}_kv{visible}_{layout}" + ("" if valid else "_empty")
+    if prefill != 17:
+        name += f"_p{prefill}_c{capacity}"
     size = rows * qh * width
     scale = 1 / math.sqrt(width)
 
@@ -52,8 +65,8 @@ def emit_case(out, width, visible, decode, paged=True, valid=True):
   buffer.fill %nan, %output[%origin], %extent : f32""")
     out.end()
     out.func(name + ".expected", args)
-    out.view("output", size)
-    for row in range(rows):
+    out.zero("output", size)
+    for row in range(active):
         keys = base + row + 1
         for head in range(qh):
             kh_index = head // (qh // kh)
@@ -62,7 +75,7 @@ def emit_case(out, width, visible, decode, paged=True, valid=True):
             weight = math.exp(scale * (kh_index + 1) / 2)
             special = 1 + int(keys == visible and visible > 1)
             numerator = special * weight
-            factor = numerator / (keys - special + numerator) if row < active else 0
+            factor = numerator / (keys - special + numerator)
             for col in range(width):
                 value = (1 + (col % 11) + kh_index * 2) / 16
                 out.put(
@@ -127,6 +140,19 @@ kernel.decl @llm.platform.attention.flash2_compact_h64(%tokens:index,%heads:inde
     emit_case(out, 37, 63, False, paged=False)
     emit_case(out, 37, 63, False, paged=False, valid=False)
     emit_case(out, 37, 63, True, paged=False, valid=False)
+    # Compile the compact H48 path at the short and full prefill capacities.
+    # Keep the active rows bounded so the independent oracle stays small.
+    for prefill, capacity in ((8, 128), (512, 512), (512, 2048)):
+        for decode in (False, True):
+            emit_case(
+                out,
+                48,
+                capacity,
+                decode,
+                prefill=prefill,
+                capacity=capacity,
+                heads=(6, 6),
+            )
     Path(sys.argv[2]).write_text("".join(out.lines))
 
 

@@ -5,6 +5,14 @@ func.decl pure @loom_port.model.output_policy() -> (index)
 
 command.decl @loom_port.decoder.layer(%layer: index, %phase: index, %rows: index, %control_origin: offset) launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %map: buffer, %cache: buffer, %count: buffer)
 
+template.decl @loom_port.decoder.first_prepared(%phase: index, %rows: index, %control_origin: offset, %parameters: buffer, %normalized: buffer, %residual: buffer, %epoch: buffer, %map: buffer, %cache: buffer, %count: buffer)
+
+template.def<@loom_port.decoder.first_prepared> @loom_port_decoder_first_prepared_default(%phase: index, %rows: index, %control_origin: offset, %parameters: buffer, %normalized: buffer, %residual: buffer, %epoch: buffer, %map: buffer, %cache: buffer, %count: buffer) {
+  %zero = index.constant 0 : index
+  command.launch @loom_port.decoder.layer[%zero, %phase, %rows, %control_origin](%parameters, %residual, %epoch, %map, %cache, %count) : [index, index, index, offset](buffer, buffer, buffer, buffer, buffer, buffer)
+  template.return
+}
+
 kernel.decl @llm.epoch.snapshot_count() launch(%kind: index, %origin: offset, %packet: buffer, %count: buffer)
 
 template.decl @llm.embedding.ordinary_f32(%rows: index, %hidden: index, %vocabulary: index, %tag: index, %weight_bytes: index, %control_origin: offset, %epoch: buffer, %count: buffer, %ids: buffer, %weight: view<[%weight_bytes]xi8>, %output: view<[%rows]x[%hidden]xf32>)
@@ -24,14 +32,32 @@ template.def<@llm.decoder.post_embedding> @llm_decoder_post_embedding_identity(%
   template.return
 }
 
-template.decl @loom_port.decoder.run_layers(%rows: index, %hidden: index, %phase: index, %descriptor_origin: offset, %parameters: buffer, %residual: buffer, %epoch: buffer, %map: buffer, %cache: buffer, %count: buffer)
+template.decl @llm.decoder.initial_input(%rows: index, %hidden: index, %vocabulary: index, %tag: index, %weight_bytes: index, %control_origin: offset, %scale: f32, %epsilon: f32, %epoch: buffer, %parameters: buffer, %count: buffer, %ids: buffer, %weight: view<[%weight_bytes]xi8>, %gamma: view<[%hidden]xf32>, %residual: buffer) -> (i1, buffer)
 
-template.def<@loom_port.decoder.run_layers> @loom_port_decoder_run_layers(%rows: index, %hidden: index, %phase: index, %descriptor_origin: offset, %parameters: buffer, %residual: buffer, %epoch: buffer, %map: buffer, %cache: buffer, %count: buffer) {
+template.def<@llm.decoder.initial_input> @llm_decoder_initial_input(%rows: index, %hidden: index, %vocabulary: index, %tag: index, %weight_bytes: index, %control_origin: offset, %scale: f32, %epsilon: f32, %epoch: buffer, %parameters: buffer, %count: buffer, %ids: buffer, %weight: view<[%weight_bytes]xi8>, %gamma: view<[%hidden]xf32>, %residual: buffer) -> (i1, buffer) {
+  %origin = index.constant 0 : offset
+  %residual_view = buffer.view %residual[%origin] : buffer -> view<[%rows]x[%hidden]xf32>
+  template.apply<@llm.embedding.ordinary_f32>(%rows, %hidden, %vocabulary, %tag, %weight_bytes, %control_origin, %epoch, %count, %ids, %weight, %residual_view) : (index, index, index, index, index, offset, buffer, buffer, buffer, view<[%weight_bytes]xi8>, view<[%rows]x[%hidden]xf32>)
+  template.apply<@llm.decoder.post_embedding>(%rows, %hidden, %control_origin, %epoch, %parameters, %count, %residual) : (index, index, offset, buffer, buffer, buffer, buffer)
+  %no = scalar.constant false : i1
+  template.return %no, %residual : i1, buffer
+}
+
+template.decl @loom_port.decoder.run_layers(%rows: index, %hidden: index, %phase: index, %descriptor_origin: offset, %first_prepared: i1, %first_input: buffer, %parameters: buffer, %residual: buffer, %epoch: buffer, %map: buffer, %cache: buffer, %count: buffer)
+
+template.def<@loom_port.decoder.run_layers> @loom_port_decoder_run_layers(%rows: index, %hidden: index, %phase: index, %descriptor_origin: offset, %first_prepared: i1, %first_input: buffer, %parameters: buffer, %residual: buffer, %epoch: buffer, %map: buffer, %cache: buffer, %count: buffer) {
   %zero = index.constant 0 : index
   %one = index.constant 1 : index
   %layers = config.get @loom_port.model.layer_count : index
-  scf.for %layer = [%zero to %layers step %one] unroll {
-    command.launch @loom_port.decoder.layer[%layer, %phase, %rows, %descriptor_origin](%parameters, %residual, %epoch, %map, %cache, %count) : [index, index, index, offset](buffer, buffer, buffer, buffer, buffer, buffer)
+  scf.if %first_prepared {
+    template.apply<@loom_port.decoder.first_prepared>(%phase, %rows, %descriptor_origin, %parameters, %first_input, %residual, %epoch, %map, %cache, %count) : (index, index, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+    scf.for %layer = [%one to %layers step %one] unroll {
+      command.launch @loom_port.decoder.layer[%layer, %phase, %rows, %descriptor_origin](%parameters, %residual, %epoch, %map, %cache, %count) : [index, index, index, offset](buffer, buffer, buffer, buffer, buffer, buffer)
+    }
+  } else {
+    scf.for %layer = [%zero to %layers step %one] unroll {
+      command.launch @loom_port.decoder.layer[%layer, %phase, %rows, %descriptor_origin](%parameters, %residual, %epoch, %map, %cache, %count) : [index, index, index, offset](buffer, buffer, buffer, buffer, buffer, buffer)
+    }
   }
   template.return
 }
@@ -49,11 +75,12 @@ command.def @loom_port.model.execute(%rows: index) launch(%parameters: buffer, %
   %embedding_width = config.get @loom_port.model.hidden_size : index
   %embedding_vocab = config.get @loom_port.model.vocabulary_size : index
   %embedding_tag = config.get @loom_port.model.embedding_tag : index
-  %embedding_output = buffer.view %residual[%zero_offset] : buffer -> view<[%rows]x[%embedding_width]xf32>
-  template.apply<@llm.embedding.ordinary_f32>(%rows, %embedding_width, %embedding_vocab, %embedding_tag, %embedding_bytes, %descriptor_origin, %epoch, %count, %input_ids, %embedding, %embedding_output) : (index, index, index, index, index, offset, buffer, buffer, buffer, view<[%embedding_bytes]xi8>, view<[%rows]x[%embedding_width]xf32>)
-  template.apply<@llm.decoder.post_embedding>(%rows, %embedding_width, %descriptor_origin, %epoch, %parameters, %count, %residual) : (index, index, offset, buffer, buffer, buffer, buffer)
+  %embedding_scale = config.get @loom_port.model.embedding_scale : f32
+  %epsilon = config.get @loom_port.model.rms_epsilon : f32
+  %first_gamma = command.parameter %parameters, "blk.0.attn_norm.weight" : view<[%embedding_width]xf32>
+  %first_prepared, %first_input = template.apply<@llm.decoder.initial_input>(%rows, %embedding_width, %embedding_vocab, %embedding_tag, %embedding_bytes, %descriptor_origin, %embedding_scale, %epsilon, %epoch, %parameters, %count, %input_ids, %embedding, %first_gamma, %residual) : (index, index, index, index, index, offset, f32, f32, buffer, buffer, buffer, buffer, view<[%embedding_bytes]xi8>, view<[%embedding_width]xf32>, buffer) -> (i1, buffer)
   %hidden = config.get @loom_port.model.hidden_size : index
-  template.apply<@loom_port.decoder.run_layers>(%rows, %hidden, %phase, %descriptor_origin, %parameters, %residual, %epoch, %map, %cache, %count) : (index, index, index, offset, buffer, buffer, buffer, buffer, buffer, buffer)
+  template.apply<@loom_port.decoder.run_layers>(%rows, %hidden, %phase, %descriptor_origin, %first_prepared, %first_input, %parameters, %residual, %epoch, %map, %cache, %count) : (index, index, index, offset, i1, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   %vocab = config.get @loom_port.model.vocabulary_size : index
   %output_bytes = config.get @loom_port.model.output_weight_bytes : index
   %gamma = command.parameter %parameters, "output_norm.weight" : view<[%hidden]xf32>

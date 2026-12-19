@@ -23,6 +23,8 @@ kernel.decl @qwen4exp_hc_normalize(%enabled: i1, %rows: index, %bf16_gamma$33: i
 
 kernel.decl @qwen4exp_hc_down(%rows: index, %tag$39: index) launch(%tag$40: index, %capacity: index, %count: buffer, %input: buffer, %weight: buffer, %lowrank: buffer)
 
+kernel.decl @qwen4exp_hc_down_inject(%tag: index) launch(%weight_tag: index, %packed: i1, %capacity: index, %count: buffer, %normalized: buffer, %down: buffer, %injection_weight: buffer, %lowrank: buffer, %injection: buffer)
+
 kernel.decl @qwen4exp_hc_inject(%rows: index, %tag$47: index) launch(%tag$48: index, %packed: i1, %count: buffer, %normalized: buffer, %weight: buffer, %injection: buffer)
 
 kernel.decl @qwen4exp_hc_up_mix(%enabled: i1, %rows: index, %tag: index) launch(%capacity: index, %weight_tag: index, %count: buffer, %normalized: buffer, %lowrank: buffer, %weight: buffer, %mixed: buffer)
@@ -52,7 +54,9 @@ command.def @qwen4exp_hyperconnection_typed(%packed: i1, %prefill: i1, %down_tag
   %q8 = index.constant 8 : index
   %yes = scalar.constant true : i1
   %bf16_gamma = scalar.constant false : i1
-  kernel.launch @qwen4exp_hc_normalize[%yes, %T, %bf16_gamma](%bf16_gamma, %T, %count, %residual, %gamma, %normalized) : [i1, index, i1](i1, index, buffer, buffer, buffer, buffer)
+  %one = index.constant 1 : index
+  %launch_rows = scf.select %prefill, %T, %one : index
+  kernel.launch @qwen4exp_hc_normalize[%yes, %launch_rows, %bf16_gamma](%bf16_gamma, %T, %count, %residual, %gamma, %normalized) : [i1, index, i1](i1, index, buffer, buffer, buffer, buffer)
   %four = index.constant 4 : index
   %width = index.mul %E, %four : index
   %zero_base = index.constant 0 : offset
@@ -67,19 +71,23 @@ command.def @qwen4exp_hyperconnection_typed(%packed: i1, %prefill: i1, %down_tag
   %fast = scalar.andi %fast_down, %fast_up : i1
   %prefill_tile = scalar.andi %prefill, %tile_pair : i1
   %tiled = scalar.andi %prefill_tile, %fast : i1
-  scf.if %tiled {
-    %full_rows, %fallback_rows = func.call readonly @llm.projection.counted_q8_tile_rows(%T, %count) : (index, buffer) -> (index, index)
-    %elements = index.mul %T, %rank : index
-    %bytes = index.scale %elements, %f32_bytes : index, offset -> offset
-    %result = buffer.alloca<global> align(256) %bytes : buffer
-    %correction = buffer.alloca<global> align(256) %bytes : buffer
-    command.launch @llm.projection.counted_bf16_q8_products[%T, %full_rows, %width, %rank, %zero_base](%count, %normalized, %down, %result, %correction) : [index, index, index, index, offset](buffer, buffer, buffer, buffer, buffer)
-    kernel.launch @qwen4exp_hc_down_activate[%full_rows](%T, %result, %correction, %lowrank) : [index](index, buffer, buffer, buffer)
-    kernel.launch @qwen4exp_hc_down[%fallback_rows, %down_tag](%down_tag, %T, %count, %normalized, %down, %lowrank) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  scf.if %prefill {
+    scf.if %tiled {
+      %full_rows, %fallback_rows = func.call readonly @llm.projection.counted_q8_tile_rows(%T, %count) : (index, buffer) -> (index, index)
+      %elements = index.mul %T, %rank : index
+      %bytes = index.scale %elements, %f32_bytes : index, offset -> offset
+      %result = buffer.alloca<global> align(256) %bytes : buffer
+      %correction = buffer.alloca<global> align(256) %bytes : buffer
+      command.launch @llm.projection.counted_bf16_q8_products[%T, %full_rows, %width, %rank, %zero_base](%count, %normalized, %down, %result, %correction) : [index, index, index, index, offset](buffer, buffer, buffer, buffer, buffer)
+      kernel.launch @qwen4exp_hc_down_activate[%full_rows](%T, %result, %correction, %lowrank) : [index](index, buffer, buffer, buffer)
+      kernel.launch @qwen4exp_hc_down[%fallback_rows, %down_tag](%down_tag, %T, %count, %normalized, %down, %lowrank) : [index, index](index, index, buffer, buffer, buffer, buffer)
+    } else {
+      kernel.launch @qwen4exp_hc_down[%T, %down_tag](%down_tag, %T, %count, %normalized, %down, %lowrank) : [index, index](index, index, buffer, buffer, buffer, buffer)
+    }
+    kernel.launch @qwen4exp_hc_inject[%T, %down_tag](%down_tag, %packed, %count, %normalized, %injection_weight, %injection) : [index, index](index, i1, buffer, buffer, buffer, buffer)
   } else {
-    kernel.launch @qwen4exp_hc_down[%T, %down_tag](%down_tag, %T, %count, %normalized, %down, %lowrank) : [index, index](index, index, buffer, buffer, buffer, buffer)
+    kernel.launch @qwen4exp_hc_down_inject[%down_tag](%down_tag, %packed, %T, %count, %normalized, %down, %injection_weight, %lowrank, %injection) : [index](index, i1, index, buffer, buffer, buffer, buffer, buffer, buffer)
   }
-  kernel.launch @qwen4exp_hc_inject[%T, %down_tag](%down_tag, %packed, %count, %normalized, %injection_weight, %injection) : [index, index](index, i1, buffer, buffer, buffer, buffer)
   scf.if %tiled {
     %full_rows, %fallback_rows = func.call readonly @llm.projection.counted_q8_tile_rows(%T, %count) : (index, buffer) -> (index, index)
     %elements = index.mul %T, %width : index
@@ -90,7 +98,7 @@ command.def @qwen4exp_hyperconnection_typed(%packed: i1, %prefill: i1, %down_tag
     kernel.launch @qwen4exp_hc_up_mix_products[%full_rows](%T, %normalized, %result, %correction, %mixed) : [index](index, buffer, buffer, buffer, buffer)
     kernel.launch @qwen4exp_hc_up_mix[%yes, %fallback_rows, %q8](%T, %q8, %count, %normalized, %lowrank, %up, %mixed) : [i1, index, index](index, index, buffer, buffer, buffer, buffer, buffer)
   } else {
-    kernel.launch @qwen4exp_hc_up_mix[%yes, %T, %up_tag](%T, %up_tag, %count, %normalized, %lowrank, %up, %mixed) : [i1, index, index](index, index, buffer, buffer, buffer, buffer, buffer)
+    kernel.launch @qwen4exp_hc_up_mix[%yes, %launch_rows, %up_tag](%T, %up_tag, %count, %normalized, %lowrank, %up, %mixed) : [i1, index, index](index, index, buffer, buffer, buffer, buffer, buffer)
   }
   command.return
 }

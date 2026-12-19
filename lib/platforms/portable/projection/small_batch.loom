@@ -1,0 +1,128 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+target.decl @llm.platform.target.wave32
+
+func.decl pure @llm_portable_projection_grid(%columns: index, %wave: index) -> (index)
+
+func.decl @llm_portable_gemv_row(%rows: index, %width: index, %columns: index, %tag: index, %bytes: index, %subgroups: index, %count: buffer) -> (i1, index, index, offset)
+
+func.decl pure @llm_portable_gemv_sum16(%products: vector<16xf32>) -> (f32)
+
+func.decl @llm_portable_gemv_store(%rows: index, %columns: index, %row: index, %column: index, %partial: f32, %output: buffer)
+
+template.decl @llm.portable.projection.gemv_weights16(%tag: index, %weight: buffer, %origin: offset, %column: index, %wide_load: i1) -> (vector<16xf32>)
+
+// Each subgroup owns one output channel. Keep a partial sum per live token
+// while advancing through the weight row, so every decoded packet feeds the
+// whole batch. A single active prefix governs reads and writes.
+kernel.def target(@llm.platform.target.wave32) @llm.portable.gemv_batch(%columns: index) {
+  %one = index.constant 1 : index
+  %subgroups = index.constant 4 : index
+  %wave = target.subgroup.size : index
+  %threads = index.mul %wave, %subgroups : index
+  %groups = func.call pure @llm_portable_projection_grid(%columns, %subgroups) : (index, index) -> (index)
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%rows_arg: index, %width_arg: index, %columns: index, %tag: index, %bytes: index, %count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %rows = index.assume %rows_arg [range(%rows_arg, 2, 16)] : index
+  %width = index.assume %width_arg [range(%width_arg, 16, 65536), multiple_of(%width_arg, 16)] : index
+  %subgroups = index.constant 4 : index
+  %active, %unused, %column, %origin = func.call @llm_portable_gemv_row(%rows, %width, %columns, %tag, %bytes, %subgroups, %count) : (index, index, index, index, index, index, buffer) -> (i1, index, index, offset)
+  scf.if %active {
+    %zero = index.constant 0 : index
+    %one = index.constant 1 : index
+    %base = index.constant 0 : offset
+    %count_view = buffer.view %count[%base] : buffer -> view<1xi32>
+    %count_i32 = view.load %count_view[0] : view<1xi32> -> i32
+    %live_count = index.cast %count_i32 : i32 to index
+    %short = index.cmp ult, %live_count, %rows : index
+    %live = scf.select %short, %live_count, %rows : index
+    %packet = index.constant 16 : index
+    %lane = kernel.subgroup.lane.id : index
+    %wave = target.subgroup.size : index
+    %initial = index.mul %lane, %packet : index
+    %stride = index.mul %wave, %packet : index
+    %last = index.sub %width, %packet : index
+    %x = buffer.view %input[%base] : buffer -> view<[%rows]x[%width]xf32>
+    %zeros = vector.splatf 0.0 : vector<16xf32>
+    %narrow = scalar.constant false : i1
+    %products = scf.for %k = [%initial to %width step %stride](%acc = %zeros : vector<16xf32>) -> (vector<16xf32>) {
+      %depth = index.assume %k [le(%k, %last), multiple_of(%k, 16)] : index
+      %weights = scf.switch %tag -> (vector<16xf32>) {
+        case 1 {
+          %codec = index.constant 1 : index
+          %w = template.apply<@llm.portable.projection.gemv_weights16>(%codec, %weight, %origin, %depth, %narrow) : (index, buffer, offset, index, i1) -> (vector<16xf32>)
+          scf.yield %w : vector<16xf32>
+        }
+        case 8 {
+          %codec = index.constant 8 : index
+          %w = template.apply<@llm.portable.projection.gemv_weights16>(%codec, %weight, %origin, %depth, %narrow) : (index, buffer, offset, index, i1) -> (vector<16xf32>)
+          scf.yield %w : vector<16xf32>
+        }
+        case 12 {
+          %codec = index.constant 12 : index
+          %w = template.apply<@llm.portable.projection.gemv_weights16>(%codec, %weight, %origin, %depth, %narrow) : (index, buffer, offset, index, i1) -> (vector<16xf32>)
+          scf.yield %w : vector<16xf32>
+        }
+        case 13 {
+          %codec = index.constant 13 : index
+          %w = template.apply<@llm.portable.projection.gemv_weights16>(%codec, %weight, %origin, %depth, %narrow) : (index, buffer, offset, index, i1) -> (vector<16xf32>)
+          scf.yield %w : vector<16xf32>
+        }
+        case 14 {
+          %codec = index.constant 14 : index
+          %w = template.apply<@llm.portable.projection.gemv_weights16>(%codec, %weight, %origin, %depth, %narrow) : (index, buffer, offset, index, i1) -> (vector<16xf32>)
+          scf.yield %w : vector<16xf32>
+        }
+        case 30 {
+          %codec = index.constant 30 : index
+          %w = template.apply<@llm.portable.projection.gemv_weights16>(%codec, %weight, %origin, %depth, %narrow) : (index, buffer, offset, index, i1) -> (vector<16xf32>)
+          scf.yield %w : vector<16xf32>
+        }
+        default {
+          scf.yield %zeros : vector<16xf32>
+        }
+      }
+      %updated = scf.for %t = [%zero to %live step %one](%partial = %acc : vector<16xf32>) -> (vector<16xf32>) {
+        %row = index.assume %t [lt(%t, %rows), range(%t, 0, 15)] : index
+        %activations = vector.load %x[%row, %depth] : view<[%rows]x[%width]xf32> -> vector<16xf32>
+        %product = vector.mulf %weights, %activations : vector<16xf32>
+        %dot = func.call pure @llm_portable_gemv_sum16(%product) : (vector<16xf32>) -> (f32)
+        %prior = vector.extract %partial[%row] : vector<16xf32> -> f32
+        %sum = scalar.addf %prior, %dot : f32
+        %next = vector.insert %sum into %partial[%row] : f32, vector<16xf32>
+        scf.yield %next : vector<16xf32>
+      }
+      scf.yield %updated : vector<16xf32>
+    }
+    scf.for %t = [%zero to %live step %one] {
+      %row = index.assume %t [range(%t, 0, 15)] : index
+      %partial = vector.extract %products[%row] : vector<16xf32> -> f32
+      func.call @llm_portable_gemv_store(%rows, %columns, %row, %column, %partial, %output) : (index, index, index, index, f32, buffer)
+    }
+  }
+  kernel.return
+}
+
+kernel.decl @llm.portable.gemv(%tokens: index, %columns$98: index) launch(%rows: index, %width: index, %columns$101: index, %tag: index, %bytes: index, %count: buffer, %input: buffer, %weight: buffer, %output: buffer)
+
+template.decl @llm.portable.projection.gemv_dispatch(%wave64: index, %rows: index, %K: index, %N: index, %tag: index, %B: index, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer)
+
+template.def<@llm.portable.projection.gemv_dispatch> priority(5) @llm_portable_matrix_batch(%wave64: index, %rows: index, %K: index, %N: index, %tag: index, %B: index, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer) where [range(%rows, 2, 16)] {
+  %yes = scalar.constant true : i1
+  %no = scalar.constant false : i1
+  %supported = scf.lookup %tag {
+    1 = (%yes),
+    8 = (%yes),
+    12 = (%yes),
+    13 = (%yes),
+    14 = (%yes),
+    30 = (%yes)
+  } default(%no) : i1
+  scf.if %supported {
+    kernel.launch @llm.portable.gemv_batch[%N](%rows, %K, %N, %tag, %B, %count, %input, %weight, %output) : [index](index, index, index, index, index, buffer, buffer, view<[%B]xi8>, buffer)
+  } else {
+    kernel.launch @llm.portable.gemv[%rows, %N](%rows, %K, %N, %tag, %B, %count, %input, %weight, %output) : [index, index](index, index, index, index, index, buffer, buffer, view<[%B]xi8>, buffer)
+  }
+  template.return
+}

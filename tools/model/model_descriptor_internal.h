@@ -212,6 +212,9 @@ void ReadArchitecture(const Loader &, ModelDescriptor &,
 void ReadDecoderExpertsForArchitecture(const Loader &, ModelDescriptor &,
                                        const ArchitectureSpec &);
 
+void BindDecoderExperts(const Loader &, const ModelDescriptor &,
+                        const ArchitectureSpec &, LayerDescriptor &);
+
 void ReadVisionLanguageTextFacts(const Loader &, ModelDescriptor &,
                                  bool interleaved);
 const char *PaddedTensorSuffix(std::string_view, bool);
@@ -224,6 +227,7 @@ void BindPaddedDecoderLayer(const Loader &, const ModelDescriptor &,
 void ReadGatedDeltaFacts(const Loader &, ModelDescriptor &, bool);
 void BindGatedDeltaLayer(const Loader &, const ModelDescriptor &,
                          LayerDescriptor &, bool);
+void ReadMistral5(const Loader &, ModelDescriptor &, const ArchitectureSpec &);
 void ReadNemotronH(const Loader &, ModelDescriptor &, const ArchitectureSpec &);
 } // namespace hrx::model::internal
 #endif

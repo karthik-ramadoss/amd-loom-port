@@ -1,0 +1,46 @@
+# Copyright 2026 AMD ROCm™ Software
+# SPDX-License-Identifier: MIT
+
+load("//build_tools:loom_merge.bzl", "loom_merge")
+
+package(default_visibility = ["//visibility:public"])
+
+loom_merge(
+    name = "projection",
+    srcs = [
+        "projection.loom",
+        "//lib/kernels/projection:storage_f16.loom",
+        "//lib/platforms/portable/projection:sources",
+    ],
+)
+
+loom_merge(
+    name = "bookends",
+    srcs = ["bookends.loom"],
+)
+
+loom_merge(
+    name = "bookends_testing",
+    testonly = True,
+    srcs = [
+        ":bookends",
+        "//lib/kernels/embedding:ordinary_f32_sources",
+    ],
+)
+
+# Dense projection, attention, and rotary closure shared by wave32 targets.
+loom_merge(
+    name = "dense",
+    srcs = [
+        ":projection",
+        ":bookends",
+        "dflash.loom",
+        "normalization.loom",
+        "//lib/kernels/attention:descriptor.loom",
+        "//lib/kernels/experts:grouped_geometry.loom",
+        "//lib/platforms/portable/attention:minicpm3_latent.loom",
+        "//lib/platforms/portable/attention:implementation",
+        "//lib/platforms/portable/attention:ordinary_rope",
+        "//lib/platforms/portable/projection:dense_composition",
+    ],
+)

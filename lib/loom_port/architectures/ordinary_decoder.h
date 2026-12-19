@@ -57,6 +57,9 @@ bool EmitGatedDeltaFacts(Producer &, const model::ModelDescriptor &,
                          const model::ArchitectureSpec &,
                          const OrdinaryLayout &,
                          const OrdinaryEmbeddingFacts &);
+bool EmitMistral5Facts(Producer &, const model::ModelDescriptor &,
+                       const ConfigurationSettings &,
+                       const model::ArchitectureSpec &);
 bool EmitNemotronHFacts(Producer &, const model::ModelDescriptor &,
                         const ConfigurationSettings &,
                         const model::ArchitectureSpec &, const OrdinaryLayout &,

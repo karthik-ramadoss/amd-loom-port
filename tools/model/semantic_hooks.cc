@@ -183,11 +183,11 @@ void ReadNemotronH(const Loader &l, ModelDescriptor &m,
       d.attention_ordinal = attention_ordinal++;
       const auto Q = Product(d.query_heads, H);
       const auto KV = Product(d.kv_heads, H);
-      bind("query", "attn_q.weight", {E, Q}, {2, 6, 8, 12, 13, 14});
-      bind("key", "attn_k.weight", {E, KV}, {2, 6, 8, 12, 13, 14});
-      bind("value", "attn_v.weight", {E, KV}, {2, 6, 8, 12, 13, 14});
+      bind("query", "attn_q.weight", {E, Q}, {2, 6, 7, 8, 12, 13, 14});
+      bind("key", "attn_k.weight", {E, KV}, {2, 6, 7, 8, 12, 13, 14});
+      bind("value", "attn_v.weight", {E, KV}, {2, 6, 7, 8, 12, 13, 14});
       bind("attention_output", "attn_output.weight", {Q, E},
-           {2, 6, 8, 12, 13, 14});
+           {2, 6, 7, 8, 12, 13, 14});
       continue;
     }
     if (d.feed_forward_width) {
@@ -206,9 +206,9 @@ void ReadNemotronH(const Loader &l, ModelDescriptor &m,
                   {experts.feed_forward_width, E, experts.expert_count},
                   formats.expert_down);
       bind("shared_up", "ffn_up_shexp.weight",
-           {E, experts.shared_feed_forward_width}, {8});
+           {E, experts.shared_feed_forward_width}, {6, 7, 8});
       bind("shared_down", "ffn_down_shexp.weight",
-           {experts.shared_feed_forward_width, E}, {8});
+           {experts.shared_feed_forward_width, E}, {6, 7, 8});
       continue;
     }
     d.kind = LayerKind::kMamba2;
@@ -223,7 +223,7 @@ void ReadNemotronH(const Loader &l, ModelDescriptor &m,
     bind("mamba_skip", "ssm_d", {1, s.value_heads}, {0});
     bind("mamba_norm", "ssm_norm.weight",
          {s.inner_width / s.key_heads, s.key_heads}, {0});
-    bind("mamba_output", "ssm_out.weight", {s.inner_width, E}, {8, 12});
+    bind("mamba_output", "ssm_out.weight", {s.inner_width, E}, {8, 12, 14});
   }
   if (!attention_ordinal || !recurrent_ordinal)
     l.Fail("Nemotron requires attention and Mamba2 layers");

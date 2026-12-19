@@ -1,7 +1,7 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 // Model-specific policy for the shared sink-attention stage.
-kernel.decl @llm.decoder.prepare_qk_bias_yarn_h64(%rows: index, %heads: index) launch(%capacity: index, %step: f32, %factor: f32, %low: f32, %high: f32, %amplitude: f32, %origin: offset, %epoch: buffer, %projection: buffer, %bias: buffer, %output: buffer)
+kernel.decl @llm.decoder.prepare_qk_bias_yarn_h64(%rows: index, %heads: index) launch(%rows_arg: index, %heads_arg: index, %capacity: index, %step: f32, %factor: f32, %low: f32, %high: f32, %amplitude: f32, %origin: offset, %epoch: buffer, %projection: buffer, %bias: buffer, %output: buffer)
 
 kernel.decl @llm.decoder.publish_kv_h64(%rows: index, %heads: index) launch(%layer: index, %layers: index, %capacity: index, %pool: index, %cache_base: offset, %control_origin: offset, %map_origin: offset, %epoch: buffer, %map: buffer, %key: buffer, %value: buffer, %cache: buffer)
 
@@ -27,8 +27,8 @@ template.def<@llm.decoder.sink_attention.prepare_and_publish> @gptoss.sink_atten
   %qbias = command.parameter %parameters, "blk.{}.attn_q.bias"[%layer] : view<[%qwidth]xf32>
   %kbias = command.parameter %parameters, "blk.{}.attn_k.bias"[%layer] : view<[%kv]xf32>
   %vbias = command.parameter %parameters, "blk.{}.attn_v.bias"[%layer] : view<[%kv]xf32>
-  kernel.launch @llm.decoder.prepare_qk_bias_yarn_h64[%rows, %qh](%capacity, %step, %factor, %low, %high, %amplitude, %control_origin, %epoch, %q, %qbias, %query) : [index, index](index, f32, f32, f32, f32, f32, offset, buffer, buffer, view<[%qwidth]xf32>, buffer)
-  kernel.launch @llm.decoder.prepare_qk_bias_yarn_h64[%rows, %kh](%capacity, %step, %factor, %low, %high, %amplitude, %control_origin, %epoch, %k, %kbias, %key) : [index, index](index, f32, f32, f32, f32, f32, offset, buffer, buffer, view<[%kv]xf32>, buffer)
+  kernel.launch @llm.decoder.prepare_qk_bias_yarn_h64[%rows, %qh](%rows, %qh, %capacity, %step, %factor, %low, %high, %amplitude, %control_origin, %epoch, %q, %qbias, %query) : [index, index](index, index, index, f32, f32, f32, f32, f32, offset, buffer, buffer, view<[%qwidth]xf32>, buffer)
+  kernel.launch @llm.decoder.prepare_qk_bias_yarn_h64[%rows, %kh](%rows, %kh, %capacity, %step, %factor, %low, %high, %amplitude, %control_origin, %epoch, %k, %kbias, %key) : [index, index](index, index, index, f32, f32, f32, f32, f32, offset, buffer, buffer, view<[%kv]xf32>, buffer)
   kernel.launch @llm.decoder.add_bias_active[%rows, %kv](%kv, %count, %vbias, %v) : [index, index](index, buffer, view<[%kv]xf32>, buffer)
   kernel.launch @llm.decoder.publish_kv_h64[%rows, %kh](%layer, %layers, %capacity, %pool, %cache_base, %control_origin, %map_origin, %epoch, %map, %key, %v, %cache) : [index, index](index, index, index, index, offset, offset, offset, buffer, buffer, buffer, buffer, buffer)
   template.return %window : index

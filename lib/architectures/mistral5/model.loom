@@ -1,0 +1,464 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+config.decl @mistral5.layer_state_bytes : offset
+
+config.decl @mistral5.split_convolution : index
+
+config.decl @mistral5.baked_residual : index
+
+config.decl @mistral5.gdp_baked_decay : index
+
+func.decl pure @mistral5.layer(%layer: index) -> (index, index, index, index, index)
+
+func.decl pure @mistral5.attention_control_origin() -> (offset)
+
+func.decl pure @llm.projection.matrix_output_rows(%rows: index) -> (index)
+
+func.decl pure @loom_port.model.output_policy() -> (index)
+
+func.decl pure @mistral5.shape.query(%layer: index) -> (index, index)
+
+func.decl pure @mistral5.shape.key(%layer: index) -> (index, index)
+
+func.decl pure @mistral5.shape.value(%layer: index) -> (index, index)
+
+func.decl pure @mistral5.shape.attention_output(%layer: index) -> (index, index)
+
+func.decl pure @mistral5.shape.gdp_gate(%layer: index) -> (index, index)
+
+func.decl pure @mistral5.shape.gdp_decay(%layer: index) -> (index, index)
+
+func.decl pure @mistral5.shape.gdp_beta(%layer: index) -> (index, index)
+
+func.decl pure @mistral5.shape.index_query(%layer: index) -> (index, index)
+
+func.decl pure @mistral5.shape.index_key(%layer: index) -> (index, index)
+
+func.decl pure @mistral5.shape.index_weights(%layer: index) -> (index, index)
+
+func.decl pure @mistral5.shape.ffn_up(%layer: index) -> (index, index)
+
+func.decl pure @mistral5.shape.ffn_down(%layer: index) -> (index, index)
+
+func.decl pure @mistral5.shape.expert_latent_down(%layer: index) -> (index, index)
+
+func.decl pure @mistral5.shape.expert_latent_up(%layer: index) -> (index, index)
+
+func.decl pure @mistral5.shape.expert_up(%layer: index) -> (index, index)
+
+func.decl pure @mistral5.shape.expert_down(%layer: index) -> (index, index)
+
+func.decl pure @mistral5.shape.shared_up(%layer: index) -> (index, index)
+
+func.decl pure @mistral5.shape.shared_down(%layer: index) -> (index, index)
+
+template.decl @mistral5.weight.query(%layer: index, %parameters: buffer) -> (buffer)
+
+template.decl @mistral5.weight.key(%layer: index, %parameters: buffer) -> (buffer)
+
+template.decl @mistral5.weight.value(%layer: index, %parameters: buffer) -> (buffer)
+
+template.decl @mistral5.weight.attention_output(%layer: index, %parameters: buffer) -> (buffer)
+
+template.decl @mistral5.weight.gdp_gate(%layer: index, %parameters: buffer) -> (buffer)
+
+template.decl @mistral5.weight.gdp_decay(%layer: index, %parameters: buffer) -> (buffer)
+
+template.decl @mistral5.weight.gdp_beta(%layer: index, %parameters: buffer) -> (buffer)
+
+template.decl @mistral5.weight.index_query(%layer: index, %parameters: buffer) -> (buffer)
+
+template.decl @mistral5.weight.index_key(%layer: index, %parameters: buffer) -> (buffer)
+
+template.decl @mistral5.weight.index_weights(%layer: index, %parameters: buffer) -> (buffer)
+
+template.decl @mistral5.weight.ffn_up(%layer: index, %parameters: buffer) -> (buffer)
+
+template.decl @mistral5.weight.ffn_down(%layer: index, %parameters: buffer) -> (buffer)
+
+template.decl @mistral5.weight.expert_latent_down(%layer: index, %parameters: buffer) -> (buffer)
+
+template.decl @mistral5.weight.expert_latent_up(%layer: index, %parameters: buffer) -> (buffer)
+
+template.decl @mistral5.weight.expert_up(%layer: index, %parameters: buffer) -> (buffer)
+
+template.decl @mistral5.weight.expert_down(%layer: index, %parameters: buffer) -> (buffer)
+
+template.decl @mistral5.weight.shared_up(%layer: index, %parameters: buffer) -> (buffer)
+
+template.decl @mistral5.weight.shared_down(%layer: index, %parameters: buffer) -> (buffer)
+
+template.decl @mistral5.weight.gdp_query_convolution(%layer: index, %parameters: buffer) -> (buffer)
+
+template.decl @mistral5.weight.gdp_key_convolution(%layer: index, %parameters: buffer) -> (buffer)
+
+template.decl @mistral5.weight.gdp_value_convolution(%layer: index, %parameters: buffer) -> (buffer)
+
+template.decl @mistral5.weight.gdp_convolution(%layer: index, %parameters: buffer) -> (buffer)
+
+template.decl @mistral5.weight.gdp_decay_base(%layer: index, %parameters: buffer) -> (buffer)
+
+template.decl @mistral5.weight.gdp_decay_bias(%layer: index, %parameters: buffer) -> (buffer)
+
+template.decl @mistral5.weight.gdp_output_norm(%layer: index, %parameters: buffer) -> (buffer)
+
+template.decl @mistral5.weight.index_query_norm(%layer: index, %parameters: buffer) -> (buffer)
+
+template.decl @mistral5.weight.index_query_norm_bias(%layer: index, %parameters: buffer) -> (buffer)
+
+template.decl @mistral5.weight.index_key_norm(%layer: index, %parameters: buffer) -> (buffer)
+
+template.decl @mistral5.weight.index_key_norm_bias(%layer: index, %parameters: buffer) -> (buffer)
+
+template.decl @mistral5.weight.input_norm(%layer: index, %parameters: buffer) -> (buffer)
+
+template.decl @mistral5.weight.mixer_read(%layer: index, %parameters: buffer) -> (buffer)
+
+template.decl @mistral5.weight.mixer_write(%layer: index, %parameters: buffer) -> (buffer)
+
+template.decl @mistral5.weight.mixer_retention(%layer: index, %parameters: buffer) -> (buffer)
+
+template.decl @mistral5.weight.mixer_retention_matrix(%layer: index, %parameters: buffer) -> (buffer)
+
+template.decl @mistral5.weight.ffn_norm(%layer: index, %parameters: buffer) -> (buffer)
+
+template.decl @mistral5.weight.ffn_read(%layer: index, %parameters: buffer) -> (buffer)
+
+template.decl @mistral5.weight.ffn_write(%layer: index, %parameters: buffer) -> (buffer)
+
+template.decl @mistral5.weight.ffn_retention(%layer: index, %parameters: buffer) -> (buffer)
+
+template.decl @mistral5.weight.ffn_retention_matrix(%layer: index, %parameters: buffer) -> (buffer)
+
+template.decl @mistral5.weight.expert_router(%layer: index, %parameters: buffer) -> (buffer)
+
+template.decl @mistral5.weight.expert_correction_bias(%layer: index, %parameters: buffer) -> (buffer)
+
+template.decl @mistral5.weight.expert_latent_norm(%layer: index, %parameters: buffer) -> (buffer)
+
+template.decl @mistral5.weight.expert_shortcut_read(%layer: index, %parameters: buffer) -> (buffer)
+
+template.decl @mistral5.weight.expert_shortcut_norm(%layer: index, %parameters: buffer) -> (buffer)
+
+template.decl @mistral5.final_read(%parameters: buffer) -> (buffer)
+
+template.decl @llm.projection.matrix(%rows: index, %input_width: index, %output_width: index, %tag: index, %weight_bytes: index, %count: buffer, %input: buffer, %weight: view<[%weight_bytes]xi8>, %output: buffer)
+
+template.decl @llm.mistral5.wide_residual_seed(%rows: index, %width: index, %count: buffer, %input: buffer, %state: buffer)
+
+template.decl @llm.mistral5.wide_residual(%rows: index, %width: index, %mode: index, %encoding: index, %baked_read: i1, %epsilon: f32, %count: buffer, %update: buffer, %read_weights: buffer, %write_weights: buffer, %retention: buffer, %gamma: buffer, %state: buffer, %output: buffer)
+
+template.decl @llm.embedding.ordinary_f32(%rows: index, %hidden: index, %vocabulary: index, %tag: index, %weight_bytes: index, %control_origin: offset, %epoch: buffer, %count: buffer, %ids: buffer, %weight: view<[%weight_bytes]xi8>, %output: view<[%rows]x[%hidden]xf32>)
+
+template.decl @llm.output.last_greedy(%capacity: index, %begin: index, %origin: offset, %hidden: index, %vocab: index, %weight_bytes: index, %policy: index, %weight_tag: index, %input: buffer, %control: buffer, %gamma: view<[%hidden]xf32>, %weight: view<[%weight_bytes]xi8>, %token: buffer)
+
+command.decl @mistral5.gdp(%tokens: index, %spans: index, %heads: index, %kd: index, %vd: index, %updates: index, %layer: offset, %q_weight_at: offset, %k_weight_at: offset, %v_weight_at: offset, %epsilon: f32, %baked_decay: i1) launch(%epoch: buffer, %rows: buffer, %query: buffer, %key: buffer, %value: buffer, %decays: buffer, %betas: buffer, %gate: buffer, %q_weight: buffer, %k_weight: buffer, %v_weight: buffer, %a: buffer, %bias: buffer, %norm: buffer, %state: buffer, %output: buffer)
+
+template.decl @mistral5.projected_sparse_attention(%rows: index, %hidden: index, %capacity: index, %pool: index, %stride: index, %control_origin: offset, %map_origin: offset, %index_origin: offset, %key_origin: offset, %value_origin: offset, %q_tag: index, %q_bytes: index, %k_tag: index, %k_bytes: index, %w_tag: index, %w_bytes: index, %control: buffer, %count: buffer, %map: buffer, %input: buffer, %q_gamma: buffer, %q_bias: buffer, %k_gamma: buffer, %k_bias: buffer, %wq: view<[%q_bytes]xi8>, %wk: view<[%k_bytes]xi8>, %ww: view<[%w_bytes]xi8>, %query: buffer, %key: buffer, %value: buffer, %arena: buffer, %selected: buffer, %output: buffer)
+
+template.decl @llm.mistral5.dense_relu2(%C: index, %D: index, %F: index, %up_tag: index, %down_tag: index, %UB: index, %DB: index, %count: buffer, %input: buffer, %up: view<[%UB]xi8>, %down: view<[%DB]xi8>, %output: buffer)
+
+template.decl @llm.mistral5.latent_relu2_moe(%C: index, %H: index, %L: index, %F: index, %X: index, %T: index, %h2l_tag: index, %l2h_tag: index, %expert_up_tag: index, %expert_down_tag: index, %shared_up_tag: index, %shared_down_tag: index, %H2LB: index, %L2HB: index, %EUB: index, %EDB: index, %SUB: index, %SDB: index, %count: buffer, %input: buffer, %shortcut: buffer, %router: view<[%X]x[%H]xf32>, %bias: view<[%X]xf32>, %h2l: view<[%H2LB]xi8>, %latent_gamma: buffer, %l2h: view<[%L2HB]xi8>, %expert_up: view<[%EUB]xi8>, %expert_down: view<[%EDB]xi8>, %shared_up: view<[%SUB]xi8>, %shared_down: view<[%SDB]xi8>, %output: buffer)
+
+// The descriptor chooses the physical tensor layout. The GDP state is
+// independent of the mixer's position in the hybrid block sequence.
+command.def @mistral5.gdp_mixer(%layer: index, %ordinal: index, %rows: index) launch(%parameters: buffer, %input: buffer, %epoch: buffer, %row_table: buffer, %state: buffer, %output: buffer) {
+  %zero = index.constant 0 : index
+  %zero_offset = index.constant 0 : offset
+  %one = index.constant 1 : index
+  %hidden = config.get @loom_port.model.hidden_size : index
+  %epsilon = config.get @loom_port.model.rms_epsilon : f32
+  %heads = index.constant 24 : index
+  %kd = index.constant 128 : index
+  %vd = index.constant 64 : index
+  %updates = index.constant 3 : index
+  %qw = index.mul %heads, %kd : index
+  %kw = index.mul %qw, %updates : index
+  %ow = index.mul %heads, %vd : index
+  %vw = index.mul %ow, %updates : index
+  %bw = index.mul %heads, %updates : index
+  %four = index.constant 4 : offset
+  %q_stride = index.scale %qw, %four : index, offset -> offset
+  %k_stride = index.scale %kw, %four : index, offset -> offset
+  %v_stride = index.scale %vw, %four : index, offset -> offset
+  %out_stride = index.scale %ow, %four : index, offset -> offset
+  %a_stride = index.scale %heads, %four : index, offset -> offset
+  %beta_stride = index.scale %bw, %four : index, offset -> offset
+  %physical = func.call pure @llm.projection.matrix_output_rows(%rows) : (index) -> (index)
+  %q_size = index.scale %physical, %q_stride : index, offset -> offset
+  %q = buffer.alloca<global> align(256) %q_size : buffer
+  %k_size = index.scale %physical, %k_stride : index, offset -> offset
+  %k = buffer.alloca<global> align(256) %k_size : buffer
+  %v_size = index.scale %physical, %v_stride : index, offset -> offset
+  %v = buffer.alloca<global> align(256) %v_size : buffer
+  %gate_size = index.scale %physical, %out_stride : index, offset -> offset
+  %gate = buffer.alloca<global> align(256) %gate_size : buffer
+  %mixed_size = index.scale %physical, %out_stride : index, offset -> offset
+  %mixed = buffer.alloca<global> align(256) %mixed_size : buffer
+  %decay_size = index.scale %physical, %a_stride : index, offset -> offset
+  %decay = buffer.alloca<global> align(256) %decay_size : buffer
+  %beta_size = index.scale %physical, %beta_stride : index, offset -> offset
+  %beta = buffer.alloca<global> align(256) %beta_size : buffer
+  %q_tag, %q_bytes = func.call pure @mistral5.shape.query(%layer) : (index) -> (index, index)
+  %q_raw = template.apply<@mistral5.weight.query>(%layer, %parameters) : (index, buffer) -> (buffer)
+  %q_w = buffer.view %q_raw[%zero_offset] : buffer -> view<[%q_bytes]xi8>
+  template.apply<@llm.projection.matrix>(%rows, %hidden, %qw, %q_tag, %q_bytes, %epoch, %input, %q_w, %q) : (index, index, index, index, index, buffer, buffer, view<[%q_bytes]xi8>, buffer)
+  %k_tag, %k_bytes = func.call pure @mistral5.shape.key(%layer) : (index) -> (index, index)
+  %k_raw = template.apply<@mistral5.weight.key>(%layer, %parameters) : (index, buffer) -> (buffer)
+  %k_w = buffer.view %k_raw[%zero_offset] : buffer -> view<[%k_bytes]xi8>
+  template.apply<@llm.projection.matrix>(%rows, %hidden, %kw, %k_tag, %k_bytes, %epoch, %input, %k_w, %k) : (index, index, index, index, index, buffer, buffer, view<[%k_bytes]xi8>, buffer)
+  %v_tag, %v_bytes = func.call pure @mistral5.shape.value(%layer) : (index) -> (index, index)
+  %v_raw = template.apply<@mistral5.weight.value>(%layer, %parameters) : (index, buffer) -> (buffer)
+  %v_w = buffer.view %v_raw[%zero_offset] : buffer -> view<[%v_bytes]xi8>
+  template.apply<@llm.projection.matrix>(%rows, %hidden, %vw, %v_tag, %v_bytes, %epoch, %input, %v_w, %v) : (index, index, index, index, index, buffer, buffer, view<[%v_bytes]xi8>, buffer)
+  %gate_tag, %gate_bytes = func.call pure @mistral5.shape.gdp_gate(%layer) : (index) -> (index, index)
+  %gate_raw = template.apply<@mistral5.weight.gdp_gate>(%layer, %parameters) : (index, buffer) -> (buffer)
+  %gate_w = buffer.view %gate_raw[%zero_offset] : buffer -> view<[%gate_bytes]xi8>
+  template.apply<@llm.projection.matrix>(%rows, %hidden, %ow, %gate_tag, %gate_bytes, %epoch, %input, %gate_w, %gate) : (index, index, index, index, index, buffer, buffer, view<[%gate_bytes]xi8>, buffer)
+  %decay_tag, %decay_bytes = func.call pure @mistral5.shape.gdp_decay(%layer) : (index) -> (index, index)
+  %decay_raw = template.apply<@mistral5.weight.gdp_decay>(%layer, %parameters) : (index, buffer) -> (buffer)
+  %decay_w = buffer.view %decay_raw[%zero_offset] : buffer -> view<[%decay_bytes]xi8>
+  template.apply<@llm.projection.matrix>(%rows, %hidden, %heads, %decay_tag, %decay_bytes, %epoch, %input, %decay_w, %decay) : (index, index, index, index, index, buffer, buffer, view<[%decay_bytes]xi8>, buffer)
+  %beta_tag, %beta_bytes = func.call pure @mistral5.shape.gdp_beta(%layer) : (index) -> (index, index)
+  %beta_raw = template.apply<@mistral5.weight.gdp_beta>(%layer, %parameters) : (index, buffer) -> (buffer)
+  %beta_w = buffer.view %beta_raw[%zero_offset] : buffer -> view<[%beta_bytes]xi8>
+  template.apply<@llm.projection.matrix>(%rows, %hidden, %bw, %beta_tag, %beta_bytes, %epoch, %input, %beta_w, %beta) : (index, index, index, index, index, buffer, buffer, view<[%beta_bytes]xi8>, buffer)
+  %gdp_decay_base = template.apply<@mistral5.weight.gdp_decay_base>(%layer, %parameters) : (index, buffer) -> (buffer)
+  %gdp_decay_bias = template.apply<@mistral5.weight.gdp_decay_bias>(%layer, %parameters) : (index, buffer) -> (buffer)
+  %gdp_output_norm = template.apply<@mistral5.weight.gdp_output_norm>(%layer, %parameters) : (index, buffer) -> (buffer)
+  %state_stride = config.get @mistral5.layer_state_bytes : offset
+  %origin = index.scale %ordinal, %state_stride : index, offset -> offset
+  %decay_flag = config.get @mistral5.gdp_baked_decay : index
+  %baked_decay = index.cmp ne, %decay_flag, %zero : index
+  %split_flag = config.get @mistral5.split_convolution : index
+  %split = index.cmp ne, %split_flag, %zero : index
+  scf.if %split {
+    %query_conv = template.apply<@mistral5.weight.gdp_query_convolution>(%layer, %parameters) : (index, buffer) -> (buffer)
+    %key_conv = template.apply<@mistral5.weight.gdp_key_convolution>(%layer, %parameters) : (index, buffer) -> (buffer)
+    %value_conv = template.apply<@mistral5.weight.gdp_value_convolution>(%layer, %parameters) : (index, buffer) -> (buffer)
+    command.launch @mistral5.gdp[%rows, %one, %heads, %kd, %vd, %updates, %origin, %zero_offset, %zero_offset, %zero_offset, %epsilon, %baked_decay](%epoch, %row_table, %q, %k, %v, %decay, %beta, %gate, %query_conv, %key_conv, %value_conv, %gdp_decay_base, %gdp_decay_bias, %gdp_output_norm, %state, %mixed) : [index, index, index, index, index, index, offset, offset, offset, offset, f32, i1](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  } else {
+    %conv = template.apply<@mistral5.weight.gdp_convolution>(%layer, %parameters) : (index, buffer) -> (buffer)
+    %taps_bytes = index.constant 16 : offset
+    %qk_width = index.add %qw, %kw : index
+    %ko = index.scale %qw, %taps_bytes : index, offset -> offset
+    %vo = index.scale %qk_width, %taps_bytes : index, offset -> offset
+    command.launch @mistral5.gdp[%rows, %one, %heads, %kd, %vd, %updates, %origin, %zero_offset, %ko, %vo, %epsilon, %baked_decay](%epoch, %row_table, %q, %k, %v, %decay, %beta, %gate, %conv, %conv, %conv, %gdp_decay_base, %gdp_decay_bias, %gdp_output_norm, %state, %mixed) : [index, index, index, index, index, index, offset, offset, offset, offset, f32, i1](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  }
+  %out_tag, %out_bytes = func.call pure @mistral5.shape.attention_output(%layer) : (index) -> (index, index)
+  %out_raw = template.apply<@mistral5.weight.attention_output>(%layer, %parameters) : (index, buffer) -> (buffer)
+  %out_w = buffer.view %out_raw[%zero_offset] : buffer -> view<[%out_bytes]xi8>
+  template.apply<@llm.projection.matrix>(%rows, %ow, %hidden, %out_tag, %out_bytes, %epoch, %mixed, %out_w, %output) : (index, index, index, index, index, buffer, buffer, view<[%out_bytes]xi8>, buffer)
+  command.return
+}
+
+// Sparse MQA consumes unrotated projections, as in the reference graph.
+command.def @mistral5.sparse_mixer(%layer: index, %ordinal: index, %rows: index) launch(%parameters: buffer, %input: buffer, %epoch: buffer, %row_table: buffer, %state: buffer, %output: buffer) {
+  %zero_offset = index.constant 0 : offset
+  %zero = index.constant 0 : index
+  %hidden = config.get @loom_port.model.hidden_size : index
+  %capacity = config.get @loom_port.attention.cache_capacity : index
+  %pool = config.get @loom_port.attention.pool_capacity : index
+  %map_origin = config.get @loom_port.attention.map_origin : offset
+  %control_origin = func.call pure @mistral5.attention_control_origin() : () -> (offset)
+  %cache_origin = config.get @loom_port.attention.cache_base : offset
+  %paged = index.cmp ne, %pool, %zero : index
+  %physical_context = scf.select %paged, %pool, %capacity : index
+  %kv_token_bytes = index.constant 512 : offset
+  %plane = index.scale %physical_context, %kv_token_bytes : index, offset -> offset
+  %three_planes = index.constant 3 : index
+  %layer_stride = index.scale %three_planes, %plane : index, offset -> offset
+  %layer_at = index.scale %ordinal, %layer_stride : index, offset -> offset
+  %index_at = index.add %cache_origin, %layer_at : offset
+  %key_at = index.add %index_at, %plane : offset
+  %value_at = index.add %key_at, %plane : offset
+  %qw = index.constant 4096 : index
+  %kvw = index.constant 256 : index
+  %q_stride = index.constant 16384 : offset
+  %kv_stride = index.constant 1024 : offset
+  %selected_stride = index.constant 8192 : offset
+  %physical = func.call pure @llm.projection.matrix_output_rows(%rows) : (index) -> (index)
+  %q_size = index.scale %physical, %q_stride : index, offset -> offset
+  %q = buffer.alloca<global> align(256) %q_size : buffer
+  %k_size = index.scale %physical, %kv_stride : index, offset -> offset
+  %k = buffer.alloca<global> align(256) %k_size : buffer
+  %v_size = index.scale %physical, %kv_stride : index, offset -> offset
+  %v = buffer.alloca<global> align(256) %v_size : buffer
+  %mixed_size = index.scale %physical, %q_stride : index, offset -> offset
+  %mixed = buffer.alloca<global> align(256) %mixed_size : buffer
+  %selected_size = index.scale %physical, %selected_stride : index, offset -> offset
+  %selected = buffer.alloca<global> align(256) %selected_size : buffer
+  %q_tag, %q_bytes = func.call pure @mistral5.shape.query(%layer) : (index) -> (index, index)
+  %q_raw = template.apply<@mistral5.weight.query>(%layer, %parameters) : (index, buffer) -> (buffer)
+  %q_w = buffer.view %q_raw[%zero_offset] : buffer -> view<[%q_bytes]xi8>
+  template.apply<@llm.projection.matrix>(%rows, %hidden, %qw, %q_tag, %q_bytes, %epoch, %input, %q_w, %q) : (index, index, index, index, index, buffer, buffer, view<[%q_bytes]xi8>, buffer)
+  %k_tag, %k_bytes = func.call pure @mistral5.shape.key(%layer) : (index) -> (index, index)
+  %k_raw = template.apply<@mistral5.weight.key>(%layer, %parameters) : (index, buffer) -> (buffer)
+  %k_w = buffer.view %k_raw[%zero_offset] : buffer -> view<[%k_bytes]xi8>
+  template.apply<@llm.projection.matrix>(%rows, %hidden, %kvw, %k_tag, %k_bytes, %epoch, %input, %k_w, %k) : (index, index, index, index, index, buffer, buffer, view<[%k_bytes]xi8>, buffer)
+  %v_tag, %v_bytes = func.call pure @mistral5.shape.value(%layer) : (index) -> (index, index)
+  %v_raw = template.apply<@mistral5.weight.value>(%layer, %parameters) : (index, buffer) -> (buffer)
+  %v_w = buffer.view %v_raw[%zero_offset] : buffer -> view<[%v_bytes]xi8>
+  template.apply<@llm.projection.matrix>(%rows, %hidden, %kvw, %v_tag, %v_bytes, %epoch, %input, %v_w, %v) : (index, index, index, index, index, buffer, buffer, view<[%v_bytes]xi8>, buffer)
+  %index_query_norm = template.apply<@mistral5.weight.index_query_norm>(%layer, %parameters) : (index, buffer) -> (buffer)
+  %index_query_norm_bias = template.apply<@mistral5.weight.index_query_norm_bias>(%layer, %parameters) : (index, buffer) -> (buffer)
+  %index_key_norm = template.apply<@mistral5.weight.index_key_norm>(%layer, %parameters) : (index, buffer) -> (buffer)
+  %index_key_norm_bias = template.apply<@mistral5.weight.index_key_norm_bias>(%layer, %parameters) : (index, buffer) -> (buffer)
+  %iq_tag, %iq_bytes = func.call pure @mistral5.shape.index_query(%layer) : (index) -> (index, index)
+  %iq_raw = template.apply<@mistral5.weight.index_query>(%layer, %parameters) : (index, buffer) -> (buffer)
+  %iq_w = buffer.view %iq_raw[%zero_offset] : buffer -> view<[%iq_bytes]xi8>
+  %ik_tag, %ik_bytes = func.call pure @mistral5.shape.index_key(%layer) : (index) -> (index, index)
+  %ik_raw = template.apply<@mistral5.weight.index_key>(%layer, %parameters) : (index, buffer) -> (buffer)
+  %ik_w = buffer.view %ik_raw[%zero_offset] : buffer -> view<[%ik_bytes]xi8>
+  %iw_tag, %iw_bytes = func.call pure @mistral5.shape.index_weights(%layer) : (index) -> (index, index)
+  %iw_raw = template.apply<@mistral5.weight.index_weights>(%layer, %parameters) : (index, buffer) -> (buffer)
+  %iw_w = buffer.view %iw_raw[%zero_offset] : buffer -> view<[%iw_bytes]xi8>
+  template.apply<@mistral5.projected_sparse_attention>(%rows, %hidden, %capacity, %pool, %kvw, %control_origin, %map_origin, %index_at, %key_at, %value_at, %iq_tag, %iq_bytes, %ik_tag, %ik_bytes, %iw_tag, %iw_bytes, %epoch, %epoch, %row_table, %input, %index_query_norm, %index_query_norm_bias, %index_key_norm, %index_key_norm_bias, %iq_w, %ik_w, %iw_w, %q, %k, %v, %state, %selected, %mixed) : (index, index, index, index, index, offset, offset, offset, offset, offset, index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, view<[%iq_bytes]xi8>, view<[%ik_bytes]xi8>, view<[%iw_bytes]xi8>, buffer, buffer, buffer, buffer, buffer, buffer)
+  %out_tag, %out_bytes = func.call pure @mistral5.shape.attention_output(%layer) : (index) -> (index, index)
+  %out_raw = template.apply<@mistral5.weight.attention_output>(%layer, %parameters) : (index, buffer) -> (buffer)
+  %out_w = buffer.view %out_raw[%zero_offset] : buffer -> view<[%out_bytes]xi8>
+  template.apply<@llm.projection.matrix>(%rows, %qw, %hidden, %out_tag, %out_bytes, %epoch, %mixed, %out_w, %output) : (index, index, index, index, index, buffer, buffer, view<[%out_bytes]xi8>, buffer)
+  command.return
+}
+
+command.def @mistral5.block(%layer: index, %rows: index) launch(%parameters: buffer, %streams: buffer, %epoch: buffer, %row_table: buffer, %state: buffer) {
+  %hidden = config.get @loom_port.model.hidden_size : index
+  %epsilon = config.get @loom_port.model.rms_epsilon : f32
+  %raw_baked = config.get @mistral5.baked_residual : index
+  %zero = index.constant 0 : index
+  %zero_offset = index.constant 0 : offset
+  %one = index.constant 1 : index
+  %three = index.constant 3 : index
+  %four = index.constant 4 : index
+  %baked = index.cmp ne, %raw_baked, %zero : index
+  %gdp_kind, %ordinal, %ffn_kind, %mixer_encoding, %ffn_encoding = func.call pure @mistral5.layer(%layer) : (index) -> (index, index, index, index, index)
+  %gdp = index.cmp ne, %gdp_kind, %zero : index
+  %has_ffn = index.cmp ne, %ffn_kind, %zero : index
+  %is_moe = index.cmp ugt, %ffn_kind, %one : index
+  %physical = func.call pure @llm.projection.matrix_output_rows(%rows) : (index) -> (index)
+  %word = index.constant 4 : offset
+  %hidden_stride = index.scale %hidden, %word : index, offset -> offset
+  %input_size = index.scale %physical, %hidden_stride : index, offset -> offset
+  %input = buffer.alloca<global> align(256) %input_size : buffer
+  %update_size = index.scale %physical, %hidden_stride : index, offset -> offset
+  %update = buffer.alloca<global> align(256) %update_size : buffer
+  %mixer_read = template.apply<@mistral5.weight.mixer_read>(%layer, %parameters) : (index, buffer) -> (buffer)
+  %mixer_write = template.apply<@mistral5.weight.mixer_write>(%layer, %parameters) : (index, buffer) -> (buffer)
+  %input_norm = template.apply<@mistral5.weight.input_norm>(%layer, %parameters) : (index, buffer) -> (buffer)
+  %mixer_matrix = index.cmp ne, %mixer_encoding, %zero : index
+  %mixer_retention = scf.if %mixer_matrix -> (buffer) {
+    %matrix = template.apply<@mistral5.weight.mixer_retention_matrix>(%layer, %parameters) : (index, buffer) -> (buffer)
+    scf.yield %matrix : buffer
+  } else {
+    %logits = template.apply<@mistral5.weight.mixer_retention>(%layer, %parameters) : (index, buffer) -> (buffer)
+    scf.yield %logits : buffer
+  }
+  template.apply<@llm.mistral5.wide_residual>(%rows, %hidden, %three, %mixer_encoding, %baked, %epsilon, %epoch, %input, %mixer_read, %mixer_write, %mixer_retention, %input_norm, %streams, %input) : (index, index, index, index, i1, f32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  %shortcut = scf.if %is_moe -> (buffer) {
+    %shortcut_rows_size = index.scale %physical, %hidden_stride : index, offset -> offset
+    %shortcut_rows = buffer.alloca<global> align(256) %shortcut_rows_size : buffer
+    %expert_shortcut_read = template.apply<@mistral5.weight.expert_shortcut_read>(%layer, %parameters) : (index, buffer) -> (buffer)
+    %expert_shortcut_norm = template.apply<@mistral5.weight.expert_shortcut_norm>(%layer, %parameters) : (index, buffer) -> (buffer)
+    template.apply<@llm.mistral5.wide_residual>(%rows, %hidden, %three, %mixer_encoding, %baked, %epsilon, %epoch, %input, %expert_shortcut_read, %mixer_write, %mixer_retention, %expert_shortcut_norm, %streams, %shortcut_rows) : (index, index, index, index, i1, f32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+    scf.yield %shortcut_rows : buffer
+  } else {
+    scf.yield %input : buffer
+  }
+  scf.if %gdp {
+    command.launch @mistral5.gdp_mixer[%layer, %ordinal, %rows](%parameters, %input, %epoch, %row_table, %state, %update) : [index, index, index](buffer, buffer, buffer, buffer, buffer, buffer)
+  } else {
+    command.launch @mistral5.sparse_mixer[%layer, %ordinal, %rows](%parameters, %input, %epoch, %row_table, %state, %update) : [index, index, index](buffer, buffer, buffer, buffer, buffer, buffer)
+  }
+  scf.if %has_ffn {
+    %ffn_read = template.apply<@mistral5.weight.ffn_read>(%layer, %parameters) : (index, buffer) -> (buffer)
+    %ffn_write = template.apply<@mistral5.weight.ffn_write>(%layer, %parameters) : (index, buffer) -> (buffer)
+    %ffn_norm = template.apply<@mistral5.weight.ffn_norm>(%layer, %parameters) : (index, buffer) -> (buffer)
+    %ffn_matrix = index.cmp ne, %ffn_encoding, %zero : index
+    %ffn_retention = scf.if %ffn_matrix -> (buffer) {
+      %matrix = template.apply<@mistral5.weight.ffn_retention_matrix>(%layer, %parameters) : (index, buffer) -> (buffer)
+      scf.yield %matrix : buffer
+    } else {
+      %logits = template.apply<@mistral5.weight.ffn_retention>(%layer, %parameters) : (index, buffer) -> (buffer)
+      scf.yield %logits : buffer
+    }
+    template.apply<@llm.mistral5.wide_residual>(%rows, %hidden, %four, %mixer_encoding, %baked, %epsilon, %epoch, %update, %ffn_read, %mixer_write, %mixer_retention, %ffn_norm, %streams, %input) : (index, index, index, index, i1, f32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+    scf.if %is_moe {
+      %latent = index.constant 768 : index
+      %expert_width = index.constant 4096 : index
+      %experts = index.constant 512 : index
+      %top = index.constant 10 : index
+      %h2l_tag, %h2l_bytes = func.call pure @mistral5.shape.expert_latent_down(%layer) : (index) -> (index, index)
+      %h2l_raw = template.apply<@mistral5.weight.expert_latent_down>(%layer, %parameters) : (index, buffer) -> (buffer)
+      %h2l_w = buffer.view %h2l_raw[%zero_offset] : buffer -> view<[%h2l_bytes]xi8>
+      %l2h_tag, %l2h_bytes = func.call pure @mistral5.shape.expert_latent_up(%layer) : (index) -> (index, index)
+      %l2h_raw = template.apply<@mistral5.weight.expert_latent_up>(%layer, %parameters) : (index, buffer) -> (buffer)
+      %l2h_w = buffer.view %l2h_raw[%zero_offset] : buffer -> view<[%l2h_bytes]xi8>
+      %eu_tag, %eu_bytes = func.call pure @mistral5.shape.expert_up(%layer) : (index) -> (index, index)
+      %eu_raw = template.apply<@mistral5.weight.expert_up>(%layer, %parameters) : (index, buffer) -> (buffer)
+      %eu_w = buffer.view %eu_raw[%zero_offset] : buffer -> view<[%eu_bytes]xi8>
+      %ed_tag, %ed_bytes = func.call pure @mistral5.shape.expert_down(%layer) : (index) -> (index, index)
+      %ed_raw = template.apply<@mistral5.weight.expert_down>(%layer, %parameters) : (index, buffer) -> (buffer)
+      %ed_w = buffer.view %ed_raw[%zero_offset] : buffer -> view<[%ed_bytes]xi8>
+      %su_tag, %su_bytes = func.call pure @mistral5.shape.shared_up(%layer) : (index) -> (index, index)
+      %su_raw = template.apply<@mistral5.weight.shared_up>(%layer, %parameters) : (index, buffer) -> (buffer)
+      %su_w = buffer.view %su_raw[%zero_offset] : buffer -> view<[%su_bytes]xi8>
+      %sd_tag, %sd_bytes = func.call pure @mistral5.shape.shared_down(%layer) : (index) -> (index, index)
+      %sd_raw = template.apply<@mistral5.weight.shared_down>(%layer, %parameters) : (index, buffer) -> (buffer)
+      %sd_w = buffer.view %sd_raw[%zero_offset] : buffer -> view<[%sd_bytes]xi8>
+      %expert_router = template.apply<@mistral5.weight.expert_router>(%layer, %parameters) : (index, buffer) -> (buffer)
+      %expert_correction_bias = template.apply<@mistral5.weight.expert_correction_bias>(%layer, %parameters) : (index, buffer) -> (buffer)
+      %expert_latent_norm = template.apply<@mistral5.weight.expert_latent_norm>(%layer, %parameters) : (index, buffer) -> (buffer)
+      %router = buffer.view %expert_router[%zero_offset] : buffer -> view<[%experts]x[%hidden]xf32>
+      %correction = buffer.view %expert_correction_bias[%zero_offset] : buffer -> view<[%experts]xf32>
+      template.apply<@llm.mistral5.latent_relu2_moe>(%rows, %hidden, %latent, %expert_width, %experts, %top, %h2l_tag, %l2h_tag, %eu_tag, %ed_tag, %su_tag, %sd_tag, %h2l_bytes, %l2h_bytes, %eu_bytes, %ed_bytes, %su_bytes, %sd_bytes, %epoch, %input, %shortcut, %router, %correction, %h2l_w, %expert_latent_norm, %l2h_w, %eu_w, %ed_w, %su_w, %sd_w, %update) : (index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, buffer, buffer, buffer, view<[%experts]x[%hidden]xf32>, view<[%experts]xf32>, view<[%h2l_bytes]xi8>, buffer, view<[%l2h_bytes]xi8>, view<[%eu_bytes]xi8>, view<[%ed_bytes]xi8>, view<[%su_bytes]xi8>, view<[%sd_bytes]xi8>, buffer)
+    } else {
+      %width = index.constant 12288 : index
+      %up_tag, %up_bytes = func.call pure @mistral5.shape.ffn_up(%layer) : (index) -> (index, index)
+      %up_raw = template.apply<@mistral5.weight.ffn_up>(%layer, %parameters) : (index, buffer) -> (buffer)
+      %up_w = buffer.view %up_raw[%zero_offset] : buffer -> view<[%up_bytes]xi8>
+      %down_tag, %down_bytes = func.call pure @mistral5.shape.ffn_down(%layer) : (index) -> (index, index)
+      %down_raw = template.apply<@mistral5.weight.ffn_down>(%layer, %parameters) : (index, buffer) -> (buffer)
+      %down_w = buffer.view %down_raw[%zero_offset] : buffer -> view<[%down_bytes]xi8>
+      template.apply<@llm.mistral5.dense_relu2>(%rows, %hidden, %width, %up_tag, %down_tag, %up_bytes, %down_bytes, %epoch, %input, %up_w, %down_w, %update) : (index, index, index, index, index, index, index, buffer, buffer, view<[%up_bytes]xi8>, view<[%down_bytes]xi8>, buffer)
+    }
+    template.apply<@llm.mistral5.wide_residual>(%rows, %hidden, %one, %ffn_encoding, %baked, %epsilon, %epoch, %update, %ffn_read, %ffn_write, %ffn_retention, %ffn_norm, %streams, %input) : (index, index, index, index, i1, f32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  } else {
+    template.apply<@llm.mistral5.wide_residual>(%rows, %hidden, %one, %mixer_encoding, %baked, %epsilon, %epoch, %update, %mixer_read, %mixer_write, %mixer_retention, %input_norm, %streams, %input) : (index, index, index, index, i1, f32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  }
+  command.return
+}
+
+command.def @loom_port.model.execute(%rows: index) launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %row_table: buffer, %state: buffer, %ids: buffer, %selected: buffer) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %zero_offset = index.constant 0 : offset
+  %control_origin = func.call pure @mistral5.attention_control_origin() : () -> (offset)
+  %hidden = config.get @loom_port.model.hidden_size : index
+  %vocab = config.get @loom_port.model.vocabulary_size : index
+  %epsilon = config.get @loom_port.model.rms_epsilon : f32
+  %raw_baked = config.get @mistral5.baked_residual : index
+  %baked = index.cmp ne, %raw_baked, %zero : index
+  %embed_tag = config.get @loom_port.model.embedding_tag : index
+  %embed_bytes = config.get @loom_port.model.embedding_weight_bytes : index
+  %embed_weight = command.parameter %parameters, "token_embd.weight" : view<[%embed_bytes]xi8>
+  %input = buffer.view %residual[%zero_offset] : buffer -> view<[%rows]x[%hidden]xf32>
+  template.apply<@llm.embedding.ordinary_f32>(%rows, %hidden, %vocab, %embed_tag, %embed_bytes, %control_origin, %epoch, %epoch, %ids, %embed_weight, %input) : (index, index, index, index, index, offset, buffer, buffer, buffer, view<[%embed_bytes]xi8>, view<[%rows]x[%hidden]xf32>)
+  %row_elements = index.mul %rows, %hidden : index
+  %stream_word = index.constant 12 : offset
+  %stream_bytes = index.scale %row_elements, %stream_word : index, offset -> offset
+  %streams = buffer.alloca<global> align(256) %stream_bytes : buffer
+  template.apply<@llm.mistral5.wide_residual_seed>(%rows, %hidden, %epoch, %residual, %streams) : (index, index, buffer, buffer, buffer)
+  %layers = index.constant 40 : index
+  scf.for %layer = [%zero to %layers step %one] unroll {
+    command.launch @mistral5.block[%layer, %rows](%parameters, %streams, %epoch, %row_table, %state) : [index, index](buffer, buffer, buffer, buffer, buffer)
+  }
+  %readout = template.apply<@mistral5.final_read>(%parameters) : (buffer) -> (buffer)
+  template.apply<@llm.mistral5.wide_residual>(%rows, %hidden, %zero, %zero, %baked, %epsilon, %epoch, %residual, %readout, %readout, %readout, %readout, %streams, %residual) : (index, index, index, index, i1, f32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  %tag = config.get @loom_port.model.output_tag : index
+  %bytes = config.get @loom_port.model.output_weight_bytes : index
+  %gamma = command.parameter %parameters, "output_norm.weight" : view<[%hidden]xf32>
+  %weight = command.parameter %parameters, "output.weight" : view<[%bytes]xi8>
+  %policy = func.call pure @loom_port.model.output_policy() : () -> (index)
+  template.apply<@llm.output.last_greedy>(%rows, %zero, %zero_offset, %hidden, %vocab, %bytes, %policy, %tag, %residual, %epoch, %gamma, %weight, %selected) : (index, index, offset, index, index, index, index, index, buffer, buffer, view<[%hidden]xf32>, view<[%bytes]xi8>, buffer)
+  command.return
+}

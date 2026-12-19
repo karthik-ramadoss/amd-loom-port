@@ -38,3 +38,17 @@ loom_provider_checks(
         "//lib/kernels/decoder:implementation_sources",
     ],
 )
+
+loom_merge(
+    name = "dflash_implementation",
+    srcs = [
+        ":implementation",
+        "dflash.loom",
+        "//lib/architectures/qwen35:dflash_target_sources",
+        "//lib/kernels/embedding:gather_f32.loom",
+        "//lib/kernels/qwen:common/layer_decode.loom",
+        "//lib/kernels/qwen:common/spans.loom",
+        "//lib/kernels/qwen:output/publication.loom",
+        "//lib/kernels/normalization:active_rmsnorm.loom",
+    ],
+)

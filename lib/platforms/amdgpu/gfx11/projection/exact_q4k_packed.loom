@@ -26,8 +26,8 @@ kernel.def target(@llm.platform.target.wave32) @llm.platform.projection.q4k_pack
   kernel.launch.config workgroups(%gn, %gm, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%m0: index, %k0: index, %n0: index, %q8_input: buffer, %weight: buffer, %output: buffer) {
   %m = index.assume %m0 [range(%m0, 256, 512), multiple_of(%m0, 256)] : index
-  %k = index.assume %k0 [range(%k0, 512, 1536), multiple_of(%k0, 512)] : index
-  %n = index.assume %n0 [range(%n0, 1024, 1280), multiple_of(%n0, 128)] : index
+  %k = index.assume %k0 [range(%k0, 512, 4096), multiple_of(%k0, 512)] : index
+  %n = index.assume %n0 [range(%n0, 1024, 8192), multiple_of(%n0, 128)] : index
   %zero = index.constant 0 : index
   %one = index.constant 1 : index
   %two = index.constant 2 : index
@@ -173,12 +173,17 @@ kernel.def target(@llm.platform.target.wave32) @llm.platform.projection.q4k_pack
   kernel.return
 }
 
-template.def<@llm.platform.projection.packed_q4_prefill> priority(20) @llm_gfx11_projection_packed_q4_prefill(%rows: index, %width: index, %columns: index, %bytes: index, %count: buffer, %packed: buffer, %weight: view<[%bytes]xi8>, %output: buffer) where [eq(%rows, 512), range(%width, 512, 1536), multiple_of(%width, 512), range(%columns, 1024, 1280), multiple_of(%columns, 128)] {
+func.decl readonly @llm.platform.projection.full_count_rows(%rows: index, %count: buffer) -> (index, index)
+
+template.def<@llm.platform.projection.packed_q4_prefill> priority(20) @llm_gfx11_projection_packed_q4_prefill(%rows: index, %width: index, %columns: index, %bytes: index, %count: buffer, %packed: buffer, %weight: view<[%bytes]xi8>, %output: buffer) where [range(%rows, 256, 512), multiple_of(%rows, 256), range(%width, 512, 4096), multiple_of(%width, 512), range(%columns, 1024, 8192), multiple_of(%columns, 128)] {
   %enabled = template.apply<@llm.platform.projection.m256_enabled>() : () -> (i1)
-  scf.if %enabled {
-    kernel.launch @llm.platform.projection.q4k_packed_m256[%rows, %width, %columns](%rows, %width, %columns, %packed, %weight, %output) : [index, index, index](index, index, index, buffer, view<[%bytes]xi8>, buffer)
+  %fallback = scf.if %enabled -> (index) {
+    %full, %partial = func.call readonly @llm.platform.projection.full_count_rows(%rows, %count) : (index, buffer) -> (index, index)
+    kernel.launch @llm.platform.projection.q4k_packed_m256[%full, %width, %columns](%rows, %width, %columns, %packed, %weight, %output) : [index, index, index](index, index, index, buffer, view<[%bytes]xi8>, buffer)
+    scf.yield %partial : index
   } else {
-    kernel.launch @llm.projection.q8_bulk_p1_q12[%rows, %width, %columns](%rows, %width, %columns, %count, %packed, %weight, %output) : [index, index, index](index, index, index, buffer, buffer, view<[%bytes]xi8>, buffer)
+    scf.yield %rows : index
   }
+  kernel.launch @llm.projection.q8_bulk_p1_q12[%fallback, %width, %columns](%rows, %width, %columns, %count, %packed, %weight, %output) : [index, index, index](index, index, index, buffer, buffer, view<[%bytes]xi8>, buffer)
   template.return
 }

@@ -1,0 +1,269 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+target.decl @llm.platform.target.wave32
+
+func.decl pure @ggml.qk.storage_geometry(%tag: index) -> (index, index)
+
+template.decl @llm.portable.projection.gemv_dot(%tag: index, %rows: index, %width: index, %row: index, %origin: offset, %input: buffer, %weight: buffer, %wide_load: i1) -> (f32)
+
+func.def inline @llm_portable_head_dot(%tag: index, %K: index, %origin: offset, %input: buffer, %weight: buffer) -> (f32) {
+  %one = index.constant 1 : index
+  %row = index.constant 0 : index
+  %unaligned = scalar.constant false : i1
+  %partial = scf.switch %tag -> (f32) {
+    case 1 {
+      %codec = index.constant 1 : index
+      %dot = template.apply<@llm.portable.projection.gemv_dot>(%codec, %one, %K, %row, %origin, %input, %weight, %unaligned) : (index, index, index, index, offset, buffer, buffer, i1) -> (f32)
+      scf.yield %dot : f32
+    }
+    case 8 {
+      %codec = index.constant 8 : index
+      %dot = template.apply<@llm.portable.projection.gemv_dot>(%codec, %one, %K, %row, %origin, %input, %weight, %unaligned) : (index, index, index, index, offset, buffer, buffer, i1) -> (f32)
+      scf.yield %dot : f32
+    }
+    case 12 {
+      %codec = index.constant 12 : index
+      %dot = template.apply<@llm.portable.projection.gemv_dot>(%codec, %one, %K, %row, %origin, %input, %weight, %unaligned) : (index, index, index, index, offset, buffer, buffer, i1) -> (f32)
+      scf.yield %dot : f32
+    }
+    case 14 {
+      %codec = index.constant 14 : index
+      %dot = template.apply<@llm.portable.projection.gemv_dot>(%codec, %one, %K, %row, %origin, %input, %weight, %unaligned) : (index, index, index, index, offset, buffer, buffer, i1) -> (f32)
+      scf.yield %dot : f32
+    }
+    case 30 {
+      %codec = index.constant 30 : index
+      %dot = template.apply<@llm.portable.projection.gemv_dot>(%codec, %one, %K, %row, %origin, %input, %weight, %unaligned) : (index, index, index, index, offset, buffer, buffer, i1) -> (f32)
+      scf.yield %dot : f32
+    }
+    default {
+      %zero = scalar.constant 0.0 : f32
+      scf.yield %zero : f32
+    }
+  }
+  %sum = kernel.subgroup.reduce<addf> %partial : f32
+  func.return %sum : f32
+}
+
+func.def pure inline @llm_portable_head_grid(%vocab: index, %tile: index) -> (index) {
+  %one = index.constant 1 : index
+  %tail = index.sub %tile, %one : index
+  %rounded = index.add %vocab, %tail : index
+  %groups = index.div %rounded, %tile : index
+  func.return %groups : index
+}
+
+// A subgroup reads one weight row in contiguous lane packets.
+kernel.def target(@llm.platform.target.wave32) @llm.portable.head_logits(%vocab: index) {
+  %one = index.constant 1 : index
+  %waves = index.constant 4 : index
+  %wave = target.subgroup.size : index
+  %threads = index.mul %wave, %waves : index
+  %groups = func.call pure @llm_portable_head_grid(%vocab, %waves) : (index, index) -> (index)
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%width: index, %vocab: index, %tag: index, %stride: offset, %input: buffer, %weight: buffer, %output: buffer) {
+  %K = index.assume %width [range(%width, 256, 8192), multiple_of(%width, 32)] : index
+  %zero = index.constant 0 : index
+  %base = index.constant 0 : offset
+  %waves = index.constant 4 : index
+  %group = kernel.workgroup.id<x> : index
+  %subgroup = kernel.subgroup.id : index
+  %column = index.madd %group, %waves, %subgroup : index
+  %inside = index.cmp ult, %column, %vocab : index
+  scf.if %inside {
+    %origin = index.scale %column, %stride : index, offset -> offset
+    %value = func.call @llm_portable_head_dot(%tag, %K, %origin, %input, %weight) : (index, index, offset, buffer, buffer) -> (f32)
+    %lane = kernel.subgroup.lane.id : index
+    %leader = index.cmp eq, %lane, %zero : index
+    scf.if %leader {
+      %logits = buffer.view %output[%base] : buffer -> view<[%vocab]xf32>
+      %id = index.assume %column [lt(%column, %vocab)] : index
+      view.store %value, %logits[%id] : f32, view<[%vocab]xf32>
+    }
+  }
+  kernel.return
+}
+
+// Keep four rows per subgroup in the same vocabulary tile. Each workgroup
+// emits one pair, so greedy selection never allocates the full logits buffer.
+kernel.def target(@llm.platform.target.wave32) @llm.portable.head_partial(%vocab: index) {
+  %one = index.constant 1 : index
+  %waves = index.constant 8 : index
+  %tile = index.constant 32 : index
+  %wave = target.subgroup.size : index
+  %threads = index.mul %wave, %waves : index
+  %groups = func.call pure @llm_portable_head_grid(%vocab, %tile) : (index, index) -> (index)
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%width: index, %vocab: index, %tag: index, %stride: offset, %input: buffer, %weight: buffer, %scores: buffer, %ids: buffer) {
+  %K = index.assume %width [range(%width, 256, 8192), multiple_of(%width, 32)] : index
+  %zero = index.constant 0 : index
+  %waves = index.constant 8 : index
+  %tile = index.constant 32 : index
+  %base = index.constant 0 : offset
+  %none = scalar.constant 2147483647 : i32
+  %lowest = scalar.constant -3.4028234663852886e+38 : f32
+  %group = kernel.workgroup.id<x> : index
+  %subgroup = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %leader = index.cmp eq, %lane, %zero : index
+  %begin = index.madd %group, %tile, %subgroup : index
+  %tile_start = index.mul %group, %tile : index
+  %tile_end = index.add %tile_start, %tile : index
+  %end = index.min %tile_end, %vocab : index
+  %local_score, %local_id = scf.for %column = [%begin to %end step %waves](%best = %lowest : f32, %id = %none : i32) -> (f32, i32) {
+    %origin = index.scale %column, %stride : index, offset -> offset
+    %value = func.call @llm_portable_head_dot(%tag, %K, %origin, %input, %weight) : (index, index, offset, buffer, buffer) -> (f32)
+    %better = scalar.cmpf ogt, %value, %best : f32
+    %candidate = index.cast %column : index to i32
+    %tie = scalar.cmpf oeq, %value, %best : f32
+    %lower = scalar.cmpi slt, %candidate, %id : i32
+    %earlier = scalar.andi %tie, %lower : i1
+    %replace = scalar.ori %better, %earlier : i1
+    %selected_score = scf.select %replace, %value, %best : f32
+    %selected_id = scf.select %replace, %candidate, %id : i32
+    scf.yield %selected_score, %selected_id : f32, i32
+  }
+  %lds_bytes = index.constant 64 : offset
+  %ids_base = index.constant 32 : offset
+  %lds = buffer.alloca<workgroup> align(16) %lds_bytes : buffer
+  %lds_scores = buffer.view %lds[%base] : buffer -> view<8xf32>
+  %lds_ids = buffer.view %lds[%ids_base] : buffer -> view<8xi32>
+  scf.if %leader {
+    view.store %local_score, %lds_scores[%subgroup] : f32, view<8xf32>
+    view.store %local_id, %lds_ids[%subgroup] : i32, view<8xi32>
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %first_wave = index.cmp eq, %subgroup, %zero : index
+  scf.if %first_wave {
+    %in_range = index.cmp ult, %lane, %waves : index
+    %score, %id = scf.if %in_range -> (f32, i32) {
+      %s = view.load %lds_scores[%lane] : view<8xf32> -> f32
+      %i = view.load %lds_ids[%lane] : view<8xi32> -> i32
+      scf.yield %s, %i : f32, i32
+    } else {
+      scf.yield %lowest, %none : f32, i32
+    }
+    %best = kernel.subgroup.reduce<maxnumf> %score : f32
+    %equal = scalar.cmpf oeq, %score, %best : f32
+    %min_candidate = scf.select %equal, %id, %none : i32
+    %winner = kernel.subgroup.reduce<minsi> %min_candidate : i32
+    scf.if %leader {
+      %parts = func.call pure @llm_portable_head_grid(%vocab, %tile) : (index, index) -> (index)
+      %scores_view = buffer.view %scores[%base] : buffer -> view<[%parts]xf32>
+      %ids_view = buffer.view %ids[%base] : buffer -> view<[%parts]xi32>
+      %part = index.assume %group [lt(%group, %parts)] : index
+      view.store %best, %scores_view[%part] : f32, view<[%parts]xf32>
+      view.store %winner, %ids_view[%part] : i32, view<[%parts]xi32>
+    }
+  }
+  kernel.return
+}
+
+kernel.def target(@llm.platform.target.wave32) @llm.portable.head_reduce() {
+  %one = index.constant 1 : index
+  %wave = target.subgroup.size : index
+  kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%wave, %one, %one) : index
+} launch(%parts: index, %scores: buffer, %ids: buffer, %output: buffer) {
+  %base = index.constant 0 : offset
+  %zero = index.constant 0 : index
+  %none = scalar.constant 2147483647 : i32
+  %lowest = scalar.constant -3.4028234663852886e+38 : f32
+  %scores_view = buffer.view %scores[%base] : buffer -> view<[%parts]xf32>
+  %ids_view = buffer.view %ids[%base] : buffer -> view<[%parts]xi32>
+  %lane = kernel.subgroup.lane.id : index
+  %wave = target.subgroup.size : index
+  %score, %id = scf.for %part = [%lane to %parts step %wave](%best = %lowest : f32, %id_before = %none : i32) -> (f32, i32) {
+    %value = view.load %scores_view[%part] : view<[%parts]xf32> -> f32
+    %candidate = view.load %ids_view[%part] : view<[%parts]xi32> -> i32
+    %better = scalar.cmpf ogt, %value, %best : f32
+    %tie = scalar.cmpf oeq, %value, %best : f32
+    %lower = scalar.cmpi slt, %candidate, %id_before : i32
+    %earlier = scalar.andi %tie, %lower : i1
+    %replace = scalar.ori %better, %earlier : i1
+    %new_score = scf.select %replace, %value, %best : f32
+    %new_id = scf.select %replace, %candidate, %id_before : i32
+    scf.yield %new_score, %new_id : f32, i32
+  }
+  %best = kernel.subgroup.reduce<maxnumf> %score : f32
+  %equal = scalar.cmpf oeq, %score, %best : f32
+  %min_candidate = scf.select %equal, %id, %none : i32
+  %winner = kernel.subgroup.reduce<minsi> %min_candidate : i32
+  %leader = index.cmp eq, %lane, %zero : index
+  scf.if %leader {
+    %token = buffer.view %output[%base] : buffer -> view<1xi32>
+    view.store %winner, %token[0] : i32, view<1xi32>
+  }
+  kernel.return
+}
+
+template.decl @llm.platform.output.wide_head(%K: index, %N: index, %tag: index, %B: index, %greedy: i1, %input: buffer, %weight: view<[%B]xi8>, %output: buffer) -> (i1)
+
+template.decl @llm.platform.output.wide_head_supported(%K: index, %N: index, %tag: index, %B: index) -> (i1)
+
+template.def<@llm.platform.output.wide_head_supported> priority(10) @llm_portable_wide_head_supported(%K: index, %N: index, %tag: index, %B: index) -> (i1) where [range(%K, 256, 8192), multiple_of(%K, 32), range(%N, 131072, 262208)] {
+  %supported = scf.switch %tag -> (i1) {
+    case 1 {
+      %yes = scalar.constant true : i1
+      scf.yield %yes : i1
+    }
+    case 8 {
+      %yes = scalar.constant true : i1
+      scf.yield %yes : i1
+    }
+    case 12 {
+      %yes = scalar.constant true : i1
+      scf.yield %yes : i1
+    }
+    case 14 {
+      %yes = scalar.constant true : i1
+      scf.yield %yes : i1
+    }
+    case 30 {
+      %yes = scalar.constant true : i1
+      scf.yield %yes : i1
+    }
+    default {
+      %no = scalar.constant false : i1
+      scf.yield %no : i1
+    }
+  }
+  %valid = scf.if %supported -> (i1) {
+    %zero = index.constant 0 : index
+    %block, %wire_bytes = func.call pure @ggml.qk.storage_geometry(%tag) : (index) -> (index, index)
+    %rem = index.rem %K, %block : index
+    %aligned = index.cmp eq, %rem, %zero : index
+    %blocks = index.div %K, %block : index
+    %row_bytes = index.mul %blocks, %wire_bytes : index
+    %required = index.mul %row_bytes, %N : index
+    %exact = index.cmp eq, %required, %B : index
+    %legal = scalar.andi %aligned, %exact : i1
+    scf.yield %legal : i1
+  } else {
+    %no = scalar.constant false : i1
+    scf.yield %no : i1
+  }
+  template.return %valid : i1
+}
+
+template.def<@llm.platform.output.wide_head> priority(10) @llm_portable_wide_head(%K: index, %N: index, %tag: index, %B: index, %greedy: i1, %input: buffer, %weight: view<[%B]xi8>, %output: buffer) -> (i1) {
+  %valid = template.apply<@llm.platform.output.wide_head_supported>(%K, %N, %tag, %B) : (index, index, index, index) -> (i1)
+  scf.if %valid {
+    %block, %wire_bytes = func.call pure @ggml.qk.storage_geometry(%tag) : (index) -> (index, index)
+    %blocks = index.div %K, %block : index
+    %row_bytes = index.mul %blocks, %wire_bytes : index
+    %stride = index.cast %row_bytes : index to offset
+    scf.if %greedy {
+      %tile = index.constant 32 : index
+      %word = index.constant 4 : offset
+      %parts = func.call pure @llm_portable_head_grid(%N, %tile) : (index, index) -> (index)
+      %bytes = index.scale %parts, %word : index, offset -> offset
+      %scores = buffer.alloca<global> align(256) %bytes : buffer
+      %ids = buffer.alloca<global> align(256) %bytes : buffer
+      kernel.launch @llm.portable.head_partial[%N](%K, %N, %tag, %stride, %input, %weight, %scores, %ids) : [index](index, index, index, offset, buffer, view<[%B]xi8>, buffer, buffer)
+      kernel.launch @llm.portable.head_reduce(%parts, %scores, %ids, %output) : (index, buffer, buffer, buffer)
+    } else {
+      kernel.launch @llm.portable.head_logits[%N](%K, %N, %tag, %stride, %input, %weight, %output) : [index](index, index, index, offset, buffer, view<[%B]xi8>, buffer)
+    }
+  }
+  template.return %valid : i1
+}

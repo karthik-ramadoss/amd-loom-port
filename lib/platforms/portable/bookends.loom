@@ -1,0 +1,129 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+// Portable embedding publication and the first decoder normalization share a
+// workgroup so the decoded row need not be reread by a second dispatch.
+config.decl @loom_port.model.initial_embedding_norm_fusion : index
+
+func.decl @llm.decoder.active_row(%row: index, %rows: index, %count: buffer) -> (i1)
+
+template.decl @llm.embedding.decode_f32_row(%hidden: index, %tag: index, %token: i32, %output_origin: offset, %weight: buffer, %output: buffer)
+
+template.decl @llm.embedding.table_contract(%rows: index, %hidden: index, %vocabulary: index, %tag: index, %weight_bytes: index)
+
+template.decl @llm.embedding.ordinary_f32(%rows: index, %hidden: index, %vocabulary: index, %tag: index, %weight_bytes: index, %control_origin: offset, %epoch: buffer, %count: buffer, %ids: buffer, %weight: view<[%weight_bytes]xi8>, %output: view<[%rows]x[%hidden]xf32>)
+
+template.decl @llm.decoder.post_embedding(%rows: index, %width: index, %origin: offset, %epoch: buffer, %parameters: buffer, %count: buffer, %residual: buffer)
+
+kernel.def @llm.portable.embedding_first_rmsnorm(%rows0: index) {
+  %rows = index.assume %rows0 [range(%rows0, 1, 512)] : index
+  %one = index.constant 1 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%rows, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%hidden0: index, %vocabulary: index, %tag: index, %control_origin: offset, %scale: f32, %epsilon: f32, %epoch: buffer, %count: buffer, %ids: buffer, %weight: buffer, %gamma: buffer, %residual: buffer, %normalized: buffer) {
+  %hidden = index.assume %hidden0 [range(%hidden0, 32, 32768), multiple_of(%hidden0, 32)] : index
+  %rows = kernel.workgroup.count<x> : index
+  %row0 = kernel.workgroup.id<x> : index
+  %row = index.assume %row0 [lt(%row0, %rows)] : index
+  %vocab = index.assume %vocabulary [range(%vocabulary, 1, 262208)] : index
+  %threads = index.constant 256 : index
+  %active = func.call @llm.decoder.active_row(%row, %rows, %count) : (index, index, buffer) -> (i1)
+  %origin = index.constant 0 : offset
+  %descriptor = buffer.view %epoch[%control_origin] : buffer -> view<5xi32>
+  %input_begin32 = view.load %descriptor[2] : view<5xi32> -> i32
+  %zero32 = scalar.constant 0 : i32
+  %nonnegative = scalar.cmpi sge, %input_begin32, %zero32 : i32
+  %input_begin = index.cast %input_begin32 : i32 to index
+  %input_row = index.add %input_begin, %row : index
+  %fits = index.cmp ult, %input_row, %rows : index
+  %valid_count_begin = scalar.andi %active, %nonnegative : i1
+  %valid = scalar.andi %valid_count_begin, %fits : i1
+  %word = index.constant 4 : offset
+  %row_bytes = index.scale %hidden, %word : index, offset -> offset
+  %output_origin = index.scale %row, %row_bytes : index, offset -> offset
+  scf.if %valid {
+    %tokens = buffer.view %ids[%origin] : buffer -> view<[%rows]xi32>
+    %input = index.assume %input_row [range(%input_row, 0, 511), lt(%input_row, %rows)] : index
+    %id_word = view.load %tokens[%input] : view<[%rows]xi32> -> i32
+    %id_value = index.cast %id_word : i32 to index
+    %id = index.assume %id_value [range(%id_value, 0, 262207), lt(%id_value, %vocab)] : index
+    %token = index.cast %id : index to i32
+    template.apply<@llm.embedding.decode_f32_row>(%hidden, %tag, %token, %output_origin, %weight, %residual) : (index, index, i32, offset, buffer, buffer)
+  } else {
+    %lane = kernel.workitem.id<x> : index
+    %zero = scalar.constant 0.0 : f32
+    %rows_view = buffer.view %residual[%origin] : buffer -> view<[%rows]x[%hidden]xf32>
+    scf.for %element = [%lane to %hidden step %threads] {
+      view.store %zero, %rows_view[%row, %element] : f32, view<[%rows]x[%hidden]xf32>
+    }
+  }
+  kernel.barrier<global> scope(workgroup) ordering(release)
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  kernel.barrier<global> scope(workgroup) ordering(acquire)
+
+  %zero = index.constant 0 : index
+  %four = index.constant 4 : index
+  %lane = kernel.workitem.id<x> : index
+  %groups = index.div %hidden, %four : index
+  %rows_view = buffer.view %residual[%origin] : buffer -> view<[%rows]x[%groups]x4xf32>
+  %factor = vector.splat %scale : vector<4xf32>
+  scf.for %group = [%lane to %groups step %threads] {
+    %value = vector.load %rows_view[%row, %group, %zero] : view<[%rows]x[%groups]x4xf32> -> vector<4xf32>
+    %scaled = vector.mulf %value, %factor : vector<4xf32>
+    vector.store %scaled, %rows_view[%row, %group, %zero] : vector<4xf32>, view<[%rows]x[%groups]x4xf32>
+  }
+  kernel.barrier<global> scope(workgroup) ordering(release)
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  kernel.barrier<global> scope(workgroup) ordering(acquire)
+
+  %scalar_rows = buffer.view %residual[%origin] : buffer -> view<[%rows]x[%hidden]xf32>
+  %sum0 = scalar.constant 0.0 : f32
+  %thread_sum = scf.for %element = [%lane to %hidden step %threads](%partial = %sum0 : f32) -> (f32) {
+    %value = view.load %scalar_rows[%row, %element] : view<[%rows]x[%hidden]xf32> -> f32
+    %square = scalar.mulf<reassoc|nnan|ninf|nsz> %value, %value : f32
+    %next = scalar.addf<reassoc|nnan|ninf|nsz> %partial, %square : f32
+    scf.yield %next : f32
+  }
+  %sum = kernel.workgroup.reduce<addf> %thread_sum : f32
+  %hidden_i32 = index.cast %hidden : index to i32
+  %divisor = scalar.uitofp %hidden_i32 : i32 to f32
+  %mean = scalar.divf<nnan|ninf|nsz|arcp> %sum, %divisor : f32
+  %biased = scalar.addf<nnan|ninf|nsz> %mean, %epsilon : f32
+  %inverse = scalar.rsqrtf<nnan|ninf|nsz|afn> %biased : f32
+  %inverse_vector = vector.splat %inverse : vector<4xf32>
+  %gamma_view = buffer.view %gamma[%origin] : buffer -> view<[%groups]x4xf32>
+  %normalized_view = buffer.view %normalized[%origin] : buffer -> view<[%rows]x[%groups]x4xf32>
+  scf.for %group = [%lane to %groups step %threads] {
+    %value = vector.load %rows_view[%row, %group, %zero] : view<[%rows]x[%groups]x4xf32> -> vector<4xf32>
+    %gamma_value = vector.load %gamma_view[%group, %zero] : view<[%groups]x4xf32> -> vector<4xf32>
+    %unit = vector.mulf<nnan|ninf|nsz> %value, %inverse_vector : vector<4xf32>
+    %result = vector.mulf<nnan|ninf|nsz> %unit, %gamma_value : vector<4xf32>
+    vector.store %result, %normalized_view[%row, %group, %zero] : vector<4xf32>, view<[%rows]x[%groups]x4xf32>
+  }
+  kernel.return
+}
+
+template.decl @llm.decoder.initial_input(%rows: index, %hidden: index, %vocabulary: index, %tag: index, %weight_bytes: index, %control_origin: offset, %scale: f32, %epsilon: f32, %epoch: buffer, %parameters: buffer, %count: buffer, %ids: buffer, %weight: view<[%weight_bytes]xi8>, %gamma: view<[%hidden]xf32>, %residual: buffer) -> (i1, buffer)
+
+template.def<@llm.decoder.initial_input> priority(20) @llm_portable_decoder_initial_input(%rows: index, %hidden: index, %vocabulary: index, %tag: index, %weight_bytes: index, %control_origin: offset, %scale: f32, %epsilon: f32, %epoch: buffer, %parameters: buffer, %count: buffer, %ids: buffer, %weight: view<[%weight_bytes]xi8>, %gamma: view<[%hidden]xf32>, %residual: buffer) -> (i1, buffer) where [range(%rows, 1, 512), range(%hidden, 32, 32768), multiple_of(%hidden, 32)] {
+  %mode = config.get @loom_port.model.initial_embedding_norm_fusion : index
+  %zero = index.constant 0 : index
+  %enabled = index.cmp ne, %mode, %zero : index
+  %fused, %input = scf.if %enabled -> (i1, buffer) {
+    template.apply<@llm.embedding.table_contract>(%rows, %hidden, %vocabulary, %tag, %weight_bytes) : (index, index, index, index, index)
+    %word = index.constant 4 : offset
+    %elements = index.mul %rows, %hidden : index
+    %bytes = index.scale %elements, %word : index, offset -> offset
+    %normalized = buffer.alloca<global> align(256) %bytes : buffer
+    kernel.launch @llm.portable.embedding_first_rmsnorm[%rows](%hidden, %vocabulary, %tag, %control_origin, %scale, %epsilon, %epoch, %count, %ids, %weight, %gamma, %residual, %normalized) : [index](index, index, index, offset, f32, f32, buffer, buffer, buffer, view<[%weight_bytes]xi8>, view<[%hidden]xf32>, buffer, buffer)
+    %yes = scalar.constant true : i1
+    scf.yield %yes, %normalized : i1, buffer
+  } else {
+    %origin = index.constant 0 : offset
+    %residual_view = buffer.view %residual[%origin] : buffer -> view<[%rows]x[%hidden]xf32>
+    template.apply<@llm.embedding.ordinary_f32>(%rows, %hidden, %vocabulary, %tag, %weight_bytes, %control_origin, %epoch, %count, %ids, %weight, %residual_view) : (index, index, index, index, index, offset, buffer, buffer, buffer, view<[%weight_bytes]xi8>, view<[%rows]x[%hidden]xf32>)
+    template.apply<@llm.decoder.post_embedding>(%rows, %hidden, %control_origin, %epoch, %parameters, %count, %residual) : (index, index, offset, buffer, buffer, buffer, buffer)
+    %no = scalar.constant false : i1
+    scf.yield %no, %residual : i1, buffer
+  }
+  template.return %fused, %input : i1, buffer
+}

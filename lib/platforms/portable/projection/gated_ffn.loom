@@ -1,0 +1,21 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+template.decl @llm.projection.matrix(%rows: index, %K: index, %N: index, %tag: index, %B: index, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer)
+
+kernel.decl @llm.projection.active_swiglu(%rows: index, %width: index) launch(%capacity: index, %columns: index, %count: buffer, %gate: buffer, %up: buffer, %output: buffer)
+
+template.decl @llm.portable.gated_ffn(%rows: index, %width: index, %hidden: index, %gate_tag: index, %up_tag: index, %down_tag: index, %gate_bytes: index, %up_bytes: index, %down_bytes: index, %count: buffer, %input: buffer, %gate: view<[%gate_bytes]xi8>, %up: view<[%up_bytes]xi8>, %down: view<[%down_bytes]xi8>, %output: buffer)
+
+template.def<@llm.portable.gated_ffn> @llm_portable_gated_ffn(%rows: index, %width: index, %hidden: index, %gate_tag: index, %up_tag: index, %down_tag: index, %gate_bytes: index, %up_bytes: index, %down_bytes: index, %count: buffer, %input: buffer, %gate: view<[%gate_bytes]xi8>, %up: view<[%up_bytes]xi8>, %down: view<[%down_bytes]xi8>, %output: buffer) where [range(%rows, 1, 512), range(%hidden, 32, 32768), multiple_of(%hidden, 32)] {
+  %four = index.constant 4 : offset
+  %elements = index.mul %rows, %hidden : index
+  %bytes = index.scale %elements, %four : index, offset -> offset
+  %gate_rows = buffer.alloca<global> align(16) %bytes : buffer
+  %up_rows = buffer.alloca<global> align(16) %bytes : buffer
+  template.apply<@llm.projection.matrix>(%rows, %width, %hidden, %gate_tag, %gate_bytes, %count, %input, %gate, %gate_rows) : (index, index, index, index, index, buffer, buffer, view<[%gate_bytes]xi8>, buffer)
+  template.apply<@llm.projection.matrix>(%rows, %width, %hidden, %up_tag, %up_bytes, %count, %input, %up, %up_rows) : (index, index, index, index, index, buffer, buffer, view<[%up_bytes]xi8>, buffer)
+  kernel.launch @llm.projection.active_swiglu[%rows, %hidden](%rows, %hidden, %count, %gate_rows, %up_rows, %gate_rows) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  template.apply<@llm.projection.matrix>(%rows, %hidden, %width, %down_tag, %down_bytes, %count, %gate_rows, %down, %output) : (index, index, index, index, index, buffer, buffer, view<[%down_bytes]xi8>, buffer)
+  template.return
+}

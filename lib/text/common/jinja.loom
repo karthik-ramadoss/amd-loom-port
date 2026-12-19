@@ -995,15 +995,18 @@ func.def public @jinja.integer(%value: i64) -> (buffer) {
     %ascii = scalar.addi %digit, %ascii_zero : i64
     %byte = scalar.trunci %ascii : i64 to i32
     %prior = index.sub %position, %one : offset
-    buffer.store.i8 %byte, %storage[%prior]
+    // A signed 64-bit magnitude has at most 19 decimal digits.
+    %digit_offset = index.assume %prior [range(%prior, 2, 20)] : offset
+    buffer.store.i8 %byte, %storage[%digit_offset]
     %more = scalar.cmpi ne, %quotient, %zero64 : i64
     scf.yield %quotient, %prior, %more : i64, offset, i1
   }
   %first = scf.if %negative -> (offset) {
     %minus = scalar.constant 45 : i32
     %first = index.sub %start, %one : offset
-    buffer.store.i8 %minus, %storage[%first]
-    scf.yield %first : offset
+    %sign_offset = index.assume %first [range(%first, 1, 19)] : offset
+    buffer.store.i8 %minus, %storage[%sign_offset]
+    scf.yield %sign_offset : offset
   } else {
     scf.yield %start : offset
   }

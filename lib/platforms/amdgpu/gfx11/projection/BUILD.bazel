@@ -12,6 +12,9 @@ exports_files([
     "q4k.loom",
     "q5k.loom",
     "q6k_decode_t16.loom",
+    "q1_0_decode.loom",
+    "wide_decode.loom",
+    "greedy_decode.loom",
     "scaled_f16.loom",
     "scaled_f16_contract.loom",
     "scaled_f16_tiles.loom",
@@ -19,6 +22,7 @@ exports_files([
     "q4k_q8_pair.loom",
     "q8.loom",
     "q6k.loom",
+    "q6k_cooperative.loom",
     "gated_q4k.loom",
     "paired_scaled_f16.loom",
 ])
@@ -26,11 +30,17 @@ exports_files([
 # Projection storage geometry is supplied by the operation selection closure.
 # The grouped expert provider owns its separate packed geometry table.
 filegroup(
-    name = "sources",
+    name = "sources_without_mxfp4_codec",
     srcs = [
         ":block32_sources",
         "matrix.loom",
         "regular.loom",
+        "shared_dispatch.loom",
+        "q1_0_decode.loom",
+        "gated_dispatch.loom",
+        "checked_gated_rows.loom",
+        "checked_matrix_swiglu.loom",
+        "qwen_ffn_down.loom",
         "post_add_packet.loom",
         "raw_bulk.loom",
         "split_q8_swiglu_tuned.loom",
@@ -41,6 +51,7 @@ filegroup(
         "q5k.loom",
         "q8.loom",
         "q8_integer_m256.loom",
+        "mxfp4.loom",
         "integer_k32_accumulate_f32.loom",
         "exact_q4k_packed.loom",
         "scaled_f16.loom",
@@ -48,7 +59,9 @@ filegroup(
         "//lib/kernels/projection:storage_f16.loom",
         "scaled_f16_tiles.loom",
         "q6k.loom",
+        "q6k_cooperative.loom",
         "q6k_decode_t16.loom",
+        "greedy_decode.loom",
         "split_q8_decode_rows.loom",
         "gated_q4k.loom",
         "paired_scaled_f16.loom",
@@ -58,16 +71,33 @@ filegroup(
     ],
 )
 
+filegroup(
+    name = "sources",
+    srcs = [
+        ":sources_without_mxfp4_codec",
+        "//lib/kernels/experts:mxfp4.loom",
+    ],
+)
+
+# Model products already supply the codec through their packed projection sources.
 loom_merge(
     name = "implementation",
-    srcs = [":sources"],
+    srcs = [
+        ":sources_without_mxfp4_codec",
+        "//lib/platforms/amdgpu/gfx11/experts:latent_mxfp4.loom",
+        "//lib/platforms/amdgpu/gfx11/experts:singleton_router.loom",
+    ],
     inline_callables = True,
 )
 
 loom_merge(
     name = "implementation_text",
     testonly = True,
-    srcs = [":sources"],
+    srcs = [
+        ":sources_without_mxfp4_codec",
+        "//lib/platforms/amdgpu/gfx11/experts:latent_mxfp4.loom",
+        "//lib/platforms/amdgpu/gfx11/experts:singleton_router.loom",
+    ],
     inline_callables = True,
     output_format = "text",
 )

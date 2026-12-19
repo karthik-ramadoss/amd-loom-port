@@ -2,12 +2,16 @@
 # SPDX-License-Identifier: MIT
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 from tools.bench.core_suite import CORE_CASES
 from tools.bench.loom_bench import (
+    Resolver,
     Result,
     cache_modes,
     check_trials,
@@ -19,11 +23,84 @@ from tools.bench.loom_bench import (
     result_for,
     selected_kernel,
     target_parts,
+    tool_target,
     write_jsonl,
 )
 
 
 class LoomBenchTest(unittest.TestCase):
+    def test_bazel_resolves_a_source_filegroup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "targets.loom"
+            source.touch()
+            resolver = Resolver(root, "bazel", None)
+            with patch.object(
+                resolver,
+                "_bazel",
+                return_value=subprocess.CompletedProcess(
+                    [], 0, stdout="targets.loom\n"
+                ),
+            ) as bazel:
+                self.assertEqual(resolver.resolve("//:targets"), source)
+                self.assertEqual(resolver.resolve("//:targets"), source)
+                self.assertEqual(bazel.call_count, 1)
+
+    def test_bazel_build_and_lookup_share_the_platform_configuration(self):
+        for platform, flags in (
+            ("spirv:vulkan1.3", ("--config=spirv-opt",)),
+            ("amdgpu:gfx1151", ("-c", "opt", "--features=-thin_lto")),
+        ):
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as root:
+                Path(root, "targets.loom").touch()
+                resolver = Resolver(root, "bazel", None, platform)
+                python = "--define=LOOM_PORT_PYTHON=" + sys.executable
+                with patch.object(
+                    resolver,
+                    "_bazel",
+                    return_value=subprocess.CompletedProcess(
+                        [], 0, stdout="targets.loom\n"
+                    ),
+                ) as bazel:
+                    resolver.build(["//:targets"])
+                    bazel.assert_called_once_with("build", *flags, python, "//:targets")
+                    resolver.resolve("//:targets")
+                    bazel.assert_called_with(
+                        "cquery",
+                        *flags,
+                        python,
+                        "//:targets",
+                        "--output=files",
+                        capture=True,
+                    )
+
+    def test_snapshot_tools_do_not_call_bazel(self):
+        native = [
+            "//:loom-port",
+            "//lib/loom_port:reflect_parameters",
+            *(
+                tool_target(name)
+                for name in ("loom-link", "loom-compile", "loom-test", "loom-benchmark")
+            ),
+        ]
+        snapshot = Mock()
+        snapshot.resolve.side_effect = lambda name: Path("/prebuilt") / name
+        with patch(
+            "tools.bench.loom_bench.Snapshot.discover", return_value=snapshot
+        ) as discover:
+            resolver = Resolver(Path.cwd(), "bazel", None, tools_dir=Path("/prebuilt"))
+        discover.assert_called_once_with(Path("/prebuilt"))
+        with patch.object(resolver, "_bazel") as bazel:
+            resolver.build(native)
+            self.assertEqual(
+                resolver.resolve(tool_target("loom-compile")),
+                Path("/prebuilt/loom-compile"),
+            )
+            bazel.assert_not_called()
+            resolver.build([*native, "//:fixture"])
+            self.assertEqual(bazel.call_count, 1)
+            self.assertEqual(bazel.call_args.args[-1], "//:fixture")
+
     def test_cli_parses_required_modes(self):
         args = parse_args(
             [

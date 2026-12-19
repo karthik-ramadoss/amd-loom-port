@@ -335,19 +335,32 @@ func.def public pure inline @llm.projection.post_add_packet_eligible(%width: ind
 }
 
 func.def public pure inline @llm.projection.block32_eligible(%width: index, %columns: index, %tag: index) -> (i1) {
-  %K = index.constant 2112 : index
-  %N = index.constant 2816 : index
+  %tile = index.constant 64 : index
+  %zero = index.constant 0 : index
+  // 96 workitems cover at most 96 codec blocks of 32 input values.
+  %max_width = index.constant 3072 : index
+  %max_columns = index.constant 32768 : index
   %q4 = index.constant 2 : index
   %q5 = index.constant 6 : index
   %q8 = index.constant 8 : index
-  %k = index.cmp eq, %width, %K : index
-  %n = index.cmp eq, %columns, %N : index
+  %k_tail = index.rem %width, %tile : index
+  %n_tail = index.rem %columns, %tile : index
+  %k = index.cmp eq, %k_tail, %zero : index
+  %n = index.cmp eq, %n_tail, %zero : index
+  %k_min = index.cmp uge, %width, %tile : index
+  %k_max = index.cmp ule, %width, %max_width : index
+  %n_min = index.cmp uge, %columns, %tile : index
+  %n_max = index.cmp ule, %columns, %max_columns : index
+  %width_ok = scalar.andi %k_min, %k_max : i1
+  %columns_ok = scalar.andi %n_min, %n_max : i1
+  %bounded = scalar.andi %width_ok, %columns_ok : i1
   %a = index.cmp eq, %tag, %q5 : index
   %b = index.cmp eq, %tag, %q8 : index
   %c = index.cmp eq, %tag, %q4 : index
   %original = scalar.ori %a, %b : i1
   %format = scalar.ori %original, %c : i1
-  %shape = scalar.andi %k, %n : i1
+  %aligned = scalar.andi %k, %n : i1
+  %shape = scalar.andi %bounded, %aligned : i1
   %eligible = scalar.andi %shape, %format : i1
   func.return %eligible : i1
 }
@@ -388,22 +401,36 @@ func.def public pure inline @llm.projection.gated_prefill_eligible(%arithmetic: 
   func.return %eligible : i1
 }
 
-// One measured complete projection tuple; no checkpoint-name dispatch.
-func.def pure inline @llm.projection.q6_m128_shape(%rows: index, %width: index, %columns: index) -> (i1) {
-  %R = index.constant 128 : index
-  %K = index.constant 8192 : index
-  %N = index.constant 3072 : index
-  %r = index.cmp eq, %rows, %R : index
-  %k = index.cmp eq, %width, %K : index
-  %n = index.cmp eq, %columns, %N : index
-  %rk = scalar.andi %r, %k : i1
-  %eligible = scalar.andi %rk, %n : i1
+// Large Q6_K tiles require complete 128x128 output tiles and complete
+// codec blocks. Keep this schedule on wide products that amortize staging.
+func.def public pure inline @llm.projection.q6_m128_shape(%rows: index, %width: index, %columns: index) -> (i1) {
+  %zero = index.constant 0 : index
+  %tile = index.constant 128 : index
+  %codec_block = index.constant 256 : index
+  %min_width = index.constant 4096 : index
+  %min_columns = index.constant 3072 : index
+  %n_tail = index.rem %columns, %tile : index
+  %k_tail = index.rem %width, %codec_block : index
+  %tile_rows = index.cmp eq, %rows, %tile : index
+  %tile_columns = index.cmp eq, %n_tail, %zero : index
+  %codec_aligned = index.cmp eq, %k_tail, %zero : index
+  %aligned = scalar.andi %tile_rows, %tile_columns : i1
+  %complete = scalar.andi %aligned, %codec_aligned : i1
+  %wide_k = index.cmp uge, %width, %min_width : index
+  %wide_n = index.cmp uge, %columns, %min_columns : index
+  %wide = scalar.andi %wide_k, %wide_n : i1
+  %eligible = scalar.andi %complete, %wide : i1
   func.return %eligible : i1
 }
 
 // Storage block facts belong to the codec owner; public matrix policy adds
 // bounded tile geometry. Unknown formats never reach row_bytes division.
 func.decl pure @ggml.qk.storage_geometry(%tag: index) -> (index, index)
+
+config.def @llm.platform.projection.portable = 0 : index
+
+// Bind while linking the model schedule, before projection templates resolve.
+config.def @llm.platform.projection.opaque_mma = 0 : %enabled: index where [range(%enabled, 0, 1)]
 
 func.def public pure inline @llm.projection.regular_eligible(%capacity: index, %width: index, %columns: index, %tag: index) -> (i1) {
   %zero = index.constant 0 : index
@@ -432,7 +459,10 @@ func.def public pure inline @llm.projection.regular_eligible(%capacity: index, %
   %format = scalar.andi %known, %wire : i1
   %shape = scalar.andi %k1, %n1 : i1
   %bounded = scalar.andi %shape, %c : i1
-  %result = scalar.andi %bounded, %format : i1
+  %geometry = scalar.andi %bounded, %format : i1
+  %portable = config.get @llm.platform.projection.portable : index
+  %enabled = index.cmp eq, %portable, %zero : index
+  %result = scalar.andi %geometry, %enabled : i1
   func.return %result : i1
 }
 
@@ -452,3 +482,5 @@ template.def<@llm.projection.prepared_packed_contract> @llm_projection_prepared_
 template.def<@llm.projection.prepared_packed_contract> @llm_projection_prepared_q2_0_contract(%policy: index, %tag: index, %rows: index, %capacity: index) where [eq(%policy, 1), eq(%tag, 42), range(%rows, 1, 512), range(%capacity, 1, 512), le(%rows, %capacity)] {
   template.return
 }
+
+config.def @llm.platform.projection.fused_gated_mma = 0 : %enabled: index where [range(%enabled, 0, 1)]

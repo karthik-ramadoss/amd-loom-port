@@ -13,6 +13,8 @@ func.decl @llm.routing.normalize_selected(%probability: f32, %total: f32) -> (f3
 
 func.decl @llm.experts.active(%rows: index, %multiplier: index, %row: index, %count: buffer) -> (i1)
 
+func.decl @llm.routing.clear_route_row(%tokens: index, %token: index, %topk: index, %ids: buffer, %weights: buffer)
+
 target.decl @llm.platform.target.wave32
 
 template.decl @llm.routing.renormalize_selected() -> (i1)
@@ -157,17 +159,6 @@ kernel.def target(@llm.platform.target.wave32) @llm.routing.softmax_top8_pair(%e
   kernel.return
 }
 
-kernel.def target(@llm.platform.target.wave32) @llm.routing.softmax_top8_pair_2048(%experts: index) {
-  %one = index.constant 1 : index
-  %threads = index.constant 256 : index
-  kernel.launch.config workgroups(%threads, %one, %one) workgroup_size(%threads, %one, %one) : index
-} launch(%experts_arg: index, %input: buffer, %router: buffer, %count: buffer, %ids: buffer, %weights: buffer) {
-  %width = index.constant 2048 : index
-  %expert_count = index.assume %experts_arg [range(%experts_arg, 128, 256), multiple_of(%experts_arg, 128)] : index
-  template.apply<@llm.routing.softmax_top8_pair_body>(%width, %expert_count, %input, %router, %count, %ids, %weights) : (index, index, buffer, buffer, buffer, buffer, buffer)
-  kernel.return
-}
-
 template.decl @llm.routing.softmax_topk_body(%tokens_arg: index, %experts_arg: index, %width_arg: index, %topk_arg: index, %x: buffer, %w: buffer, %bias: buffer, %corrected: i1, %count: buffer, %ids: buffer, %wts: buffer)
 
 template.def<@llm.routing.softmax_topk_body> device @llm_routing_softmax_topk_body(%tokens_arg: index, %experts_arg: index, %width_arg: index, %topk_arg: index, %x: buffer, %w: buffer, %bias: buffer, %corrected: i1, %count: buffer, %ids: buffer, %wts: buffer) {
@@ -219,6 +210,24 @@ kernel.def target(@llm.platform.target.wave32) @llm.routing.softmax_topk(%tokens
 } launch(%tokens_arg: index, %experts_arg: index, %width_arg: index, %topk_arg: index, %x: buffer, %w: buffer, %count: buffer, %ids: buffer, %wts: buffer) {
   %corrected = scalar.constant false : i1
   template.apply<@llm.routing.softmax_topk_body>(%tokens_arg, %experts_arg, %width_arg, %topk_arg, %x, %w, %w, %corrected, %count, %ids, %wts) : (index, index, index, index, buffer, buffer, buffer, i1, buffer, buffer, buffer)
+  kernel.return
+}
+
+// Keep the same workgroup selector when a separate launch projects wide banks.
+kernel.def target(@llm.platform.target.wave32) @llm.routing.select_softmax_singleton_logits() {
+  %one = index.constant 1 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%experts: index, %topk: index, %logits: buffer, %count: buffer, %ids: buffer, %weights: buffer) {
+  %one = index.constant 1 : index
+  %zero = index.constant 0 : index
+  %active = func.call @llm.experts.active(%one, %one, %zero, %count) : (index, index, index, buffer) -> (i1)
+  scf.if %active {
+    %unbiased = scalar.constant false : i1
+    template.apply<@llm.routing.select_softmax_topk>(%one, %zero, %experts, %topk, %logits, %logits, %unbiased, %ids, %weights) : (index, index, index, index, buffer, buffer, i1, buffer, buffer)
+  } else {
+    func.call @llm.routing.clear_route_row(%one, %zero, %topk, %ids, %weights) : (index, index, index, buffer, buffer)
+  }
   kernel.return
 }
 
@@ -325,4 +334,27 @@ kernel.def target(@llm.platform.target.wave32) @llm.routing.initialize_parallel_
   %zero = scalar.constant 0 : i32
   view.store %zero, %counter[0] : i32, view<1xi32>
   kernel.return
+}
+
+config.def @llm.platform.routing.paired_softmax_prefill = 0 : %enabled: index where [range(%enabled, 0, 1)]
+
+template.decl @llm.routing.softmax_launch(%tokens: index, %experts: index, %width: index, %top: index, %input: buffer, %router: view<[%experts]x[%width]xf32>, %count: buffer, %ids: buffer, %weights: buffer)
+
+template.def<@llm.routing.softmax_launch> @llm_routing_softmax_launch(%tokens: index, %experts: index, %width: index, %top: index, %input: buffer, %router: view<[%experts]x[%width]xf32>, %count: buffer, %ids: buffer, %weights: buffer) {
+  kernel.launch @llm.routing.softmax_topk[%tokens, %experts, %width, %top](%tokens, %experts, %width, %top, %input, %router, %count, %ids, %weights) : [index, index, index, index](index, index, index, index, buffer, view<[%experts]x[%width]xf32>, buffer, buffer, buffer)
+  template.return
+}
+
+// Paired activations and logits fit in half of the workgroup storage capacity
+// for this schedule, allowing two resident workgroups per 64 KiB.
+template.def<@llm.routing.softmax_launch> priority(10) @llm_routing_softmax_launch_paired(%tokens: index, %experts: index, %width: index, %top: index, %input: buffer, %router: view<[%experts]x[%width]xf32>, %count: buffer, %ids: buffer, %weights: buffer) where [eq(%tokens, 512), eq(%top, 8), range(%experts, 64, 256), multiple_of(%experts, 64), range(%width, 2048, 3072), multiple_of(%width, 256)] {
+  %policy = config.get @llm.platform.routing.paired_softmax_prefill : index
+  %one = index.constant 1 : index
+  %paired = index.cmp eq, %policy, %one : index
+  scf.if %paired {
+    kernel.launch @llm.routing.softmax_top8_pair[%experts, %width](%experts, %width, %input, %router, %count, %ids, %weights) : [index, index](index, index, buffer, view<[%experts]x[%width]xf32>, buffer, buffer, buffer)
+  } else {
+    kernel.launch @llm.routing.softmax_topk[%tokens, %experts, %width, %top](%tokens, %experts, %width, %top, %input, %router, %count, %ids, %weights) : [index, index, index, index](index, index, index, index, buffer, view<[%experts]x[%width]xf32>, buffer, buffer, buffer)
+  }
+  template.return
 }

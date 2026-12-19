@@ -8,6 +8,14 @@
 
 config.decl @qwen38.packet_capacity : %value: index where [range(%value, 2, 2147483646), multiple_of(%value, 2)]
 
+config.decl @qwen.model.gdn_key_heads : index
+
+config.decl @qwen.model.gdn_value_heads : index
+
+config.decl @qwen.model.gdn_column_tiles : index
+
+config.decl @qwen.model.gdn_qkv_size : index
+
 func.decl @qwen38_packet_options_origin(%capacity: index) -> (offset)
 
 func.decl @qwen38_span_active(%epoch: buffer, %span: index) -> (i1)
@@ -36,7 +44,7 @@ func.def public inline @qwen38_span_speculative(%epoch: buffer, %span_value: ind
 
 kernel.def export("qwen38_gdn_conv_verify_spans") @qwen38_gdn_conv_verify_spans(%span_capacity: index) {
   %spans = index.assume %span_capacity [range(%span_capacity, 1, 2147483647)] : index
-  %heads = index.constant 16 : index
+  %heads = config.get @qwen.model.gdn_key_heads : index
   %threads = index.constant 256 : index
   %c1 = index.constant 1 : index
   kernel.launch.config workgroups(%heads, %spans, %c1) workgroup_size(%threads, %c1, %c1) : index
@@ -64,8 +72,8 @@ kernel.def export("qwen38_gdn_conv_verify_spans") @qwen38_gdn_conv_verify_spans(
 
 kernel.def export("qwen38_gdn_recurrent_verify_spans") @qwen38_gdn_recurrent_verify_spans(%span_capacity: index) {
   %spans = index.assume %span_capacity [range(%span_capacity, 1, 2147483647)] : index
-  %heads = index.constant 48 : index
-  %columns = index.constant 32 : index
+  %heads = config.get @qwen.model.gdn_value_heads : index
+  %columns = config.get @qwen.model.gdn_column_tiles : index
   %threads = index.constant 32 : index
   %c1 = index.constant 1 : index
   kernel.launch.config workgroups(%heads, %columns, %spans) workgroup_size(%threads, %c1, %c1) : index
@@ -73,8 +81,7 @@ kernel.def export("qwen38_gdn_recurrent_verify_spans") @qwen38_gdn_recurrent_ver
   %span = kernel.workgroup.id<z> : index
   %active = func.call @qwen38_span_active(%epoch, %span) : (buffer, index) -> (i1)
   scf.if %active {
-    %head_value = kernel.workgroup.id<x> : index
-    %head = index.assume %head_value [range(%head_value, 0, 47)] : index
+    %head = kernel.workgroup.id<x> : index
     %column_value = kernel.workgroup.id<y> : index
     %column = index.assume %column_value [range(%column_value, 0, 31)] : index
     %lane_value = kernel.workitem.id<x> : index
@@ -97,7 +104,7 @@ kernel.def export("qwen38_gdn_recurrent_verify_spans") @qwen38_gdn_recurrent_ver
 // but publishes exactly like an ordinary GDN traversal.
 kernel.def export("qwen38_gdn_conv_commit_spans") @qwen38_gdn_conv_commit_spans(%span_capacity: index) {
   %spans = index.assume %span_capacity [range(%span_capacity, 1, 2147483647)] : index
-  %heads = index.constant 16 : index
+  %heads = config.get @qwen.model.gdn_key_heads : index
   %threads = index.constant 256 : index
   %c1 = index.constant 1 : index
   kernel.launch.config workgroups(%heads, %spans, %c1) workgroup_size(%threads, %c1, %c1) : index
@@ -123,8 +130,8 @@ kernel.def export("qwen38_gdn_conv_commit_spans") @qwen38_gdn_conv_commit_spans(
 
 kernel.def export("qwen38_gdn_recurrent_commit_spans") @qwen38_gdn_recurrent_commit_spans(%span_capacity: index) {
   %spans = index.assume %span_capacity [range(%span_capacity, 1, 2147483647)] : index
-  %heads = index.constant 48 : index
-  %columns = index.constant 32 : index
+  %heads = config.get @qwen.model.gdn_value_heads : index
+  %columns = config.get @qwen.model.gdn_column_tiles : index
   %threads = index.constant 32 : index
   %c1 = index.constant 1 : index
   kernel.launch.config workgroups(%heads, %columns, %spans) workgroup_size(%threads, %c1, %c1) : index
@@ -132,8 +139,7 @@ kernel.def export("qwen38_gdn_recurrent_commit_spans") @qwen38_gdn_recurrent_com
   %span = kernel.workgroup.id<z> : index
   %active = func.call @qwen38_span_active(%epoch, %span) : (buffer, index) -> (i1)
   scf.if %active {
-    %head_value = kernel.workgroup.id<x> : index
-    %head = index.assume %head_value [range(%head_value, 0, 47)] : index
+    %head = kernel.workgroup.id<x> : index
     %column_value = kernel.workgroup.id<y> : index
     %column = index.assume %column_value [range(%column_value, 0, 31)] : index
     %lane_value = kernel.workitem.id<x> : index
@@ -150,22 +156,31 @@ kernel.def export("qwen38_gdn_recurrent_commit_spans") @qwen38_gdn_recurrent_com
   kernel.return
 }
 
+func.def readonly inline @qwen38_capture_qkv_layout(%width: index) -> (index, index) {
+  %channels = config.get @qwen.model.gdn_qkv_size : index
+  %elements = index.mul %width, %channels : index
+  %tile_elements = index.constant 1024 : index
+  %rounding = index.constant 1023 : index
+  %rounded = index.add %elements, %rounding : index
+  %tiles = index.div %rounded, %tile_elements : index
+  func.return %elements, %tiles : index, index
+}
+
 // Each capture plane retains the target stage's packed token capacity.
 // Speculative transitions keep their original token offsets when acceptance
 // compacts replay descriptors. Known spans remain untouched and are not replayed.
 // Width selects the work per speculative span; capacity sets plane origins.
 kernel.def export("qwen38_gdn_capture_spans") @qwen38_gdn_capture_spans(%span_capacity: index, %verification_width: index) {
   %spans = index.assume %span_capacity [range(%span_capacity, 1, 2147483647)] : index
-  %width = index.assume %verification_width [range(%verification_width, 1, 8)] : index
-  %tiles_per_row = index.constant 10 : index
-  %qkv_tiles = index.mul %width, %tiles_per_row : index
+  %width = index.assume %verification_width [range(%verification_width, 1, 16)] : index
+  %qkv_elements, %qkv_tiles = func.call readonly @qwen38_capture_qkv_layout(%width) : (index) -> (index, index)
   %threads = index.constant 256 : index
   %c1 = index.constant 1 : index
   %tiles = index.add %qkv_tiles, %c1 : index
   kernel.launch.config workgroups(%tiles, %spans, %c1) workgroup_size(%threads, %c1, %c1) : index
 } launch(%token_capacity_value: index, %verification_width: index, %epoch: buffer, %qkv: buffer, %alpha: buffer, %beta: buffer, %capture: buffer, %layer_origin: offset) {
   %token_capacity = index.assume %token_capacity_value [range(%token_capacity_value, 1, 2147483647)] : index
-  %width = index.assume %verification_width [range(%verification_width, 1, 8)] : index
+  %width = index.assume %verification_width [range(%verification_width, 1, 16)] : index
   %span = kernel.workgroup.id<y> : index
   %active = func.call @qwen38_span_active(%epoch, %span) : (buffer, index) -> (i1)
   scf.if %active {
@@ -175,14 +190,13 @@ kernel.def export("qwen38_gdn_capture_spans") @qwen38_gdn_capture_spans(%span_ca
       %tile = kernel.workgroup.id<x> : index
       %thread = kernel.workitem.id<x> : index
       %c4 = index.constant 4 : index
-      %tiles_per_row = index.constant 10 : index
-      %qkv_tiles = index.mul %width, %tiles_per_row : index
+      %word = index.constant 4 : offset
       %threads = index.constant 256 : index
-      %qkv_row_bytes = index.constant 40960 : offset
-      %gate_row_bytes = index.constant 192 : offset
-      %qkv_channels = index.constant 10240 : index
-      %gate_channels = index.constant 48 : index
-      %qkv_elements = index.mul %width, %qkv_channels : index
+      %qkv_channels = config.get @qwen.model.gdn_qkv_size : index
+      %gate_channels = config.get @qwen.model.gdn_value_heads : index
+      %qkv_row_bytes = index.scale %qkv_channels, %word : index, offset -> offset
+      %gate_row_bytes = index.scale %gate_channels, %word : index, offset -> offset
+      %qkv_elements, %qkv_tiles = func.call readonly @qwen38_capture_qkv_layout(%width) : (index) -> (index, index)
       %gate_elements = index.mul %width, %gate_channels : index
       %is_qkv = index.cmp ult, %tile, %qkv_tiles : index
       scf.if %is_qkv {
@@ -193,8 +207,12 @@ kernel.def export("qwen38_gdn_capture_spans") @qwen38_gdn_capture_spans(%span_ca
         %tile_begin = index.mul %tile, %threads : index
         %packet = index.add %tile_begin, %thread : index
         %element = index.mul %packet, %c4 : index
-        %value = vector.load %input[%element] : view<[%qkv_elements]xf32> -> vector<4xf32>
-        vector.store %value, %output[%element] : vector<4xf32>, view<[%qkv_elements]xf32>
+        %end = index.add %element, %c4 : index
+        %in_bounds = index.cmp ule, %end, %qkv_elements : index
+        scf.if %in_bounds {
+          %value = vector.load %input[%element] : view<[%qkv_elements]xf32> -> vector<4xf32>
+          vector.store %value, %output[%element] : vector<4xf32>, view<[%qkv_elements]xf32>
+        }
       } else {
         %packets = index.div %gate_elements, %c4 : index
         %active_packet = index.cmp ult, %thread, %packets : index

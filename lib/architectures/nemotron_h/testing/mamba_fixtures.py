@@ -25,21 +25,19 @@ def f32(value):
 
 
 def add(a, b):
-    return f32(f32(a) + f32(b))
+    return a + b
 
 
 def mul(a, b):
-    return f32(f32(a) * f32(b))
+    return a * b
 
 
 def silu(value):
-    value = f32(value)
-    return f32(value / (1.0 + math.exp(-value)))
+    return value / (1.0 + math.exp(-value))
 
 
 def softplus(value):
-    value = f32(value)
-    return f32(math.log1p(math.exp(value)))
+    return math.log1p(math.exp(value))
 
 
 def blob(values):
@@ -115,9 +113,9 @@ def scan(rows, values, convolved, state):
             dt = softplus(
                 add(values[row * INPUT_WIDTH + dt_base + head], DT_BIAS[head])
             )
-            decay = f32(math.exp(mul(dt, DECAY[head])))
+            decay = math.exp(mul(dt, DECAY[head]))
             x = convolved[row * CONV_WIDTH + channel]
-            reduction = f32(0.0)
+            reduction = 0.0
             for element in range(STATE_WIDTH):
                 offset = channel * STATE_WIDTH + element
                 b_value = convolved[row * CONV_WIDTH + b_base + element]
@@ -157,7 +155,7 @@ def copy_function(name, entries, signature_names=None):
     return "\n".join(lines)
 
 
-def case(name, chunks):
+def case(name, chunks, reset_at=None):
     history = list(INITIAL_HISTORY)
     scan_state = list(INITIAL_SCAN_STATE)
     state_initial = history + scan_state
@@ -172,6 +170,10 @@ def case(name, chunks):
     expected = {}
     bodies = []
     for index, (rows, phase) in enumerate(chunks):
+        if index == reset_at:
+            history = [0.0] * HISTORY_ELEMENTS
+            scan_state = [0.0] * STATE_ELEMENTS
+            bodies.append("  kernel.launch @test.mamba_clear(%state) : (buffer)\n")
         values = projected(rows, phase)
         convolved = convolution(rows, values, history)
         scanned = scan(rows, values, convolved, scan_state)
@@ -183,11 +185,18 @@ def case(name, chunks):
  %width{index} = index.constant {CONV_WIDTH} : index
  %taps{index} = index.constant {TAPS} : index
  %history_origin{index} = index.constant 0 : offset
- kernel.launch @nemotron.mamba_convolution[%capacity{index},%width{index},%taps{index}](%capacity{index},%width{index},%taps{index},%history_origin{index},%count{index},%projected{index},%conv_weight,%conv_bias,%state,%convolved{index}) : [index,index,index](index,index,index,offset,buffer,buffer,buffer,buffer,buffer,buffer)
+ %conv_elements{index} = index.constant {len(CONV_WEIGHT)} : index
+ %weights{index} = buffer.view %conv_weight[%history_origin{index}] : buffer -> view<[%conv_elements{index}]xf32>
+ %conv_bias{index} = buffer.view %conv_bias[%history_origin{index}] : buffer -> view<[%width{index}]xf32>
+ template.apply<@llm.platform.recurrent.mamba_convolution>(%capacity{index},%width{index},%taps{index},%conv_elements{index},%history_origin{index},%count{index},%projected{index},%weights{index},%conv_bias{index},%state,%convolved{index}) : (index,index,index,index,offset,buffer,buffer,view<[%conv_elements{index}]xf32>,view<[%width{index}]xf32>,buffer,buffer)
  %inner{index} = index.constant {INNER} : index
  %state_width{index} = index.constant {STATE_WIDTH} : index
+ %heads{index} = index.constant {HEADS} : index
+ %decay_v{index} = buffer.view %decay[%history_origin{index}] : buffer -> view<[%heads{index}]xf32>
+ %skip_v{index} = buffer.view %skip[%history_origin{index}] : buffer -> view<[%heads{index}]xf32>
+ %bias_v{index} = buffer.view %dt_bias[%history_origin{index}] : buffer -> view<[%heads{index}]xf32>
  %state_origin{index} = index.constant {HISTORY_ELEMENTS * 4} : offset
- kernel.launch @nemotron.mamba_scan[%capacity{index},%inner{index},%state_width{index}](%capacity{index},%inner{index},%state_width{index},%state_origin{index},%count{index},%projected{index},%convolved{index},%decay,%skip,%dt_bias,%state,%scanned{index}) : [index,index,index](index,index,index,offset,buffer,buffer,buffer,buffer,buffer,buffer,buffer,buffer)
+ template.apply<@llm.platform.recurrent.mamba_scan>(%capacity{index},%inner{index},%state_width{index},%heads{index},%state_origin{index},%count{index},%projected{index},%convolved{index},%decay_v{index},%skip_v{index},%bias_v{index},%state,%scanned{index}) : (index,index,index,index,offset,buffer,buffer,buffer,view<[%heads{index}]xf32>,view<[%heads{index}]xf32>,view<[%heads{index}]xf32>,buffer,buffer)
 """)
     expected["state"] = history + scan_state
     all_names = list(entries) + [key for key in expected if key != "state"]
@@ -195,7 +204,7 @@ def case(name, chunks):
     TEXT.append(copy_function(name + ".init", entries))
     TEXT.append(copy_function(name + ".expected", expected, all_names))
     TEXT.append(
-        f"command.def @{name}.actual() launch({signature}) {{\n{''.join(bodies)} command.return\n}}"
+        f"command.def public @{name}.actual() launch({signature}) {{\n{''.join(bodies)} command.return\n}}"
     )
     lines = [
         f"check.scenario @{name}.case {{",
@@ -276,13 +285,37 @@ config.def @nemotron.model.mamba_heads = {HEADS} : index
 config.def @nemotron.model.mamba_head_width = {HEAD_WIDTH} : index
 config.def @nemotron.model.mamba_conv_width = {CONV_WIDTH} : index
 config.def @nemotron.model.mamba_input_width = {INPUT_WIDTH} : index
-kernel.decl @nemotron.mamba_convolution(%capacity:index,%width:index,%taps:index) launch(%capacity_arg:index,%width_arg:index,%taps_arg:index,%history_origin:offset,%count:buffer,%projected:buffer,%weight:buffer,%bias:buffer,%state:buffer,%output:buffer)
-kernel.decl @nemotron.mamba_scan(%capacity:index,%inner:index,%state_width:index) launch(%capacity_arg:index,%inner_arg:index,%state_width_arg:index,%state_origin:offset,%count:buffer,%projected:buffer,%convolved:buffer,%decay_weight:buffer,%skip_weight:buffer,%dt_bias:buffer,%state:buffer,%output:buffer)
+template.decl @llm.platform.recurrent.mamba_convolution(%rows:index,%width:index,%taps:index,%weight_elements:index,%history_origin:offset,%count:buffer,%projected:buffer,%weight:view<[%weight_elements]xf32>,%bias:view<[%width]xf32>,%state:buffer,%output:buffer)
+template.decl @llm.platform.recurrent.mamba_scan(%capacity:index,%inner:index,%state_width:index,%heads:index,%state_origin:offset,%count:buffer,%projected:buffer,%convolved:buffer,%decay_weight:view<[%heads]xf32>,%skip_weight:view<[%heads]xf32>,%dt_bias:view<[%heads]xf32>,%state:buffer,%output:buffer)
 """]
 
-case("mamba_prefill", [(3, 5)])
-case("mamba_decode", [(1, 29)])
-case("mamba_continuation", [(2, 47), (1, 81)])
+TEXT.append(f"""
+kernel.def @test.mamba_clear() {{
+ %one = index.constant 1 : index
+ %width = index.constant 64 : index
+ kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%width, %one, %one) : index
+}} launch(%state: buffer) {{
+ %zero = index.constant 0 : offset
+ %n = index.constant {STATE_TOTAL} : index
+ %step = index.constant 64 : index
+ %value = scalar.constant 0.0 : f32
+ %lane = kernel.workitem.id<x> : index
+ %view = buffer.view %state[%zero] : buffer -> view<[%n]xf32>
+ scf.for %i = [%lane to %n step %step] {{
+   view.store %value, %view[%i] : f32, view<[%n]xf32>
+ }}
+ kernel.return
+}}
+""")
+
+if "--gfx11" in sys.argv[2:]:
+    case("mamba_tiled_continuation", [(33, 5), (1, 29), (35, 81)], reset_at=2)
+else:
+    case("mamba_prefill", [(3, 5)])
+    case("mamba_decode", [(1, 29)])
+    case("mamba_continuation", [(2, 47), (1, 81)])
+    case("mamba_reset_replay", [(2, 47), (1, 81), (1, 29)], reset_at=2)
+
 
 with open(sys.argv[1], "w", encoding="utf-8") as output:
     output.write("\n".join([*GLOBALS, *TEXT]))

@@ -133,7 +133,7 @@ func.def public @qwen38.tagged_feedback_bytes(%state: buffer) -> (i64) {
   %recipe_origin = index.sub %state_bytes, %trailer_bytes : offset
   %recipe = buffer.view %state[%recipe_origin] : buffer -> view<8xi64>
   %packet_capacity = view.load %recipe[0] : view<8xi64> -> i64
-  %tagged_stride = scalar.constant 44 : i64
+  %tagged_stride = scalar.constant 76 : i64
   %bytes = scalar.muli %packet_capacity, %tagged_stride : i64
   func.return %bytes : i64
 }

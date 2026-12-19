@@ -1,0 +1,128 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+// The matrix operation owns packing and the provider owns contraction.
+target.decl @llm.platform.target.wave32
+
+config.def @llm.platform.projection.scaled_f16.row_alignment = 1 : %alignment: index where [range(%alignment, 1, 512)]
+
+template.decl @ggml.qk.row_bytes(%tag: index, %width: index) -> (offset)
+
+template.decl @llm.portable.q4k_half(%weight: buffer, %row_origin: offset, %column: index) -> (vector<16xf16>)
+
+// Use the shared Q4_K metadata and nibble reader. Decode in F32 before
+// narrowing to the staged operand, using only ordinary vector arithmetic.
+template.decl @llm.platform.projection.unsigned_qk.chunk(%tag: index, %weight: buffer, %weight_row: offset, %block: index, %group: index, %half: index) -> (vector<16xi8>, f32, f32)
+
+template.def<@llm.portable.q4k_half> device @llm_portable_q4k_half(%weight: buffer, %origin: offset, %column: index) -> (vector<16xf16>) {
+  %tag = index.constant 12 : index
+  %qk = index.constant 256 : index
+  %group_width = index.constant 32 : index
+  %half_width = index.constant 16 : index
+  %two = index.constant 2 : index
+  %block = index.div %column, %qk : index
+  %within = index.rem %column, %qk : index
+  %group = index.div %within, %group_width : index
+  %chunk = index.div %within, %half_width : index
+  %half = index.rem %chunk, %two : index
+  %codes, %scale, %minimum = template.apply<@llm.platform.projection.unsigned_qk.chunk>(%tag, %weight, %origin, %block, %group, %half) : (index, buffer, offset, index, index, index) -> (vector<16xi8>, f32, f32)
+  %values = vector.uitofp %codes : vector<16xi8> to vector<16xf32>
+  %scales = vector.splat %scale : vector<16xf32>
+  %minima = vector.splat %minimum : vector<16xf32>
+  %scaled = vector.mulf %values, %scales : vector<16xf32>
+  %decoded = vector.subf %scaled, %minima : vector<16xf32>
+  %result = vector.fptrunc %decoded : vector<16xf32> to vector<16xf16>
+  template.return %result : vector<16xf16>
+}
+
+template.decl @llm.portable.scaled_dot(%tag: index, %rows_arg: index, %K_arg: index, %N_arg: index, %count: buffer, %input: buffer, %scales: buffer, %weight: buffer, %out: buffer)
+
+template.def<@llm.portable.scaled_dot> device @portable_scaled_dot(%tag: index, %rows_arg: index, %K_arg: index, %N_arg: index, %count: buffer, %input: buffer, %scales: buffer, %weight: buffer, %out: buffer) {
+  %K = index.assume %K_arg [range(%K_arg, 16, 65536), multiple_of(%K_arg, 16)] : index
+  %N = index.assume %N_arg [range(%N_arg, 1, 262144)] : index
+  %rows = index.assume %rows_arg [range(%rows_arg, 1, 512)] : index
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %sixteen = index.constant 16 : index
+  %o = index.constant 0 : offset
+  %wave = target.subgroup.size : index
+  %group = kernel.workgroup.id<x> : index
+  %lane = kernel.workitem.id<x> : index
+  %row = kernel.workgroup.id<y> : index
+  %start = index.mul %group, %wave : index
+  %column = index.add %start, %lane : index
+  %valid = index.cmp ult, %column, %N : index
+  %control = buffer.view %count[%o] : buffer -> view<1xi32>
+  %active_i = view.load %control[0] : view<1xi32> -> i32
+  %zero_i = scalar.constant 0 : i32
+  %rows_i = index.cast %rows : index to i32
+  %positive = scalar.cmpi sge, %active_i, %zero_i : i32
+  %bounded = scalar.cmpi sle, %active_i, %rows_i : i32
+  %valid_count = scalar.andi %positive, %bounded : i1
+  %safe_count = scf.select %valid_count, %active_i, %zero_i : i32
+  %active = index.cast %safe_count : i32 to index
+  %live = index.cmp ult, %row, %active : index
+  %row_in_bounds = index.cmp ult, %row, %rows : index
+  %valid_and_live = scalar.andi %valid, %live : i1
+  %enabled = scalar.andi %valid_and_live, %row_in_bounds : i1
+  scf.if %enabled {
+    %stride = template.apply<@ggml.qk.row_bytes>(%tag, %K) : (index, index) -> (offset)
+    %weight_origin = index.scale %column, %stride : index, offset -> offset
+    %x = buffer.view %input[%o] : buffer -> view<[%rows]x[%K]xf16>
+    %s = buffer.view %scales[%o] : buffer -> view<[%rows]x2xf32>
+    %y = buffer.view %out[%o] : buffer -> view<[%rows]x[%N]xf32>
+    %z = scalar.constant 0.0 : f32
+    %sum = scf.for %k = [%zero to %K step %sixteen](%prev = %z : f32) -> (f32) {
+      %weights = template.apply<@llm.portable.q4k_half>(%weight, %weight_origin, %k) : (buffer, offset, index) -> (vector<16xf16>)
+      %acc = scf.for %i = [%zero to %sixteen step %one](%partial = %prev : f32) -> (f32) unroll {
+        %depth0 = index.add %k, %i : index
+        %depth = index.assume %depth0 [lt(%depth0, %K)] : index
+        %a_h = view.load %x[%row, %depth] : view<[%rows]x[%K]xf16> -> f16
+        %b_h = vector.extract %weights[%i] : vector<16xf16> -> f16
+        %a = scalar.extf %a_h : f16 to f32
+        %b = scalar.extf %b_h : f16 to f32
+        %product = scalar.mulf %a, %b : f32
+        %next = scalar.addf %product, %partial : f32
+        scf.yield %next : f32
+      }
+      scf.yield %acc : f32
+    }
+    %inverse = view.load %s[%row, 1] : view<[%rows]x2xf32> -> f32
+    %result = scalar.mulf %sum, %inverse : f32
+    view.store %result, %y[%row, %column] : f32, view<[%rows]x[%N]xf32>
+  }
+  template.return
+}
+
+template.decl @llm.platform.regular_projection(%tag: index, %C: index, %P: index, %K: index, %N: index, %B: index, %count: buffer, %input: buffer, %scales: buffer, %weight: view<[%B]xi8>, %output: buffer)
+
+template.decl @llm.projection.allocate_scaled_f16(%rows: index, %width: index) -> (buffer, buffer)
+
+kernel.decl @llm.projection.prepare_scaled_f16(%capacity: index, %padded: index, %width: index) launch(%capacity_arg: index, %padded_arg: index, %width_arg: index, %origin: offset, %count: buffer, %input: buffer, %scales: buffer, %output: buffer)
+
+template.decl @llm.projection.matrix(%capacity: index, %input_width: index, %output_width: index, %tag: index, %weight_bytes: index, %count: buffer, %input: buffer, %weight: view<[%weight_bytes]xi8>, %output: buffer)
+
+template.def<@llm.projection.matrix> @llm_portable_q4k_matrix(%capacity: index, %input_width: index, %output_width: index, %tag: index, %weight_bytes: index, %count: buffer, %input: buffer, %weight: view<[%weight_bytes]xi8>, %output: buffer) where [eq(%tag, 12), range(%capacity, 1, 512), range(%input_width, 256, 65536), multiple_of(%input_width, 256), range(%output_width, 1, 262144)] {
+  %origin = index.constant 0 : offset
+  %prepared, %scales = template.apply<@llm.projection.allocate_scaled_f16>(%capacity, %input_width) : (index, index) -> (buffer, buffer)
+  kernel.launch @llm.projection.prepare_scaled_f16[%capacity, %capacity, %input_width](%capacity, %capacity, %input_width, %origin, %count, %input, %scales, %prepared) : [index, index, index](index, index, index, offset, buffer, buffer, buffer, buffer)
+  template.apply<@llm.platform.regular_projection>(%tag, %capacity, %capacity, %input_width, %output_width, %weight_bytes, %count, %prepared, %scales, %weight, %output) : (index, index, index, index, index, index, buffer, buffer, buffer, view<[%weight_bytes]xi8>, buffer)
+  template.return
+}
+
+kernel.def target(@llm.platform.target.wave32) @llm.portable.scaled_projection_q4k(%launch_rows: index, %columns: index) {
+  %one = index.constant 1 : index
+  %wave = target.subgroup.size : index
+  %last = index.sub %wave, %one : index
+  %rounded = index.add %columns, %last : index
+  %groups = index.div %rounded, %wave : index
+  kernel.launch.config workgroups(%groups, %launch_rows, %one) workgroup_size(%wave, %one, %one) : index
+} launch(%rows: index, %K: index, %N: index, %count: buffer, %input: buffer, %scales: buffer, %weight: buffer, %output: buffer) {
+  %tag = index.constant 12 : index
+  template.apply<@llm.portable.scaled_dot>(%tag, %rows, %K, %N, %count, %input, %scales, %weight, %output) : (index, index, index, index, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+template.def<@llm.platform.regular_projection> @portable_projection_q4k(%tag: index, %C: index, %P: index, %K: index, %N: index, %B: index, %count: buffer, %input: buffer, %scales: buffer, %weight: view<[%B]xi8>, %output: buffer) where [eq(%tag, 12), multiple_of(%K, 256), le(%C, %P)] {
+  kernel.launch @llm.portable.scaled_projection_q4k[%C, %N](%P, %K, %N, %count, %input, %scales, %weight, %output) : [index, index](index, index, index, buffer, buffer, buffer, view<[%B]xi8>, buffer)
+  template.return
+}

@@ -175,7 +175,7 @@ TEST(Mistral3, NonDefaultGeometryUsesTheSameLogicalAndNumericalPath) {
     std::string error;
     ASSERT_TRUE(model::LoadModelDescriptor(catalog, &model, &error)) << error;
     ASSERT_TRUE(
-        DeriveConfiguration(model, "nondefault", {17, 513}, &facts, &error))
+        DeriveConfiguration(model, "nondefault", {17, 576}, &facts, &error))
         << error;
     EXPECT_EQ(model.layers.size(), 4u);
     EXPECT_NE(facts.source.find("@loom_port.model.hidden_size = " +
@@ -185,7 +185,7 @@ TEST(Mistral3, NonDefaultGeometryUsesTheSameLogicalAndNumericalPath) {
     ++late.byte_size;
     facts.source = "preserved";
     EXPECT_FALSE(
-        DeriveConfiguration(model, "corrupt", {17, 513}, &facts, &error));
+        DeriveConfiguration(model, "corrupt", {17, 576}, &facts, &error));
     EXPECT_EQ(facts.source, "preserved");
   }
 }
@@ -229,7 +229,7 @@ TEST(Mistral3, AdmitsResolvedYarnAndTemperatureOperationDomains) {
     EXPECT_LE(model.rope.yarn_low, model.rope.yarn_high);
     EXPECT_LE(model.rope.yarn_high, 127);
     ASSERT_TRUE(
-        DeriveConfiguration(model, "generalized", {17, 513}, &facts, &error))
+        DeriveConfiguration(model, "generalized", {17, 576}, &facts, &error))
         << error;
     EXPECT_NE(
         facts.source.find("@loom_port.model.temperature_original_context = " +

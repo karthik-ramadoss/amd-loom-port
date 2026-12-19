@@ -1,6 +1,7 @@
 # Copyright 2026 AMD ROCm™ Software
 # SPDX-License-Identifier: MIT
 load("@hrx_system//build_tools/bazel:cc.bzl", "cc_binary")
+load("@rules_python//python:defs.bzl", "py_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
 sh_test(
@@ -62,4 +63,80 @@ sh_test(
         "gpu",
         "manual",
     ],
+)
+
+_DFLASH_TOOLS = [
+    "//tools/loom-port",
+    "//lib/loom_port:reflect_parameters",
+    "@hrx_system//loom/src/loom/tools/loom-compile",
+    "@hrx_system//loom/src/loom/tools/loom-link",
+]
+
+_DFLASH_SPIRV_TOOLS = [
+    "@@hrx++http_archive+spirv_tools//:spirv-val",
+    "@@hrx++http_archive+spirv_tools//:spirv-dis",
+]
+
+py_test(
+    name = "dflash_offline_test",
+    size = "medium",
+    srcs = [
+        "dflash_fixture.py",
+        "dflash_offline_test.py",
+    ],
+    args = ["$(rootpath %s)" % label for label in _DFLASH_TOOLS] + select({
+        "@hrx_system//loom/config/arch:spirv": ["$(rootpath %s)" % label for label in _DFLASH_SPIRV_TOOLS],
+        "//conditions:default": [],
+    }),
+    data = _DFLASH_TOOLS + select({
+        "@hrx_system//loom/config/arch:spirv": _DFLASH_SPIRV_TOOLS,
+        "//conditions:default": [],
+    }),
+    imports = ["."],
+)
+
+sh_test(
+    name = "nemochonk_configuration_test",
+    size = "medium",
+    srcs = ["nemochonk_fixture.py"],
+    args = [
+        "$(rootpath //lib/loom_port/testing:nemochonk_configuration_checks)",
+        "$(rootpath //tools/loom-port)",
+        "lib/text/testing/fixtures/chat_templates/mistral5",
+    ],
+    data = [
+        "//lib/loom_port/testing:nemochonk_configuration_checks",
+        "//lib/text/testing/fixtures:chat_templates",
+        "//tools/loom-port",
+    ],
+)
+
+# The full-size geometry expands both roots for each layout and target. Keep
+# this explicit CPU qualification gate separate from the quick header suite.
+sh_test(
+    name = "nemochonk_export_test",
+    size = "large",
+    srcs = ["nemochonk_fixture.py"],
+    args = [
+        "--export",
+        "$(rootpath //tools/loom-port)",
+        "lib/text/testing/fixtures/chat_templates/mistral5",
+        "$(rootpath @hrx_system//loom/src/loom/tools/loom-link)",
+        "$(rootpath //lib/loom_port:reflect_parameters)",
+        "$(rootpath @hrx_system//loom/src/loom/tools/loom-compile)",
+        "$(rootpath @@hrx++http_archive+spirv_tools//:spirv-val)",
+    ],
+    data = [
+        "//lib/loom_port:reflect_parameters",
+        "//lib/text/testing/fixtures:chat_templates",
+        "//tools/loom-port",
+        "@hrx_system//loom/src/loom/tools/loom-compile",
+        "@hrx_system//loom/src/loom/tools/loom-link",
+        "@@hrx++http_archive+spirv_tools//:spirv-val",
+    ],
+    tags = ["manual"],
+    target_compatible_with = select({
+        "@hrx_system//loom/config/arch:spirv": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
 )

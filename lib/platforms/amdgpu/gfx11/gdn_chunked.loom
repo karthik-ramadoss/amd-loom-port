@@ -62,21 +62,8 @@ template.def<@llm.gdn.chunked_recurrence.body> device @gdn_chunked_recurrence_bo
   %k60 = index.constant 60 : index
   %k61 = index.constant 61 : index
   %k64 = index.constant 64 : index
-  %k65 = index.constant 65 : index
-  %k66 = index.constant 66 : index
-  %k67 = index.constant 67 : index
   %k68 = index.constant 68 : index
-  %k69 = index.constant 69 : index
-  %k70 = index.constant 70 : index
-  %k71 = index.constant 71 : index
   %k72 = index.constant 72 : index
-  %k73 = index.constant 73 : index
-  %k74 = index.constant 74 : index
-  %k75 = index.constant 75 : index
-  %k76 = index.constant 76 : index
-  %k77 = index.constant 77 : index
-  %k78 = index.constant 78 : index
-  %k79 = index.constant 79 : index
   %k80 = index.constant 80 : index
   %k88 = index.constant 88 : index
   %k96 = index.constant 96 : index
@@ -251,7 +238,6 @@ template.def<@llm.gdn.chunked_recurrence.body> device @gdn_chunked_recurrence_bo
   // can cover their transcendental latency with independent global reads.
   // Staging map: 16 consecutive lanes cover one token's 128 rows, 8 rows each,
   // so a pass reads whole 512 B token rows and the wave's accesses coalesce.
-  %tid_lt_c = index.cmp ult, %tid, %k16 : index
   %stokl_r = index.div %tid, %k16 : index
   %stokl = index.assume %stokl_r [range(%stokl_r, 0, 15)] : index
   %srlane = index.rem %tid, %k16 : index
@@ -337,13 +323,16 @@ template.def<@llm.gdn.chunked_recurrence.body> device @gdn_chunked_recurrence_bo
   %fzh8 = vector.splatf 0.0 : vector<8xf16>
   %sf0, %sf1, %sf2, %sf3, %sf4, %sf5, %sf6, %sf7, %sf8, %sf9, %sf10, %sf11, %sf12, %sf13, %sf14, %sf15 = scf.for %ch = [%c0 to %n_chunks step %c1](%sa0 = %s0_init : vector<4xf32>, %sa1 = %s1_init : vector<4xf32>, %sa2 = %s2_init : vector<4xf32>, %sa3 = %s3_init : vector<4xf32>, %sa4 = %s4_init : vector<4xf32>, %sa5 = %s5_init : vector<4xf32>, %sa6 = %s6_init : vector<4xf32>, %sa7 = %s7_init : vector<4xf32>, %sa8 = %s8_init : vector<4xf32>, %sa9 = %s9_init : vector<4xf32>, %sa10 = %s10_init : vector<4xf32>, %sa11 = %s11_init : vector<4xf32>, %sa12 = %s12_init : vector<4xf32>, %sa13 = %s13_init : vector<4xf32>, %sa14 = %s14_init : vector<4xf32>, %sa15 = %s15_init : vector<4xf32>) -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) {
     %t0 = index.mul %ch, %k16 : index
-    // Compute gate prefix and suffix decays once in log space to avoid product underflow.
-    // Masked tokens use g=1 and beta=0; threads 0..15 each own one token.
-    %gtok_r = index.add %t0, %tid : index
-    %gtok_ok = index.cmp ult, %gtok_r, %n_tokens : index
-    %gtok_s = scf.select %gtok_ok, %gtok_r, %c0 : index
-    %gtok = index.assume %gtok_s [range(%gtok_s, 0, 1048575)] : index
-    scf.if %tid_lt_c {
+    // The first wave scans prefixes in its low half and suffixes in its
+    // high half. Masked tokens contribute zero log decay and zero gain.
+    scf.if %is_w0 {
+      %scan_lane = index.rem %lane, %k16 : index
+      %reverse = index.sub %k15, %scan_lane : index
+      %token_lane = scf.select %lane_lo, %scan_lane, %reverse : index
+      %gtok_r = index.add %t0, %token_lane : index
+      %gtok_ok = index.cmp ult, %gtok_r, %n_tokens : index
+      %gtok_s = scf.select %gtok_ok, %gtok_r, %c0 : index
+      %gtok = index.assume %gtok_s [range(%gtok_s, 0, 1048575)] : index
       %gbi_m = index.mul %gtok, %n_heads0 : index
       %gbi_a = index.add %gb_base, %gbi_m : index
       %gbi = index.assume %gbi_a [range(%gbi_a, 0, 1073741823)] : index
@@ -361,125 +350,42 @@ template.def<@llm.gdn.chunked_recurrence.body> device @gdn_chunked_recurrence_bo
       }
       %gvv = scf.select %gtok_ok, %graw, %f0 : f32
       %bvv = scf.select %gtok_ok, %braw, %f0 : f32
-      %gsi = index.add %tid, %k64 : index
-      %gsib = index.assume %gsi [range(%gsi, 0, 79)] : index
-      view.store %gvv, %gs_flat[%gsib] : f32, view<80xf32>
-      %bsi_m = index.mul %tid, %k4 : index
-      %bsib = index.assume %bsi_m [range(%bsi_m, 0, 79)] : index
-      view.store %bvv, %gs_flat[%bsib] : f32, view<80xf32>
+      %shuffle_width = scalar.constant 32 : i32
+      %scan, %unused_step = scf.for %iteration = [%c0 to %k4 step %c1](%sum = %gvv : f32, %step = %c1 : index) -> (f32, index) unroll {
+        %has_peer = index.cmp uge, %scan_lane, %step : index
+        %source0 = index.sub %lane, %step : index
+        %source = scf.select %has_peer, %source0, %lane : index
+        %source_i32 = index.cast %source : index to i32
+        %peer, %unused_peer = kernel.subgroup.shuffle<index> %sum, %source_i32, %shuffle_width : f32, i32, i32
+        %term = scf.select %has_peer, %peer, %f0 : f32
+        %next = scalar.addf<nnan|ninf|nsz> %term, %sum : f32
+        %next_step = index.add %step, %step : index
+        scf.yield %next, %next_step : f32, index
+      }
+      %has_suffix = index.cmp ne, %scan_lane, %c0 : index
+      %prior0 = index.sub %lane, %c1 : index
+      %prior = scf.select %has_suffix, %prior0, %lane : index
+      %prior_i32 = index.cast %prior : index to i32
+      %inclusive_suffix, %unused_suffix = kernel.subgroup.shuffle<index> %scan, %prior_i32, %shuffle_width : f32, i32, i32
+      %suffix = scf.select %has_suffix, %inclusive_suffix, %f0 : f32
+      %quad = index.mul %token_lane, %k4 : index
+      scf.if %lane_lo {
+        %gain_slot = index.assume %quad [range(%quad, 0, 60)] : index
+        %prefix_slot0 = index.add %quad, %k1 : index
+        %prefix_slot = index.assume %prefix_slot0 [range(%prefix_slot0, 1, 61)] : index
+        %log_slot0 = index.add %quad, %k3 : index
+        %log_slot = index.assume %log_slot0 [range(%log_slot0, 3, 63)] : index
+        %prefix = scalar.expf<afn> %scan : f32
+        view.store %bvv, %gs_flat[%gain_slot] : f32, view<80xf32>
+        view.store %prefix, %gs_flat[%prefix_slot] : f32, view<80xf32>
+        view.store %scan, %gs_flat[%log_slot] : f32, view<80xf32>
+      } else {
+        %suffix_slot0 = index.add %quad, %k2 : index
+        %suffix_slot = index.assume %suffix_slot0 [range(%suffix_slot0, 2, 62)] : index
+        %decay = scalar.expf<afn> %suffix : f32
+        view.store %decay, %gs_flat[%suffix_slot] : f32, view<80xf32>
+      }
     }
-    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-    // c_t, the suffix decay, and log(c_t). Every lane reads all 16
-    // log-gates and forms prefix and suffix sums without a cross-lane scan.
-    scf.if %tid_lt_c {
-      %pg0 = view.load %gs_flat[%k64] : view<80xf32> -> f32
-      %pg1 = view.load %gs_flat[%k65] : view<80xf32> -> f32
-      %pg2 = view.load %gs_flat[%k66] : view<80xf32> -> f32
-      %pg3 = view.load %gs_flat[%k67] : view<80xf32> -> f32
-      %pg4 = view.load %gs_flat[%k68] : view<80xf32> -> f32
-      %pg5 = view.load %gs_flat[%k69] : view<80xf32> -> f32
-      %pg6 = view.load %gs_flat[%k70] : view<80xf32> -> f32
-      %pg7 = view.load %gs_flat[%k71] : view<80xf32> -> f32
-      %pg8 = view.load %gs_flat[%k72] : view<80xf32> -> f32
-      %pg9 = view.load %gs_flat[%k73] : view<80xf32> -> f32
-      %pg10 = view.load %gs_flat[%k74] : view<80xf32> -> f32
-      %pg11 = view.load %gs_flat[%k75] : view<80xf32> -> f32
-      %pg12 = view.load %gs_flat[%k76] : view<80xf32> -> f32
-      %pg13 = view.load %gs_flat[%k77] : view<80xf32> -> f32
-      %pg14 = view.load %gs_flat[%k78] : view<80xf32> -> f32
-      %pg15 = view.load %gs_flat[%k79] : view<80xf32> -> f32
-      %ple0 = index.cmp ule, %k0, %tid : index
-      %pm0 = scf.select %ple0, %pg0, %f0 : f32
-      %sm0 = scf.select %ple0, %f0, %pg0 : f32
-      %ple1 = index.cmp ule, %k1, %tid : index
-      %pm1 = scf.select %ple1, %pg1, %f0 : f32
-      %sm1 = scf.select %ple1, %f0, %pg1 : f32
-      %pp1 = scalar.addf<nnan|ninf|nsz> %pm0, %pm1 : f32
-      %ss1 = scalar.addf<nnan|ninf|nsz> %sm0, %sm1 : f32
-      %ple2 = index.cmp ule, %k2, %tid : index
-      %pm2 = scf.select %ple2, %pg2, %f0 : f32
-      %sm2 = scf.select %ple2, %f0, %pg2 : f32
-      %pp2 = scalar.addf<nnan|ninf|nsz> %pp1, %pm2 : f32
-      %ss2 = scalar.addf<nnan|ninf|nsz> %ss1, %sm2 : f32
-      %ple3 = index.cmp ule, %k3, %tid : index
-      %pm3 = scf.select %ple3, %pg3, %f0 : f32
-      %sm3 = scf.select %ple3, %f0, %pg3 : f32
-      %pp3 = scalar.addf<nnan|ninf|nsz> %pp2, %pm3 : f32
-      %ss3 = scalar.addf<nnan|ninf|nsz> %ss2, %sm3 : f32
-      %ple4 = index.cmp ule, %k4, %tid : index
-      %pm4 = scf.select %ple4, %pg4, %f0 : f32
-      %sm4 = scf.select %ple4, %f0, %pg4 : f32
-      %pp4 = scalar.addf<nnan|ninf|nsz> %pp3, %pm4 : f32
-      %ss4 = scalar.addf<nnan|ninf|nsz> %ss3, %sm4 : f32
-      %ple5 = index.cmp ule, %k5, %tid : index
-      %pm5 = scf.select %ple5, %pg5, %f0 : f32
-      %sm5 = scf.select %ple5, %f0, %pg5 : f32
-      %pp5 = scalar.addf<nnan|ninf|nsz> %pp4, %pm5 : f32
-      %ss5 = scalar.addf<nnan|ninf|nsz> %ss4, %sm5 : f32
-      %ple6 = index.cmp ule, %k6, %tid : index
-      %pm6 = scf.select %ple6, %pg6, %f0 : f32
-      %sm6 = scf.select %ple6, %f0, %pg6 : f32
-      %pp6 = scalar.addf<nnan|ninf|nsz> %pp5, %pm6 : f32
-      %ss6 = scalar.addf<nnan|ninf|nsz> %ss5, %sm6 : f32
-      %ple7 = index.cmp ule, %k7, %tid : index
-      %pm7 = scf.select %ple7, %pg7, %f0 : f32
-      %sm7 = scf.select %ple7, %f0, %pg7 : f32
-      %pp7 = scalar.addf<nnan|ninf|nsz> %pp6, %pm7 : f32
-      %ss7 = scalar.addf<nnan|ninf|nsz> %ss6, %sm7 : f32
-      %ple8 = index.cmp ule, %k8, %tid : index
-      %pm8 = scf.select %ple8, %pg8, %f0 : f32
-      %sm8 = scf.select %ple8, %f0, %pg8 : f32
-      %pp8 = scalar.addf<nnan|ninf|nsz> %pp7, %pm8 : f32
-      %ss8 = scalar.addf<nnan|ninf|nsz> %ss7, %sm8 : f32
-      %ple9 = index.cmp ule, %k9, %tid : index
-      %pm9 = scf.select %ple9, %pg9, %f0 : f32
-      %sm9 = scf.select %ple9, %f0, %pg9 : f32
-      %pp9 = scalar.addf<nnan|ninf|nsz> %pp8, %pm9 : f32
-      %ss9 = scalar.addf<nnan|ninf|nsz> %ss8, %sm9 : f32
-      %ple10 = index.cmp ule, %k10, %tid : index
-      %pm10 = scf.select %ple10, %pg10, %f0 : f32
-      %sm10 = scf.select %ple10, %f0, %pg10 : f32
-      %pp10 = scalar.addf<nnan|ninf|nsz> %pp9, %pm10 : f32
-      %ss10 = scalar.addf<nnan|ninf|nsz> %ss9, %sm10 : f32
-      %ple11 = index.cmp ule, %k11, %tid : index
-      %pm11 = scf.select %ple11, %pg11, %f0 : f32
-      %sm11 = scf.select %ple11, %f0, %pg11 : f32
-      %pp11 = scalar.addf<nnan|ninf|nsz> %pp10, %pm11 : f32
-      %ss11 = scalar.addf<nnan|ninf|nsz> %ss10, %sm11 : f32
-      %ple12 = index.cmp ule, %k12, %tid : index
-      %pm12 = scf.select %ple12, %pg12, %f0 : f32
-      %sm12 = scf.select %ple12, %f0, %pg12 : f32
-      %pp12 = scalar.addf<nnan|ninf|nsz> %pp11, %pm12 : f32
-      %ss12 = scalar.addf<nnan|ninf|nsz> %ss11, %sm12 : f32
-      %ple13 = index.cmp ule, %k13, %tid : index
-      %pm13 = scf.select %ple13, %pg13, %f0 : f32
-      %sm13 = scf.select %ple13, %f0, %pg13 : f32
-      %pp13 = scalar.addf<nnan|ninf|nsz> %pp12, %pm13 : f32
-      %ss13 = scalar.addf<nnan|ninf|nsz> %ss12, %sm13 : f32
-      %ple14 = index.cmp ule, %k14, %tid : index
-      %pm14 = scf.select %ple14, %pg14, %f0 : f32
-      %sm14 = scf.select %ple14, %f0, %pg14 : f32
-      %pp14 = scalar.addf<nnan|ninf|nsz> %pp13, %pm14 : f32
-      %ss14 = scalar.addf<nnan|ninf|nsz> %ss13, %sm14 : f32
-      %ple15 = index.cmp ule, %k15, %tid : index
-      %pm15 = scf.select %ple15, %pg15, %f0 : f32
-      %sm15 = scf.select %ple15, %f0, %pg15 : f32
-      %pp15 = scalar.addf<nnan|ninf|nsz> %pp14, %pm15 : f32
-      %ss15 = scalar.addf<nnan|ninf|nsz> %ss14, %sm15 : f32
-      %cpv = scalar.expf<afn> %pp15 : f32
-      %pev = scalar.expf<afn> %ss15 : f32
-      %quad = index.mul %tid, %k4 : index
-      %cpi = index.add %quad, %k1 : index
-      %cpib = index.assume %cpi [range(%cpi, 0, 79)] : index
-      view.store %cpv, %gs_flat[%cpib] : f32, view<80xf32>
-      %evi = index.add %quad, %k2 : index
-      %evib = index.assume %evi [range(%evi, 0, 79)] : index
-      view.store %pev, %gs_flat[%evib] : f32, view<80xf32>
-      %ivi = index.add %quad, %k3 : index
-      %ivib = index.assume %ivi [range(%ivi, 0, 79)] : index
-      view.store %pp15, %gs_flat[%ivib] : f32, view<80xf32>
-    }
-    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
 
     // Normalize K/Q into F16 LDS while four-lane groups reproduce the exact wave32 reduction DAG.
     %stk0_r = index.add %t0, %k0 : index

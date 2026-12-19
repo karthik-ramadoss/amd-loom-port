@@ -7,8 +7,17 @@ load("@rules_python//python:defs.bzl", "py_test")
 exports_files(glob(["*.bzl"]))
 
 exports_files([
+    "export-prebuilt-tools.sh",
     "release_tools.py",
 ])
+
+py_test(
+    name = "check_platform_routes_test",
+    srcs = [
+        "check_platform_routes.py",
+        "check_platform_routes_test.py",
+    ],
+)
 
 py_test(
     name = "python_packaging_test",

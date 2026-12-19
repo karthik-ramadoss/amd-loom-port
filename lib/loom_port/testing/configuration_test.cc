@@ -1,6 +1,7 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 #include "lib/loom_port/platforms.h"
+#include "lib/loom_port/dflash_attachment.h"
 #include "lib/loom_port/testing/platform_fixture.h"
 #include "lib/loom_port/rotary_frequencies.h"
 #include "loomc/pass.h"
@@ -125,6 +126,23 @@ TEST(ConfigurationFactsTest, DFlashSizesSharedProjectionProducts) {
             "24576");
   EXPECT_EQ(scalars.at("ggml.quantize_q8_1_x4.group_capacity").first, "102400");
 }
+TEST(ConfigurationFactsTest, DFlashWithoutConvolutionDefinesDeadBranchFacts) {
+  model::DFlashDescriptor draft{};
+  draft.layers.resize(2);
+  draft.target_layers = {0};
+  const auto source = DFlashConfigurationSource(draft);
+  EXPECT_NE(source.find("@loom_port.dflash.selector_hidden.weight.tag = 0"),
+            std::string::npos);
+  EXPECT_NE(
+      source.find("@loom_port.dflash.selector_predecessor.weight.bytes = 0"),
+      std::string::npos);
+  for (const char *role : {"attn_conv_proj.weight", "ffn_conv_proj.weight"}) {
+    EXPECT_NE(source.find(std::string("@loom_port.dflash.") + role + ".tag"),
+              std::string::npos);
+    EXPECT_NE(source.find(std::string("@loom_port.dflash.") + role + ".bytes"),
+              std::string::npos);
+  }
+}
 TEST(RotaryFrequencyTable, EmitsStaticDataAndKeepsUnsupportedInputsUnchanged) {
   std::vector<uint32_t> bits;
   ASSERT_TRUE(OrdinaryRotaryFrequencyBits(128, 0.0f, &bits));
@@ -242,7 +260,7 @@ TEST(ConfigurationFactsTest, SingletonDecodeIsSelectedAcrossAdmittedProfiles) {
 TEST(ConfigurationFactsTest, SharedGeometryAtHistoryAndPoolBoundaries) {
   for (bool llama : {true, false})
     for (uint64_t t : {1, 128, 129, 512})
-      for (uint64_t c : {512u, 513u, llama ? 131072u : 262144u}) {
+      for (uint64_t c : {512u, 576u, llama ? 131072u : 262144u}) {
         ConfigurationFacts f;
         std::string error;
         ASSERT_TRUE(
@@ -289,7 +307,7 @@ TEST(ConfigurationFactsTest, OrdinaryPreparationUsesSharedTypedFacts) {
     for (uint64_t tokens : {1, 8, 128, 129, 512}) {
       ConfigurationFacts facts;
       std::string error;
-      ASSERT_TRUE(DeriveConfiguration(models[family], "fixture", {tokens, 513},
+      ASSERT_TRUE(DeriveConfiguration(models[family], "fixture", {tokens, 576},
                                       &facts, &error))
           << error;
       const auto values = Scalars(facts.source);
@@ -300,7 +318,7 @@ TEST(ConfigurationFactsTest, OrdinaryPreparationUsesSharedTypedFacts) {
           {"kv_size", kv[family]},
           {"history_capacity", history},
           {"token_capacity", tokens},
-          {"cache_capacity", 513},
+          {"cache_capacity", 576},
           {"pool_capacity", 576},
           {"cache_base", 768 + 4 * history},
           {"map_origin", 2048},
@@ -539,7 +557,7 @@ TEST(ConfigurationFactsTest, Qwen27UsesActualFormatsBindingsAnd64LayerLookups) {
   const auto model = testing::QwenModelFacts(true);
   ConfigurationFacts facts;
   std::string error;
-  ASSERT_TRUE(DeriveConfiguration(model, "asset", {512, 513}, &facts, &error))
+  ASSERT_TRUE(DeriveConfiguration(model, "asset", {512, 576}, &facts, &error))
       << error;
   const auto scalars = Scalars(facts.source);
   EXPECT_EQ(scalars.at("loom_port.model.layer_count").first, "64");
@@ -648,7 +666,7 @@ TEST(ConfigurationFactsTest, IndependentGgufLayerMapControlsRoutesAndStorage) {
   }
   ConfigurationFacts facts;
   ASSERT_TRUE(
-      DeriveConfiguration(model, "independent.gguf", {3, 65}, &facts, &error))
+      DeriveConfiguration(model, "independent.gguf", {3, 128}, &facts, &error))
       << error;
   const auto scalars = Scalars(facts.source);
   for (const auto &expected :
@@ -691,7 +709,7 @@ TEST(ConfigurationFactsTest,
     ASSERT_EQ(model.layers.size(), 8u);
     ConfigurationFacts facts;
     ASSERT_TRUE(
-        DeriveConfiguration(model, "changed.gguf", {3, 65}, &facts, &error))
+        DeriveConfiguration(model, "changed.gguf", {3, 128}, &facts, &error))
         << error;
     const auto scalars = Scalars(facts.source);
     EXPECT_EQ(scalars.at("qwen.model.ffn_size").first, "4096");
@@ -781,30 +799,30 @@ TEST(ConfigurationFactsTest, SelectedArchitecturePreservesProductsAndLimits) {
   struct Expected {
     const char *family;
     const char *root;
-    uint64_t limit;
+    std::optional<uint64_t> limit;
     const char *implementation, *preparation, *execution;
     PublicationLayout publication_layout;
   };
   for (const auto &expected : std::vector<Expected>{
-           {"llama", "generated.llama_epoch", 131072,
+           {"llama", "generated.llama_epoch", std::nullopt,
             resources::kLlamaImplementation, resources::kLlamaPreparation,
             resources::kLlamaExecution, PublicationLayout::kThreeStops},
-           {"gemma3", "generated.gemma3_epoch", 262144,
+           {"gemma3", "generated.gemma3_epoch", std::nullopt,
             resources::kGemmaImplementation, resources::kGemmaPreparation,
             resources::kGemmaExecution, PublicationLayout::kEosAndTurn},
-           {"qwen2", "generated.qwen2_epoch", 262144,
+           {"qwen2", "generated.qwen2_epoch", std::nullopt,
             resources::kQwen2Implementation, resources::kQwen2Preparation,
             resources::kQwen2Execution, PublicationLayout::kTextAndTurn},
-           {"qwen3", "generated.qwen3_epoch", 262144,
+           {"qwen3", "generated.qwen3_epoch", std::nullopt,
             resources::kQwen3Implementation, resources::kQwen3Preparation,
             resources::kQwen3Execution, PublicationLayout::kTextAndTurn},
-           {"qwen2vl", "generated.qwen2vl_epoch", 262144,
+           {"qwen2vl", "generated.qwen2vl_epoch", std::nullopt,
             resources::kQwen2VlImplementation, resources::kQwen2VlPreparation,
             resources::kQwen2VlExecution, PublicationLayout::kTextAndTurn},
-           {"qwen3vl", "generated.qwen3vl_epoch", 262144,
+           {"qwen3vl", "generated.qwen3vl_epoch", std::nullopt,
             resources::kQwen3VlImplementation, resources::kQwen3VlPreparation,
             resources::kQwen3VlExecution, PublicationLayout::kTextAndTurn},
-           {"qwen35", "generated.qwen_epoch", 262144,
+           {"qwen35", "generated.qwen_epoch", std::nullopt,
             resources::kQwenImplementation, resources::kQwenPreparation,
             resources::kQwenExecution, PublicationLayout::kHostManaged}}) {
     const auto *selected = SelectArchitecture(expected.family);
@@ -843,7 +861,10 @@ TEST(ConfigurationFactsTest,
        {testing::LlamaModelFacts(), testing::gemma3::ModelFacts(),
         testing::qwen2::ModelFacts(), testing::Qwen3ModelFacts(),
         testing::QwenModelFacts()}) {
-    const uint64_t limit = model.family == "llama" ? 131072 : 262144;
+    const uint64_t limit =
+        model.training_context
+            ? std::min<uint64_t>(262144, model.training_context)
+            : 262144;
     ConfigurationFacts facts;
     std::string error;
     ASSERT_TRUE(
@@ -852,7 +873,7 @@ TEST(ConfigurationFactsTest,
     const auto source = facts.source;
     const auto count = facts.parameters.size();
     for (const auto &settings : std::vector<ConfigurationSettings>{
-             {0, 512}, {513, 1024}, {128, 127}, {128, limit + 1}}) {
+             {0, 512}, {513, 1024}, {128, 127}, {128, limit + 64}}) {
       EXPECT_FALSE(
           DeriveConfiguration(model, "asset", settings, &facts, &error));
       EXPECT_EQ(facts.source, source);
@@ -862,14 +883,14 @@ TEST(ConfigurationFactsTest,
 }
 TEST(ConfigurationFactsTest, InvalidCapacitiesPreserveOutput) {
   for (bool llama : {true, false}) {
-    const uint64_t limit = llama ? 131072 : 262144;
+    constexpr uint64_t limit = 262144;
     for (const auto &s :
          std::vector<ConfigurationSettings>{{0, 512},
                                             {513, 1024},
                                             {UINT64_MAX, 512},
                                             {128, 0},
                                             {128, 127},
-                                            {128, limit + 1},
+                                            {128, limit + 64},
                                             {128, UINT64_MAX}}) {
       ConfigurationFacts f;
       f.source = "sentinel";

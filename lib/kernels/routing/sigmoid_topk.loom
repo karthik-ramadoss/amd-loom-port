@@ -251,7 +251,7 @@ func.def public inline @llm.routing.sigmoid_select(%tokens: index, %token: index
   func.return
 }
 
-func.def inline @llm.routing.clear_route_row(%tokens: index, %token: index, %topk: index, %ids: buffer, %wts: buffer) {
+func.def public inline @llm.routing.clear_route_row(%tokens: index, %token: index, %topk: index, %ids: buffer, %wts: buffer) {
   %thread = kernel.workitem.id<x> : index
   %writer = index.cmp ult, %thread, %topk : index
   scf.if %writer {
@@ -529,18 +529,17 @@ func.decl @llm.routing.clear_pair_token(%token: index, %top: index, %ids: buffer
 
 // Keep the corrected selector and the projection's individual F32 sums.
 // The paired workgroup reuses weights while each token owns separate logits.
-kernel.def target(@llm.platform.target.wave32) @llm.routing.sigmoid_pair_2048() {
+kernel.def target(@llm.platform.target.wave32) @llm.routing.sigmoid_prefill_pair() {
   %one = index.constant 1 : index
   %threads = index.constant 256 : index
   kernel.launch.config workgroups(%threads, %one, %one) workgroup_size(%threads, %one, %one) : index
-} launch(%top_arg: index, %scale: f32, %biased: i1, %input: buffer, %router: buffer, %count: buffer, %bias: buffer, %ids: buffer, %weights: buffer) {
+} launch(%width: index, %experts: index, %top_arg: index, %scale: f32, %biased: i1, %input: buffer, %router: buffer, %count: buffer, %bias: buffer, %ids: buffer, %weights: buffer) {
   %top = index.assume %top_arg [range(%top_arg, 4, 8), multiple_of(%top_arg, 2)] : index
-  %experts = index.constant 256 : index
-  %width = index.constant 2048 : index
   %tokens = index.constant 512 : index
   %token0, %token1, %active0, %active1 = func.call @llm.routing.prefill_pair_tokens(%count) : (buffer) -> (index, index, i1, i1)
   scf.if %active0 {
-    %bytes = index.constant 1024 : offset
+    %word = index.constant 4 : offset
+    %bytes = index.scale %experts, %word : index, offset -> offset
     %lg0 = buffer.alloca<workgroup> align(16) %bytes : buffer
     %lg1 = buffer.alloca<workgroup> align(16) %bytes : buffer
     func.call @llm.routing.project_prefill_pair(%width, %experts, %token0, %token1, %active1, %input, %router, %lg0, %lg1) : (index, index, index, index, i1, buffer, buffer, buffer, buffer)

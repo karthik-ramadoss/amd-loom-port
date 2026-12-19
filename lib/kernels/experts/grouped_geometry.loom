@@ -1,0 +1,38 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+func.decl pure @ggml_ultralow_geometry(%tag: index) -> (index, offset)
+
+// Packed block geometry for the codecs supported by the grouped FFN.
+func.def public pure inline @llm.experts.grouped_generic.wire_geometry(%tag: index) -> (index, offset) {
+  %zero = index.constant 0 : index
+  %no_bytes = index.constant 0 : offset
+  %n32 = index.constant 32 : index
+  %n256 = index.constant 256 : index
+  %s2 = index.constant 18 : offset
+  %s6 = index.constant 22 : offset
+  %s8 = index.constant 34 : offset
+  %s12 = index.constant 144 : offset
+  %s13 = index.constant 176 : offset
+  %s14 = index.constant 210 : offset
+  %s16 = index.constant 66 : offset
+  %s17 = index.constant 74 : offset
+  %s39 = index.constant 17 : offset
+  %block, %size = scf.lookup %tag {
+    2 = (%n32, %s2),
+    6 = (%n32, %s6),
+    8 = (%n32, %s8),
+    12 = (%n256, %s12),
+    13 = (%n256, %s13),
+    14 = (%n256, %s14),
+    16 = (%n256, %s16),
+    17 = (%n256, %s17),
+    39 = (%n32, %s39)
+  } default(%zero, %no_bytes) : index, offset
+  %ultra_groups, %ultra_size = func.call pure @ggml_ultralow_geometry(%tag) : (index) -> (index, offset)
+  %ultra = index.cmp ne, %ultra_groups, %zero : index
+  %ultra_block = index.mul %ultra_groups, %n32 : index
+  %values = scf.select %ultra, %ultra_block, %block : index
+  %bytes = scf.select %ultra, %ultra_size, %size : offset
+  func.return %values, %bytes : index, offset
+}

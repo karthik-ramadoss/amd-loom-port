@@ -8,9 +8,9 @@ template.decl @ggml.quantize_q8_1_x4.cohort_values_policy(%slots: index, %slot: 
 
 func.decl @ggml_qk_mmvq_compat_select(%capacity: index, %row: index, %begin: index, %fixed_count: i32, %origin: offset, %count: buffer) -> (i1, i1, i1)
 
-template.decl @llm.rmsnorm.pack_q8_1_x4_row(%canonical: i1, %width0: index, %epsilon: f32, %count: buffer, %input: buffer, %gamma: buffer, %output: buffer)
+template.decl @llm.rmsnorm.pack_q8_1_x4_row(%canonical: i1, %rows: index, %row_index: index, %width0: index, %epsilon: f32, %count: buffer, %input: buffer, %gamma: buffer, %output: buffer)
 
-template.def<@llm.rmsnorm.pack_q8_1_x4_row> device @llm_rmsnorm_pack_q8_1_x4_row(%canonical: i1, %width0: index, %epsilon: f32, %count: buffer, %input: buffer, %gamma: buffer, %output: buffer) {
+template.def<@llm.rmsnorm.pack_q8_1_x4_row> device @llm_rmsnorm_pack_q8_1_x4_row(%canonical: i1, %rows: index, %row_index: index, %width0: index, %epsilon: f32, %count: buffer, %input: buffer, %gamma: buffer, %output: buffer) {
   %width = index.assume %width0 [range(%width0, 128, 8192), multiple_of(%width0, 128)] : index
   %zero = index.constant 0 : index
   %one = index.constant 1 : index
@@ -19,7 +19,7 @@ template.def<@llm.rmsnorm.pack_q8_1_x4_row> device @llm_rmsnorm_pack_q8_1_x4_row
   %group_size = index.constant 128 : index
   %origin = index.constant 0 : offset
   %dynamic = scalar.constant -1 : i32
-  %live = func.call @llm.active_row(%zero, %zero, %dynamic, %origin, %count) : (index, index, i32, offset, buffer) -> (i1)
+  %live = func.call @llm.active_row(%row_index, %zero, %dynamic, %origin, %count) : (index, index, i32, offset, buffer) -> (i1)
   %write = scalar.ori %live, %canonical : i1
   scf.if %write {
     %native = scf.if %canonical -> (i1) {
@@ -32,11 +32,11 @@ template.def<@llm.rmsnorm.pack_q8_1_x4_row> device @llm_rmsnorm_pack_q8_1_x4_row
     %mmq = scalar.constant false : i1
     %publish = scalar.constant true : i1
     %input_noalias, %gamma_noalias, %output_noalias = buffer.assume.noalias %input, %gamma, %output : buffer, buffer, buffer
-    %row = buffer.view %input_noalias[%origin] : buffer -> view<[%one]x[%width]xf32>
+    %row = buffer.view %input_noalias[%origin] : buffer -> view<[%rows]x[%width]xf32>
     %width32 = index.cast %width : index to i32
     %divisor = scalar.uitofp %width32 : i32 to f32
     %inverse = scf.if %live -> (f32) {
-      %value = template.apply<@llm.rmsnorm.row_inverse>(%width, %divisor, %one, %zero, %epsilon, %row) : (index, f32, index, index, f32, view<[%one]x[%width]xf32>) -> (f32)
+      %value = template.apply<@llm.rmsnorm.row_inverse>(%width, %divisor, %rows, %row_index, %epsilon, %row) : (index, f32, index, index, f32, view<[%rows]x[%width]xf32>) -> (f32)
       scf.yield %value : f32
     } else {
       %zero_f = scalar.constant 0.0 : f32
@@ -44,12 +44,14 @@ template.def<@llm.rmsnorm.pack_q8_1_x4_row> device @llm_rmsnorm_pack_q8_1_x4_row
     }
     %scale = vector.splat %inverse : vector<4xf32>
     %groups = index.div %width, %group_size : index
-    %input_view = buffer.view %input_noalias[%origin] : buffer -> view<[%groups]x32x4xf32>
+    %input_view = buffer.view %input_noalias[%origin] : buffer -> view<[%rows]x[%groups]x32x4xf32>
     %gamma_view = buffer.view %gamma_noalias[%origin] : buffer -> view<[%groups]x32x4xf32>
     %thread0 = kernel.workitem.id<x> : index
     %thread = index.assume %thread0 [range(%thread0, 0, 255)] : index
     %cohort = index.div %thread, %cohort_size : index
     %lane = index.rem %thread, %cohort_size : index
+    %group_count = index.mul %rows, %groups : index
+    %row_base = index.mul %row_index, %groups : index
     %zeros = vector.splatf 0.0 : vector<4xf32>
     scf.for %base = [%zero to %groups step %cohorts] {
       %candidate = index.add %base, %cohort : index
@@ -58,7 +60,7 @@ template.def<@llm.rmsnorm.pack_q8_1_x4_row> device @llm_rmsnorm_pack_q8_1_x4_row
       %load = scalar.andi %active, %live : i1
       %values = scf.if %load -> (vector<4xf32>) {
         %bounded_group = index.assume %group [lt(%group, %groups)] : index
-        %x = vector.load %input_view[%bounded_group, %lane, %zero] : view<[%groups]x32x4xf32> -> vector<4xf32>
+        %x = vector.load %input_view[%row_index, %bounded_group, %lane, %zero] : view<[%rows]x[%groups]x32x4xf32> -> vector<4xf32>
         %weights = vector.load %gamma_view[%bounded_group, %lane, %zero] : view<[%groups]x32x4xf32> -> vector<4xf32>
         %unit = vector.mulf<nnan|ninf|nsz> %x, %scale : vector<4xf32>
         %weighted = vector.mulf<nnan|ninf|nsz> %unit, %weights : vector<4xf32>
@@ -66,7 +68,8 @@ template.def<@llm.rmsnorm.pack_q8_1_x4_row> device @llm_rmsnorm_pack_q8_1_x4_row
       } else {
         scf.yield %zeros : vector<4xf32>
       }
-      template.apply<@ggml.quantize_q8_1_x4.cohort_values_policy>(%cohorts, %cohort, %native, %mmq, %publish, %active, %groups, %group, %lane, %values, %output_noalias) : (index, index, i1, i1, i1, i1, index, index, index, vector<4xf32>, buffer)
+      %output_group = index.add %row_base, %group : index
+      template.apply<@ggml.quantize_q8_1_x4.cohort_values_policy>(%cohorts, %cohort, %native, %mmq, %publish, %active, %group_count, %output_group, %lane, %values, %output_noalias) : (index, index, i1, i1, i1, i1, index, index, index, vector<4xf32>, buffer)
       kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
     }
   }
@@ -79,7 +82,9 @@ kernel.def @llm.rmsnorm.pack_q8_1_x4_singleton(%width: index) {
   kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%width0: index, %epsilon: f32, %count: buffer, %input: buffer, %gamma: buffer, %output: buffer) {
   %canonical = scalar.constant false : i1
-  template.apply<@llm.rmsnorm.pack_q8_1_x4_row>(%canonical, %width0, %epsilon, %count, %input, %gamma, %output) : (i1, index, f32, buffer, buffer, buffer, buffer)
+  %rows = index.constant 1 : index
+  %row = index.constant 0 : index
+  template.apply<@llm.rmsnorm.pack_q8_1_x4_row>(%canonical, %rows, %row, %width0, %epsilon, %count, %input, %gamma, %output) : (i1, index, index, index, f32, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
@@ -90,6 +95,43 @@ kernel.def @llm.rmsnorm.pack_canonical_q8_1_x4_singleton(%width: index) {
   kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%width0: index, %epsilon: f32, %count: buffer, %input: buffer, %gamma: buffer, %output: buffer) {
   %canonical = scalar.constant true : i1
-  template.apply<@llm.rmsnorm.pack_q8_1_x4_row>(%canonical, %width0, %epsilon, %count, %input, %gamma, %output) : (i1, index, f32, buffer, buffer, buffer, buffer)
+  %rows = index.constant 1 : index
+  %row = index.constant 0 : index
+  template.apply<@llm.rmsnorm.pack_q8_1_x4_row>(%canonical, %rows, %row, %width0, %epsilon, %count, %input, %gamma, %output) : (i1, index, index, index, f32, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+// One workgroup owns a complete row and writes canonical block groups directly.
+kernel.def @llm.rmsnorm.pack_canonical_q8_1_x4_rows(%rows: index, %width: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%one, %rows, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%rows_arg: index, %width0: index, %epsilon: f32, %count: buffer, %input: buffer, %gamma: buffer, %output: buffer) {
+  %rows = index.assume %rows_arg [range(%rows_arg, 1, 512)] : index
+  %row_id = kernel.workgroup.id<y> : index
+  %row = index.assume %row_id [lt(%row_id, %rows)] : index
+  %canonical = scalar.constant true : i1
+  template.apply<@llm.rmsnorm.pack_q8_1_x4_row>(%canonical, %rows, %row, %width0, %epsilon, %count, %input, %gamma, %output) : (i1, index, index, index, f32, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+// Two independent singleton inputs share a launch, with one workgroup per
+// input. Selecting the views before the row body preserves its reduction.
+kernel.def @llm.rmsnorm.pack_canonical_q8_1_x4_pair() {
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%two, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%left_width: index, %right_width: index, %epsilon: f32, %count: buffer, %left_input: buffer, %left_gamma: buffer, %left_output: buffer, %right_input: buffer, %right_gamma: buffer, %right_output: buffer) {
+  %canonical = scalar.constant true : i1
+  %rows = index.constant 1 : index
+  %row = index.constant 0 : index
+  %group = kernel.workgroup.id<x> : index
+  %left = index.cmp eq, %group, %row : index
+  %width = scf.select %left, %left_width, %right_width : index
+  %input = scf.select %left, %left_input, %right_input : buffer
+  %gamma = scf.select %left, %left_gamma, %right_gamma : buffer
+  %output = scf.select %left, %left_output, %right_output : buffer
+  template.apply<@llm.rmsnorm.pack_q8_1_x4_row>(%canonical, %rows, %row, %width, %epsilon, %count, %input, %gamma, %output) : (i1, index, index, index, f32, buffer, buffer, buffer, buffer)
   kernel.return
 }

@@ -116,16 +116,27 @@ template.def<@llm.ffn.swiglu_packed> @llm_ffn_canonical_swiglu_packed(%policy: i
 // consumer; unsupported routes keep the original allocation and launch sequence.
 func.def pure inline @llm.ffn.compatible_q4_pair_eligible(%rows: index, %capacity: index, %width: index, %columns: index, %gate_tag: index, %up_tag: index, %begin: index, %fixed: i32, %origin: offset) -> (i1) {
   %r = index.constant 128 : index
-  %k = index.constant 3072 : index
-  %n = index.constant 8192 : index
+  %codec_block = index.constant 256 : index
+  %wide_output = index.constant 8192 : index
+  %maximum = index.constant 32768 : index
   %q4 = index.constant 12 : index
   %zero = index.constant 0 : index
   %zero_offset = index.constant 0 : offset
   %dynamic = scalar.constant -1 : i32
   %rows_ok = index.cmp eq, %rows, %r : index
   %capacity_ok = index.cmp eq, %capacity, %r : index
-  %width_ok = index.cmp eq, %width, %k : index
-  %columns_ok = index.cmp eq, %columns, %n : index
+  %width_tail = index.rem %width, %codec_block : index
+  %column_tail = index.rem %columns, %codec_block : index
+  %width_aligned = index.cmp eq, %width_tail, %zero : index
+  %columns_aligned = index.cmp eq, %column_tail, %zero : index
+  %width_min = index.cmp uge, %width, %codec_block : index
+  %width_max = index.cmp ule, %width, %maximum : index
+  %columns_min = index.cmp uge, %columns, %wide_output : index
+  %columns_max = index.cmp ule, %columns, %maximum : index
+  %width_range = scalar.andi %width_min, %width_max : i1
+  %columns_range = scalar.andi %columns_min, %columns_max : i1
+  %width_ok = scalar.andi %width_aligned, %width_range : i1
+  %columns_ok = scalar.andi %columns_aligned, %columns_range : i1
   %gate_ok = index.cmp eq, %gate_tag, %q4 : index
   %up_ok = index.cmp eq, %up_tag, %q4 : index
   %begin_ok = index.cmp eq, %begin, %zero : index

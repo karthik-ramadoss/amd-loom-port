@@ -112,6 +112,7 @@ func.def public inline @text.decode(%source: buffer, %begin: i64, %length: i64) 
 // Native JSON member spans exclude quotes and retain escape bytes.
 func.def inline @text.has_escape(%source: buffer, %begin: offset, %size: offset) -> (i1) {
   %end = index.add %begin, %size : offset
+  %length = buffer.length %source
   %one = index.constant 1 : offset
   %false = scalar.constant false : i1
   %slash = scalar.constant 92 : i32
@@ -121,7 +122,9 @@ func.def inline @text.has_escape(%source: buffer, %begin: offset, %size: offset)
     %more = scalar.andi %in_span, %ordinary : i1
     scf.condition %more, %position, %escaped : i1, offset, i1
   } do(%position: offset, %escaped: i1) {
-    %byte = buffer.load.i8.u %source[%position]
+    // The JSON member span is contained in the source, and the loop stops at its end.
+    %at = index.assume %position [lt(%position, %length)] : offset
+    %byte = buffer.load.i8.u %source[%at]
     %escape = scalar.cmpi eq, %byte, %slash : i32
     %next = index.add %position, %one : offset
     scf.yield %next, %escape : offset, i1
@@ -299,7 +302,10 @@ func.def @text.space_width(%text: buffer, %position: offset, %end: offset) -> (o
   %one = index.constant 1 : offset
   %two = index.constant 2 : offset
   %three = index.constant 3 : offset
-  %b0 = buffer.load.i8.u %text[%position]
+  // The caller guarantees position < end <= length; each lookahead checks remaining bytes.
+  %length = buffer.length %text
+  %first = index.assume %position [lt(%position, %length)] : offset
+  %b0 = buffer.load.i8.u %text[%first]
   %c9 = scalar.constant 9 : i32
   %c13 = scalar.constant 13 : i32
   %c28 = scalar.constant 28 : i32
@@ -318,7 +324,8 @@ func.def @text.space_width(%text: buffer, %position: offset, %end: offset) -> (o
     %has_two = index.cmp uge, %remaining, %two : offset
     %multibyte = scf.if %has_two -> (offset) {
       %p1 = index.add %position, %one : offset
-      %b1 = buffer.load.i8.u %text[%p1]
+      %second = index.assume %p1 [lt(%p1, %length)] : offset
+      %b1 = buffer.load.i8.u %text[%second]
       %c194 = scalar.constant 194 : i32
       %c133 = scalar.constant 133 : i32
       %c160 = scalar.constant 160 : i32
@@ -333,7 +340,8 @@ func.def @text.space_width(%text: buffer, %position: offset, %end: offset) -> (o
         %has_three = index.cmp uge, %remaining, %three : offset
         %three_result = scf.if %has_three -> (offset) {
           %p2 = index.add %position, %two : offset
-          %b2 = buffer.load.i8.u %text[%p2]
+          %third = index.assume %p2 [lt(%p2, %length)] : offset
+          %b2 = buffer.load.i8.u %text[%third]
           %c128 = scalar.constant 128 : i32
           %c129 = scalar.constant 129 : i32
           %c138 = scalar.constant 138 : i32

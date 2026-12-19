@@ -159,30 +159,7 @@ command.def @loom_port.dflash.layer(%tokens: index, %spans: index, %layer: index
   %activated_bytes = index.scale %activated_elements, %word : index, offset -> offset
   %activated = buffer.alloca<global> align(256) %activated_bytes : buffer
   kernel.launch @qwen38_dflash_norm[%tokens](%tokens, %epoch, %residual, %norm_a, %normalized) : [index](index, buffer, buffer, view<[%hidden]xf32>, buffer)
-  %attention_input, %attention_dynamic, %attention_base = scf.if %has_conv -> (buffer, buffer, buffer) {
-    %attention_group = config.get @loom_port.dflash.convolution_group : index
-    %attention_groups = index.div %hidden, %attention_group : index
-    %attention_branches = index.constant 2 : index
-    %attention_branches_taps = index.mul %attention_branches, %taps : index
-    %attention_coeff = index.mul %attention_branches_taps, %attention_groups : index
-    %attention_base_size = index.mul %attention_branches_taps, %hidden : index
-    %attn_conv_tag = func.call pure @loom_port.dflash.attn_conv_proj.weight.tag(%layer) : (index) -> (index)
-    %attn_conv_bytes = func.call pure @loom_port.dflash.attn_conv_proj.weight.bytes(%layer) : (index) -> (index)
-    %attn_conv_weight = command.parameter %parameters, "blk.{}.attn_conv_proj.weight"[%layer] : view<[%attn_conv_bytes]xi8>
-    %attention_base_view = command.parameter %parameters, "blk.{}.attn_conv_base"[%layer] : view<[%attention_base_size]xf32>
-    %attention_coefficients_elements = index.mul %physical, %attention_coeff : index
-    %attention_coefficients_bytes = index.scale %attention_coefficients_elements, %word : index, offset -> offset
-    %attention_coefficients = buffer.alloca<global> align(256) %attention_coefficients_bytes : buffer
-    %attention_convolved_elements = index.mul %tokens, %hidden : index
-    %attention_convolved_bytes = index.scale %attention_convolved_elements, %word : index, offset -> offset
-    %attention_convolved = buffer.alloca<global> align(256) %attention_convolved_bytes : buffer
-    template.apply<@llm.projection.dense>(%matrix, %tokens, %hidden, %attention_coeff, %attn_conv_tag, %attn_conv_bytes, %epoch, %normalized, %attn_conv_weight, %attention_coefficients) : (index, index, index, index, index, index, buffer, buffer, view<[%attn_conv_bytes]xi8>, buffer)
-    kernel.launch @qwen38_dflash_convolve_prepare[%spans](%spans, %epoch, %normalized, %attention_coefficients, %attention_base_view, %attention_convolved) : [index](index, buffer, buffer, buffer, view<[%attention_base_size]xf32>, buffer)
-    %attention_base_buffer = command.parameter.base %attention_base_view : view<[%attention_base_size]xf32> -> buffer
-    scf.yield %attention_convolved, %attention_coefficients, %attention_base_buffer : buffer, buffer, buffer
-  } else {
-    scf.yield %normalized, %normalized, %normalized : buffer, buffer, buffer
-  }
+  %attention_input, %attention_dynamic, %attention_base = template.apply<@loom_port.dflash.prepare_convolution>(%taps, %zero, %tokens, %spans, %hidden, %layer, %parameters, %epoch, %normalized) : (index, index, index, index, index, index, buffer, buffer, buffer) -> (buffer, buffer, buffer)
   template.apply<@llm.projection.dense>(%matrix, %tokens, %hidden, %qw, %attn_q_tag, %attn_q_bytes, %epoch, %attention_input, %attn_q_weight, %q) : (index, index, index, index, index, index, buffer, buffer, view<[%attn_q_bytes]xi8>, buffer)
   template.apply<@llm.projection.dense>(%matrix, %tokens, %hidden, %kv, %attn_k_tag, %attn_k_bytes, %epoch, %attention_input, %attn_k_weight, %k) : (index, index, index, index, index, index, buffer, buffer, view<[%attn_k_bytes]xi8>, buffer)
   template.apply<@llm.projection.dense>(%matrix, %tokens, %hidden, %kv, %attn_v_tag, %attn_v_bytes, %epoch, %attention_input, %attn_v_weight, %v) : (index, index, index, index, index, index, buffer, buffer, view<[%attn_v_bytes]xi8>, buffer)
@@ -201,30 +178,7 @@ command.def @loom_port.dflash.layer(%tokens: index, %spans: index, %layer: index
   }
 
   kernel.launch @qwen38_dflash_norm[%tokens](%tokens, %epoch, %residual, %norm_f, %normalized) : [index](index, buffer, buffer, view<[%hidden]xf32>, buffer)
-  %ffn_input, %ffn_dynamic, %ffn_base = scf.if %has_conv -> (buffer, buffer, buffer) {
-    %ffn_group = config.get @loom_port.dflash.convolution_group : index
-    %ffn_groups = index.div %hidden, %ffn_group : index
-    %ffn_branches = index.constant 2 : index
-    %ffn_branches_taps = index.mul %ffn_branches, %taps : index
-    %ffn_coeff = index.mul %ffn_branches_taps, %ffn_groups : index
-    %ffn_base_size = index.mul %ffn_branches_taps, %hidden : index
-    %ffn_conv_tag = func.call pure @loom_port.dflash.ffn_conv_proj.weight.tag(%layer) : (index) -> (index)
-    %ffn_conv_bytes = func.call pure @loom_port.dflash.ffn_conv_proj.weight.bytes(%layer) : (index) -> (index)
-    %ffn_conv_weight = command.parameter %parameters, "blk.{}.ffn_conv_proj.weight"[%layer] : view<[%ffn_conv_bytes]xi8>
-    %ffn_base_view = command.parameter %parameters, "blk.{}.ffn_conv_base"[%layer] : view<[%ffn_base_size]xf32>
-    %ffn_coefficients_elements = index.mul %physical, %ffn_coeff : index
-    %ffn_coefficients_bytes = index.scale %ffn_coefficients_elements, %word : index, offset -> offset
-    %ffn_coefficients = buffer.alloca<global> align(256) %ffn_coefficients_bytes : buffer
-    %ffn_convolved_elements = index.mul %tokens, %hidden : index
-    %ffn_convolved_bytes = index.scale %ffn_convolved_elements, %word : index, offset -> offset
-    %ffn_convolved = buffer.alloca<global> align(256) %ffn_convolved_bytes : buffer
-    template.apply<@llm.projection.dense>(%matrix, %tokens, %hidden, %ffn_coeff, %ffn_conv_tag, %ffn_conv_bytes, %epoch, %normalized, %ffn_conv_weight, %ffn_coefficients) : (index, index, index, index, index, index, buffer, buffer, view<[%ffn_conv_bytes]xi8>, buffer)
-    kernel.launch @qwen38_dflash_convolve_prepare[%spans](%spans, %epoch, %normalized, %ffn_coefficients, %ffn_base_view, %ffn_convolved) : [index](index, buffer, buffer, buffer, view<[%ffn_base_size]xf32>, buffer)
-    %ffn_base_buffer = command.parameter.base %ffn_base_view : view<[%ffn_base_size]xf32> -> buffer
-    scf.yield %ffn_convolved, %ffn_coefficients, %ffn_base_buffer : buffer, buffer, buffer
-  } else {
-    scf.yield %normalized, %normalized, %normalized : buffer, buffer, buffer
-  }
+  %ffn_input, %ffn_dynamic, %ffn_base = template.apply<@loom_port.dflash.prepare_convolution>(%taps, %matrix, %tokens, %spans, %hidden, %layer, %parameters, %epoch, %normalized) : (index, index, index, index, index, index, buffer, buffer, buffer) -> (buffer, buffer, buffer)
   template.apply<@llm.projection.dense>(%matrix, %tokens, %hidden, %ff, %gate_tag, %gate_bytes, %epoch, %ffn_input, %gate_weight, %gate) : (index, index, index, index, index, index, buffer, buffer, view<[%gate_bytes]xi8>, buffer)
   template.apply<@llm.projection.dense>(%matrix, %tokens, %hidden, %ff, %up_tag, %up_bytes, %epoch, %ffn_input, %up_weight, %up) : (index, index, index, index, index, index, buffer, buffer, view<[%up_bytes]xi8>, buffer)
   kernel.launch @llm.projection.active_swiglu[%tokens, %ff](%tokens, %ff, %epoch, %gate, %up, %activated) : [index, index](index, index, buffer, buffer, buffer, buffer)
@@ -262,4 +216,53 @@ command.def @loom_port.dflash.transform() launch(%parameters: buffer, %epoch: bu
   %output_norm = command.parameter %parameters, "output_norm.weight" : view<[%hidden]xf32>
   kernel.launch @qwen38_dflash_norm[%tokens](%tokens, %epoch, %embedding, %output_norm, %normalized) : [index](index, buffer, buffer, view<[%hidden]xf32>, buffer)
   command.return
+}
+
+// Plain DFlash has no convolution tensors in its draft parameter bank.
+template.decl @loom_port.dflash.prepare_convolution(%taps: index, %kind: index, %tokens: index, %spans: index, %hidden: index, %layer: index, %parameters: buffer, %epoch: buffer, %normalized: buffer) -> (buffer, buffer, buffer)
+
+template.def<@loom_port.dflash.prepare_convolution> @loom_port_dflash_without_convolution(%taps: index, %kind: index, %tokens: index, %spans: index, %hidden: index, %layer: index, %parameters: buffer, %epoch: buffer, %normalized: buffer) -> (buffer, buffer, buffer) where [eq(%taps, 0)] {
+  template.return %normalized, %normalized, %normalized : buffer, buffer, buffer
+}
+
+template.def<@loom_port.dflash.prepare_convolution> @loom_port_dflash_with_convolution(%taps: index, %kind: index, %tokens: index, %spans: index, %hidden: index, %layer: index, %parameters: buffer, %epoch: buffer, %normalized: buffer) -> (buffer, buffer, buffer) where [range(%taps, 1, 2048), range(%kind, 0, 1)] {
+  %zero = index.constant 0 : index
+  %matrix = index.constant 1 : index
+  %branches = index.constant 2 : index
+  %word = index.constant 4 : offset
+  %group = config.get @loom_port.dflash.convolution_group : index
+  %groups = index.div %hidden, %group : index
+  %branch_taps = index.mul %branches, %taps : index
+  %coeff = index.mul %branch_taps, %groups : index
+  %base_size = index.mul %branch_taps, %hidden : index
+  %attention = index.cmp eq, %kind, %zero : index
+  %tag, %weight_bytes = scf.if %attention -> (index, index) {
+    %attn_tag = func.call pure @loom_port.dflash.attn_conv_proj.weight.tag(%layer) : (index) -> (index)
+    %attn_bytes = func.call pure @loom_port.dflash.attn_conv_proj.weight.bytes(%layer) : (index) -> (index)
+    scf.yield %attn_tag, %attn_bytes : index, index
+  } else {
+    %ffn_tag = func.call pure @loom_port.dflash.ffn_conv_proj.weight.tag(%layer) : (index) -> (index)
+    %ffn_bytes = func.call pure @loom_port.dflash.ffn_conv_proj.weight.bytes(%layer) : (index) -> (index)
+    scf.yield %ffn_tag, %ffn_bytes : index, index
+  }
+  %weight, %base_view = scf.if %attention -> (view<[%weight_bytes]xi8>, view<[%base_size]xf32>) {
+    %attn_weight = command.parameter %parameters, "blk.{}.attn_conv_proj.weight"[%layer] : view<[%weight_bytes]xi8>
+    %attn_base = command.parameter %parameters, "blk.{}.attn_conv_base"[%layer] : view<[%base_size]xf32>
+    scf.yield %attn_weight, %attn_base : view<[%weight_bytes]xi8>, view<[%base_size]xf32>
+  } else {
+    %ffn_weight = command.parameter %parameters, "blk.{}.ffn_conv_proj.weight"[%layer] : view<[%weight_bytes]xi8>
+    %ffn_base = command.parameter %parameters, "blk.{}.ffn_conv_base"[%layer] : view<[%base_size]xf32>
+    scf.yield %ffn_weight, %ffn_base : view<[%weight_bytes]xi8>, view<[%base_size]xf32>
+  }
+  %physical = func.call pure @llm.projection.matrix_output_rows(%tokens) : (index) -> (index)
+  %coefficient_elements = index.mul %physical, %coeff : index
+  %coefficient_bytes = index.scale %coefficient_elements, %word : index, offset -> offset
+  %coefficients = buffer.alloca<global> align(256) %coefficient_bytes : buffer
+  %convolved_elements = index.mul %tokens, %hidden : index
+  %convolved_bytes = index.scale %convolved_elements, %word : index, offset -> offset
+  %convolved = buffer.alloca<global> align(256) %convolved_bytes : buffer
+  template.apply<@llm.projection.dense>(%matrix, %tokens, %hidden, %coeff, %tag, %weight_bytes, %epoch, %normalized, %weight, %coefficients) : (index, index, index, index, index, index, buffer, buffer, view<[%weight_bytes]xi8>, buffer)
+  kernel.launch @qwen38_dflash_convolve_prepare[%spans](%spans, %epoch, %normalized, %coefficients, %base_view, %convolved) : [index](index, buffer, buffer, buffer, view<[%base_size]xf32>, buffer)
+  %base = command.parameter.base %base_view : view<[%base_size]xf32> -> buffer
+  template.return %convolved, %coefficients, %base : buffer, buffer, buffer
 }

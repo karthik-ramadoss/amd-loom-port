@@ -36,6 +36,9 @@ const std::string &GgufConfiguration::configuration_source() const {
 const std::string &GgufConfiguration::platform() const {
   return impl_->options.platform;
 }
+uint64_t GgufConfiguration::prefill_capacity() const {
+  return impl_->options.prefill_capacity;
+}
 bool GgufConfiguration::has_package_configuration() const {
   return bool(impl_->package);
 }
@@ -204,8 +207,20 @@ bool GgufModelBuilder::ConfigureNumericalImpl(
   if (!impl_->publication_token_error.empty())
     return Fail(error, impl_->publication_token_error);
   auto prepared = std::make_unique<GgufConfiguration::Impl>();
-  ConfigurationSettings settings{options.prefill_capacity,
-                                 options.context_capacity};
+  const auto prefill = serving
+                           ? ServingPrefillCapacity(*platform, m.family,
+                                                    options.prefill_capacity,
+                                                    options.context_capacity)
+                           : options.prefill_capacity;
+  ConfigurationSettings settings{prefill, options.context_capacity};
+  if (options.prepare_q8_panel16) {
+    if (!serving || m.family != "qwen4exp" ||
+        options.platform != "amdgpu:gfx1151" || !options.dflash_sidecar.empty())
+      return Fail(
+          error,
+          "Q8_0 panel preparation requires a gfx1151 Qwen4Exp package without a draft");
+    settings.prepare_q8_panel16 = true;
+  }
   if (impl_->has_resolved_bindings)
     settings.resolved_model_ = &m;
   if (serving)
@@ -216,24 +231,38 @@ bool GgufModelBuilder::ConfigureNumericalImpl(
   DFlashAttachment attachment;
   const bool has_dflash = !options.dflash_sidecar.empty();
   const bool qwen4_dflash = has_dflash && bool(m.qwen4exp);
+  const bool muse_dflash = has_dflash && m.family == "muse-glimmer";
   if (has_dflash) {
     if (!ReadDFlashAttachment(options.dflash_sidecar, impl_->source_alias, m,
                               &attachment, error))
       return false;
     const auto &draft = attachment.descriptor;
+    const bool qwen35_family = m.family == "qwen35" || m.family == "qwen35moe";
+    const bool supported_value_heads =
+        m.ssm && (m.ssm->value_heads == 32 || m.ssm->value_heads == 48);
     const bool qwen35_profile =
-        m.family == "qwen35" && m.ssm && m.ssm->state_width == 128 &&
-        m.ssm->key_heads == 16 && m.ssm->value_heads == 48 &&
+        qwen35_family && m.ssm && m.ssm->state_width == 128 &&
+        m.ssm->key_heads == 16 && supported_value_heads &&
         m.ssm->convolution_kernel == 4;
-    if ((!qwen35_profile && !qwen4_dflash) || draft.proposal_rows > 8 ||
-        draft.head_width != 128 || draft.embedding_width % 512 ||
+    if ((!qwen35_profile && !qwen4_dflash && !muse_dflash) ||
+        draft.proposal_rows > 16 || draft.head_width != 128 ||
+        draft.embedding_width % 512 ||
         options.prefill_capacity < draft.proposal_rows ||
         options.prefill_capacity > (qwen4_dflash ? 128 : 256) ||
         options.context_capacity > 8192 ||
         options.context_capacity > draft.context_capacity)
       return Fail(
           error,
-          "DFlash sidecar is outside the maintained verification profile");
+          "DFlash sidecar is outside the maintained verification "
+          "profile: target=" +
+              m.family + " target_state=" +
+              std::to_string(m.ssm ? m.ssm->state_width : 0) +
+              " target_kv_heads=" +
+              std::to_string(m.ssm ? m.ssm->key_heads : 0) + "/" +
+              std::to_string(m.ssm ? m.ssm->value_heads : 0) +
+              " draft_rows=" + std::to_string(draft.proposal_rows) +
+              " draft_head_width=" + std::to_string(draft.head_width) +
+              " draft_context=" + std::to_string(draft.context_capacity));
     if (draft.selector_rank) {
       const auto codec = qwen4_dflash ? 8u : 12u;
       if (draft.selector_rank != 256 || draft.selector_top_k != 16 ||
@@ -260,7 +289,10 @@ bool GgufModelBuilder::ConfigureNumericalImpl(
       variant.roots.push_back("loom_port.dflash.propose");
       variant.roots.push_back("loom_port.dflash.warm");
     } else {
-      variant.implementation = resources::kQwen35DFlash;
+      variant.implementation = muse_dflash ? resources::kMuseGlimmerDFlash
+                               : m.family == "qwen35moe"
+                                   ? resources::kQwen35MoeDFlash
+                                   : resources::kQwen35DFlash;
       variant.preparation = resources::kQwen35DFlashPreparation;
       variant.execution = resources::kQwen35DFlashExecution;
       variant.roots = {"loom_port.dflash.target", "loom_port.dflash.propose",
@@ -271,9 +303,8 @@ bool GgufModelBuilder::ConfigureNumericalImpl(
     variant.decode_root = nullptr;
     architecture = &variant;
     prepared->numerical.specialized_decode = false;
-    // Use one four-row target projection tile. The sidecar still sees its
-    // full trained block and publishes only the configured verifier prefix.
-    const auto verification_rows = std::min<uint64_t>(draft.proposal_rows, 4);
+    const auto verification_rows =
+        internal::DFlashVerificationRows(draft.proposal_rows);
     prepared->draft_depth = verification_rows - 1;
     prepared->numerical.source += DFlashConfigurationSource(draft);
     prepared->numerical.source +=
@@ -324,10 +355,11 @@ template.def<@qwen4exp.dflash_weight_source> priority(10) @qwen4exp_attached_dfl
   prepared->source_asset = impl_->source_asset;
   prepared->source_alias = impl_->source_alias;
   prepared->options = options;
+  prepared->options.prefill_capacity = prefill;
   prepared->architecture = architecture;
   prepared->platform = platform;
   prepared->schedule = PlanSchedules(
-      m, {*platform, options.prefill_capacity}, options.context_capacity,
+      m, {*platform, prefill}, options.context_capacity,
       options.selective_platform_products && !prepared->draft_depth);
   auto configured = std::unique_ptr<GgufConfiguration>(
       new GgufConfiguration(std::move(prepared)));

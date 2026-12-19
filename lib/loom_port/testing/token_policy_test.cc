@@ -788,6 +788,32 @@ TEST_F(TokenPolicyTest, EmptyAssistantSuffixUsesUnconsumedDeclaredEos) {
   EXPECT_EQ(bound.terminal.piece, "<|eot_id|>");
   EXPECT_EQ(bound.text_source.find(EmitTerminalMarkerSource("<|eot_id|>")), 0u);
 }
+TEST_F(TokenPolicyTest, PromptOnlyUsesPublicationStopWithoutFrameReuse) {
+  Open();
+  const ChatTemplateSelection selected{
+      "draft.jinja",
+      {},
+      "{% set state = namespace(text='') %}"
+      "{% for row in messages %}{% if row.role == 'user' %}"
+      "{% set state.text = row.content %}{% endif %}{% endfor %}"
+      "{{ state.text | trim }}"
+      "{% if add_generation_prompt %}Answer:{% endif %}"};
+  const PublicationTokenFacts publication{{{2, "<|end_of_text|>"}}, 0, {}};
+  for (const bool bytecode : {false, true}) {
+    SCOPED_TRACE(bytecode);
+    PreparedTextControl prepared;
+    ASSERT_TRUE(PrepareGeneratedText(selected, file.get(), text, publication,
+                                     Json(), PreparationOptions(bytecode),
+                                     &prepared, &error))
+        << error;
+    EXPECT_EQ(
+        prepared.token_source.find(EmitTerminalMarkerSource("<|end_of_text|>")),
+        0u);
+    EXPECT_NE(prepared.source.find("%reuse_allowed = scalar.constant false"),
+              std::string::npos);
+  }
+}
+
 TEST_F(TokenPolicyTest, FutureChoiceEndingsKeepNumericalRuntimeIdentity) {
   Open();
   const ChatTemplateSelection selected{
@@ -907,11 +933,20 @@ TEST_F(TokenPolicyTest, OrdinaryAddedFrameMarkerKeepsRealStop) {
         publication ? std::optional<PublicationTokenFacts>(
                           {{{2, "<|end_of_text|>"}}, 0, {}})
                     : std::nullopt;
-    ASSERT_TRUE(FinalizeTokenPolicy(file.get(), prepared, text, facts,
-                                    {"<|header|>"}, {}, &bound, &error))
-        << error;
-    EXPECT_FALSE(bound.common_frame_terminal);
-    EXPECT_NE(bound.terminal.id, 5);
+    for (const char *frame : {"<|header|>", "\n<|header|>\n\n"}) {
+      SCOPED_TRACE(frame);
+      ASSERT_TRUE(FinalizeTokenPolicy(file.get(), prepared, text, facts,
+                                      {frame}, {}, &bound, &error))
+          << error;
+      EXPECT_FALSE(bound.common_frame_terminal);
+      EXPECT_NE(bound.terminal.id, 5);
+    }
+    for (const char *frame : {"literal<|header|>\n", "\n<|header|>literal",
+                              "<|header|><|header|>"}) {
+      SCOPED_TRACE(frame);
+      EXPECT_FALSE(FinalizeTokenPolicy(file.get(), prepared, text, facts,
+                                       {frame}, {}, &bound, &error));
+    }
     EXPECT_FALSE(FinalizeTokenPolicy(file.get(), prepared, text, facts,
                                      {"<|header|>"}, {"<|header|>"}, &bound,
                                      &error));
@@ -930,6 +965,8 @@ TEST_F(TokenPolicyTest, OrdinaryAddedFrameRequiresExactUnnormalizedEntry) {
     ASSERT_TRUE(PrepareTokenBindings({}, text, json, &prepared, &error))
         << error;
     BoundTokenPolicy bound;
+    EXPECT_FALSE(FinalizeTokenPolicy(file.get(), prepared, text, {},
+                                     {"\n<|header|>\n"}, {}, &bound, &error));
     EXPECT_FALSE(FinalizeTokenPolicy(file.get(), prepared, text, {},
                                      {"<|header|>"}, {}, &bound, &error));
   }

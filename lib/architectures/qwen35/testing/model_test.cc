@@ -334,22 +334,64 @@ protected:
     // Native program bodies include two specialization arguments before
     // buffers.
     ASSERT_EQ(head_body->arg_count, 6u);
-    size_t reduce_calls = 0, packed_norm_calls = 0, norm_calls = 0,
-           pack_calls = 0;
-    Walk(loom_command_def_body(head_def), [&](const loom_op_t *op) {
-      if (loom_template_apply_isa(op)) {
-        const auto family = loom_template_apply_family(op);
-        pack_calls +=
-            Text(view.module,
-                 view.module->symbols.entries[family.symbol_id].name_id) ==
-            "llm.projection.pack_input";
-      }
-      if (!loom_kernel_launch_isa(op))
-        return;
-      const auto name = Text(
+    const auto template_name = [&](const loom_op_t *op) {
+      const auto family = loom_template_apply_family(op);
+      return Text(view.module,
+                  view.module->symbols.entries[family.symbol_id].name_id);
+    };
+    const auto kernel_name = [&](const loom_op_t *op) {
+      return Text(
           view.module,
           view.module->symbols.entries[loom_kernel_launch_callee(op).symbol_id]
               .name_id);
+    };
+
+    // The portable head and packed fallback are mutually exclusive. Both
+    // branches are still present before the platform provider is inlined.
+    const loom_op_t *head_route = nullptr;
+    Walk(loom_command_def_body(head_def), [&](const loom_op_t *op) {
+      if (!loom_scf_if_isa(op))
+        return;
+      const auto *condition = loom_value_def_op(
+          loom_module_value(view.module, loom_scf_if_condition(op)));
+      if (!condition || !loom_template_apply_isa(condition) ||
+          template_name(condition) != "llm.platform.output.wide_head_supported")
+        return;
+      EXPECT_EQ(head_route, nullptr);
+      head_route = op;
+    });
+    ASSERT_NE(head_route, nullptr);
+    loom_value_id_t wide_input = LOOM_VALUE_ID_INVALID;
+    const loom_op_t *wide_projection = nullptr;
+    Walk(loom_scf_if_then_region(head_route), [&](const loom_op_t *op) {
+      if (loom_kernel_launch_isa(op)) {
+        EXPECT_EQ(kernel_name(op), "qwen38_output_normalize_spans");
+        EXPECT_EQ(wide_input, LOOM_VALUE_ID_INVALID);
+        const auto args = loom_kernel_launch_arguments(op);
+        ASSERT_EQ(args.count, 5u);
+        wide_input = args.values[4];
+      }
+      if (loom_template_apply_isa(op)) {
+        EXPECT_EQ(template_name(op), "llm.platform.output.wide_head");
+        EXPECT_EQ(wide_projection, nullptr);
+        wide_projection = op;
+      }
+    });
+    ASSERT_NE(wide_input, LOOM_VALUE_ID_INVALID);
+    ASSERT_NE(wide_projection, nullptr);
+    ASSERT_EQ(wide_projection->operand_count, 8u);
+    EXPECT_EQ(loom_op_const_operands(wide_projection)[5], wide_input);
+    EXPECT_EQ(loom_op_const_operands(wide_projection)[7],
+              head_body->arg_ids[5]);
+
+    size_t reduce_calls = 0, packed_norm_calls = 0, norm_calls = 0,
+           pack_calls = 0;
+    Walk(loom_scf_if_else_region(head_route), [&](const loom_op_t *op) {
+      if (loom_template_apply_isa(op))
+        pack_calls += template_name(op) == "llm.projection.pack_input";
+      if (!loom_kernel_launch_isa(op))
+        return;
+      const auto name = kernel_name(op);
       EXPECT_NE(name, "qwen08_publish_selected_ids");
       packed_norm_calls += name == "qwen38_output_normalize_q8";
       norm_calls += name == "qwen38_output_normalize_spans";
@@ -759,8 +801,9 @@ protected:
                           const char *provider, bool enable_fused_q8 = false) {
     ConfigurationFacts configuration;
     std::string error;
-    EXPECT_TRUE(DeriveConfiguration(facts, "immutable-gguf",
-                                    {tokens, std::max<uint64_t>(tokens, 128)},
+    const uint64_t capacity =
+        std::max<uint64_t>(((tokens + 63) / 64) * 64, 128);
+    EXPECT_TRUE(DeriveConfiguration(facts, "immutable-gguf", {tokens, capacity},
                                     &configuration, &error))
         << error;
     const auto path =
@@ -878,22 +921,26 @@ protected:
       const bool regular =
           kernel.find("llm.platform.regular_projection.codec") == 0;
       const bool integer = kernel == "llm.platform.q5_integer_m256";
+      const bool q5_prefill = kernel == "llm.platform.q5k_prefill_m256";
       const bool short_batch = kernel == "llm.projection.q8_short_batch" ||
                                kernel == "llm.projection.q8_short_batch_wide" ||
                                kernel == "llm.projection.q5k_q8_quad" ||
                                kernel == "llm.projection.q6k_q8_quad";
-      if (args.count != (regular ? 9u : (raw ? 8u : 6u)) ||
-          (!raw && !regular && !integer && !short_batch &&
+      if (args.count != (regular ? 9u : (raw ? 8u : (q5_prefill ? 7u : 6u))) ||
+          (!raw && !regular && !integer && !q5_prefill && !short_batch &&
            kernel.find("ggml_linear_") != 0))
         return;
       const size_t count_index = regular || raw ? 4u : 2u;
       const size_t input_index = regular || raw ? 5u : 3u;
-      const size_t weight_index = regular ? 7u : (raw ? 6u : 4u);
-      const size_t output_index = regular ? 8u : (raw ? 7u : 5u);
-      if (regular) {
+      const size_t weight_index =
+          regular ? 7u : (raw ? 6u : (q5_prefill ? 5u : 4u));
+      const size_t output_index = weight_index + 1u;
+      if (regular || q5_prefill) {
         EXPECT_EQ(Constant(view.module, args.values[0]), int64_t(tokens));
-        const auto physical = Constant(view.module, args.values[1]);
-        const auto columns = Constant(view.module, args.values[3]);
+        const auto physical =
+            Constant(view.module, args.values[regular ? 1u : 0u]);
+        const auto columns =
+            Constant(view.module, args.values[regular ? 3u : 2u]);
         const auto *allocation = loom_value_def_op(
             loom_module_value(view.module, args.values[output_index]));
         ASSERT_TRUE(allocation && loom_buffer_alloca_isa(allocation));
@@ -930,10 +977,12 @@ protected:
       }
       projections.emplace(
           name, Projection{kernel, normalized,
-                           (integer || short_batch) ? LOOM_VALUE_ID_INVALID
-                                                    : args.values[count_index],
+                           (integer || q5_prefill || short_batch)
+                               ? LOOM_VALUE_ID_INVALID
+                               : args.values[count_index],
                            args.values[output_index], args.values[input_index],
-                           regular ? args.values[6] : LOOM_VALUE_ID_INVALID});
+                           regular || q5_prefill ? args.values[input_index + 1]
+                                                 : LOOM_VALUE_ID_INVALID});
     });
     size_t ordinal = 0;
     size_t expected_canonical_preparations = 0;
@@ -954,7 +1003,8 @@ protected:
         EXPECT_EQ(
             qkv->second.kernel.find("llm.platform.regular_projection.codec"),
             0u);
-        if (output->second.kernel == "llm.platform.q5_integer_m256") {
+        if (output->second.kernel == "llm.platform.q5_integer_m256" ||
+            output->second.kernel == "llm.platform.q5k_prefill_m256") {
           EXPECT_EQ(tokens, 512u);
           const auto role =
               std::find_if(layer.tensors.begin(), layer.tensors.end(),
@@ -1380,7 +1430,7 @@ TEST_F(QwenModelTest, IndependentAlternatingGgufUsesUnchangedCompleteBlocks) {
   ASSERT_TRUE(testing::LoadAlternatingQwenFixture(&facts, nullptr, &error))
       << error;
   ConfigurationFacts configuration;
-  ASSERT_TRUE(DeriveConfiguration(facts, "independent.gguf", {3, 65},
+  ASSERT_TRUE(DeriveConfiguration(facts, "independent.gguf", {3, 128},
                                   &configuration, &error))
       << error;
   for (const char *name :
@@ -1407,7 +1457,7 @@ TEST_F(QwenModelTest, ChangedGgufFactsReachTheNormalConstructor) {
                                                     4096, 8, tied))
         << error;
     ConfigurationFacts configuration;
-    ASSERT_TRUE(DeriveConfiguration(facts, "changed.gguf", {3, 65},
+    ASSERT_TRUE(DeriveConfiguration(facts, "changed.gguf", {3, 128},
                                     &configuration, &error))
         << error;
     for (const char *name :
@@ -1436,7 +1486,7 @@ TEST_F(QwenModelTest, UnsupportedQueryEncodingFailsBeforeNumericalPublication) {
   ConfigurationFacts configuration;
   // F32 is a valid GGUF tensor representation; no F32 matrix provider is
   // implemented by this operation. Reject at the operation, not an E preset.
-  ASSERT_TRUE(DeriveConfiguration(facts, "unsupported.gguf", {3, 65},
+  ASSERT_TRUE(DeriveConfiguration(facts, "unsupported.gguf", {3, 128},
                                   &configuration, &error))
       << error;
   for (const char *name :
@@ -1460,8 +1510,8 @@ TEST_F(QwenModelTest,
        UnsupportedConvolutionKeyHeadCountFailsBeforePublication) {
   ConfigurationFacts configuration;
   std::string error;
-  ASSERT_TRUE(DeriveConfiguration(testing::QwenModelFacts(), "fixture", {3, 65},
-                                  &configuration, &error))
+  ASSERT_TRUE(DeriveConfiguration(testing::QwenModelFacts(), "fixture",
+                                  {3, 128}, &configuration, &error))
       << error;
   // A linked-data sensitivity probe, not a second coherent GGUF architecture:
   // the production convolution has K-channel assumptions for sixteen heads.
@@ -1492,7 +1542,7 @@ TEST_F(QwenModelTest, SeparatePlatformScheduleMaterializesAcrossModules) {
   ConfigurationFacts configuration;
   std::string error;
   ASSERT_TRUE(DeriveConfiguration(testing::QwenModelFacts(), "immutable-gguf",
-                                  {3, 65}, &configuration, &error))
+                                  {3, 128}, &configuration, &error))
       << error;
   ASSERT_NE(std::getenv("TEST_TMPDIR"), nullptr);
   const std::string temporary = std::getenv("TEST_TMPDIR");
@@ -1537,7 +1587,7 @@ TEST_F(QwenModelTest, ExcludingPlatformSchedulePredicateFailsMaterialization) {
   ConfigurationFacts configuration;
   std::string error;
   ASSERT_TRUE(DeriveConfiguration(testing::QwenModelFacts(), "immutable-gguf",
-                                  {3, 65}, &configuration, &error))
+                                  {3, 128}, &configuration, &error))
       << error;
   std::ifstream input(
       root + "/lib/platforms/amdgpu/gfx11/attention_h256_schedule.loom");

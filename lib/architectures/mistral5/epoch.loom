@@ -1,0 +1,15 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+command.decl @loom_port.model.execute(%rows: index) launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %row_table: buffer, %state: buffer, %ids: buffer, %selected: buffer)
+
+command.def @loom_port.model.model() launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %row_table: buffer, %state: buffer, %ids: buffer, %selected: buffer) {
+  %rows = config.get @loom_port.serving.token_capacity : index
+  command.launch @loom_port.model.execute[%rows](%parameters, %residual, %epoch, %row_table, %state, %ids, %selected) : [index](buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+command.def @loom_port.model.decode_model() launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %row_table: buffer, %state: buffer, %ids: buffer, %selected: buffer) {
+  %rows = index.constant 1 : index
+  command.launch @loom_port.model.execute[%rows](%parameters, %residual, %epoch, %row_table, %state, %ids, %selected) : [index](buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}

@@ -43,10 +43,27 @@ bool internal::AnalyzeTextFormat(const SourceTemplate &unit,
   Diagnostic error;
   if (!out) {
     error.message = "format analysis needs an output slot";
-  } else if (Analysis(unit, bindings, &error).Run(out)) {
-    if (diagnostic)
-      *diagnostic = {};
-    return true;
+  } else {
+    if (Analysis(unit, bindings, &error).Run(out)) {
+      if (diagnostic)
+        *diagnostic = {};
+      return true;
+    }
+    // Retry only the codec framing rejection. The restricted analysis still
+    // has to prove every framing boundary and publish a matching request guard.
+    if (error.message == kExtraValueFraming) {
+      auto limits = FindDefaultOutputLimits(unit.ast().body, bindings);
+      if (!limits.empty()) {
+        Diagnostic restricted_error;
+        if (Analysis(unit, bindings, &restricted_error)
+                .Run(out, std::move(limits))) {
+          if (diagnostic)
+            *diagnostic = {};
+          return true;
+        }
+        error = std::move(restricted_error);
+      }
+    }
   }
   LocateDiagnostic(source, source_name, &error);
   if (diagnostic)

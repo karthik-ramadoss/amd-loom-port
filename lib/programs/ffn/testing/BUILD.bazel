@@ -25,6 +25,7 @@ cc_test(
         ":qwen_fixture_text",
     ],
     linkstatic = True,
+    shard_count = 6,
     deps = [
         "//lib/loom_port:configuration",
         "//lib/loom_port:configuration_fixture",
@@ -68,10 +69,11 @@ loom_merge(
     ],
 )
 
+# The merged architecture products already carry the expert MXFP4 codec.
 _LLAMA_FIXTURE = [
     "//lib/platforms/amdgpu/gfx11:targets.loom",
     "//lib/platforms/amdgpu/gfx11:wmma_abi.loom",
-    "//lib/platforms/amdgpu/gfx11/projection:sources",
+    "//lib/platforms/amdgpu/gfx11/projection:sources_without_mxfp4_codec",
     "//lib/kernels/experts:bf16_row_sources",
     "llama_roots.loom",
     "real_llama_roots.loom",
@@ -83,7 +85,7 @@ _QWEN_FIXTURE = [
     "//lib/platforms/amdgpu/gfx11:targets.loom",
     "//lib/platforms/amdgpu/gfx11:wmma_abi.loom",
     "qwen_roots.loom",
-    "//lib/platforms/amdgpu/gfx11/projection:sources",
+    "//lib/platforms/amdgpu/gfx11/projection:sources_without_mxfp4_codec",
     "//lib/kernels/experts:bf16_row_sources",
     "real_qwen_roots.loom",
     "//lib/programs/qwen35:ffn_adapter.loom",
@@ -207,6 +209,27 @@ loom_merge(
     visibility = ["//tools/bench:__pkg__"],
 )
 
+_CAPABILITY_PROFILES = [
+    "canonical",
+    "compatible",
+    "same_hidden",
+    "qwen4",
+    "minicpm",
+]
+
+genrule(
+    name = "capability_programs",
+    testonly = True,
+    srcs = [
+        "capability_fixtures.py",
+        "//lib/kernels/qwen/testing/common:fixture_helpers.py",
+        "//lib/programs/projection/testing:fixture_config.py",
+    ],
+    outs = ["capability_" + name + "_programs.loom" for name in _CAPABILITY_PROFILES],
+    cmd = "PYTHONDONTWRITEBYTECODE=1 $(LOOM_PORT_PYTHON) $(location capability_fixtures.py) --programs-dir $(@D) && for generated in $(OUTS); do $(execpath @hrx_system//loom/src/loom/tools/loom-format) --in-place \"$$generated\" || exit; done",
+    tools = ["@hrx_system//loom/src/loom/tools/loom-format"],
+)
+
 [loom_merge(
     name = "capability_" + name + "_" + format,
     testonly = True,
@@ -216,13 +239,7 @@ loom_merge(
     ] else _CAPABILITY_CANONICAL),
     declarations = "//lib/serving:model_config.loom",
     output_format = format,
-) for name in [
-    "canonical",
-    "compatible",
-    "same_hidden",
-    "qwen4",
-    "minicpm",
-] for format in [
+) for name in _CAPABILITY_PROFILES for format in [
     "text",
     "bc",
 ]]
@@ -236,13 +253,7 @@ loom_merge(
     benchmark_smoke = False,
     execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
     tags = ["manual"] if format == "text" else [],
-) for name in [
-    "canonical",
-    "compatible",
-    "same_hidden",
-    "qwen4",
-    "minicpm",
-] for format in [
+) for name in _CAPABILITY_PROFILES for format in [
     "text",
     "bc",
 ]]
@@ -284,7 +295,7 @@ cc_test(
         "//lib/programs/projection/testing:ffn_capability_config",
     ],
     linkstatic = True,
-    shard_count = 2,
+    shard_count = 6,
     deps = [
         "//lib/loom_port/testing:prepared_linker_fixture",
         "@googletest//:gtest",

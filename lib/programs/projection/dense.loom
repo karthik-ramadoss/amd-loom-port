@@ -7,9 +7,9 @@ template.decl @llm.projection.matrix_fallback(%capacity: index, %input_width: in
 
 func.decl pure @llm.projection.block32_eligible(%width: index, %columns: index, %tag: index) -> (i1)
 
-template.decl @llm.projection.block32(%tag: index, %capacity: index, %bytes: index, %count: buffer, %input: buffer, %weight: view<[%bytes]xi8>, %output: buffer)
+template.decl @llm.projection.block32(%tag: index, %capacity: index, %width: index, %columns: index, %bytes: index, %count: buffer, %input: buffer, %weight: view<[%bytes]xi8>, %output: buffer)
 
-template.def<@llm.projection.dense> @llm_projection_dense(%arithmetic: index, %capacity: index, %input_width: index, %output_width: index, %tag: index, %weight_bytes: index, %count: buffer, %input: buffer, %weight: view<[%weight_bytes]xi8>, %output: buffer) where [range(%arithmetic, 0, 2), range(%capacity, 1, 512)] {
+template.def<@llm.projection.dense> @llm_projection_dense(%arithmetic: index, %capacity: index, %input_width: index, %output_width: index, %tag: index, %weight_bytes: index, %count: buffer, %input: buffer, %weight: view<[%weight_bytes]xi8>, %output: buffer) where [range(%arithmetic, 0, 1), range(%capacity, 1, 512)] {
   %one = index.constant 1 : index
   %permitted = index.cmp eq, %arithmetic, %one : index
   %eligible = func.call pure @llm.projection.regular_eligible(%capacity, %input_width, %output_width, %tag) : (index, index, index, index) -> (i1)
@@ -17,15 +17,18 @@ template.def<@llm.projection.dense> @llm_projection_dense(%arithmetic: index, %c
   scf.if %selected {
     template.apply<@llm.projection.matrix>(%capacity, %input_width, %output_width, %tag, %weight_bytes, %count, %input, %weight, %output) : (index, index, index, index, index, buffer, buffer, view<[%weight_bytes]xi8>, buffer)
   } else {
-    %block32_policy = index.constant 2 : index
-    %permitted_block32 = index.cmp eq, %arithmetic, %block32_policy : index
-    %block32_shape = func.call pure @llm.projection.block32_eligible(%input_width, %output_width, %tag) : (index, index, index) -> (i1)
-    %selected_block32 = scalar.andi %permitted_block32, %block32_shape : i1
-    scf.if %selected_block32 {
-      template.apply<@llm.projection.block32>(%tag, %capacity, %weight_bytes, %count, %input, %weight, %output) : (index, index, index, buffer, buffer, view<[%weight_bytes]xi8>, buffer)
-    } else {
-      template.apply<@llm.projection.matrix_fallback>(%capacity, %input_width, %output_width, %tag, %weight_bytes, %count, %input, %weight, %output) : (index, index, index, index, index, buffer, buffer, view<[%weight_bytes]xi8>, buffer)
-    }
+    template.apply<@llm.projection.matrix_fallback>(%capacity, %input_width, %output_width, %tag, %weight_bytes, %count, %input, %weight, %output) : (index, index, index, index, index, buffer, buffer, view<[%weight_bytes]xi8>, buffer)
+  }
+  template.return
+}
+
+// Keep the optional block-32 provider outside canonical and matrix closures.
+template.def<@llm.projection.dense> @llm_projection_dense_block32(%arithmetic: index, %capacity: index, %input_width: index, %output_width: index, %tag: index, %weight_bytes: index, %count: buffer, %input: buffer, %weight: view<[%weight_bytes]xi8>, %output: buffer) where [eq(%arithmetic, 2), range(%capacity, 1, 512)] {
+  %block32_shape = func.call pure @llm.projection.block32_eligible(%input_width, %output_width, %tag) : (index, index, index) -> (i1)
+  scf.if %block32_shape {
+    template.apply<@llm.projection.block32>(%tag, %capacity, %input_width, %output_width, %weight_bytes, %count, %input, %weight, %output) : (index, index, index, index, index, buffer, buffer, view<[%weight_bytes]xi8>, buffer)
+  } else {
+    template.apply<@llm.projection.matrix_fallback>(%capacity, %input_width, %output_width, %tag, %weight_bytes, %count, %input, %weight, %output) : (index, index, index, index, index, buffer, buffer, view<[%weight_bytes]xi8>, buffer)
   }
   template.return
 }

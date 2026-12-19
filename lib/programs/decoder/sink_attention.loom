@@ -1,8 +1,6 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 // Shared host stage for window attention with per-head denominator sinks.
-func.decl pure @llm.attention.kv_plane_origins(%layer: index, %plane_bytes: offset, %base: offset) -> (offset, offset)
-
 template.decl @llm.projection.matrix(%rows: index, %input_width: index, %output_width: index, %tag: index, %weight_bytes: index, %count: buffer, %input: buffer, %weight: view<[%weight_bytes]xi8>, %output: buffer)
 
 template.decl @llm.projection.matrix_qkv(%capacity: index, %input_width: index, %query_width: index, %kv_width: index, %query_tag: index, %key_tag: index, %value_tag: index, %query_bytes: index, %key_bytes: index, %value_bytes: index, %count: buffer, %input: buffer, %query_weight: view<[%query_bytes]xi8>, %key_weight: view<[%key_bytes]xi8>, %value_weight: view<[%value_bytes]xi8>, %query: buffer, %key: buffer, %value: buffer)
@@ -61,7 +59,11 @@ command.def @loom_port.decoder.attention(%layer: index, %phase: index, %rows: in
   %physical = scf.select %pooled, %pool, %capacity : index
   %row_stride = index.scale %kv, %half_word : index, offset -> offset
   %plane_stride = index.scale %physical, %row_stride : index, offset -> offset
-  %ko, %vo = func.call pure @llm.attention.kv_plane_origins(%layer, %plane_stride, %cache_base) : (index, offset, offset) -> (offset, offset)
+  // Each layer owns two adjacent planes in the sink-attention cache.
+  %layer_stride = index.add %plane_stride, %plane_stride : offset
+  %layer_offset = index.scale %layer, %layer_stride : index, offset -> offset
+  %ko = index.add %cache_base, %layer_offset : offset
+  %vo = index.add %ko, %plane_stride : offset
   template.apply<@llm.decoder.sink_attention.attend>(%rows, %qh, %kh, %capacity, %window, %pool, %scale, %row_stride, %ko, %vo, %map_origin, %control_origin, %zero, %epoch, %map, %query, %cache, %sinks, %attended) : (index, index, index, index, index, index, f32, offset, offset, offset, offset, offset, offset, buffer, buffer, buffer, buffer, view<[%qh]xf32>, buffer)
   template.apply<@llm.projection.matrix>(%rows, %qwidth, %hidden, %ot, %ob, %count, %attended, %ow, %projected) : (index, index, index, index, index, buffer, buffer, view<[%ob]xi8>, buffer)
   template.apply<@llm.decoder.sink_attention.apply_output_bias>(%layer, %rows, %hidden, %parameters, %count, %projected) : (index, index, index, buffer, buffer, buffer)

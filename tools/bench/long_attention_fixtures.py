@@ -223,6 +223,32 @@ def main():
                         )
                     )
     if mode == "check":
+        # Three query tiles exercise the direct GQA route and its final tile
+        # after an unaligned prefix, with page-reversed nonuniform K and V.
+        for head in (64, 128):
+            checks.append(
+                attention_fixture(
+                    scenario,
+                    f"h{head}g4_t48_ragged8191",
+                    48,
+                    8143,
+                    head,
+                    16,
+                    4,
+                    0,
+                    True,
+                )
+            )
+        checks.append(
+            attention_fixture(
+                scenario, "mla_t17_ragged8191_rank256", 17, 8174, 288, 16, 1, 256, True
+            )
+        )
+        checks.append(
+            attention_fixture(
+                scenario, "mla_t17_ragged2047_rank192", 17, 2030, 320, 16, 1, 192, True
+            )
+        )
         checks.append(
             attention_fixture(
                 scenario, "mla_t1_ragged_rank257", 1, 8194, 352, 4, 1, 257, True

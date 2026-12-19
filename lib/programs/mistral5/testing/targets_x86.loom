@@ -1,0 +1,3 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+x86.target<avx2> @llm.platform.target.wave32

@@ -14,6 +14,7 @@ cc_test(
 
 exports_files([
     "targets.loom",
+    "targets_gfx1100.loom",
     "targets_gfx1151.loom",
     "wmma_abi.loom",
     "flat_post_add_scaled_f16.loom",
@@ -38,6 +39,11 @@ loom_merge(
 loom_merge(
     name = "targets",
     srcs = ["targets.loom"],
+)
+
+loom_merge(
+    name = "targets_gfx1100",
+    srcs = ["targets_gfx1100.loom"],
 )
 
 loom_merge(
@@ -82,17 +88,25 @@ loom_merge(
 )
 
 # Operation adapter and hardware body form one selected implementation product.
+_ATTENTION_H128_SHARED = [
+    "attention_h128_rows.loom",
+    "attention/latent_prefill.loom",
+    "attention_flash_h64_h128.loom",
+    "//lib/kernels/attention:split_context_h128.loom",
+    "//lib/programs/decoder:attention_gqa2.loom",
+    "//lib/programs/decoder:attention_prefill.loom",
+    "//lib/programs/decoder:attention_prefill_config",
+    "//lib/programs/attention:prefill_gated.loom",
+]
+
+filegroup(
+    name = "attention_h128_shared_sources",
+    srcs = _ATTENTION_H128_SHARED,
+)
+
 [loom_merge(
     name = "attention_h128_implementation" + ("_text" if form == "text" else ""),
-    srcs = [
-        "attention_h128_rows.loom",
-        "attention_flash_h64_h128.loom",
-        "//lib/kernels/attention:split_context_h128.loom",
-        "//lib/programs/decoder:attention_gqa2.loom",
-        "//lib/programs/decoder:attention_prefill.loom",
-        "//lib/programs/decoder:attention_prefill_config",
-        "//lib/programs/attention:prefill_gated.loom",
-    ],
+    srcs = _ATTENTION_H128_SHARED[:1] + ["attention_llama.loom"] + _ATTENTION_H128_SHARED[1:] + ["//lib/programs/attention:prefill_sink.loom"],
     output_format = form,
 ) for form in [
     "bc",
@@ -106,6 +120,7 @@ loom_merge(
         "attention_decode.loom",
         "attention_decode_native.loom",
         "attention_decode_wide.loom",
+        "attention_decode_qwen.loom",
         "//lib/kernels/attention:decode_gate.loom",
         "//lib/kernels/attention:decode_state.loom",
         "//lib/kernels/attention:descriptor.loom",
@@ -124,3 +139,5 @@ exports_files(["attention_flash_h64_h128.loom"])
     "bc",
     "text",
 ]]
+
+exports_files(["attention_decode_qwen.loom"])

@@ -91,6 +91,19 @@ DFlashDescriptor Describe(const GgufCatalog &catalog,
     result.target_layers.push_back(layer);
   }
   const bool dflash2 = result.selector_rank != 0;
+  if (dflash2) {
+    const auto scale = loader.Real("logit_scale", 0.0, false);
+    result.logit_softcap = loader.Real("final_logit_softcapping", 0.0, false);
+    if (scale < 0 || result.logit_softcap < 0)
+      loader.Fail("DFlash2 requires nonnegative logit scale and softcap");
+    result.logit_scale = scale == 0 ? 1 : scale;
+  }
+  result.confidence_floor_milli =
+      loader.Int("confidence_floor_milli", 0, false);
+  if (result.confidence_floor_milli > 1000 ||
+      (result.confidence_floor_milli && !dflash2))
+    loader.Fail("DFlash confidence_floor_milli requires DFlash2 and a value "
+                "between 0 and 1000");
   if (dflash2 != bool(result.selector_top_k) ||
       dflash2 != bool(result.convolution_kernel) ||
       dflash2 != bool(result.convolution_group) ||
@@ -119,14 +132,19 @@ DFlashDescriptor Describe(const GgufCatalog &catalog,
                           std::initializer_list<uint32_t> types) {
     loader.BindNamed(result.globals, name, name, shape, types);
   };
-  global("fc.weight",
-         {internal::Product(width, result.target_layers.size()), width},
-         {8, 12, 14});
+  // The draft projection provider accepts raw BF16 weights with its
+  // existing F32 activation input. The selector banks have their own codec.
+  const std::initializer_list<uint32_t> projection_types = {8, 12, 14, 30};
+  const auto feature_width =
+      internal::Product(width, result.target_layers.size());
+  global("fc.weight", {feature_width, width}, projection_types);
+  if (result.globals.back().tensor.storage_type == 30 && feature_width > 32768)
+    loader.Fail("DFlash BF16 feature projection input width exceeds 32768");
   global("enc.output_norm.weight", {width}, {0});
   global("output_norm.weight", {width}, {0});
   if (dflash2) {
     global("selector_hidden.weight", {width, result.selector_rank},
-           {8, 12, 14});
+           projection_types);
     global("selector_predecessor.weight",
            {result.selector_rank, result.vocabulary_size}, {8, 12, 14});
     global("selector_successor.weight",
@@ -150,14 +168,14 @@ DFlashDescriptor Describe(const GgufCatalog &catalog,
     bind("attn_norm.weight", {width}, {0});
     bind("attn_q_norm.weight", {head}, {0});
     bind("attn_k_norm.weight", {head}, {0});
-    bind("attn_q.weight", {width, query}, {8, 12, 14});
-    bind("attn_k.weight", {width, kv}, {8, 12, 14});
-    bind("attn_v.weight", {width, kv}, {8, 12, 14});
-    bind("attn_output.weight", {query, width}, {8, 12, 14});
+    bind("attn_q.weight", {width, query}, projection_types);
+    bind("attn_k.weight", {width, kv}, projection_types);
+    bind("attn_v.weight", {width, kv}, projection_types);
+    bind("attn_output.weight", {query, width}, projection_types);
     bind("ffn_norm.weight", {width}, {0});
-    bind("ffn_gate.weight", {width, ff}, {8, 12, 14});
-    bind("ffn_up.weight", {width, ff}, {8, 12, 14});
-    bind("ffn_down.weight", {ff, width}, {8, 12, 14});
+    bind("ffn_gate.weight", {width, ff}, projection_types);
+    bind("ffn_up.weight", {width, ff}, projection_types);
+    bind("ffn_down.weight", {ff, width}, projection_types);
     if (dflash2) {
       const auto kernel = result.convolution_kernel;
       const auto groups = width / result.convolution_group;
@@ -165,7 +183,8 @@ DFlashDescriptor Describe(const GgufCatalog &catalog,
           internal::Product(internal::Product(groups, kernel), 2);
       for (const std::string section : {"attn", "ffn"}) {
         bind(section + "_conv_base", {width, kernel, 2}, {0});
-        bind(section + "_conv_proj.weight", {width, projected}, {8, 12, 14});
+        bind(section + "_conv_proj.weight", {width, projected},
+             projection_types);
       }
     }
     bound_tensors += layer.tensors.size();

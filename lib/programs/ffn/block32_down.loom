@@ -1,20 +1,24 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 // Compatibility entrypoints; shared projection owns scheduling and admission.
-template.decl @llm.projection.block32(%tag: index, %capacity: index, %bytes: index, %count: buffer, %input: buffer, %weight: view<[%bytes]xi8>, %output: buffer)
+template.decl @llm.projection.block32(%tag: index, %capacity: index, %width: index, %columns: index, %bytes: index, %count: buffer, %input: buffer, %weight: view<[%bytes]xi8>, %output: buffer)
 
 template.decl @llm.ffn.block32_down(%tag: index, %capacity: index, %bytes: index, %count: buffer, %input: buffer, %weight: view<[%bytes]xi8>, %output: buffer)
 
 template.def<@llm.ffn.block32_down> @llm_ffn_block32_down_compat(%tag: index, %capacity: index, %bytes: index, %count: buffer, %input: buffer, %weight: view<[%bytes]xi8>, %output: buffer) where [range(%capacity, 1, 512)] {
-  template.apply<@llm.projection.block32>(%tag, %capacity, %bytes, %count, %input, %weight, %output) : (index, index, index, buffer, buffer, view<[%bytes]xi8>, buffer)
+  %width = index.constant 2112 : index
+  %columns = index.constant 2816 : index
+  template.apply<@llm.projection.block32>(%tag, %capacity, %width, %columns, %bytes, %count, %input, %weight, %output) : (index, index, index, index, index, buffer, buffer, view<[%bytes]xi8>, buffer)
   template.return
 }
 
-template.decl @llm.projection.block32_matrix(%tag: index, %capacity: index, %bytes: index, %requested_rows: index, %count: buffer, %input: buffer, %weight: view<[%bytes]xi8>, %output: buffer)
+template.decl @llm.projection.block32_matrix(%tag: index, %capacity: index, %width: index, %columns: index, %bytes: index, %requested_rows: index, %count: buffer, %input: buffer, %weight: view<[%bytes]xi8>, %output: buffer)
 
 template.decl @llm.ffn.block32_down_matrix(%tag: index, %capacity: index, %bytes: index, %requested_rows: index, %count: buffer, %input: buffer, %weight: view<[%bytes]xi8>, %output: buffer)
 
 template.def<@llm.ffn.block32_down_matrix> @llm_ffn_block32_down_matrix_compat(%tag: index, %capacity: index, %bytes: index, %requested_rows: index, %count: buffer, %input: buffer, %weight: view<[%bytes]xi8>, %output: buffer) where [range(%capacity, 64, 512), multiple_of(%capacity, 64)] {
-  template.apply<@llm.projection.block32_matrix>(%tag, %capacity, %bytes, %requested_rows, %count, %input, %weight, %output) : (index, index, index, index, buffer, buffer, view<[%bytes]xi8>, buffer)
+  %width = index.constant 2112 : index
+  %columns = index.constant 2816 : index
+  template.apply<@llm.projection.block32_matrix>(%tag, %capacity, %width, %columns, %bytes, %requested_rows, %count, %input, %weight, %output) : (index, index, index, index, index, index, buffer, buffer, view<[%bytes]xi8>, buffer)
   template.return
 }

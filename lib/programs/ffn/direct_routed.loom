@@ -15,7 +15,7 @@ kernel.decl @llm.routing.weighted_topk(%tokens: index, %width: index, %top: inde
 
 kernel.decl @llm.routing.weighted_topk_residual(%tokens: index, %width: index, %top: index) launch(%tokens_arg: index, %width_arg: index, %top_arg: index, %count: buffer, %ys: buffer, %wts: buffer, %y: buffer)
 
-kernel.decl @llm.routing.weighted_top8_2048(%rows: index) launch(%rows_arg: index, %count: buffer, %products: buffer, %weights: buffer, %out: buffer)
+kernel.decl @llm.routing.weighted_top8_vector(%rows: index, %width: index) launch(%rows_arg: index, %width_arg: index, %count: buffer, %products: buffer, %weights: buffer, %out: buffer)
 
 kernel.decl @llm.routing.weighted_topk_seeded(%tokens: index, %width: index, %top: index) launch(%tokens_arg: index, %width_arg: index, %top_arg: index, %count: buffer, %ys: buffer, %wts: buffer, %y: buffer, %seed: buffer)
 
@@ -366,8 +366,6 @@ template.def<@llm.ffn.direct_routed_residual> @llm_ffn_direct_routed_residual(%C
 
 kernel.decl @llm.routing.softmax_top8_pair(%experts: index, %width: index) launch(%experts_arg: index, %width_arg: index, %input: buffer, %router: buffer, %count: buffer, %ids: buffer, %weights: buffer)
 
-kernel.decl @llm.routing.softmax_top8_pair_2048(%experts: index) launch(%experts_arg: index, %input: buffer, %router: buffer, %count: buffer, %ids: buffer, %weights: buffer)
-
 template.decl @llm.ffn.route_softmax(%C: index, %D: index, %F: index, %X: index, %T: index, %count: buffer, %input: buffer, %router: view<[%X]x[%D]xf32>, %ids: buffer, %weights: buffer)
 
 template.def<@llm.ffn.route_softmax> @llm_ffn_route_softmax(%C: index, %D: index, %F: index, %X: index, %T: index, %count: buffer, %input: buffer, %router: view<[%X]x[%D]xf32>, %ids: buffer, %weights: buffer) where [range(%X, 1, 256), range(%T, 1, 16), le(%T, %X)] {
@@ -375,18 +373,28 @@ template.def<@llm.ffn.route_softmax> @llm_ffn_route_softmax(%C: index, %D: index
   template.return
 }
 
-template.def<@llm.ffn.route_softmax> priority(10) @llm_ffn_route_softmax_pair(%C: index, %D: index, %F: index, %X: index, %T: index, %count: buffer, %input: buffer, %router: view<[%X]x[%D]xf32>, %ids: buffer, %weights: buffer) where [eq(%C, 512), eq(%D, 2048), eq(%F, 512), eq(%X, 256), eq(%T, 8)] {
-  kernel.launch @llm.routing.softmax_top8_pair_2048[%X](%X, %input, %router, %count, %ids, %weights) : [index](index, buffer, view<[%X]x[%D]xf32>, buffer, buffer, buffer)
-  template.return
-}
-
-template.def<@llm.ffn.route_softmax> priority(10) @llm_ffn_route_softmax_pair_qwen3moe(%C: index, %D: index, %F: index, %X: index, %T: index, %count: buffer, %input: buffer, %router: view<[%X]x[%D]xf32>, %ids: buffer, %weights: buffer) where [eq(%C, 512), eq(%D, 2048), eq(%F, 768), eq(%X, 128), eq(%T, 8)] {
-  kernel.launch @llm.routing.softmax_top8_pair_2048[%X](%X, %input, %router, %count, %ids, %weights) : [index](index, buffer, view<[%X]x[%D]xf32>, buffer, buffer, buffer)
-  template.return
-}
-
-template.def<@llm.ffn.route_softmax> priority(10) @llm_ffn_route_softmax_pair_compact_bank(%C: index, %D: index, %F: index, %X: index, %T: index, %count: buffer, %input: buffer, %router: view<[%X]x[%D]xf32>, %ids: buffer, %weights: buffer) where [eq(%C, 512), range(%D, 2048, 2304), multiple_of(%D, 256), eq(%X, 64), eq(%T, 8)] {
+template.def<@llm.ffn.route_softmax> priority(10) @llm_ffn_route_softmax_pair(%C: index, %D: index, %F: index, %X: index, %T: index, %count: buffer, %input: buffer, %router: view<[%X]x[%D]xf32>, %ids: buffer, %weights: buffer) where [eq(%C, 512), range(%D, 2048, 2304), multiple_of(%D, 256), range(%X, 64, 256), multiple_of(%X, 64), eq(%T, 8)] {
   kernel.launch @llm.routing.softmax_top8_pair[%X, %D](%X, %D, %input, %router, %count, %ids, %weights) : [index, index](index, index, buffer, view<[%X]x[%D]xf32>, buffer, buffer, buffer)
+  template.return
+}
+
+kernel.decl @llm.routing.wide_singleton_logits(%experts: index) launch(%experts_arg: index, %width: index, %input: buffer, %router: buffer, %count: buffer, %logits: buffer)
+
+kernel.decl @llm.routing.select_softmax_singleton_logits() launch(%experts: index, %topk: index, %logits: buffer, %count: buffer, %ids: buffer, %weights: buffer)
+
+template.def<@llm.ffn.route_softmax> priority(10) @llm_ffn_route_softmax_wide_singleton(%C: index, %D: index, %F: index, %X: index, %T: index, %count: buffer, %input: buffer, %router: view<[%X]x[%D]xf32>, %ids: buffer, %weights: buffer) where [eq(%C, 1), range(%X, 224, 256), multiple_of(%X, 32), range(%D, 2048, 8192), multiple_of(%D, 256), range(%T, 1, 16)] {
+  %policy = config.get @llm.platform.routing.parallel_softmax_top8 : index
+  %one = index.constant 1 : index
+  %enabled = index.cmp eq, %policy, %one : index
+  scf.if %enabled {
+    %word = index.constant 4 : offset
+    %bytes = index.scale %X, %word : index, offset -> offset
+    %logits = buffer.alloca<global> align(256) %bytes : buffer
+    kernel.launch @llm.routing.wide_singleton_logits[%X](%X, %D, %input, %router, %count, %logits) : [index](index, index, buffer, view<[%X]x[%D]xf32>, buffer, buffer)
+    kernel.launch @llm.routing.select_softmax_singleton_logits(%X, %T, %logits, %count, %ids, %weights) : (index, index, buffer, buffer, buffer, buffer)
+  } else {
+    kernel.launch @llm.routing.softmax_topk[%C, %X, %D, %T](%C, %X, %D, %T, %input, %router, %count, %ids, %weights) : [index, index, index, index](index, index, index, index, buffer, view<[%X]x[%D]xf32>, buffer, buffer, buffer)
+  }
   template.return
 }
 
@@ -729,15 +737,27 @@ template.def<@llm.ffn.combine_experts> @llm_ffn_combine_experts(%C: index, %D: i
   template.return
 }
 
-template.def<@llm.ffn.combine_experts> priority(10) @llm_ffn_combine_experts_vector8(%C: index, %D: index, %F: index, %X: index, %T: index, %count: buffer, %expert_output: buffer, %weights: buffer, %output: buffer) where [range(%C, 128, 512), eq(%D, 2048), eq(%F, 512), eq(%X, 256), eq(%T, 8)] {
-  kernel.launch @llm.routing.weighted_top8_2048[%C](%C, %count, %expert_output, %weights, %output) : [index](index, buffer, buffer, buffer, buffer)
+template.def<@llm.ffn.combine_experts> priority(10) @llm_ffn_combine_experts_vector8(%C: index, %D: index, %F: index, %X: index, %T: index, %count: buffer, %expert_output: buffer, %weights: buffer, %output: buffer) where [range(%C, 128, 512), range(%D, 1024, 2048), multiple_of(%D, 256), eq(%T, 8)] {
+  kernel.launch @llm.routing.weighted_top8_vector[%C, %D](%C, %D, %count, %expert_output, %weights, %output) : [index, index](index, index, buffer, buffer, buffer, buffer)
   template.return
 }
 
 template.decl @llm.ffn.combine_selected_products(%C: index, %D: index, %F: index, %X: index, %T: index, %gate_tag: index, %up_tag: index, %down_tag: index, %gate_bytes: index, %up_bytes: index, %down_bytes: index, %requested_minimum: index, %count: buffer, %input: buffer, %ids: buffer, %weights: buffer, %gate: view<[%gate_bytes]xi8>, %up: view<[%up_bytes]xi8>, %down: view<[%down_bytes]xi8>, %output: buffer, %seeded: i1, %post_add: i1, %seed: buffer)
 
+template.decl @llm.platform.experts.decode(%C: index, %D: index, %F: index, %X: index, %T: index, %gate_tag: index, %up_tag: index, %down_tag: index, %gate_bytes: index, %up_bytes: index, %down_bytes: index, %requested_minimum: index, %count: buffer, %input: buffer, %ids: buffer, %weights: buffer, %gate: view<[%gate_bytes]xi8>, %up: view<[%up_bytes]xi8>, %down: view<[%down_bytes]xi8>, %output: buffer, %seeded: i1, %post_add: i1, %seed: buffer) -> (i1)
+
+template.def<@llm.platform.experts.decode> @llm_no_platform_expert_decode(%C: index, %D: index, %F: index, %X: index, %T: index, %gate_tag: index, %up_tag: index, %down_tag: index, %gate_bytes: index, %up_bytes: index, %down_bytes: index, %requested_minimum: index, %count: buffer, %input: buffer, %ids: buffer, %weights: buffer, %gate: view<[%gate_bytes]xi8>, %up: view<[%up_bytes]xi8>, %down: view<[%down_bytes]xi8>, %output: buffer, %seeded: i1, %post_add: i1, %seed: buffer) -> (i1) {
+  %no = scalar.constant false : i1
+  template.return %no : i1
+}
+
 template.def<@llm.ffn.selected_experts_body_with_minimum> @llm_ffn_selected_experts_body_with_minimum(%C: index, %D: index, %F: index, %X: index, %T: index, %gate_tag: index, %up_tag: index, %down_tag: index, %gate_bytes: index, %up_bytes: index, %down_bytes: index, %requested_minimum: index, %count: buffer, %input: buffer, %ids: buffer, %weights: buffer, %gate: view<[%gate_bytes]xi8>, %up: view<[%up_bytes]xi8>, %down: view<[%down_bytes]xi8>, %output: buffer, %seeded: i1, %post_add: i1, %seed: buffer) where [range(%C, 1, 512)] {
-  template.apply<@llm.ffn.combine_selected_products>(%C, %D, %F, %X, %T, %gate_tag, %up_tag, %down_tag, %gate_bytes, %up_bytes, %down_bytes, %requested_minimum, %count, %input, %ids, %weights, %gate, %up, %down, %output, %seeded, %post_add, %seed) : (index, index, index, index, index, index, index, index, index, index, index, index, buffer, buffer, buffer, buffer, view<[%gate_bytes]xi8>, view<[%up_bytes]xi8>, view<[%down_bytes]xi8>, buffer, i1, i1, buffer)
+  %handled = template.apply<@llm.platform.experts.decode>(%C, %D, %F, %X, %T, %gate_tag, %up_tag, %down_tag, %gate_bytes, %up_bytes, %down_bytes, %requested_minimum, %count, %input, %ids, %weights, %gate, %up, %down, %output, %seeded, %post_add, %seed) : (index, index, index, index, index, index, index, index, index, index, index, index, buffer, buffer, buffer, buffer, view<[%gate_bytes]xi8>, view<[%up_bytes]xi8>, view<[%down_bytes]xi8>, buffer, i1, i1, buffer) -> (i1)
+  %no = scalar.constant false : i1
+  %fallback = scalar.cmpi eq, %handled, %no : i1
+  scf.if %fallback {
+    template.apply<@llm.ffn.combine_selected_products>(%C, %D, %F, %X, %T, %gate_tag, %up_tag, %down_tag, %gate_bytes, %up_bytes, %down_bytes, %requested_minimum, %count, %input, %ids, %weights, %gate, %up, %down, %output, %seeded, %post_add, %seed) : (index, index, index, index, index, index, index, index, index, index, index, index, buffer, buffer, buffer, buffer, view<[%gate_bytes]xi8>, view<[%up_bytes]xi8>, view<[%down_bytes]xi8>, buffer, i1, i1, buffer)
+  }
   template.return
 }
 
@@ -808,22 +828,11 @@ template.def<@llm.ffn.combine_grouped_products> @llm_ffn_combine_grouped_product
 }
 
 template.def<@llm.ffn.selected_experts_body_with_minimum> priority(10) @llm_ffn_selected_experts_grouped(%C: index, %D: index, %F: index, %X: index, %T: index, %gate_tag: index, %up_tag: index, %down_tag: index, %gate_bytes: index, %up_bytes: index, %down_bytes: index, %requested_minimum: index, %count: buffer, %input: buffer, %ids: buffer, %weights: buffer, %gate: view<[%gate_bytes]xi8>, %up: view<[%up_bytes]xi8>, %down: view<[%down_bytes]xi8>, %output: buffer, %seeded: i1, %post_add: i1, %seed: buffer) where [eq(%C, 512), range(%D, 2048, 2304), multiple_of(%D, 256), range(%F, 512, 896), multiple_of(%F, 128), range(%X, 64, 256), multiple_of(%X, 64), range(%T, 6, 8), multiple_of(%T, 2), range(%requested_minimum, 1, 512)] {
-  scf.if %post_add {
+  %seeded_residual = scalar.andi %seeded, %post_add : i1
+  scf.if %seeded_residual {
     template.apply<@llm.ffn.combine_selected_products>(%C, %D, %F, %X, %T, %gate_tag, %up_tag, %down_tag, %gate_bytes, %up_bytes, %down_bytes, %requested_minimum, %count, %input, %ids, %weights, %gate, %up, %down, %output, %seeded, %post_add, %seed) : (index, index, index, index, index, index, index, index, index, index, index, index, buffer, buffer, buffer, buffer, view<[%gate_bytes]xi8>, view<[%up_bytes]xi8>, view<[%down_bytes]xi8>, buffer, i1, i1, buffer)
   } else {
     template.apply<@llm.ffn.combine_grouped_products>(%C, %D, %F, %X, %T, %gate_tag, %up_tag, %down_tag, %gate_bytes, %up_bytes, %down_bytes, %requested_minimum, %count, %input, %ids, %weights, %gate, %up, %down, %output, %seeded, %post_add, %seed) : (index, index, index, index, index, index, index, index, index, index, index, index, buffer, buffer, buffer, buffer, view<[%gate_bytes]xi8>, view<[%up_bytes]xi8>, view<[%down_bytes]xi8>, buffer, i1, i1, buffer)
-  }
-  template.return
-}
-
-template.def<@llm.ffn.selected_experts_body_with_minimum> priority(20) @llm_ffn_selected_experts_grouped_top8_qwen3moe(%C: index, %D: index, %F: index, %X: index, %T: index, %gate_tag: index, %up_tag: index, %down_tag: index, %gate_bytes: index, %up_bytes: index, %down_bytes: index, %requested_minimum: index, %count: buffer, %input: buffer, %ids: buffer, %weights: buffer, %gate: view<[%gate_bytes]xi8>, %up: view<[%up_bytes]xi8>, %down: view<[%down_bytes]xi8>, %output: buffer, %seeded: i1, %post_add: i1, %seed: buffer) where [eq(%C, 512), eq(%D, 2048), eq(%F, 768), eq(%X, 128), eq(%T, 8), eq(%requested_minimum, 256)] {
-  %yes = scalar.constant true : i1
-  %not_seeded = scalar.xori %seeded, %yes : i1
-  %scatter_free = scalar.andi %post_add, %not_seeded : i1
-  scf.if %scatter_free {
-    template.apply<@llm.ffn.combine_grouped_products>(%C, %D, %F, %X, %T, %gate_tag, %up_tag, %down_tag, %gate_bytes, %up_bytes, %down_bytes, %requested_minimum, %count, %input, %ids, %weights, %gate, %up, %down, %output, %seeded, %post_add, %seed) : (index, index, index, index, index, index, index, index, index, index, index, index, buffer, buffer, buffer, buffer, view<[%gate_bytes]xi8>, view<[%up_bytes]xi8>, view<[%down_bytes]xi8>, buffer, i1, i1, buffer)
-  } else {
-    template.apply<@llm.ffn.combine_selected_products>(%C, %D, %F, %X, %T, %gate_tag, %up_tag, %down_tag, %gate_bytes, %up_bytes, %down_bytes, %requested_minimum, %count, %input, %ids, %weights, %gate, %up, %down, %output, %seeded, %post_add, %seed) : (index, index, index, index, index, index, index, index, index, index, index, index, buffer, buffer, buffer, buffer, view<[%gate_bytes]xi8>, view<[%up_bytes]xi8>, view<[%down_bytes]xi8>, buffer, i1, i1, buffer)
   }
   template.return
 }
@@ -865,17 +874,17 @@ template.def<@llm.ffn.selected_experts_limited> @llm_ffn_selected_experts_limite
   template.return
 }
 
-kernel.decl @llm.routing.weighted_next_norm(%rows: index, %top: index, %publish_packet$1128: i1) launch(%rows_arg: index, %top_arg: index, %publish_packet$1131: i1, %epsilon: f32, %count: buffer, %products: buffer, %weights: buffer, %seed: buffer, %residual: buffer, %gamma: buffer, %normalized: buffer, %packet: buffer)
+kernel.decl @llm.routing.weighted_next_norm(%rows: index, %top: index, %width: index, %publish_packet$1128: i1) launch(%rows_arg: index, %top_arg: index, %width_arg: index, %publish_packet$1131: i1, %epsilon: f32, %count: buffer, %products: buffer, %weights: buffer, %seed: buffer, %residual: buffer, %gamma: buffer, %normalized: buffer, %packet: buffer)
 
 template.decl @llm.ffn.direct_routed_residual_next_norm(%C: index, %D: index, %F: index, %X: index, %T: index, %gate_tag: index, %up_tag: index, %down_tag: index, %gate_bytes: index, %up_bytes: index, %down_bytes: index, %count: buffer, %input: buffer, %router: view<[%X]x[%D]xf32>, %gate: view<[%gate_bytes]xi8>, %up: view<[%up_bytes]xi8>, %down: view<[%down_bytes]xi8>, %output: buffer, %epsilon: f32, %next_gamma: view<[%D]xf32>, %next_normalized: buffer)
 
-template.def<@llm.ffn.direct_routed_residual_next_norm> @llm_ffn_direct_routed_residual_next_norm(%C: index, %D: index, %F: index, %X: index, %T: index, %gate_tag: index, %up_tag: index, %down_tag: index, %gate_bytes: index, %up_bytes: index, %down_bytes: index, %count: buffer, %input: buffer, %router: view<[%X]x[%D]xf32>, %gate: view<[%gate_bytes]xi8>, %up: view<[%up_bytes]xi8>, %down: view<[%down_bytes]xi8>, %output: buffer, %epsilon: f32, %next_gamma: view<[%D]xf32>, %next_normalized: buffer) where [range(%C, 1, 512), eq(%D, 2048)] {
+template.def<@llm.ffn.direct_routed_residual_next_norm> @llm_ffn_direct_routed_residual_next_norm(%C: index, %D: index, %F: index, %X: index, %T: index, %gate_tag: index, %up_tag: index, %down_tag: index, %gate_bytes: index, %up_bytes: index, %down_bytes: index, %count: buffer, %input: buffer, %router: view<[%X]x[%D]xf32>, %gate: view<[%gate_bytes]xi8>, %up: view<[%up_bytes]xi8>, %down: view<[%down_bytes]xi8>, %output: buffer, %epsilon: f32, %next_gamma: view<[%D]xf32>, %next_normalized: buffer) where [range(%C, 1, 512), range(%D, 2048, 4096), multiple_of(%D, 256)] {
   %ids, %weights = template.apply<@llm.ffn.route_selected>(%C, %D, %F, %X, %T, %count, %input, %router) : (index, index, index, index, index, buffer, buffer, view<[%X]x[%D]xf32>) -> (buffer, buffer)
   %requested = template.apply<@llm.ffn.selected_experts_minimum>(%D, %F, %X, %T, %gate_tag, %up_tag, %down_tag) : (index, index, index, index, index, index, index) -> (index)
   %minimum = func.call pure @llm.ffn.expert_grouping_minimum(%requested, %gate_tag, %up_tag, %down_tag) : (index, index, index, index) -> (index)
   %expert_output = template.apply<@llm.ffn.prepare_selected_products>(%C, %D, %F, %X, %T, %gate_tag, %up_tag, %down_tag, %gate_bytes, %up_bytes, %down_bytes, %minimum, %count, %input, %ids, %gate, %up, %down) : (index, index, index, index, index, index, index, index, index, index, index, index, buffer, buffer, buffer, view<[%gate_bytes]xi8>, view<[%up_bytes]xi8>, view<[%down_bytes]xi8>) -> (buffer)
   %publish_packet = scalar.constant false : i1
-  kernel.launch @llm.routing.weighted_next_norm[%C, %T, %publish_packet](%C, %T, %publish_packet, %epsilon, %count, %expert_output, %weights, %output, %output, %next_gamma, %next_normalized, %next_normalized) : [index, index, i1](index, index, i1, f32, buffer, buffer, buffer, buffer, buffer, view<[%D]xf32>, buffer, buffer)
+  kernel.launch @llm.routing.weighted_next_norm[%C, %T, %D, %publish_packet](%C, %T, %D, %publish_packet, %epsilon, %count, %expert_output, %weights, %output, %output, %next_gamma, %next_normalized, %next_normalized) : [index, index, index, i1](index, index, index, i1, f32, buffer, buffer, buffer, buffer, buffer, view<[%D]xf32>, buffer, buffer)
   template.return
 }
 

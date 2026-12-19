@@ -5,10 +5,10 @@
 // Launch arguments are (mixed_inputs, verification_width, token_capacity, packet_capacity,
 // epoch, inputs, predictions, committed, replay, results). mixed_inputs is 0
 // for contiguous I32 IDs and 1 for eight-word media records; the composition
-// supplies this fact. Width is 1..8 and allocation capacity is positive.
+// supplies this fact. Width is 1..16 and allocation capacity is positive.
 // Packet capacity bounds spans and selected predictions independently of the
 // current token shape. Each output control has a three-word header and six
-// words per span; feedback has ten words per span. Allocations are disjoint.
+// words per span; feedback has eighteen words per span. Allocations are disjoint.
 // Input storage
 // contains token_capacity records and remains immutable with the epoch and
 // predictions until completion. Unused output rows retain their prior bytes.
@@ -25,7 +25,7 @@ func.decl @qwen38_packet_options_origin(%capacity: index) -> (offset)
 func.decl @qwen38_packet_eos_origin(%capacity: index) -> (offset)
 
 // Greedy acceptance is the sole owner of speculative publication. A result
-// record is {consumed_inputs, output_count, token[8]}. The final selected token
+// record is {consumed_inputs, output_count, token[16]}. The final selected token
 // remains pending; consuming the anchor plus matched drafts advances by exactly
 // output_count. EOS, verification stops, and the caller's output credit truncate the same prefix.
 // Committed control and replay preserve the original packed token offsets.
@@ -36,7 +36,7 @@ kernel.def export("qwen38_accept_spans") @qwen38_accept_spans() {
   kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%c1, %c1, %c1) : index
 } launch(%mixed_inputs_value: index, %width_value: index, %token_capacity_value: index, %packet_capacity: index, %epoch: buffer, %inputs: buffer, %predictions: buffer, %committed: buffer, %replay: buffer, %results: buffer) {
   %mixed_inputs = index.assume %mixed_inputs_value [range(%mixed_inputs_value, 0, 1)] : index
-  %width = index.assume %width_value [range(%width_value, 1, 8)] : index
+  %width = index.assume %width_value [range(%width_value, 1, 16)] : index
   %token_capacity = index.assume %token_capacity_value [range(%token_capacity_value, 1, 2147483647)] : index
   %origin = index.constant 0 : offset
   %descriptor_origin = index.constant 12 : offset
@@ -51,7 +51,7 @@ kernel.def export("qwen38_accept_spans") @qwen38_accept_spans() {
   %stop_origin = func.call @qwen38_packet_stops_origin(%packet_capacity) : (index) -> (offset)
   %stop_rows = buffer.view %metadata[%stop_origin] : buffer -> view<[%packet_capacity]x6xi32>
   %selected = buffer.view %predictions[%origin] : buffer -> view<[%token_capacity]xi32>
-  %outputs = buffer.view %results[%origin] : buffer -> view<[%packet_capacity]x10xi32>
+  %outputs = buffer.view %results[%origin] : buffer -> view<[%packet_capacity]x18xi32>
   %accepted_header = buffer.view %committed[%origin] : buffer -> view<3xi32>
   %accepted = buffer.view %committed[%descriptor_origin] : buffer -> view<[%packet_capacity]x6xi32>
   %replay_header = buffer.view %replay[%origin] : buffer -> view<3xi32>
@@ -59,8 +59,7 @@ kernel.def export("qwen38_accept_spans") @qwen38_accept_spans() {
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index
-  %capacity = index.constant 8 : index
-  %draft_count = index.sub %width, %c1 : index
+  %capacity = index.constant 16 : index
   %c0_2 = scalar.constant 0 : i32
   %c1_2 = scalar.constant 1 : i32
   %true = scalar.constant true : i1
@@ -86,7 +85,7 @@ kernel.def export("qwen38_accept_spans") @qwen38_accept_spans() {
     %selection = index.cast %selection_word : i32 to index
     scf.for %token = [%c0 to %capacity step %c1] {
       %slot = index.add %token, %c2 : index
-      view.store %c0_2, %outputs[%span, %slot] : i32, view<[%packet_capacity]x10xi32>
+      view.store %c0_2, %outputs[%span, %slot] : i32, view<[%packet_capacity]x18xi32>
     }
     %consumed_word, %emitted_word = scf.if %speculative -> (i32, i32) {
       %owner_word = view.load %stop_rows[%span, 0] : view<[%packet_capacity]x6xi32> -> i32
@@ -94,7 +93,13 @@ kernel.def export("qwen38_accept_spans") @qwen38_accept_spans() {
       %owner = index.assume %owner_value [ge(%owner_value, 0), lt(%owner_value, %packet_capacity)] : index
       %limit_word = view.load %options[%span, 1] : view<[%packet_capacity]x2xi32> -> i32
       %limit = index.cast %limit_word : i32 to index
-      %output_count, %continuing = scf.for %token = [%c0 to %width step %c1](%count = %c0 : index, %live = %true : i1) -> (index, i1) {
+      // A compacted span contains its anchor and only the retained draft
+      // prefix. The last evaluated target prediction is the correction.
+      %count_value = index.cast %count_word : i32 to index
+      %nonempty = index.assume %count_value [range(%count_value, 1, %token_capacity)] : index
+      %span_width = index.min %nonempty, %width : index
+      %draft_count = index.sub %span_width, %c1 : index
+      %output_count, %continuing = scf.for %token = [%c0 to %span_width step %c1](%count = %c0 : index, %live = %true : i1) -> (index, i1) {
         %credited = index.cmp ult, %token, %limit : index
         %emit = scalar.andi %live, %credited : i1
         %next_count, %next_live = scf.if %emit -> (index, i1) {
@@ -102,7 +107,7 @@ kernel.def export("qwen38_accept_spans") @qwen38_accept_spans() {
           %prediction_index = index.assume %prediction_value [ge(%prediction_value, 0), lt(%prediction_value, %token_capacity)] : index
           %prediction = view.load %selected[%prediction_index] : view<[%token_capacity]xi32> -> i32
           %slot = index.add %token, %c2 : index
-          view.store %prediction, %outputs[%span, %slot] : i32, view<[%packet_capacity]x10xi32>
+          view.store %prediction, %outputs[%span, %slot] : i32, view<[%packet_capacity]x18xi32>
           %next_count = index.add %count, %c1 : index
           %has_draft = index.cmp ult, %token, %draft_count : index
           %matches = scf.if %has_draft -> (i1) {
@@ -133,15 +138,15 @@ kernel.def export("qwen38_accept_spans") @qwen38_accept_spans() {
       %emitted = scf.if %has_output -> (i32) {
         %known_selection = index.assume %selection [ge(%selection, 0), lt(%selection, %token_capacity)] : index
         %prediction = view.load %selected[%known_selection] : view<[%token_capacity]xi32> -> i32
-        view.store %prediction, %outputs[%span, 2] : i32, view<[%packet_capacity]x10xi32>
+        view.store %prediction, %outputs[%span, 2] : i32, view<[%packet_capacity]x18xi32>
         scf.yield %c1_2 : i32
       } else {
         scf.yield %c0_2 : i32
       }
       scf.yield %count_word, %emitted : i32, i32
     }
-    view.store %consumed_word, %outputs[%span, 0] : i32, view<[%packet_capacity]x10xi32>
-    view.store %emitted_word, %outputs[%span, 1] : i32, view<[%packet_capacity]x10xi32>
+    view.store %consumed_word, %outputs[%span, 0] : i32, view<[%packet_capacity]x18xi32>
+    view.store %emitted_word, %outputs[%span, 1] : i32, view<[%packet_capacity]x18xi32>
     view.store %consumed_word, %accepted[%span, 0] : i32, view<[%packet_capacity]x6xi32>
     view.store %position, %accepted[%span, 1] : i32, view<[%packet_capacity]x6xi32>
     view.store %begin_word, %accepted[%span, 2] : i32, view<[%packet_capacity]x6xi32>

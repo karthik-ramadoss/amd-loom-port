@@ -25,6 +25,10 @@ template.decl @llm.routing.sigmoid_bias_top4(%C: index, %D: index, %X: index, %T
 
 template.decl @llm.ffn.selected_experts(%C: index, %D: index, %F: index, %X: index, %T: index, %gate_tag: index, %up_tag: index, %down_tag: index, %gate_bytes: index, %up_bytes: index, %down_bytes: index, %count: buffer, %input: buffer, %ids: buffer, %weights: buffer, %gate: view<[%gate_bytes]xi8>, %up: view<[%up_bytes]xi8>, %down: view<[%down_bytes]xi8>, %output: buffer)
 
+template.decl @llm.platform.experts.decode(%C: index, %D: index, %F: index, %X: index, %T: index, %gate_tag: index, %up_tag: index, %down_tag: index, %gate_bytes: index, %up_bytes: index, %down_bytes: index, %requested_minimum: index, %count: buffer, %input: buffer, %ids: buffer, %weights: buffer, %gate: view<[%gate_bytes]xi8>, %up: view<[%up_bytes]xi8>, %down: view<[%down_bytes]xi8>, %output: buffer, %seeded: i1, %post_add: i1, %seed: buffer) -> (i1)
+
+template.decl @llm.ffn.selected_experts_body(%C: index, %D: index, %F: index, %X: index, %T: index, %gate_tag: index, %up_tag: index, %down_tag: index, %gate_bytes: index, %up_bytes: index, %down_bytes: index, %count: buffer, %input: buffer, %ids: buffer, %weights: buffer, %gate: view<[%gate_bytes]xi8>, %up: view<[%up_bytes]xi8>, %down: view<[%down_bytes]xi8>, %output: buffer, %seeded: i1, %post_add: i1, %seed: buffer)
+
 command.def @loom_port.lfm2.ffn(%layer: index, %rows: index) launch(%parameters: buffer, %residual: buffer, %count: buffer) where [range(%rows, 1, 512)] {
   %leading = config.get @loom_port.model.leading_dense_layers : index
   %dense = index.cmp ult, %layer, %leading : index
@@ -43,7 +47,6 @@ command.def @loom_port.lfm2.ffn(%layer: index, %rows: index) launch(%parameters:
     %assignments = index.mul %rows, %T : index
     %packet_bytes = index.scale %assignments, %word : index, offset -> offset
     %normal = buffer.alloca<global> align(256) %bytes : buffer
-    %result = buffer.alloca<global> align(256) %bytes : buffer
     %ids = buffer.alloca<global> align(256) %packet_bytes : buffer
     %weights = buffer.alloca<global> align(256) %packet_bytes : buffer
     %gt, %ut, %dt, %gb, %ub, %db = func.call pure @loom_port.config.layer_experts(%layer) : (index) -> (index, index, index, index, index, index)
@@ -59,8 +62,22 @@ command.def @loom_port.lfm2.ffn(%layer: index, %rows: index) launch(%parameters:
     %iv = buffer.view %ids[%zero] : buffer -> view<[%rows]x[%T]xi32>
     %wv = buffer.view %weights[%zero] : buffer -> view<[%rows]x[%T]xf32>
     template.apply<@llm.routing.sigmoid_bias_top4>(%rows, %hidden, %X, %T, %cv, %nv, %router, %bias, %iv, %wv) : (index, index, index, index, view<3xi32>, view<[%rows]x[%hidden]xf32>, view<[%X]x[%hidden]xf32>, view<[%X]xf32>, view<[%rows]x[%T]xi32>, view<[%rows]x[%T]xf32>)
-    template.apply<@llm.ffn.selected_experts>(%rows, %hidden, %F, %X, %T, %gt, %ut, %dt, %gb, %ub, %db, %count, %normal, %ids, %weights, %gate, %up, %down, %result) : (index, index, index, index, index, index, index, index, index, index, index, buffer, buffer, buffer, buffer, view<[%gb]xi8>, view<[%ub]xi8>, view<[%db]xi8>, buffer)
-    kernel.launch @llm.decoder.residual[%rows, %hidden](%hidden, %count, %result, %residual) : [index, index](index, buffer, buffer, buffer)
+    %minimum = index.constant 0 : index
+    %no = scalar.constant false : i1
+    %yes = scalar.constant true : i1
+    %handled = template.apply<@llm.platform.experts.decode>(%rows, %hidden, %F, %X, %T, %gt, %ut, %dt, %gb, %ub, %db, %minimum, %count, %normal, %ids, %weights, %gate, %up, %down, %residual, %no, %yes, %residual) : (index, index, index, index, index, index, index, index, index, index, index, index, buffer, buffer, buffer, buffer, view<[%gb]xi8>, view<[%ub]xi8>, view<[%db]xi8>, buffer, i1, i1, buffer) -> (i1)
+    %fallback = scalar.cmpi eq, %handled, %no : i1
+    scf.if %fallback {
+      %one = index.constant 1 : index
+      %decode = index.cmp eq, %rows, %one : index
+      scf.if %decode {
+        template.apply<@llm.ffn.selected_experts_body>(%rows, %hidden, %F, %X, %T, %gt, %ut, %dt, %gb, %ub, %db, %count, %normal, %ids, %weights, %gate, %up, %down, %residual, %no, %yes, %residual) : (index, index, index, index, index, index, index, index, index, index, index, buffer, buffer, buffer, buffer, view<[%gb]xi8>, view<[%ub]xi8>, view<[%db]xi8>, buffer, i1, i1, buffer)
+      } else {
+        %result = buffer.alloca<global> align(256) %bytes : buffer
+        template.apply<@llm.ffn.selected_experts>(%rows, %hidden, %F, %X, %T, %gt, %ut, %dt, %gb, %ub, %db, %count, %normal, %ids, %weights, %gate, %up, %down, %result) : (index, index, index, index, index, index, index, index, index, index, index, buffer, buffer, buffer, buffer, view<[%gb]xi8>, view<[%ub]xi8>, view<[%db]xi8>, buffer)
+        kernel.launch @llm.decoder.residual[%rows, %hidden](%hidden, %count, %result, %residual) : [index, index](index, buffer, buffer, buffer)
+      }
+    }
   }
   command.return
 }

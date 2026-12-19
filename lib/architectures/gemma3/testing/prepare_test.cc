@@ -31,7 +31,7 @@ TEST(Gemma3PreparationTest, SingletonStagesSelectOneRowExecution) {
 
 TEST(Gemma3PreparationTest, CompleteRecordsRegistrationsAndNativeImports) {
   CheckPreparationRecords(
-      kCase, {{1, 63}, {8, 256}, {128, 129}, {129, 129}, {512, 513}});
+      kCase, {{1, 64}, {8, 256}, {128, 192}, {129, 192}, {512, 576}});
 }
 
 TEST(Gemma3PreparationTest, LargeGeometryUsesCompletePooledKVPlanes) {
@@ -40,7 +40,7 @@ TEST(Gemma3PreparationTest, LargeGeometryUsesCompletePooledKVPlanes) {
   large.hidden = 3840;
   large.layers = 48;
   large.kv = 2048;
-  CheckPreparationRecords(large, {{1, 63}, {8, 1025}, {128, 2048}});
+  CheckPreparationRecords(large, {{1, 64}, {8, 1088}, {128, 2048}});
 }
 
 TEST(Gemma3PreparationTest, UnsupportedRequestsReachRealRequireImport) {

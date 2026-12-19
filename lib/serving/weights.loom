@@ -4,9 +4,80 @@
 // Licensed under the Apache License v2.0 with LLVM Exceptions.
 // See https://llvm.org/LICENSE.txt for license information.
 
-// Every selected tensor retains its canonical checkpoint representation.
-// No stage is declared and zero result bytes requests no transformation.
-func.def public @prepare_weight(%key: buffer) -> (i64) {
-  %bytes = scalar.constant 0 : i64
+func.decl import("input") @require(%condition: i32, %diagnostic: buffer)
+
+func.decl import("prepare") @stage(%root: buffer, %tag: i64) -> (i32)
+
+func.decl import("weights") @parameter(%source: i32, %key: buffer, %offset: i64, %length: i64) -> (buffer, i64)
+
+func.decl import("weights") @input_buffer(%data: buffer, %alignment: i64) -> (i64)
+
+func.decl import("weights") @input(%source: i32, %key: buffer, %key_offset: i64, %key_length: i64, %offset: i64, %length: i64, %alignment: i64) -> (i64)
+
+// Numerical commands use a distinct private key for eligible Q8_0 matrices.
+// The backing GGUF and the byte length of each destination stay unchanged.
+func.def @prepare_panel16(%key: buffer, %offset: offset, %length: offset) -> (i64) {
+  %source = scalar.constant 0 : i32
+  %zero = scalar.constant 0 : i64
+  %key_offset = index.cast %offset : offset to i64
+  %key_length = index.cast %length : offset to i64
+  %metadata, %bytes = func.call @parameter(%source, %key, %key_offset, %key_length) : (i32, buffer, i64, i64) -> (buffer, i64)
+  %panel_bytes = scalar.constant 544 : i64
+  %panels = scalar.divui %bytes, %panel_bytes : i64
+  %usable = scalar.muli %panels, %panel_bytes : i64
+  %whole = scalar.cmpi eq, %usable, %bytes : i64
+  %positive = scalar.cmpi ugt, %panels, %zero : i64
+  %limit = scalar.constant 1048576 : i64
+  %bounded = scalar.cmpi ule, %panels, %limit : i64
+  %full = scalar.andi %positive, %whole : i1
+  %valid = scalar.andi %full, %bounded : i1
+  %condition = scalar.extui %valid : i1 to i32
+  %error = buffer.constant utf8("Q8_0 panel preparation requires complete panels within the stage bounds") : buffer
+  func.call @require(%condition, %error) : (i32, buffer)
+  %count = scalar.trunci %panels : i64 to i32
+  %no_flags = scalar.constant 0 : i32
+  %size = index.constant 8 : offset
+  %begin = index.constant 0 : offset
+  %header = buffer.alloca<private> align(4) %size : buffer
+  %words = buffer.view %header[%begin] : buffer -> view<2xi32>
+  view.store %count, %words[0] : i32, view<2xi32>
+  view.store %no_flags, %words[1] : i32, view<2xi32>
+  %alignment = scalar.constant 2 : i64
+  %start = func.call @input_buffer(%header, %alignment) : (buffer, i64) -> (i64)
+  %data = func.call @input(%source, %key, %key_offset, %key_length, %zero, %bytes, %alignment) : (i32, buffer, i64, i64, i64, i64, i64) -> (i64)
+  %root = buffer.constant utf8("llm.weights.prepare_q8_panel16") : buffer
+  %stage = func.call @stage(%root, %zero) : (buffer, i64) -> (i32)
   func.return %bytes : i64
+}
+
+func.def public @prepare_weight(%key: buffer) -> (i64) {
+  %prefix = buffer.constant utf8("q8_panel16/") : buffer
+  %key_length = buffer.length %key
+  %prefix_length = buffer.length %prefix
+  %long = index.cmp ugt, %key_length, %prefix_length : offset
+  %out = scf.if %long -> (i64) {
+    %zero = index.constant 0 : offset
+    %one = index.constant 1 : offset
+    %yes = scalar.constant true : i1
+    %matches = scf.for %i = [%zero to %prefix_length step %one](%all = %yes : i1) -> (i1) {
+      %a = buffer.load.i8.u %key[%i]
+      %b = buffer.load.i8.u %prefix[%i]
+      %same = scalar.cmpi eq, %a, %b : i32
+      %next = scalar.andi %all, %same : i1
+      scf.yield %next : i1
+    }
+    %bytes = scf.if %matches -> (i64) {
+      %length = index.sub %key_length, %prefix_length : offset
+      %transformed = func.call @prepare_panel16(%key, %prefix_length, %length) : (buffer, offset, offset) -> (i64)
+      scf.yield %transformed : i64
+    } else {
+      %raw = scalar.constant 0 : i64
+      scf.yield %raw : i64
+    }
+    scf.yield %bytes : i64
+  } else {
+    %raw = scalar.constant 0 : i64
+    scf.yield %raw : i64
+  }
+  func.return %out : i64
 }

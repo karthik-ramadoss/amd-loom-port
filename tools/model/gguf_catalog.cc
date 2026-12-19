@@ -152,12 +152,14 @@ struct Encoding {
   const char *name;
 };
 Encoding Storage(uint32_t type, const std::string &tensor_name = {}) {
-  // Exact GGML storage layouts used by the maintained numerical operations.
+  // Exact GGML storage layouts recognized by the checkpoint catalog.
   switch (type) {
   case 0:
     return {1, 4, "f32"};
   case 1:
     return {1, 2, "f16"};
+  case 27:
+    return {1, 8, "i64"};
   case 30:
     return {1, 2, "bf16"};
   case 2:
@@ -211,6 +213,18 @@ Encoding Storage(uint32_t type, const std::string &tensor_name = {}) {
         "unsupported GGUF tensor encoding: " + tensor_name + " (GGML type " +
         std::to_string(type) + ")");
   }
+}
+bool HasAgentionTrellisLayout(const GgufCatalog &catalog) {
+  const auto matches = [&](const char *key, const MetadataScalar &value) {
+    const auto *field = FindMetadata(catalog, key);
+    return field && field->source_type != 9 && field->scalar == value;
+  };
+  return matches("general.quantized_by", std::string("Agention")) &&
+         matches("prism.hadamard.version", uint64_t{1}) &&
+         matches("prism.hadamard.block_size", uint64_t{128}) &&
+         matches("prism.hadamard.transform",
+                 std::string("normalized-sylvester-walsh-hadamard")) &&
+         matches("prism.hadamard.axis", std::string("input-last-dimension"));
 }
 uint64_t SplitInteger(const GgufCatalog &catalog, const char *key) {
   const auto *field = FindMetadata(catalog, key);
@@ -321,6 +335,9 @@ bool ReadGgufCatalog(FILE *file, GgufCatalog *info, std::string *error,
         if (field.element_type == 5)
           field.int32_array = GgufInt32ArraySpan(array_begin, reader.position,
                                                  field.element_count, 0);
+        if (field.element_type == 6 && field.key == "tokenizer.ggml.scores")
+          field.float32_array = GgufFloat32ArraySpan(
+              array_begin, reader.position, field.element_count, 0);
       } else if (field.key == kEmbeddedTokenizerJson &&
                  field.source_type == 8) {
         // A malformed optional tokenizer is diagnosed by Serve export, where
@@ -374,7 +391,10 @@ bool ReadGgufCatalog(FILE *file, GgufCatalog *info, std::string *error,
       Require(!tensor.name.empty() && names.insert(tensor.name).second,
               "empty or duplicate GGUF tensor name");
       tensor.rank = reader.Number(4);
-      Require(tensor.rank >= 1 && tensor.rank <= 4, "invalid GGUF tensor rank");
+      if (tensor.rank < 1 || tensor.rank > tensor.normalized_extents.size())
+        throw std::runtime_error("invalid GGUF tensor rank " +
+                                 std::to_string(tensor.rank) + ": " +
+                                 tensor.name);
       uint64_t elements = 1;
       for (uint32_t d = 0; d < tensor.rank; ++d) {
         const auto extent = reader.Number(8);
@@ -384,7 +404,22 @@ bool ReadGgufCatalog(FILE *file, GgufCatalog *info, std::string *error,
         elements = Multiply(elements, extent);
       }
       tensor.storage_type = reader.Number(4);
-      const auto encoding = Storage(tensor.storage_type, tensor.name);
+      // Agention's pair-trellis tags are scoped to catalog inspection.
+      // The generic size API does not advertise a numerical codec for them.
+      const auto encoding = [&] {
+        if (tensor.storage_type >= 147 && tensor.storage_type <= 149 &&
+            HasAgentionTrellisLayout(result)) {
+          switch (tensor.storage_type) {
+          case 147:
+            return Encoding{128, 42, "tqp5"};
+          case 148:
+            return Encoding{128, 50, "tqp6"};
+          case 149:
+            return Encoding{128, 58, "tqp7"};
+          }
+        }
+        return Storage(tensor.storage_type, tensor.name);
+      }();
       Require(uint64_t(tensor.normalized_extents[0]) % encoding.block == 0,
               "GGUF tensor row is not divisible by encoding block size");
       tensor.storage_name = encoding.name;
@@ -401,6 +436,11 @@ bool ReadGgufCatalog(FILE *file, GgufCatalog *info, std::string *error,
         const auto span = *field.int32_array;
         field.int32_array = GgufInt32ArraySpan(span.begin(), span.end(),
                                                span.count(), result.header_end);
+      }
+      if (field.float32_array) {
+        const auto span = *field.float32_array;
+        field.float32_array = GgufFloat32ArraySpan(
+            span.begin(), span.end(), span.count(), result.header_end);
       }
       if (field.string_array) {
         const auto &span = *field.string_array;
@@ -470,7 +510,10 @@ bool ReadGgufCatalogSet(const std::vector<FILE *> &files, GgufCatalogSet *out,
         Require(SplitInteger(member, "split.no") == i,
                 "split member index does not match explicit order");
         for (const auto &fact : member.metadata) {
-          if (fact.key == "split.no" || fact.key == "general.alignment")
+          // Type describes the shard's quantization mix. Tensor records carry
+          // the actual encoding and the merged catalog retains the primary tag.
+          if (fact.key == "split.no" || fact.key == "general.alignment" ||
+              fact.key == "general.file_type")
             continue;
           auto [known, inserted] =
               facts.emplace(fact.key, std::make_pair(i, &fact));
@@ -654,25 +697,27 @@ bool ReadGgufTokenPieces(FILE *file, const GgufStringArraySpan &span,
   }
 }
 
-bool VisitGgufInt32Array(
-    FILE *file, const GgufInt32ArraySpan &span,
-    const std::function<bool(uint64_t, int32_t, std::string *)> &visit,
-    std::string *error) {
+template <typename T>
+static bool
+VisitGgufArray32(FILE *file, const GgufArray32Span<T> &span,
+                 const std::function<bool(uint64_t, T, std::string *)> &visit,
+                 std::string *error) {
+  static_assert(sizeof(T) == sizeof(uint32_t));
   std::string ignored;
   if (!error)
     error = &ignored;
   if (!file || !visit) {
-    *error = "I32 array requires file and visitor";
+    *error = "32-bit array requires file and visitor";
     return false;
   }
   const auto saved = Tell(file);
   if (saved < 0) {
-    *error = "I32 array requires seekable file";
+    *error = "32-bit array requires seekable file";
     return false;
   }
   bool ok = false;
   try {
-    Require(Seek(file, 0, SEEK_END) == 0, "cannot seek I32 array");
+    Require(Seek(file, 0, SEEK_END) == 0, "cannot seek 32-bit array");
     const auto size = Tell(file);
     Require(size >= 0 && span.begin() <= span.end() &&
                 span.end() <= span.header_end() &&
@@ -680,16 +725,16 @@ bool VisitGgufInt32Array(
                 span.header_end() <= uint64_t(size) &&
                 span.count() == (span.end() - span.begin()) / 4 &&
                 (span.end() - span.begin()) % 4 == 0,
-            "invalid admitted I32 array bounds");
+            "invalid admitted 32-bit array bounds");
     Require(Seek(file, int64_t(span.begin()), SEEK_SET) == 0,
-            "cannot seek I32 values");
+            "cannot seek 32-bit values");
     Reader reader{file, span.end(), span.begin()};
     for (uint64_t i = 0; i < span.count(); ++i) {
       auto word = static_cast<uint32_t>(reader.Number(4));
-      int32_t value;
+      T value;
       std::memcpy(&value, &word, sizeof(value));
       if (!visit(i, value, error))
-        throw std::runtime_error(error->empty() ? "I32 visitor failed"
+        throw std::runtime_error(error->empty() ? "32-bit visitor failed"
                                                 : *error);
     }
     error->clear();
@@ -698,10 +743,24 @@ bool VisitGgufInt32Array(
     *error = ex.what();
   }
   if (Seek(file, saved, SEEK_SET) != 0) {
-    *error += "; cannot restore I32 position";
+    *error += "; cannot restore 32-bit position";
     return false;
   }
   return ok;
+}
+
+bool VisitGgufInt32Array(
+    FILE *file, const GgufInt32ArraySpan &span,
+    const std::function<bool(uint64_t, int32_t, std::string *)> &visit,
+    std::string *error) {
+  return VisitGgufArray32(file, span, visit, error);
+}
+
+bool VisitGgufFloat32Array(
+    FILE *file, const GgufFloat32ArraySpan &span,
+    const std::function<bool(uint64_t, float, std::string *)> &visit,
+    std::string *error) {
+  return VisitGgufArray32(file, span, visit, error);
 }
 
 const MetadataRecord *FindMetadata(const GgufCatalog &catalog,

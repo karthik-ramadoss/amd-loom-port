@@ -1,0 +1,48 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+config.decl @qwen.model.gdn_qkv_row_bytes : index
+
+config.decl @qwen.model.gdn_gate_row_bytes : index
+
+config.decl @loom_port.model.layer_count : index
+
+config.decl @loom_port.model.attention_layer_count : index
+
+func.decl pure @loom_port.config.layer_route(%slot: index) -> (index, index, index)
+
+command.decl @qwen38_gdn_commit_layer(%span_capacity: index, %token_capacity: index, %layer: index, %ordinal: index) launch(%parameters: buffer, %capture: buffer, %replay: buffer, %rows: buffer, %state: buffer)
+
+template.decl @loom_port.dflash.verification_capture(%width: index, %residual: buffer) -> (buffer)
+
+template.def<@loom_port.dflash.verification_capture> priority(10) @qwen_dflash_gdn_capture(%width: index, %residual: buffer) -> (buffer) {
+  %layers = config.get @loom_port.model.layer_count : index
+  %attention = config.get @loom_port.model.attention_layer_count : index
+  %recurrent = index.sub %layers, %attention : index
+  %two = index.constant 2 : index
+  %qkv_bytes = config.get @qwen.model.gdn_qkv_row_bytes : index
+  %gate_bytes = config.get @qwen.model.gdn_gate_row_bytes : index
+  %gate_pair = index.mul %gate_bytes, %two : index
+  %row_bytes = index.add %qkv_bytes, %gate_pair : index
+  %stride = index.cast %row_bytes : index to offset
+  %captured_rows = index.mul %width, %recurrent : index
+  %capture_bytes = index.scale %captured_rows, %stride : index, offset -> offset
+  %capture = buffer.alloca<global> align(256) %capture_bytes : buffer
+  template.return %capture : buffer
+}
+
+template.decl @loom_port.dflash.commit_target(%width: index, %parameters: buffer, %capture: buffer, %replay: buffer, %rows: buffer, %state: buffer)
+
+template.def<@loom_port.dflash.commit_target> priority(10) @qwen_dflash_commit_gdn(%width: index, %parameters: buffer, %capture: buffer, %replay: buffer, %rows: buffer, %state: buffer) {
+  %layers = config.get @loom_port.model.layer_count : index
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  scf.for %slot = [%zero to %layers step %one] unroll {
+    %kind, %layer, %ordinal = func.call pure @loom_port.config.layer_route(%slot) : (index) -> (index, index, index)
+    %is_gdn = index.cmp ne, %kind, %zero : index
+    scf.if %is_gdn {
+      command.launch @qwen38_gdn_commit_layer[%one, %width, %layer, %ordinal](%parameters, %capture, %replay, %rows, %state) : [index, index, index, index](buffer, buffer, buffer, buffer, buffer)
+    }
+  }
+  template.return
+}

@@ -1,0 +1,198 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+target.decl @llm.platform.target.wave32
+
+func.decl @llm.active_row(%row: index, %begin: index, %fixed_count: i32, %origin: offset, %count: buffer) -> (i1)
+
+func.decl @llm.experts.mxfp4_codes(%weight: buffer, %origin: offset) -> (vector<32xi8>, f32)
+
+func.decl @ggml.q8_1_x4.dot_products32(%weight: vector<32xi8>, %input: buffer, %row: offset, %block: index) -> (vector<8xi32>, f32)
+
+func.decl pure @ggml.q8_1_x4.groups_per_row(%width: index) -> (index)
+
+func.decl readonly @llm.platform.projection.full_count_rows(%rows: index, %count: buffer) -> (index, index)
+
+template.decl @llm.projection.contract(%bytes: index, %expected: index, %rows: index, %row_limit: index, %width: index, %width_limit: index)
+
+template.decl @llm.projection.prepare_canonical_prefix(%capacity: index, %input_width: index, %count: buffer, %input: buffer, %packed: buffer)
+
+kernel.decl @llm.platform.mxfp4_integer_m256(%token_count$33: index, %input_size$34: index, %output_size$35: index) launch(%token_count$36: index, %input_size$37: index, %output_size$38: index, %q8_input: buffer, %weight: buffer, %output: buffer)
+
+template.decl @ggml.mul_mat_q5_k_q8_plane.wmmai8.body(%panel16: i1, %weight_format: index, %token256: i1, %q8_plane: i1, %paired_weights: i1, %accumulate: i1, %peer_weight: buffer, %src0_na: buffer, %dst_na: buffer, %q8_na: buffer, %base: offset, %lds_bytes: offset, %w_off: offset, %as_off: offset, %ws_off: offset, %asum_off: offset, %wc_off: offset, %c0: index, %c1: index, %c2: index, %c4: index, %c8: index, %c16: index, %c32: index, %c17: index, %c34: index, %k_kc: index, %k_astride: index, %k_wstride: index, %k_m: index, %k_n: index, %k_blocks: index, %k_wave: index, %k_wm: index, %fzero: vector<8xf32>, %izero: vector<8xi32>, %k_b: index, %rows_b: index, %cols_b: index, %nchunks: index, %kblocks: index, %col_tile: index, %row_tile: index, %tid: index, %wave: index, %is_symi5: i1)
+
+// Four waves each contract 32 token rows against the same 64 weight rows.
+// Keep the ordinary donor's LDS layout and per-K32 F32 scale arithmetic.
+kernel.def target(@llm.platform.target.wave32) @llm.platform.mxfp4_integer_m128(%tokens: index, %width: index, %columns: index) {
+  %one = index.constant 1 : index
+  %tile_m = index.constant 128 : index
+  %tile_n = index.constant 64 : index
+  %m_groups = index.div %tokens, %tile_m : index
+  %n_groups = index.div %columns, %tile_n : index
+  kernel.launch.config workgroups(%m_groups, %n_groups, %one) workgroup_size(%tile_m, %one, %one) : index
+} launch(%tokens: index, %width: index, %columns: index, %packed: buffer, %weight: buffer, %output: buffer) {
+  %k = index.assume %width [range(%width, 256, 32768), multiple_of(%width, 256)] : index
+  %n = index.assume %columns [range(%columns, 64, 262144), multiple_of(%columns, 64)] : index
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %four = index.constant 4 : index
+  %eight = index.constant 8 : index
+  %sixteen = index.constant 16 : index
+  %block = index.constant 32 : index
+  %codec = index.constant 39 : index
+  %stride = index.constant 80 : index
+  %tile_m = index.constant 128 : index
+  %donor_m = index.constant 256 : index
+  %tile_n = index.constant 64 : index
+  %block_bytes = index.constant 17 : index
+  %pair_bytes = index.constant 34 : index
+  %k_chunks = index.div %k, %tile_n : index
+  %k_blocks = index.div %k, %block : index
+  %origin = index.constant 0 : offset
+  %lds_bytes = index.constant 30720 : offset
+  %weight_offset = index.constant 20480 : offset
+  %activation_scales = index.constant 25600 : offset
+  %weight_scales = index.constant 27648 : offset
+  %activation_sums = index.constant 28160 : offset
+  %weight_corrections = index.constant 30208 : offset
+  %no = scalar.constant false : i1
+  %ordinary_layout = scalar.constant true : i1
+  %fzero = vector.splatf 0.0 : vector<8xf32>
+  %izero = vector.splati 0 : vector<8xi32>
+  %n_group = kernel.workgroup.id<y> : index
+  %tid = kernel.workitem.id<x> : index
+  %wave = kernel.subgroup.id : index
+  %packed_global = buffer.assume.memory_space<global> %packed : buffer
+  %weight_global = buffer.assume.memory_space<global> %weight : buffer
+  %output_global = buffer.assume.memory_space<global> %output : buffer
+  %weights, %dst, %q8 = buffer.assume.noalias %weight_global, %output_global, %packed_global : buffer, buffer, buffer
+  template.apply<@ggml.mul_mat_q5_k_q8_plane.wmmai8.body>(%no, %codec, %ordinary_layout, %no, %no, %no, %weights, %weights, %dst, %q8, %origin, %lds_bytes, %weight_offset, %activation_scales, %weight_scales, %activation_sums, %weight_corrections, %zero, %one, %two, %four, %eight, %sixteen, %block, %block_bytes, %pair_bytes, %tile_n, %stride, %stride, %donor_m, %tile_n, %two, %block, %four, %fzero, %izero, %k, %n, %tile_m, %k_chunks, %k_blocks, %zero, %n_group, %tid, %wave, %no) : (i1, index, i1, i1, i1, i1, buffer, buffer, buffer, buffer, offset, offset, offset, offset, offset, offset, offset, index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, vector<8xf32>, vector<8xi32>, index, index, index, index, index, index, index, index, index, i1)
+  kernel.return
+}
+
+kernel.def target(@llm.platform.target.wave32) @llm.platform.mxfp4_packed_rows(%launch: index, %columns: index) {
+  %one = index.constant 1 : index
+  %wave = target.subgroup.size : index
+  %last = index.sub %wave, %one : index
+  %rounded = index.add %columns, %last : index
+  %groups = index.div %rounded, %wave : index
+  kernel.launch.config workgroups(%groups, %launch, %one) workgroup_size(%wave, %one, %one) : index
+} launch(%rows: index, %width: index, %columns: index, %begin: index, %fixed: i32, %count_origin: offset, %count: buffer, %packed: buffer, %weight: buffer, %output: buffer) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %block = index.constant 32 : index
+  %stride = index.constant 17 : offset
+  %packet_bytes = index.constant 144 : offset
+  %origin = index.constant 0 : offset
+  %zero32 = scalar.constant 0 : i32
+  %zero_f = scalar.constant 0.0 : f32
+  %wave = target.subgroup.size : index
+  %lane = kernel.workitem.id<x> : index
+  %group = kernel.workgroup.id<x> : index
+  %local_row = kernel.workgroup.id<y> : index
+  %row = index.add %begin, %local_row : index
+  %column = index.madd %group, %wave, %lane : index
+  %row_in_range = index.cmp ult, %row, %rows : index
+  %col_in_range = index.cmp ult, %column, %columns : index
+  %inside = scalar.andi %row_in_range, %col_in_range : i1
+  scf.if %inside {
+    %active = func.call @llm.active_row(%row, %begin, %fixed, %count_origin, %count) : (index, index, i32, offset, buffer) -> (i1)
+    scf.if %active {
+      %blocks = index.div %width, %block : index
+      %weight_stride = index.scale %blocks, %stride : index, offset -> offset
+      %weight_row = index.scale %column, %weight_stride : index, offset -> offset
+      %groups = func.call pure @ggml.q8_1_x4.groups_per_row(%width) : (index) -> (index)
+      %pack_stride = index.scale %groups, %packet_bytes : index, offset -> offset
+      %pack_row = index.scale %row, %pack_stride : index, offset -> offset
+      %sum = scf.for %i = [%zero to %blocks step %one](%acc = %zero_f : f32) -> (f32) {
+        %delta = index.scale %i, %stride : index, offset -> offset
+        %at = index.add %weight_row, %delta : offset
+        %codes, %scale = func.call @llm.experts.mxfp4_codes(%weight, %at) : (buffer, offset) -> (vector<32xi8>, f32)
+        %lanes, %input_scale = func.call @ggml.q8_1_x4.dot_products32(%codes, %packed, %pack_row, %i) : (vector<32xi8>, buffer, offset, index) -> (vector<8xi32>, f32)
+        %dot = vector.reduce<addi> %lanes, %zero32 : vector<8xi32>, i32
+        %wide = scalar.sitofp %dot : i32 to f32
+        %activation_dot = scalar.mulf %wide, %input_scale : f32
+        %next = scalar.fmaf %activation_dot, %scale, %acc : f32
+        scf.yield %next : f32
+      }
+      %y = buffer.view %output[%origin] : buffer -> view<[%rows]x[%columns]xf32>
+      view.store %sum, %y[%row, %column] : f32, view<[%rows]x[%columns]xf32>
+    }
+  }
+  kernel.return
+}
+
+template.decl @llm.projection.project_packed(%policy: index, %tag: index, %launch: index, %rows: index, %k: index, %n: index, %bytes: index, %begin: index, %fixed: i32, %origin: offset, %count: buffer, %packed: buffer, %weight: view<[%bytes]xi8>, %output: buffer)
+
+template.def<@llm.projection.project_packed> @llm_gfx11_mxfp4_packed(%policy: index, %tag: index, %launch: index, %rows: index, %k: index, %n: index, %bytes: index, %begin: index, %fixed: i32, %origin: offset, %count: buffer, %packed: buffer, %weight: view<[%bytes]xi8>, %output: buffer) where [eq(%policy, 1), eq(%tag, 39), range(%launch, 1, 512), le(%launch, %rows), range(%rows, 1, 512), range(%k, 128, 32768), multiple_of(%k, 32), range(%n, 1, 262144)] {
+  %block = index.constant 32 : index
+  %stride = index.constant 17 : index
+  %blocks = index.div %k, %block : index
+  %row_bytes = index.mul %blocks, %stride : index
+  %expected = index.mul %row_bytes, %n : index
+  template.apply<@llm.projection.contract>(%bytes, %expected, %rows, %rows, %n, %n) : (index, index, index, index, index, index)
+  kernel.launch @llm.platform.mxfp4_packed_rows[%launch, %n](%rows, %k, %n, %begin, %fixed, %origin, %count, %packed, %weight, %output) : [index, index](index, index, index, index, i32, offset, buffer, buffer, view<[%bytes]xi8>, buffer)
+  template.return
+}
+
+template.decl @llm.projection.prepared_packed_contract(%policy: index, %tag: index, %rows: index, %capacity: index)
+
+template.def<@llm.projection.prepared_packed_contract> @llm_gfx11_mxfp4_prepared_contract(%policy: index, %tag: index, %rows: index, %capacity: index) where [eq(%policy, 1), eq(%tag, 39), range(%rows, 1, 512), le(%rows, %capacity), range(%capacity, 1, 512)] {
+  template.return
+}
+
+template.decl @llm.projection.project_prepared(%policy: index, %rows: index, %capacity: index, %k: index, %n: index, %tag: index, %bytes: index, %fixed: i32, %origin: offset, %count: buffer, %input: buffer, %packed: buffer, %weight: view<[%bytes]xi8>, %output: buffer)
+
+template.def<@llm.projection.project_prepared> @llm_gfx11_mxfp4_prepared(%policy: index, %rows: index, %capacity: index, %k: index, %n: index, %tag: index, %bytes: index, %fixed: i32, %origin: offset, %count: buffer, %input: buffer, %packed: buffer, %weight: view<[%bytes]xi8>, %output: buffer) where [eq(%policy, 1), eq(%tag, 39), range(%rows, 1, 512), le(%rows, %capacity), range(%capacity, 1, 512)] {
+  %zero = index.constant 0 : index
+  template.apply<@llm.projection.project_packed>(%policy, %tag, %rows, %capacity, %k, %n, %bytes, %zero, %fixed, %origin, %count, %packed, %weight, %output) : (index, index, index, index, index, index, index, index, i32, offset, buffer, buffer, view<[%bytes]xi8>, buffer)
+  template.return
+}
+
+template.decl @llm.projection.matrix_fallback(%rows: index, %k: index, %n: index, %tag: index, %bytes: index, %count: buffer, %input: buffer, %weight: view<[%bytes]xi8>, %output: buffer)
+
+template.def<@llm.projection.matrix_fallback> priority(10) @llm_gfx11_mxfp4_matrix(%rows: index, %k: index, %n: index, %tag: index, %bytes: index, %count: buffer, %input: buffer, %weight: view<[%bytes]xi8>, %output: buffer) where [eq(%tag, 39), range(%rows, 1, 512), range(%k, 128, 32768), multiple_of(%k, 32), range(%n, 1, 262144)] {
+  %zero = index.constant 0 : index
+  %tile_m = index.constant 256 : index
+  %short_tile_m = index.constant 128 : index
+  %tile_k = index.constant 256 : index
+  %tile_n = index.constant 64 : index
+  %origin = index.constant 0 : offset
+  %dynamic = scalar.constant -1 : i32
+  %block = index.constant 32 : index
+  %stride = index.constant 17 : index
+  %blocks = index.div %k, %block : index
+  %row_bytes = index.mul %blocks, %stride : index
+  %expected = index.mul %row_bytes, %n : index
+  template.apply<@llm.projection.contract>(%bytes, %expected, %rows, %rows, %n, %n) : (index, index, index, index, index, index)
+  %packet = index.constant 144 : offset
+  %groups = func.call pure @ggml.q8_1_x4.groups_per_row(%k) : (index) -> (index)
+  %pack_groups = index.mul %rows, %groups : index
+  %pack_bytes = index.scale %pack_groups, %packet : index, offset -> offset
+  %packed = buffer.alloca<global> align(256) %pack_bytes : buffer
+  template.apply<@llm.projection.prepare_canonical_prefix>(%rows, %k, %count, %input, %packed) : (index, index, buffer, buffer, buffer)
+  %m_tail = index.rem %rows, %tile_m : index
+  %k_tail = index.rem %k, %tile_k : index
+  %n_tail = index.rem %n, %tile_n : index
+  %m_aligned = index.cmp eq, %m_tail, %zero : index
+  %k_aligned = index.cmp eq, %k_tail, %zero : index
+  %n_aligned = index.cmp eq, %n_tail, %zero : index
+  %short_tile = index.cmp eq, %rows, %short_tile_m : index
+  %m_tiled = scalar.ori %m_aligned, %short_tile : i1
+  %kn_aligned = scalar.andi %k_aligned, %n_aligned : i1
+  %tiled = scalar.andi %m_tiled, %kn_aligned : i1
+  %fallback_rows = scf.if %tiled -> (index) {
+    %full, %fallback = func.call readonly @llm.platform.projection.full_count_rows(%rows, %count) : (index, buffer) -> (index, index)
+    scf.if %m_aligned {
+      kernel.launch @llm.platform.mxfp4_integer_m256[%full, %k, %n](%rows, %k, %n, %packed, %weight, %output) : [index, index, index](index, index, index, buffer, view<[%bytes]xi8>, buffer)
+    } else {
+      kernel.launch @llm.platform.mxfp4_integer_m128[%full, %k, %n](%rows, %k, %n, %packed, %weight, %output) : [index, index, index](index, index, index, buffer, view<[%bytes]xi8>, buffer)
+    }
+    scf.yield %fallback : index
+  } else {
+    scf.yield %rows : index
+  }
+  kernel.launch @llm.platform.mxfp4_packed_rows[%fallback_rows, %n](%rows, %k, %n, %zero, %dynamic, %origin, %count, %packed, %weight, %output) : [index, index](index, index, index, index, i32, offset, buffer, buffer, view<[%bytes]xi8>, buffer)
+  template.return
+}

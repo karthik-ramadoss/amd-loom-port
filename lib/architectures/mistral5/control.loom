@@ -1,0 +1,9 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// Ordinary serving binds one resident sequence. Its first span descriptor
+// begins after the packed count header and supplies sparse MQA positions.
+func.def pure inline @mistral5.attention_control_origin() -> (offset) {
+  %origin = index.constant 12 : offset
+  func.return %origin : offset
+}

@@ -4,6 +4,7 @@
 #define LOOM_PORT_LIB_LOOM_PORT_ARCHITECTURES_H_
 #include "lib/loom_port/configuration.h"
 #include "lib/loom_port/publication.h"
+#include <optional>
 #include <string_view>
 #include <cstdio>
 #include <vector>
@@ -27,7 +28,7 @@ struct ArchitectureFiles {
   const char *package_name;
   std::vector<const char *> roots;
   PublicationLayout publication_layout = PublicationLayout::kUnspecified;
-  uint64_t context_capacity_limit = 0;
+  std::optional<uint64_t> context_capacity_limit = std::nullopt;
   // Optional numerical implementation; configuration decides whether it is
   // active.
   const char *decode_root = nullptr;

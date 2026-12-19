@@ -1,0 +1,33 @@
+# Copyright 2026 AMD ROCm™ Software
+# SPDX-License-Identifier: MIT
+
+load("//build_tools:loom_merge.bzl", "loom_merge")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "bfloat_storage.loom",
+    "conv4.loom",
+    "dispatch.loom",
+    "targets_amdgpu.loom",
+])
+
+genrule(
+    name = "targets_spirv",
+    srcs = ["targets_spirv.loom.in"],
+    outs = ["targets_spirv.loom"],
+    cmd = "cp $(location targets_spirv.loom.in) $@",
+)
+
+loom_merge(
+    name = "implementation",
+    srcs = [
+        "bfloat_storage.loom",
+        "conv4.loom",
+        "dispatch.loom",
+        "gdn.loom",
+        "kda.loom",
+        "mamba.loom",
+        "shortconv.loom",
+    ],
+)

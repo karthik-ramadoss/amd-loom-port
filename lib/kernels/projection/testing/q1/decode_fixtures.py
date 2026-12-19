@@ -184,6 +184,7 @@ kernel.decl @llm.projection.q1_0_qkv_decode(%width:index,%q:index,%kv:index) lau
         (384, 1025, 4, True, False),
         (128, 1028, 1027, True, False),
         (1152, 4, 7, True, True),
+        (2048, 17, 9, True, False),
         (512, 13, 6, False, True),
         (128, 5, 5, False, False),
     ]

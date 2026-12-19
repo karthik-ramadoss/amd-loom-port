@@ -1,0 +1,96 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+func.decl pure @llm.portable.recurrent.conv4(%x0: f32, %x1: f32, %x2: f32, %x3: f32, %w0: f32, %w1: f32, %w2: f32, %w3: f32) -> (f32)
+
+func.decl @qwen38_span_active(%epoch: buffer, %span: index) -> (i1)
+
+func.decl @llm.mistral5.gdp.span(%epoch: buffer, %rows: buffer, %span: index, %layer: offset) -> (index, index, offset, offset, i1)
+
+func.decl @llm.mistral5.gdp.silu(%x: f32) -> (f32)
+
+func.decl @llm.portable.recurrent.decode_bf16(%stored: i16) -> (f32)
+
+func.decl @llm.portable.recurrent.encode_bf16(%value: f32) -> (i16)
+
+// Each channel advances its own four-tap causal window. The three history
+// words are raw projected activations, ordered from oldest to most recent.
+func.def inline @llm.mistral5.gdp.convolve_channel(%tokens: index, %channels: index, %channel_id: index, %span: index, %layer: offset, %weight_origin: offset, %epoch: buffer, %rows: buffer, %input: buffer, %weights: buffer, %state: buffer, %output: buffer) {
+  %span_active = func.call @qwen38_span_active(%epoch, %span) : (buffer, index) -> (i1)
+  %valid = index.cmp ult, %channel_id, %channels : index
+  %active = scalar.andi %span_active, %valid : i1
+  scf.if %active {
+    %begin, %end, %read, %write, %fresh = func.call @llm.mistral5.gdp.span(%epoch, %rows, %span, %layer) : (buffer, buffer, index, offset) -> (index, index, offset, offset, i1)
+    %nonempty = index.cmp ult, %begin, %end : index
+    scf.if %nonempty {
+      %channel = index.assume %channel_id [lt(%channel_id, %channels)] : index
+      %zero = index.constant 0 : offset
+      %one = index.constant 1 : index
+      %in = buffer.view %input[%zero] : buffer -> view<[%tokens]x[%channels]xf32>
+      %out = buffer.view %output[%zero] : buffer -> view<[%tokens]x[%channels]xf32>
+      %w = buffer.view %weights[%weight_origin] : buffer -> view<[%channels]x4xf32>
+      %src = buffer.view %state[%read] : buffer -> view<[%channels]x3xi16>
+      %dst = buffer.view %state[%write] : buffer -> view<[%channels]x3xi16>
+      %h0, %h1, %h2 = scf.if %fresh -> (i16, i16, i16) {
+        %empty = scalar.constant 0 : i16
+        scf.yield %empty, %empty, %empty : i16, i16, i16
+      } else {
+        %old0 = view.load %src[%channel, 0] : view<[%channels]x3xi16> -> i16
+        %old1 = view.load %src[%channel, 1] : view<[%channels]x3xi16> -> i16
+        %old2 = view.load %src[%channel, 2] : view<[%channels]x3xi16> -> i16
+        scf.yield %old0, %old1, %old2 : i16, i16, i16
+      }
+      %w0 = view.load %w[%channel, 0] : view<[%channels]x4xf32> -> f32
+      %w1 = view.load %w[%channel, 1] : view<[%channels]x4xf32> -> f32
+      %w2 = view.load %w[%channel, 2] : view<[%channels]x4xf32> -> f32
+      %w3 = view.load %w[%channel, 3] : view<[%channels]x4xf32> -> f32
+      %f0, %f1, %f2 = scf.for %token_iter = [%begin to %end step %one](%a = %h0 : i16, %b = %h1 : i16, %c = %h2 : i16) -> (i16, i16, i16) {
+        %token = index.assume %token_iter [lt(%token_iter, %tokens)] : index
+        %raw = view.load %in[%token, %channel] : view<[%tokens]x[%channels]xf32> -> f32
+        %next = func.call @llm.portable.recurrent.encode_bf16(%raw) : (f32) -> (i16)
+        %x0 = func.call @llm.portable.recurrent.decode_bf16(%a) : (i16) -> (f32)
+        %x1 = func.call @llm.portable.recurrent.decode_bf16(%b) : (i16) -> (f32)
+        %x2 = func.call @llm.portable.recurrent.decode_bf16(%c) : (i16) -> (f32)
+        %x3 = func.call @llm.portable.recurrent.decode_bf16(%next) : (i16) -> (f32)
+        %sum = func.call pure @llm.portable.recurrent.conv4(%x0, %x1, %x2, %x3, %w0, %w1, %w2, %w3) : (f32, f32, f32, f32, f32, f32, f32, f32) -> (f32)
+        %silu = func.call @llm.mistral5.gdp.silu(%sum) : (f32) -> (f32)
+        %half = func.call @llm.portable.recurrent.encode_bf16(%silu) : (f32) -> (i16)
+        %result = func.call @llm.portable.recurrent.decode_bf16(%half) : (i16) -> (f32)
+        view.store %result, %out[%token, %channel] : f32, view<[%tokens]x[%channels]xf32>
+        scf.yield %b, %c, %next : i16, i16, i16
+      }
+      view.store %f0, %dst[%channel, 0] : i16, view<[%channels]x3xi16>
+      view.store %f1, %dst[%channel, 1] : i16, view<[%channels]x3xi16>
+      view.store %f2, %dst[%channel, 2] : i16, view<[%channels]x3xi16>
+    }
+  }
+  func.return
+}
+
+kernel.def @llm.mistral5.gdp.convolution(%channels: index, %spans: index) {
+  %one = index.constant 1 : index
+  kernel.launch.config workgroups(%channels, %spans, %one) workgroup_size(%one, %one, %one) : index
+} launch(%tokens: index, %channels: index, %layer: offset, %weight_origin: offset, %epoch: buffer, %rows: buffer, %input: buffer, %weights: buffer, %state: buffer, %output: buffer) {
+  %span = kernel.workgroup.id<y> : index
+  %channel = kernel.workgroup.id<x> : index
+  func.call @llm.mistral5.gdp.convolve_channel(%tokens, %channels, %channel, %span, %layer, %weight_origin, %epoch, %rows, %input, %weights, %state, %output) : (index, index, index, index, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+// Adjacent lanes own adjacent channels so token loads and stores coalesce.
+kernel.def @llm.mistral5.gdp.convolution_tiled(%channels: index, %spans: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 64 : index
+  %padding = index.constant 63 : index
+  %rounded = index.add %channels, %padding : index
+  %groups = index.div %rounded, %threads : index
+  kernel.launch.config workgroups(%groups, %spans, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%tokens: index, %channels: index, %layer: offset, %weight_origin: offset, %epoch: buffer, %rows: buffer, %input: buffer, %weights: buffer, %state: buffer, %output: buffer) {
+  %span = kernel.workgroup.id<y> : index
+  %group = kernel.workgroup.id<x> : index
+  %lane = kernel.workitem.id<x> : index
+  %threads = index.constant 64 : index
+  %channel = index.madd %group, %threads, %lane : index
+  func.call @llm.mistral5.gdp.convolve_channel(%tokens, %channels, %channel, %span, %layer, %weight_origin, %epoch, %rows, %input, %weights, %state, %output) : (index, index, index, index, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}

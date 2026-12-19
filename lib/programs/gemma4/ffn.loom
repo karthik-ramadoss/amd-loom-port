@@ -48,7 +48,7 @@ kernel.decl @gemma4_moe_inputs(%C: index) launch(%C0: index, %epsilon: f32, %cou
 
 kernel.decl @gemma4_moe_wscale(%C: index) launch(%C0: index, %count: buffer, %ids: buffer, %weights: buffer, %scales: buffer)
 
-kernel.decl @llm.routing.softmax_topk(%C: index, %X: index, %E: index, %topk: index) launch(%C0: index, %X0: index, %E0: index, %topk_arg: index, %input: buffer, %router: buffer, %count: buffer, %ids: buffer, %weights: buffer)
+template.decl @llm.routing.softmax_launch(%tokens: index, %experts: index, %width: index, %top: index, %input: buffer, %router: view<[%experts]x[%width]xf32>, %count: buffer, %ids: buffer, %weights: buffer)
 
 kernel.decl @llm.routing.weighted_topk(%C: index, %E: index, %T: index) launch(%C0: index, %E0: index, %T0: index, %count: buffer, %ys: buffer, %weights: buffer, %output: buffer)
 
@@ -70,11 +70,13 @@ func.def public pure inline @loom_port.gemma4.ffn_scaled_pair(%layer: index, %C:
 
 kernel.decl @llm.projection.prepare_scaled_f16(%capacity$44: index, %padded_capacity$45: index, %input_width$46: index) launch(%capacity$47: index, %padded_capacity$48: index, %input_width$49: index, %count_origin: offset, %count: buffer, %input: buffer, %scales: buffer, %output: buffer)
 
-template.decl @llm.projection.checked_gated_prefill(%C: index, %K: index, %N: index, %GB: index, %UB: index, %gelu: i1, %count: buffer, %prepared: buffer, %factors: buffer, %gate: view<[%GB]xi8>, %up: view<[%UB]xi8>) -> (buffer, buffer, index, index, index)
+template.decl @llm.platform.projection.try_checked_gated_rows(%C: index, %E: index, %F: index, %gt: index, %ut: index, %dt: index, %gb: index, %ub: index, %db: index, %scaled: i1, %count: buffer, %normal: buffer, %scales: buffer, %gw: view<[%gb]xi8>, %uw: view<[%ub]xi8>) -> (i1, buffer, buffer, buffer, buffer, index)
 
-func.decl pure @llm.projection.checked_gate_eligible(%C: index, %K: index, %N: index, %gt: index, %ut: index, %dt: index, %GB: index, %UB: index, %DB: index, %gelu: i1) -> (i1)
-
-kernel.decl @llm.platform.regular_projection.codec12(%P$238: index, %N$239: index) launch(%C: index, %P$241: index, %K_arg: index, %N$243: index, %count: buffer, %input: buffer, %scales: buffer, %weight: buffer, %output: buffer)
+template.def<@llm.platform.projection.try_checked_gated_rows> @llm_projection_checked_gated_rows_unavailable(%C: index, %E: index, %F: index, %gt: index, %ut: index, %dt: index, %gb: index, %ub: index, %db: index, %scaled: i1, %count: buffer, %normal: buffer, %scales: buffer, %gw: view<[%gb]xi8>, %uw: view<[%ub]xi8>) -> (i1, buffer, buffer, buffer, buffer, index) {
+  %unavailable = scalar.constant false : i1
+  %zero = index.constant 0 : index
+  template.return %unavailable, %normal, %normal, %normal, %normal, %zero : i1, buffer, buffer, buffer, buffer, index
+}
 
 command.def @loom_port.gemma4.ffn_prepared(%layer: index, %C: index, %scaled: i1) launch(%parameters: buffer, %residual: buffer, %count: buffer, %normal: buffer, %scales: buffer) where [range(%C, 1, 512)] {
   %E = config.get @loom_port.model.hidden_size : index
@@ -95,16 +97,9 @@ command.def @loom_port.gemma4.ffn_prepared(%layer: index, %C: index, %scaled: i1
   %gw = command.parameter %parameters, "blk.{}.ffn_gate.weight"[%layer] : view<[%gb]xi8>
   %uw = command.parameter %parameters, "blk.{}.ffn_up.weight"[%layer] : view<[%ub]xi8>
   %dw = command.parameter %parameters, "blk.{}.ffn_down.weight"[%layer] : view<[%db]xi8>
-  %gelu = scalar.constant true : i1
-  %eligible = func.call pure @llm.projection.checked_gate_eligible(%C, %E, %F, %gt, %ut, %dt, %gb, %ub, %db, %gelu) : (index, index, index, index, index, index, index, index, index, i1) -> (i1)
-  %use_checked = scalar.andi %scaled, %eligible : i1
-  scf.if %use_checked {
-    %packet, %factors, %full, %partial, %fallback = template.apply<@llm.projection.checked_gated_prefill>(%C, %E, %F, %gb, %ub, %gelu, %count, %normal, %scales, %gw, %uw) : (index, index, index, index, index, i1, buffer, buffer, buffer, view<[%gb]xi8>, view<[%ub]xi8>) -> (buffer, buffer, index, index, index)
-    %gate = buffer.alloca<global> align(256) %ab : buffer
-    %up = buffer.alloca<global> align(256) %ab : buffer
+  %handled, %packet, %factors, %gate, %up, %fallback = template.apply<@llm.platform.projection.try_checked_gated_rows>(%C, %E, %F, %gt, %ut, %dt, %gb, %ub, %db, %scaled, %count, %normal, %scales, %gw, %uw) : (index, index, index, index, index, index, index, index, index, i1, buffer, buffer, buffer, view<[%gb]xi8>, view<[%ub]xi8>) -> (i1, buffer, buffer, buffer, buffer, index)
+  scf.if %handled {
     %origin = index.constant 0 : offset
-    kernel.launch @llm.platform.regular_projection.codec12[%fallback, %F](%C, %C, %E, %F, %count, %normal, %scales, %gw, %gate) : [index, index](index, index, index, index, buffer, buffer, buffer, view<[%gb]xi8>, buffer)
-    kernel.launch @llm.platform.regular_projection.codec12[%fallback, %F](%C, %C, %E, %F, %count, %normal, %scales, %uw, %up) : [index, index](index, index, index, index, buffer, buffer, buffer, view<[%ub]xi8>, buffer)
     kernel.launch @gemma4_geglu[%fallback, %F](%C, %F, %count, %gate, %up, %active) : [index, index](index, index, buffer, buffer, buffer, buffer)
     kernel.launch @llm.projection.prepare_scaled_f16[%C, %fallback, %F](%C, %C, %F, %origin, %count, %active, %factors, %packet) : [index, index, index](index, index, index, offset, buffer, buffer, buffer, buffer)
     template.apply<@llm.projection.regular_store>(%C, %C, %F, %E, %dt, %db, %count, %packet, %factors, %dw, %down) : (index, index, index, index, index, index, buffer, buffer, buffer, view<[%db]xi8>, buffer)
@@ -167,7 +162,7 @@ command.def @loom_port.gemma4.ffn_prepared(%layer: index, %C: index, %scaled: i1
       %dng = command.parameter %parameters, "blk.{}.post_ffw_norm_1.weight"[%layer] : view<[%E]xf32>
       %mng = command.parameter %parameters, "blk.{}.post_ffw_norm_2.weight"[%layer] : view<[%E]xf32>
       kernel.launch @gemma4_moe_inputs[%C](%C, %epsilon, %count, %residual, %epre, %rscale, %h2, %hr) : [index](index, f32, buffer, buffer, view<[%E]xf32>, view<[%E]xf32>, buffer, buffer)
-      kernel.launch @llm.routing.softmax_topk[%C, %X, %E, %T](%C, %X, %E, %T, %hr, %router, %count, %ids, %wts) : [index, index, index, index](index, index, index, index, buffer, view<128x[%E]xf32>, buffer, buffer, buffer)
+      template.apply<@llm.routing.softmax_launch>(%C, %X, %E, %T, %hr, %router, %count, %ids, %wts) : (index, index, index, index, buffer, view<128x[%E]xf32>, buffer, buffer, buffer)
       kernel.launch @gemma4_moe_wscale[%C](%C, %count, %ids, %wts, %escale) : [index](index, buffer, buffer, buffer, view<128xf32>)
       %control_origin = index.constant 0 : offset
       %count_view = buffer.view %count[%control_origin] : buffer -> view<3xi32>

@@ -183,8 +183,21 @@ bool ResolveSourceProfile(FILE *file, const model::TextMetadata &text,
   // A missing optional source stop aliases the declared EOS in the fixed
   // numerical ABI. Ordinary vocabulary pieces cannot become optional stops.
   const auto is_special = [](int32_t type) { return type == 3 || type == 4; };
-  std::vector<bool> special(profile.pieces.size(), !text.token_types);
+  const bool compact_tekken =
+      !text.token_types && text.token_type_issues.empty() &&
+      text.tokenizer_model == "gpt2" && text.pre_tokenizer == "tekken" &&
+      text.merges && !text.merges->count() && text.tekken_special_count;
+  std::vector<bool> special(profile.pieces.size(),
+                            !text.token_types && !compact_tekken);
   bool sentence_special = false;
+  if (compact_tekken) {
+    const auto special_count = *text.tekken_special_count;
+    for (size_t i = 0; i < profile.pieces.size(); ++i)
+      special[i] = present[i] && static_cast<uint64_t>(facts->raw_stops[i].id) <
+                                     special_count;
+    sentence_special = sentence_stop &&
+                       static_cast<uint64_t>(sentence_stop->id) < special_count;
+  }
   if ((profile.require_special_eos || (!present[0] && sentence_stop)) &&
       text.token_types &&
       !model::VisitGgufInt32Array(
@@ -201,7 +214,7 @@ bool ResolveSourceProfile(FILE *file, const model::TextMetadata &text,
           error))
     return false;
   if (profile.require_special_eos &&
-      (!text.token_types || !special[profile.eos_index]))
+      ((!text.token_types && !compact_tekken) || !special[profile.eos_index]))
     return Fail(error, "publication requires a classified special EOS");
   if (using_chatml_turn && (!text.token_types || !special[1]))
     return Fail(error, "publication requires a classified ChatML turn stop");
@@ -353,7 +366,15 @@ bool ResolveTokenConventions(FILE *file, const model::TextMetadata &text,
           },
           error))
     return false;
+  // Serve skips special tokens when decoding chat responses. Keep the tokens
+  // that delimit Tekken reasoning and tool calls visible without moving IDs.
+  const std::set<std::string> tekken_output =
+      text.pre_tokenizer == "tekken" || text.pre_tokenizer == "tekken-num3"
+          ? std::set<std::string>{"[THINK]", "[/THINK]", "[TOOL_CALLS]",
+                                  "[ARGS]"}
+          : std::set<std::string>{};
   std::set<std::string> wanted = EogPieces();
+  wanted.insert(tekken_output.begin(), tekken_output.end());
   wanted.insert(VisiblePieces().begin(), VisiblePieces().end());
   wanted.insert(MessageFramePieces().begin(), MessageFramePieces().end());
   wanted.insert({"<|user|>", "<|observation|>", "<|plamo:eos|>",
@@ -486,7 +507,7 @@ bool ResolveTokenConventions(FILE *file, const model::TextMetadata &text,
       repairs[token.id] = {token, false, false, "visible-message-frame"};
       rule("visible-message-frame");
     }
-    if (VisiblePieces().count(piece)) {
+    if (VisiblePieces().count(piece) || tekken_output.count(piece)) {
       repairs[token.id] = {token, false, false, "visible-protocol-marker"};
       rule("visible-protocol-marker");
     }

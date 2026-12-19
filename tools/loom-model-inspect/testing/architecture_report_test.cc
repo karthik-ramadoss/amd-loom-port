@@ -193,6 +193,38 @@ TEST(ArchitectureSummary, PerLayerGeometryDoesNotPretendToBeUniform) {
             "varies (2 query/KV configurations; see layers)");
 }
 
+TEST(ArchitectureSummary, ReportsMistral5PhysicalBlocksAndPredictor) {
+  model::GgufCatalog catalog;
+  model::ModelDescriptor descriptor;
+  SummaryFixture(&catalog, &descriptor);
+  descriptor.family = "mistral5";
+  descriptor.stored_layer_count = 3;
+  auto &f = descriptor.mistral5.emplace();
+  f.sublayer_pattern = "M-*";
+  f.physical_blocks = {{0, 1}, {2, {}}};
+  auto &layer = descriptor.layers[0];
+  layer.kind = model::LayerKind::kGatedDeltaProduct;
+  layer.attention_ordinal.reset();
+  layer.recurrent_ordinal = 0;
+  auto &predictor = f.predictor.emplace();
+  predictor.depth = 3;
+  catalog.tensors.push_back(
+      {"mtp.enorm.weight", {8}, 0, "F32", 4096, 32, 1, 0});
+  predictor.tensors.push_back({"embedding_norm", catalog.tensors.back()});
+
+  std::string report, error;
+  ASSERT_TRUE(FormatArchitecture(catalog, descriptor, &report, &error))
+      << error;
+  EXPECT_EQ(RowValue(report, "Layers"), "2 total / 1 attention / 1 recurrent");
+  EXPECT_EQ(RowValue(report, "Stored blocks"), "3");
+  EXPECT_EQ(RowValue(report, "Logical sublayers"), "3");
+  EXPECT_EQ(RowValue(report, "MTP depth"), "3");
+  EXPECT_NE(report.find("Layer 0 gated_delta_product"), std::string::npos);
+  EXPECT_EQ(RowValue(report, "Mixer block"), "0");
+  EXPECT_EQ(RowValue(report, "FFN block"), "1");
+  EXPECT_NE(report.find("mtp.embedding_norm"), std::string::npos);
+}
+
 TEST(ArchitectureSummary, RecurrentGeometryAndTiesAreReportedSeparately) {
   model::GgufCatalog catalog;
   model::ModelDescriptor descriptor;

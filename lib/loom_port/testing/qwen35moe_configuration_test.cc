@@ -52,9 +52,9 @@ TEST(PlatformMaterialization, qwen35moeGroupedPrefillPreservesSmallDecode) {
     std::string ir;
     testing::CheckPlatformMaterialization(
         QwenRoutedGdnCatalog(2048, 512, 4, 14), &ir, 129);
-    EXPECT_NE(ir.find("kernel.launch @llm.experts.indexed_r8_swiglu["),
+    EXPECT_NE(ir.find("kernel.launch @llm.experts.indexed_r8_swiglu_64["),
               std::string::npos);
-    EXPECT_NE(ir.find("kernel.launch @llm.experts.indexed_r8_down["),
+    EXPECT_NE(ir.find("kernel.launch @llm.experts.indexed_r8_down_32["),
               std::string::npos);
     EXPECT_NE(ir.find("kernel.launch @llm.experts.indexed_down_w1_small["),
               std::string::npos);
@@ -74,7 +74,7 @@ TEST(PlatformMaterialization, qwen35moeGroupedPrefillPreservesSmallDecode) {
     std::string ir;
     testing::CheckPlatformMaterialization(QwenRoutedGdnCatalog(2048, 512, 4),
                                           &ir, 256);
-    EXPECT_EQ(ir.find("kernel.launch @llm.experts.indexed_r8_down["),
+    EXPECT_EQ(ir.find("kernel.launch @llm.experts.indexed_r8_down_"),
               std::string::npos);
     EXPECT_NE(ir.find("kernel.launch @llm.experts.indexed_down_w1_small["),
               std::string::npos);
@@ -89,18 +89,32 @@ TEST(PlatformMaterialization, qwen35moeGroupedPrefillPreservesSmallDecode) {
               std::string::npos);
     EXPECT_NE(ir.find("kernel.launch @llm.experts.pack_split_q8_small["),
               std::string::npos);
-    EXPECT_EQ(ir.find("kernel.launch @llm.experts.indexed_r8_swiglu["),
+    EXPECT_EQ(ir.find("kernel.launch @llm.experts.indexed_r8_swiglu_"),
               std::string::npos);
   }
+}
+
+TEST(PlatformMaterialization, MixedCodecPrefillClipsUnusedGroupedRows) {
+  auto catalog = QwenRoutedGdnCatalog(2048, 512, 4, 13);
+  RelayoutQwenRoutedGdn(catalog);
+  std::string ir;
+  testing::CheckPlatformMaterialization(catalog, &ir, 512);
+  const auto launch = ir.find(
+      "kernel.launch @llm.platform.experts.grouped_generic_swiglu_large[");
+  ASSERT_NE(launch, std::string::npos);
+  const auto end = ir.find('\n', launch);
+  ASSERT_NE(end, std::string::npos);
+  EXPECT_NE(std::string_view(ir).substr(launch, end - launch).find("%yes"),
+            std::string_view::npos);
 }
 
 TEST(PlatformMaterialization, IndexedR8AcceptsAlignedExpertWidth) {
   std::string ir;
   testing::CheckPlatformMaterialization(QwenRoutedGdnCatalog(2048, 768, 4, 14),
                                         &ir, 129);
-  EXPECT_NE(ir.find("kernel.launch @llm.experts.indexed_r8_swiglu["),
+  EXPECT_NE(ir.find("kernel.launch @llm.experts.indexed_r8_swiglu_64["),
             std::string::npos);
-  EXPECT_NE(ir.find("kernel.launch @llm.experts.indexed_r8_down["),
+  EXPECT_NE(ir.find("kernel.launch @llm.experts.indexed_r8_down_32["),
             std::string::npos);
 }
 
@@ -627,7 +641,7 @@ TEST_P(Qwen35MoeMaterialization, NonCheckpointShapeSelectsExpertDown) {
     std::unique_ptr<loomc_module_t, decltype(&loomc_module_release)> module(
         raw_module, loomc_module_release);
     if (shape.late_pool)
-      for (const auto *capacity : {"4096", "74880"})
+      for (const auto *capacity : {"4096", "74880", "4613696", "8388608"})
         ASSERT_TRUE(hrx::loom::ValidateLateConfiguration(
             context.get(), workspace.get(), raw_module,
             {{"loom_port.attention.pool_capacity", capacity}}, &error))

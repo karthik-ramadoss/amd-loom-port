@@ -6,6 +6,8 @@ kernel.decl @qwen4exp_qsa_index_dot(%count: index, %width$1: index) launch(%widt
 
 kernel.decl @qwen4exp_qsa_score_blocks(%tile: index) launch(%begin: index, %index_origin: offset, %epoch: buffer, %mapping: buffer, %rows: buffer, %queries: buffer, %state: buffer, %scores: buffer)
 
+kernel.decl @qwen4exp_qsa_score_blocks_cohort(%tile: index, %cohort: index) launch(%cohort_arg: index, %begin: index, %index_origin: offset, %epoch: buffer, %mapping: buffer, %rows: buffer, %queries: buffer, %state: buffer, %scores: buffer)
+
 func.def @qi.seed_dot(%n: index, %epoch: buffer, %input: buffer, %weight: buffer) {
   %o = index.constant 0 : offset
   %e = buffer.view %epoch[%o] : buffer -> view<3xi32>
@@ -335,6 +337,87 @@ check.scenario @qi.v2052.relu_heads_and_causal_scores {
     %state = check.generate.fill value(32704) : tensor<68224xi16>
     %scores = check.generate.fill value(-999.0) : tensor<17x528xf32>
     check.compare<@qi.v2052.actual, @qi.v2052.expected>(%epoch, %rows, %query, %state, %scores) : (tensor<9xi32>, tensor<5xi64>, tensor<17x4x128xi16>, tensor<68224xi16>, tensor<17x528xf32>) -> () {
+      check.expect.bitwise actual(%scores) expected(%scores) : tensor<17x528xf32>
+    }
+  }
+  check.return
+}
+
+// Four adjacent queries straddle the sparse threshold. Only the last query
+// can see 513 complete panels. Its scaled operands distinguish it from row 0.
+func.def @qi.seed_cohort(%epoch: buffer, %rows: buffer, %query: buffer, %state: buffer) {
+  %visible = index.constant 2052 : index
+  func.call @qi.seed_score(%visible, %epoch, %rows, %query, %state) : (index, buffer, buffer, buffer, buffer)
+  %origin = index.constant 0 : offset
+  %header = buffer.view %epoch[%origin] : buffer -> view<9xi32>
+  %four = scalar.constant 4 : i32
+  %start = scalar.constant 2048 : i32
+  view.store %four, %header[0] : i32, view<9xi32>
+  view.store %four, %header[3] : i32, view<9xi32>
+  view.store %start, %header[4] : i32, view<9xi32>
+  %q = buffer.view %query[%origin] : buffer -> view<17x4x128xbf16>
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %heads = index.constant 4 : index
+  %width = index.constant 128 : index
+  %half = scalar.constant 0.5 : f32
+  scf.for %h = [%zero to %heads step %one] {
+    scf.for %d = [%zero to %width step %one] {
+      %value = view.load %q[0, %h, %d] : view<17x4x128xbf16> -> bf16
+      %f32 = scalar.extf %value : bf16 to f32
+      %scaled = scalar.mulf %f32, %half : f32
+      %f16 = scalar.fptrunc %scaled : f32 to bf16
+      view.store %f16, %q[3, %h, %d] : bf16, view<17x4x128xbf16>
+    }
+  }
+  func.return
+}
+
+kernel.def @qi.seed_cohort_kernel() {
+  %one = index.constant 1 : index
+  kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%one, %one, %one) : index
+} launch(%epoch: buffer, %rows: buffer, %query: buffer, %state: buffer) {
+  func.call @qi.seed_cohort(%epoch, %rows, %query, %state) : (buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+command.def public @qi.cohort.actual() launch(%epoch: buffer, %rows: buffer, %query: buffer, %state: buffer, %scores: buffer) {
+  kernel.launch @qi.seed_cohort_kernel(%epoch, %rows, %query, %state) : (buffer, buffer, buffer, buffer)
+  %cohort = index.constant 4 : index
+  %zero = index.constant 0 : index
+  %origin = index.constant 256 : offset
+  kernel.launch @qwen4exp_qsa_score_blocks_cohort[%cohort, %cohort](%cohort, %zero, %origin, %epoch, %epoch, %rows, %query, %state, %scores) : [index, index](index, index, offset, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+func.def @qi.cohort.expected(%epoch: buffer, %rows: buffer, %query: buffer, %state: buffer, %scores: buffer) {
+  func.call @qi.seed_cohort(%epoch, %rows, %query, %state) : (buffer, buffer, buffer, buffer)
+  %origin = index.constant 0 : offset
+  %out = buffer.view %scores[%origin] : buffer -> view<17x528xf32>
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %three = index.constant 3 : index
+  %count = index.constant 513 : index
+  %scale = scalar.constant 192.0 : f32
+  scf.for %b = [%zero to %count step %one] {
+    %m = index.rem %b, %three : index
+    %v = index.add %m, %one : index
+    %word = index.cast %v : index to i32
+    %coefficient = scalar.uitofp %word : i32 to f32
+    %score = scalar.mulf %coefficient, %scale : f32
+    view.store %score, %out[3, %b] : f32, view<17x528xf32>
+  }
+  func.return
+}
+
+check.scenario @qi.cohort.sparse_threshold {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %epoch = check.generate.fill value(0) : tensor<9xi32>
+    %rows = check.generate.fill value(-99) : tensor<5xi64>
+    %query = check.generate.fill value(32704) : tensor<17x4x128xi16>
+    %state = check.generate.fill value(32704) : tensor<68224xi16>
+    %scores = check.generate.fill value(-999.0) : tensor<17x528xf32>
+    check.compare<@qi.cohort.actual, @qi.cohort.expected>(%epoch, %rows, %query, %state, %scores) : (tensor<9xi32>, tensor<5xi64>, tensor<17x4x128xi16>, tensor<68224xi16>, tensor<17x528xf32>) -> () {
       check.expect.bitwise actual(%scores) expected(%scores) : tensor<17x528xf32>
     }
   }

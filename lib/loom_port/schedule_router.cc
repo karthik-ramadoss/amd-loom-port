@@ -176,6 +176,8 @@ SchedulePlan PlanSchedules(const model::ModelDescriptor &model,
         plan.products.end());
   }
   const bool legal = facts.platform.isa.Supports(capabilities.required_isa);
+  if (legal && capabilities.grouped_experts && model.routed_experts)
+    plan.products.push_back(capabilities.grouped_experts);
   if (legal && capabilities.indexed_experts_r8 && HasIndexedExpertsR8(model))
     plan.products.push_back(capabilities.indexed_experts_r8);
   if (legal && capabilities.attention_h256_flash2 &&

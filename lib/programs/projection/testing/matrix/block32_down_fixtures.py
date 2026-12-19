@@ -190,7 +190,7 @@ def fixture(
         inputs.update(
             {"prepared": bytes_of(halves, "e"), "scales": bytes_of(factors, "f")}
         )
-        command += f"  %wv = buffer.view %weight[%origin] : buffer -> view<{weight_size}xi8>\n  template.apply<@llm.platform.block32_scaled_f16_store>(%tag,%C,%tiles,%bytes,%count,%prepared,%scales,%wv,%product) : (index,index,index,index,buffer,buffer,buffer,view<{weight_size}xi8>,buffer)\n"
+        command += f"  %wv = buffer.view %weight[%origin] : buffer -> view<{weight_size}xi8>\n  %block_width = index.constant {K} : index\n  %block_columns = index.constant {N} : index\n  template.apply<@llm.platform.block32_scaled_f16_store>(%tag,%C,%tiles,%block_width,%block_columns,%bytes,%count,%prepared,%scales,%wv,%product) : (index,index,index,index,index,index,buffer,buffer,buffer,view<{weight_size}xi8>,buffer)\n"
     initialize = weight_initializer(tag)
     text = scenario(
         name,
@@ -279,7 +279,7 @@ def emit(output):
   kernel.return
 }
 """,
-        """template.decl @llm.platform.block32_scaled_f16_store(%tag:index,%rows:index,%row_tiles:index,%bytes:index,%count:buffer,%input:buffer,%scales:buffer,%weight:view<[%bytes]xi8>,%output:buffer)
+        """template.decl @llm.platform.block32_scaled_f16_store(%tag:index,%rows:index,%row_tiles:index,%width:index,%columns:index,%bytes:index,%count:buffer,%input:buffer,%scales:buffer,%weight:view<[%bytes]xi8>,%output:buffer)
 kernel.decl @gemma4_dense_down_q5_0(%n:index,%capacity:index) launch(%n_arg:index,%capacity_arg:index,%count:buffer,%input:buffer,%weight:buffer,%output:buffer)
 kernel.decl @gemma4_dense_down_q8_0(%n:index,%capacity:index) launch(%n_arg:index,%capacity_arg:index,%count:buffer,%input:buffer,%weight:buffer,%output:buffer)
 template.decl @llm.projection.dense(%A:index,%C:index,%K:index,%N:index,%tag:index,%B:index,%count:buffer,%input:buffer,%weight:view<[%B]xi8>,%output:buffer)

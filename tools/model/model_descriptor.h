@@ -20,7 +20,8 @@ enum class LayerKind {
   kVectorDecay,
   kShortConvolution,
   kMamba2,
-  kFeedForward
+  kFeedForward,
+  kGatedDeltaProduct
 };
 
 struct TensorBinding {
@@ -191,6 +192,48 @@ struct Inkling2Descriptor {
   double final_logit_softcap = 0;
 };
 
+enum class Mistral5StorageLayout {
+  kFusedMatrixRetention,
+  kFusedVectorRetention,
+  kExpandedDense,
+};
+
+struct Mistral5Descriptor {
+  Mistral5StorageLayout storage_layout =
+      Mistral5StorageLayout::kFusedMatrixRetention;
+  enum class FfnKind { kNone, kDense, kLatentExperts };
+  // Indexes in the source tensor directory's blk.<index> namespace.
+  struct PhysicalBlock {
+    uint32_t mixer = 0;
+    std::optional<uint32_t> ffn;
+    FfnKind ffn_kind = FfnKind::kNone;
+  };
+  std::vector<PhysicalBlock> physical_blocks;
+  std::string sublayer_pattern;
+  uint64_t residual_streams = 0;
+  double max_forget = 0;
+  double relu_clamp = 0;
+  uint64_t indexer_heads = 0;
+  uint64_t indexer_head_width = 0;
+  uint64_t indexer_top_k = 0;
+  double indexer_epsilon = 0;
+  uint64_t gdp_key_width = 0;
+  uint64_t gdp_value_width = 0;
+  uint64_t gdp_updates = 0;
+  double gdp_decay_lower_bound = 0;
+  uint64_t expert_latent_width = 0;
+  struct Predictor {
+    uint64_t depth = 0;
+    std::optional<uint32_t> physical_block;
+    std::vector<TensorBinding> tensors;
+    std::vector<MetadataRecord> metadata;
+  };
+  std::optional<Predictor> predictor;
+  // Opaque attachment records for later vision qualification.
+  std::vector<TensorRecord> vision_tensors;
+  std::vector<MetadataRecord> vision_metadata;
+};
+
 struct ModelDescriptor {
   std::string family;
   // Source facts retained even when the selected assembly admits text only.
@@ -230,6 +273,7 @@ struct ModelDescriptor {
   std::optional<Gemma3nDescriptor> gemma3n;
   std::optional<Qwen4ExpDescriptor> qwen4exp;
   std::optional<Inkling2Descriptor> inkling2;
+  std::optional<Mistral5Descriptor> mistral5;
   struct RepeatedStack {
     uint64_t passes;
     bool normalize_between;

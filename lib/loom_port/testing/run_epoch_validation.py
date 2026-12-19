@@ -13,11 +13,7 @@ unconsumed residual rows, mapped-page boundaries and dependent mixed epochs.
 """
 
 import argparse
-import ast
-import hashlib
-import mmap
 import fcntl
-import importlib.util
 import json
 import math
 import os
@@ -29,202 +25,33 @@ import struct
 import subprocess
 import sys
 
-# Reuse the maintained bank runner's byte-preserving NPY/capture utilities.
-helper_path = (
-    Path(__file__).resolve().parents[2]
-    / "architectures/qwen35/testing/run_block_validation.py"
+from epoch_validation_state import MappedState, h, state_differences, state_digest
+from epoch_validation_profiles import (
+    lfm3_state_layout,
+    mellum_prefill_validation_mode,
+    laguna_prefill_validation_mode,
+    qwen2vl_prefill_validation_mode,
+    minicpm3_prefill_validation_mode,
+    phi3_prefill_validation_mode,
+    muse_prefill_validation_mode,
+    lfm3_validation_mode,
+    lfm3_attention_windows,
+    lfm3_expired_local_ranges,
+    lfm3_restore_injected_copy,
 )
-spec = importlib.util.spec_from_file_location("epoch_capture_bytes", helper_path)
-h = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(h)
-
-
-class MappedState:
-    """File-backed byte state; slices and comparisons use bounded host memory.
-
-    Mappings remain valid after unlink, allowing each completed capture file to
-    be retired while a dependent invocation still owns its state. Small slices
-    return bytes for existing scalar/guard assertions; large slices retain a view.
-    """
-
-    chunk = 1024 * 1024
-
-    def __init__(self, data):
-        self.data = data
-
-    def __len__(self):
-        return len(self.data)
-
-    def __getitem__(self, key):
-        if isinstance(key, slice):
-            value = self.data[key]
-            return bytes(value) if len(value) <= self.chunk else MappedState(value)
-        return self.data[key]
-
-    def __eq__(self, other):
-        if len(self) != len(other):
-            return False
-        return all(
-            bytes(self.data[i : i + self.chunk]) == bytes(other[i : i + self.chunk])
-            for i in range(0, len(self), self.chunk)
-        )
-
-    @classmethod
-    def create(cls, path, length):
-        with path.open("w+b") as file:
-            file.truncate(length)
-            data = mmap.mmap(file.fileno(), length)
-        return cls(memoryview(data))
-
-    @classmethod
-    def load(cls, path):
-        with path.open("rb") as file:
-            assert file.read(8) == b"\x93NUMPY\x01\x00"
-            length = int.from_bytes(file.read(2), "little")
-            info = ast.literal_eval(file.read(length).decode())
-            assert info["descr"] == "|i1" and not info["fortran_order"]
-            data = mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ)
-        assert len(data) == 10 + length + info["shape"][0]
-        return cls(memoryview(data)[10 + length :])
-
-    def digest(self):
-        digest = hashlib.sha256()
-        for i in range(0, len(self), self.chunk):
-            digest.update(self.data[i : i + self.chunk])
-        return digest.hexdigest()
-
-    def save(self, path):
-        with path.open("wb") as file:
-            file.write(h.npy_header(len(self)))
-            zero = bytes(self.chunk)
-            for i in range(0, len(self), self.chunk):
-                block = bytes(self.data[i : i + self.chunk])
-                if block == zero[: len(block)]:
-                    file.seek(len(block), os.SEEK_CUR)
-                else:
-                    file.write(block)
-            file.truncate()
-
-
-def state_digest(state):
-    return state.digest() if isinstance(state, MappedState) else h.digest(state)
-
-
-def state_differences(actual, expected, storage):
-    """Describe typed differences without defining an acceptance tolerance."""
-    assert storage in ("f32", "f16") and len(actual) == len(expected)
-    width = 4 if storage == "f32" else 2
-    assert len(actual) % width == 0
-    if storage == "f32":
-        a, b = h.floats(actual), h.floats(expected)
-    else:
-        a = [x[0] for x in struct.iter_unpack("<e", actual)]
-        b = [x[0] for x in struct.iter_unpack("<e", expected)]
-    error = math.sqrt(math.fsum((x - y) ** 2 for x, y in zip(a, b)))
-    norm = math.sqrt(math.fsum(y * y for y in b))
-    return {
-        "storage": storage,
-        "exact": actual == expected,
-        "changed_values": sum(x != y for x, y in zip(a, b)),
-        "total_values": len(a),
-        "max_absolute_difference": max(abs(x - y) for x, y in zip(a, b)),
-        "relative_l2_difference": error / norm if norm else None,
-        "absolute_l2_difference": error,
-        "reference_l2_norm": norm,
-    }
-
-
-def gemma_window_witness(module, windows):
-    """Follow each generated layer's actual window operand to shared evaluators."""
-    text = module.read_text()
-    roots = dict(
-        re.findall(
-            r"^command.def[^\n]*@(generated\.gemma3_(?:(?:decode_)?epoch|t[0-9]+_epoch))\([^\n]*\{\n(.*?)^}",
-            text,
-            re.M | re.S,
-        )
-    )
-    assert "generated.gemma3_epoch" in roots
-    pattern = r"kernel.launch @(llm\.attention\.attend_(?:h256_scaled_(?:rows|small)|padded_h256_scaled_bulk))\[[^\]]*\]\(([^)]*)\)"
-    launches = {}
-    selected = set()
-    for root, body in roots.items():
-        constants = dict(
-            (name, int(value))
-            for name, value in re.findall(
-                r"(%[\w.$-]+) = index.constant (\d+) : index", body
-            )
-        )
-        records = [
-            (name, [arg.strip() for arg in args.split(",")])
-            for name, args in re.findall(pattern, body)
-        ]
-        assert records, (root, "missing actual attention launches")
-        windows_by_layer = []
-        index = 0
-        while index < len(records):
-            name, args = records[index]
-            assert len(args) == 23 and args[0] in constants, (root, name, args)
-            capacity = constants[args[0]]
-            if capacity > 16:
-                assert name.endswith("_small"), (root, name)
-                assert index + 1 < len(records)
-                other, other_args = records[index + 1]
-                assert other.endswith("_bulk") and args == other_args, (root, other)
-                selected.update((name, other))
-                index += 2
-            else:
-                assert name.endswith("_rows"), (root, name)
-                selected.add(name)
-                index += 1
-            assert args[4] in constants, (root, "unresolved window", args[4])
-            windows_by_layer.append(constants[args[4]])
-        assert windows_by_layer == windows, (root, windows_by_layer, windows)
-        launches[root] = len(records)
-    assert len(re.findall(pattern, text)) == sum(launches.values())
-    hashes = {}
-    for symbol in selected:
-        match = re.search(
-            r"^kernel.def[^\n]*@" + re.escape(symbol) + r"\b.*?(?=^kernel.def |\Z)",
-            text,
-            re.M | re.S,
-        )
-        assert match, ("missing selected evaluator", symbol)
-        body = match.group()
-        if symbol.endswith("_bulk"):
-            # The tile traversal and per-query mask both use the passed window.
-            for fragment in (
-                "%global_window = index.cmp eq, %window, %c0",
-                "%first_keep = index.min %window, %first_end",
-                "%row_keep = index.min %window, %row_end",
-                "%row_begin = scf.select %global_window, %c0, %row_window_begin",
-                "%retained = vector.cmpi sge, %key_positions, %row_begins",
-                "%bulk = scalar.cmpi sgt, %count, %sixteen",
-            ):
-                assert fragment in body, (symbol, fragment)
-        else:
-            for fragment in (
-                "%windowed = index.cmp ne, %window, %c0",
-                "%requested = scf.select %windowed, %window, %context_count",
-                "%shorter = index.cmp ult, %requested, %context_count",
-                "%retained = scf.select %shorter, %requested, %context_count",
-                "%key_begin = index.sub %context_count, %retained",
-            ):
-                assert fragment in body, (symbol, fragment)
-            assert re.search(
-                r"scf.for %token(?:\$\d+)? = \[%key_begin to %context_count step %c1\]",
-                body,
-            )
-            if symbol.endswith("_small"):
-                assert "%small = scalar.cmpi sle, %count, %sixteen" in body
-        hashes[symbol] = h.digest(body.encode())
-    return dict(
-        module_sha256=h.digest(module.read_bytes()),
-        evaluator_kernel_sha256=hashes,
-        actual_attention_launches=sum(launches.values()),
-        attention_launches_by_root=launches,
-        effective_windows=windows,
-    )
+from epoch_validation_witness import gemma_window_witness
+from epoch_validation_regimes import (
+    run_stateful_regime,
+    run_stateful_shapes_preflight,
+    run_grown_shape_epochs,
+)
+from epoch_validation_continuation import (
+    run_plain_prefill,
+    run_singleton_late_history,
+    run_phi_late_history,
+    run_lfm3_window_continuation,
+    run_llama_continuation,
+)
 
 
 def main():
@@ -410,298 +237,6 @@ def main():
     with args.gpu_lock.open("a") as lease:
         fcntl.flock(lease, fcntl.LOCK_EX)
         validate(args)
-
-
-def lfm3_state_layout(facts, tokens, context, hidden):
-    """Bound the hybrid history/KV ownership using current emitted facts."""
-    assert (tokens, context) == (128, 512)
-    assert hidden == facts["loom_port.model.hidden_size"] and hidden > 0
-    assert facts["loom_port.shortconv.taps"] == 7
-    assert facts["loom_port.attention.cache_capacity"] == context
-    pool = facts["loom_port.attention.pool_capacity"]
-    assert pool == context
-    layers = facts["loom_port.model.layer_count"]
-    attention = facts["loom_port.model.attention_layer_count"]
-    assert 0 < attention < layers <= 64
-    state_begin = facts["loom_port.shortconv.history_base"]
-    kv_begin = facts["loom_port.attention.cache_base"]
-    history_bytes = (layers - attention) * 6 * hidden * 4
-    assert 0 < state_begin < kv_begin
-    assert state_begin % 256 == 0 and kv_begin % 4 == 0
-    assert kv_begin - state_begin == history_bytes
-    plane_count = 2 * attention
-    plane_token_bytes = 2 * facts["loom_port.model.kv_size"]
-    assert plane_token_bytes > 0
-    state_bytes = kv_begin + plane_count * pool * plane_token_bytes
-    return state_begin, kv_begin, state_bytes, plane_count, plane_token_bytes
-
-
-def mellum_prefill_validation_mode(args, layout):
-    """Admit only the reviewed actual-model prefill window profile."""
-    if not args.mellum_prefill_window:
-        return
-    assert args.same_root_window and layout["family"] == "mellum"
-    assert layout["tokens"] == 32 and layout["context"] == 1152
-    assert args.decode_root and args.decode_root == layout["decode_root"]
-    assert not any(
-        getattr(args, name)
-        for name in (
-            "specialized_qwen",
-            "ordinary_shapes",
-            "ordinary_shapes_reference",
-            "ordinary_offsets_only",
-            "phi_late_history",
-            "phi_preflight",
-            "singleton_late_history",
-            "llama_continuation",
-            "lfm3_window_continuation",
-            "stateful_shapes_preflight",
-            "stateful_regime_diagnostic",
-            "stateful_regime_validation",
-            "ordinary_short_benchmarks_only",
-            "benchmark_tool",
-        )
-    )
-
-
-def laguna_prefill_validation_mode(args, layout):
-    """Admit only the reviewed actual-model prefill window profile."""
-    if not args.laguna_prefill_window:
-        return
-    assert not args.mellum_prefill_window
-    assert args.same_root_window and layout["family"] == "laguna"
-    assert layout["tokens"] == 32 and layout["context"] == 640
-    assert args.decode_root and args.decode_root == layout["decode_root"]
-    assert not any(
-        getattr(args, name)
-        for name in (
-            "specialized_qwen",
-            "ordinary_shapes",
-            "ordinary_shapes_reference",
-            "ordinary_offsets_only",
-            "phi_late_history",
-            "phi_preflight",
-            "singleton_late_history",
-            "llama_continuation",
-            "lfm3_window_continuation",
-            "stateful_shapes_preflight",
-            "stateful_regime_diagnostic",
-            "stateful_regime_validation",
-            "ordinary_short_benchmarks_only",
-            "benchmark_tool",
-        )
-    )
-
-
-def qwen2vl_prefill_validation_mode(args, layout):
-    """Admit only the actual seven-head model's bounded bulk-state profile."""
-    if not args.qwen2vl_prefill:
-        return
-    assert not any(
-        getattr(args, name, False)
-        for name in ("minicpm3_prefill", "phi3_prefill", "muse_prefill")
-    )
-    assert layout["family"] == "qwen2vl"
-    assert layout["tokens"] == 32 and layout["context"] == 512
-    assert args.decode_root and args.decode_root == layout["decode_root"]
-    assert not any(
-        getattr(args, name)
-        for name in (
-            "specialized_qwen",
-            "ordinary_shapes",
-            "ordinary_shapes_reference",
-            "ordinary_offsets_only",
-            "phi_late_history",
-            "phi_preflight",
-            "singleton_late_history",
-            "same_root_window",
-            "mellum_prefill_window",
-            "laguna_prefill_window",
-            "llama_continuation",
-            "lfm3_window_continuation",
-            "stateful_shapes_preflight",
-            "stateful_regime_diagnostic",
-            "stateful_regime_validation",
-            "ordinary_short_benchmarks_only",
-            "benchmark_tool",
-        )
-    )
-
-
-def minicpm3_prefill_validation_mode(args, layout):
-    """Admit only the actual one-head-group model's bounded bulk-state profile."""
-    if not args.minicpm3_prefill:
-        return
-    assert (
-        not args.qwen2vl_prefill
-        and not getattr(args, "phi3_prefill", False)
-        and not getattr(args, "muse_prefill", False)
-    )
-    assert layout["family"] == "minicpm3"
-    assert layout["tokens"] == 32 and layout["context"] == 512
-    assert args.decode_root and args.decode_root == layout["decode_root"]
-    assert not any(
-        getattr(args, name)
-        for name in (
-            "specialized_qwen",
-            "ordinary_shapes",
-            "ordinary_shapes_reference",
-            "ordinary_offsets_only",
-            "phi_late_history",
-            "phi_preflight",
-            "singleton_late_history",
-            "same_root_window",
-            "mellum_prefill_window",
-            "laguna_prefill_window",
-            "llama_continuation",
-            "lfm3_window_continuation",
-            "stateful_shapes_preflight",
-            "stateful_regime_diagnostic",
-            "stateful_regime_validation",
-            "ordinary_short_benchmarks_only",
-            "benchmark_tool",
-        )
-    )
-
-
-def phi3_prefill_validation_mode(args, layout):
-    """Admit only the actual three-head-group model's bounded bulk-state profile."""
-    if not args.phi3_prefill:
-        return
-    assert (
-        not args.qwen2vl_prefill
-        and not args.minicpm3_prefill
-        and not getattr(args, "muse_prefill", False)
-    )
-    assert layout["family"] == "phi3"
-    assert layout["tokens"] == 32 and layout["context"] == 512
-    assert args.decode_root and args.decode_root == layout["decode_root"]
-    assert not any(
-        getattr(args, name)
-        for name in (
-            "specialized_qwen",
-            "ordinary_shapes",
-            "ordinary_shapes_reference",
-            "ordinary_offsets_only",
-            "phi_late_history",
-            "phi_preflight",
-            "singleton_late_history",
-            "same_root_window",
-            "mellum_prefill_window",
-            "laguna_prefill_window",
-            "llama_continuation",
-            "lfm3_window_continuation",
-            "stateful_shapes_preflight",
-            "stateful_regime_diagnostic",
-            "stateful_regime_validation",
-            "ordinary_short_benchmarks_only",
-            "benchmark_tool",
-        )
-    )
-
-
-def muse_prefill_validation_mode(args, layout):
-    """Admit only the actual Muse model's complete-chunk bulk-state profile."""
-    if not args.muse_prefill:
-        return
-    assert (
-        not args.qwen2vl_prefill and not args.minicpm3_prefill and not args.phi3_prefill
-    )
-    assert layout["family"] == "muse-glimmer"
-    assert layout["tokens"] == 32 and layout["context"] == 512
-    assert args.decode_root and args.decode_root == layout["decode_root"]
-    assert not any(
-        getattr(args, name)
-        for name in (
-            "specialized_qwen",
-            "ordinary_shapes",
-            "ordinary_shapes_reference",
-            "ordinary_offsets_only",
-            "phi_late_history",
-            "phi_preflight",
-            "singleton_late_history",
-            "same_root_window",
-            "mellum_prefill_window",
-            "laguna_prefill_window",
-            "llama_continuation",
-            "lfm3_window_continuation",
-            "stateful_shapes_preflight",
-            "stateful_regime_diagnostic",
-            "stateful_regime_validation",
-            "ordinary_short_benchmarks_only",
-            "benchmark_tool",
-        )
-    )
-
-
-def lfm3_validation_mode(args, layout):
-    """Preserve LFM3 admission using actual parser destination names."""
-    assert layout["family"] == "lfm3"
-    assert args.decode_root and args.decode_root == layout["decode_root"]
-    assert not any(
-        getattr(args, name)
-        for name in (
-            "specialized_qwen",
-            "ordinary_shapes",
-            "ordinary_shapes_reference",
-            "ordinary_offsets_only",
-            "phi_late_history",
-            "phi_preflight",
-            "singleton_late_history",
-            "same_root_window",
-            "llama_continuation",
-            "stateful_shapes_preflight",
-            "stateful_regime_diagnostic",
-            "stateful_regime_validation",
-            "ordinary_short_benchmarks_only",
-            "benchmark_tool",
-        )
-    )
-    if args.lfm3_window_continuation:
-        assert layout["tokens"] == 128 and layout["context"] == 512
-
-
-def lfm3_attention_windows(layout, facts):
-    """Admit the bounded window-expiry fixtures in attention/KV ordinal order."""
-    windows = layout["attention_windows"]
-    assert all(type(window) is int and window in (0, 256) for window in windows)
-    assert len(windows) == layout["attention_layers"] == 11
-    assert facts["loom_port.model.attention_layer_count"] == 11
-    assert windows.count(0) == layout["global_attention_layers"] == 6
-    assert windows.count(256) == 5
-    assert layout["convolution_layers"] == 13
-    assert facts["loom_port.model.layer_count"] == 24
-    return tuple(windows)
-
-
-def lfm3_expired_local_ranges(windows, kv_begin, pool, token_bytes, physical_zero):
-    """Only local256 logical row0 is expired for every query at base256."""
-    assert len(windows) == 11 and all(window in (0, 256) for window in windows)
-    assert kv_begin > 0 and pool == 512 and 0 <= physical_zero < pool
-    assert token_bytes > 0 and token_bytes % 2 == 0
-    return tuple(
-        (
-            kv_begin + (plane * pool + physical_zero) * token_bytes,
-            kv_begin + (plane * pool + physical_zero + 1) * token_bytes,
-        )
-        for attention, window in enumerate(windows)
-        if window == 256
-        for plane in (2 * attention, 2 * attention + 1)
-    )
-
-
-def lfm3_restore_injected_copy(original_input, poisoned_input, output, ranges):
-    """Normalize only verified untouched injected bytes in a separate copy."""
-    assert len(original_input) == len(poisoned_input) == len(output)
-    normalized = bytearray(output)
-    previous = 0
-    for low, high in ranges:
-        assert previous <= low < high <= len(output)
-        assert output[low:high] == poisoned_input[low:high]
-        assert poisoned_input[low:high] != original_input[low:high]
-        normalized[low:high] = original_input[low:high]
-        previous = high
-    return bytes(normalized)
 
 
 def validate(args):
@@ -1796,371 +1331,47 @@ def validate(args):
             return proof, actual[4]
 
         if args.stateful_regime_diagnostic or args.stateful_regime_validation:
-
-            def compare(
-                label,
-                active,
-                other_active,
-                state,
-                other_state,
-                selected,
-                other_selected,
-                owned_positions=None,
-            ):
-                def kv_bytes(value):
-                    if owned_positions is None:
-                        return value[kv_begin:state_bytes]
-                    return b"".join(
-                        value[
-                            kv_begin
-                            + (plane * pool_capacity + physical_position(position))
-                            * plane_token_bytes : kv_begin
-                            + (plane * pool_capacity + physical_position(position) + 1)
-                            * plane_token_bytes
-                        ]
-                        for plane in range(plane_count)
-                        for position in owned_positions
-                    )
-
-                left_kv, right_kv = kv_bytes(state), kv_bytes(other_state)
-                paired = {
-                    "form": form,
-                    "comparison": label,
-                    "persistent_exact": (
-                        (state == other_state)
-                        if owned_positions is None
-                        else (
-                            state[state_begin:gdn_end]
-                            == other_state[state_begin:gdn_end]
-                            and left_kv == right_kv
-                        )
-                    ),
-                    "persistent_scope": (
-                        "entire state"
-                        if owned_positions is None
-                        else "complete GDN plus newly written KV; original per-run outside-write guards retained"
-                    ),
-                    "owned_positions": owned_positions,
-                    "selected_exact": selected == other_selected,
-                    "selected_i32_bytes": selected,
-                    "reference_selected_i32_bytes": other_selected,
-                    "active_residual": state_differences(active, other_active, "f32"),
-                    "gdn": state_differences(
-                        state[state_begin:gdn_end],
-                        other_state[state_begin:gdn_end],
-                        "f32",
-                    ),
-                    "kv": state_differences(
-                        left_kv,
-                        right_kv,
-                        "f16",
-                    ),
-                    "interpretation": "Exact diagnostic witness; differences define no accuracy tolerance",
-                }
-                paired["exact"] = (
-                    paired["persistent_exact"]
-                    and paired["selected_exact"]
-                    and paired["active_residual"]["exact"]
-                )
-                record.setdefault("stateful_regime", []).append(paired)
-                publish()
-                return paired["exact"]
-
-            if args.stateful_regime_validation:
-
-                def observe(
-                    name,
-                    position,
-                    tokens,
-                    state,
-                    rows,
-                    selected=True,
-                    begin=0,
-                    slot=0,
-                    **kwargs,
-                ):
-                    proof, post = run(
-                        name,
-                        begin,
-                        slot,
-                        position,
-                        tokens,
-                        state,
-                        selected=selected,
-                        force_rows=rows,
-                        **kwargs,
-                    )
-                    return preflight_active[name], post, proof[2]
-
-                def pair(label, left, right, **kwargs):
-                    return compare(
-                        label,
-                        left[0],
-                        right[0],
-                        left[1],
-                        right[1],
-                        left[2],
-                        right[2],
-                        **kwargs,
-                    )
-
-                def joined(first, last):
-                    return first[0] + last[0], last[1], last[2]
-
-                history = observe(
-                    "history_prefix63",
-                    0,
-                    list(range(100, 163)),
-                    initial_state,
-                    64,
-                    selected=False,
-                )[1]
-                tokens9 = list(range(100, 109))
-                whole9 = observe("small_n9_t16", 0, tokens9, initial_state, 16)
-                first3 = observe(
-                    "small_n9_first3", 0, tokens9[:3], initial_state, 4, selected=False
-                )
-                last6 = observe("small_n9_append6", 3, tokens9[3:], first3[1], 8)
-                assert pair("small_n9_split3_append6", whole9, joined(first3, last6))
-                poison9 = observe(
-                    "small_n9_dirty_suffix",
-                    0,
-                    tokens9,
-                    initial_state,
-                    16,
-                    poison_word=0x7FC60002,
-                )
-                assert pair("small_n9_inactive_suffix_invariance", whole9, poison9)
-
-                tokens33 = list(range(200, 233))
-                whole33 = observe("large_n33_p63_t64", 63, tokens33, history, 64)
-                max33 = observe("large_n33_p63_t128", 63, tokens33, history, 128)
-                assert pair("large_n33_t64_vs_t128_nonzero_history", whole33, max33)
-                first17 = observe(
-                    "large_n33_first17", 63, tokens33[:17], history, 32, selected=False
-                )
-                last16 = observe(
-                    "large_n33_append16_forced32", 80, tokens33[17:], first17[1], 32
-                )
-                assert pair(
-                    "large_n33_split17_append16_same_arithmetic",
-                    whole33,
-                    joined(first17, last16),
-                )
-
-                tokens3 = [100, 200, 300]
-                cross4 = observe("small_p63_t4", 63, tokens3, history, 4)
-                cross8 = observe("small_p63_t8", 63, tokens3, history, 8)
-                assert pair("small_n3_cross_page_nonzero_history", cross4, cross8)
-                offset8 = observe(
-                    "small_p63_b2_s7_t8", 63, tokens3, history, 8, begin=2, slot=7
-                )
-                assert pair("small_n3_offset_input_and_output", cross4, offset8)
-                anchor_origin = len(initial_state)
-                zero_anchor = bytes(gdn_end - state_begin)
-                fresh = observe(
-                    "small_n3_fresh_reset",
-                    0,
-                    tokens3,
-                    initial_state + zero_anchor,
-                    4,
-                    gdn_read_origin=anchor_origin,
-                )
-                dirty = observe(
-                    "small_n3_dirty_reset",
-                    0,
-                    tokens3,
-                    whole33[1] + zero_anchor,
-                    4,
-                    gdn_read_origin=anchor_origin,
-                )
-                assert pair(
-                    "small_n3_dirty_reset_active_and_written_state",
-                    fresh,
-                    dirty,
-                    owned_positions=[0, 1, 2],
-                )
-                os.close(fd)
-                continue
-
-            observations_by_rows = {}
-            for execution_rows in (4, 8, 32, 128):
-                name = f"regime_n3_t{execution_rows}"
-                proof, state = run(
-                    name,
-                    0,
-                    0,
-                    0,
-                    [100, 200, 300],
-                    initial_state,
-                    force_rows=execution_rows,
-                )
-                observations_by_rows[execution_rows] = (
-                    preflight_active[name],
-                    state,
-                    proof[2],
-                )
-            small_exact = compare(
-                "small_4_vs_8_n3",
-                *(
-                    observations_by_rows[4][0],
-                    observations_by_rows[8][0],
-                    observations_by_rows[4][1],
-                    observations_by_rows[8][1],
-                    observations_by_rows[4][2],
-                    observations_by_rows[8][2],
-                ),
+            run_stateful_regime(
+                run,
+                args,
+                form,
+                initial_state,
+                gdn_end,
+                kv_begin,
+                physical_position,
+                plane_count,
+                plane_token_bytes,
+                pool_capacity,
+                preflight_active,
+                publish,
+                record,
+                state_begin,
+                state_bytes,
             )
-            large_exact = compare(
-                "large_32_vs_128_n3",
-                *(
-                    observations_by_rows[32][0],
-                    observations_by_rows[128][0],
-                    observations_by_rows[32][1],
-                    observations_by_rows[128][1],
-                    observations_by_rows[32][2],
-                    observations_by_rows[128][2],
-                ),
-            )
-            if small_exact and large_exact:
-                state = initial_state
-                sequential_active = []
-                for position, token in enumerate((100, 200, 300)):
-                    name = f"regime_decode_p{position}"
-                    proof, state = run(
-                        name, 0, 0, position, [token], state, selected=position == 2
-                    )
-                    sequential_active.append(preflight_active[name])
-                compare(
-                    "small_4_vs_sequential_decode_n3",
-                    observations_by_rows[4][0],
-                    b"".join(sequential_active),
-                    observations_by_rows[4][1],
-                    state,
-                    observations_by_rows[4][2],
-                    proof[2],
-                )
             os.close(fd)
             continue
 
         if args.stateful_shapes_preflight:
-            candidate, candidate_state = run(
-                "stateful_bucket3", 0, 0, 0, [100, 200, 300], initial_state
-            )
-            reference, reference_state = run(
-                "stateful_maxT3",
-                0,
-                0,
-                0,
-                [100, 200, 300],
+            run_stateful_shapes_preflight(
+                run,
+                form,
                 initial_state,
-                force_prefill=True,
+                gdn_end,
+                kv_begin,
+                preflight_active,
+                publish,
+                record,
+                state_begin,
+                state_bytes,
+                tokens_capacity,
             )
-
-            paired = {
-                "form": form,
-                "live_rows": 3,
-                "bucket_rows": 4,
-                "maxT": tokens_capacity,
-                "persistent_exact": candidate_state == reference_state,
-                "selected_exact": candidate[2] == reference[2],
-                "candidate_selected_i32": candidate[2],
-                "reference_selected_i32": reference[2],
-                "active_residual": state_differences(
-                    preflight_active["stateful_bucket3"],
-                    preflight_active["stateful_maxT3"],
-                    "f32",
-                ),
-                "gdn": state_differences(
-                    candidate_state[state_begin:gdn_end],
-                    reference_state[state_begin:gdn_end],
-                    "f32",
-                ),
-                "kv": state_differences(
-                    candidate_state[kv_begin:state_bytes],
-                    reference_state[kv_begin:state_bytes],
-                    "f16",
-                ),
-                "interpretation": "Differences are diagnostics, not a numerical tolerance or fidelity oracle",
-            }
-            record.setdefault("stateful_preflight", []).append(paired)
-            publish()
             os.close(fd)
             continue
 
         if plain_prefill:
-            # Keep the full-row projection/evaluator root in every capture.
-            # Distinct singleton projection arithmetic is not an exact oracle.
-            cases = {}
-
-            def capture(name, begin, slot, position, ids, state, selected=True):
-                proof, post = run(
-                    name,
-                    begin,
-                    slot,
-                    position,
-                    ids,
-                    state,
-                    selected=selected,
-                    force_prefill=True,
-                )
-                cases[name] = proof
-                return proof, post
-
-            # Muse's conservative gate admission uses the complete32-row chunk.
-            # A full chunk cannot also have a nonzero input begin; shift only
-            # its output slot, and retain B2 for the dependent singleton.
-            live_rows = 32 if args.muse_prefill else 17
-            bulk_begin = 0 if args.muse_prefill else 2
-            ids = list(range(100, 100 + live_rows))
-            fresh, fresh_state = capture("prefill_fresh", 0, 0, 0, ids, initial_state)
-            offset, offset_state = capture(
-                "prefill_offset", bulk_begin, 7, 0, ids, initial_state
+            run_plain_prefill(
+                run, args, form, initial_state, family, publish, record, root
             )
-            assert fresh == offset, (form, f"same-root bulk B0/S0 vs B{bulk_begin}/S7")
-            dependent, _ = capture(
-                "prefill_dependent", 0, 0, live_rows, [400], fresh_state
-            )
-            offset_dependent, _ = capture(
-                "prefill_offset_dependent", 2, 7, live_rows, [400], offset_state
-            )
-            assert dependent == offset_dependent, (form, "same-root dependent offsets")
-            # Reset supplies the original request-owned initial state after the
-            # dependent invocations; it does not claim position zero clears KV.
-            reset, _ = capture("prefill_reset", bulk_begin, 7, 0, ids, initial_state)
-            assert reset == offset, (form, "reset replay")
-            no_output, _ = capture(
-                "prefill_no_output",
-                bulk_begin,
-                7,
-                0,
-                ids,
-                initial_state,
-                selected=False,
-            )
-            assert no_output[:2] == offset[:2], (form, "no-output state/residual")
-            profiles = record.setdefault(f"{family}_prefill_validation", [])
-            profiles.append(
-                {
-                    "form": form,
-                    "root": root,
-                    "execution_rows": 32,
-                    "live_rows": live_rows,
-                    "dependent_position": live_rows,
-                    "dependent_token": 400,
-                    "case_proofs": cases,
-                    "scope": "same full root; reset rebinds initial state; no singleton-root or math-oracle claim",
-                }
-            )
-            if args.muse_prefill:
-                profiles[-1].update(
-                    offset_bulk_begin=0, offset_bulk_slot=7, dependent_offset_begin=2
-                )
-            if len(profiles) == 2:
-                assert (
-                    profiles[0]["case_proofs"] == profiles[1]["case_proofs"]
-                ), "SOURCE/BC full-root state/residual/selected bytes"
-            publish()
             os.close(fd)
             continue
 
@@ -2185,318 +1396,69 @@ def validate(args):
             continue
 
         if args.singleton_late_history:
-            if windowed:
-                record["window_validation"]["criteria"] = (
-                    "Singleton eight-case SOURCE/BC state/feedback/reset only; "
-                    "later N3/window-edge metamorphic matrix is not executed"
-                )
-                record["window_validation"]["metamorphic_matrix_executed"] = False
-                record["window_validation"]["numerical_oracle"] = (
-                    "Separate window/sink F64 and actual-sink scalar-reference region checks; "
-                    "this mode compares SOURCE/BC and state/reset ownership only"
-                )
-            record["singleton_validation"] = {
-                "root": args.decode_root,
-                "history": "defined synthetic zero K/V, nonidentity64page map; not real-text prefill",
-                "criteria": "SOURCE/BC bitwise state/active/selected guards, predicted-ID feedback, p255/256 and p2046/2047/2048, dirty reset/replay",
-                "numerical_oracle": (
-                    "separate window/sink F64 and actual-sink scalar-reference checks; no checkpoint-accuracy oracle"
-                    if windowed
-                    else (
-                        "separate component F64 and native F32 checks; no checkpoint-accuracy oracle"
-                        if family == "phi3"
-                        else "separate component F64 and native short F16-P checks"
-                    )
-                ),
-            }
-
-            def prediction(proof):
-                assert proof[2] is not None
-                return struct.unpack("<i", bytes.fromhex(proof[2]))[0]
-
-            fresh, fresh_state = run("singleton_fresh", 0, 0, 0, [100], initial_state)
-            short, short_state = run("singleton_p255", 0, 0, 255, [100], initial_state)
-            run("singleton_p256", 0, 7, 256, [prediction(short)], short_state)
-            before, before_state = run(
-                "singleton_p2046", 0, 0, 2046, [100], initial_state
-            )
-            at, at_state = run(
-                "singleton_p2047", 0, 7, 2047, [prediction(before)], before_state
-            )
-            after, after_state = run(
-                "singleton_p2048", 0, 0, 2048, [prediction(at)], at_state
-            )
-            replay, replay_state = run(
-                "singleton_late_replay", 0, 0, 2046, [100], initial_state
-            )
-            assert replay == before and replay_state == before_state, (
+            run_singleton_late_history(
+                run,
+                args,
                 form,
-                "fresh late replay",
+                initial_state,
+                family,
+                kv_begin,
+                observations,
+                physical_position,
+                plane_count,
+                plane_token_bytes,
+                pool_capacity,
+                record,
+                windowed,
             )
-            reset, reset_state = run(
-                "singleton_dirty_reset", 0, 0, 0, [100], after_state
-            )
-            assert reset[0] == fresh[0] and reset[2] == fresh[2], (
-                form,
-                "dirty reset active/selected",
-            )
-            assert (
-                observations["singleton_dirty_reset"] == observations["singleton_fresh"]
-            ), (form, "dirty reset active/selected/new KV")
-            for plane in range(plane_count):
-                offset = (
-                    kv_begin
-                    + (plane * pool_capacity + physical_position(0)) * plane_token_bytes
-                )
-                assert (
-                    reset_state[offset : offset + plane_token_bytes]
-                    == fresh_state[offset : offset + plane_token_bytes]
-                )
             # Each run already requires unchanged retained/future state bytes.
             os.close(fd)
             continue
 
         if args.phi_late_history:
-            # Defined zero keys plus distinct finite early/far V bands. Every
-            # prior slot is initialized; this is synthetic state, not text.
-            history = initial_state
-
-            def copied_state(name, source):
-                if mapped_state:
-                    target = MappedState.create(work / (name + ".raw"), len(source))
-                    if source is initial_state:
-                        target.data[:state_begin] = source[:state_begin]
-                        target.data[state_bytes:] = source[state_bytes:]
-                    else:
-                        zero = bytes(MappedState.chunk)
-                        for i in range(0, len(source), MappedState.chunk):
-                            block = source[i : i + MappedState.chunk]
-                            # Preserve sparse zero pages in the synthetic history;
-                            # no prior state byte is left undefined.
-                            if block != zero[: len(block)]:
-                                target.data[i : i + len(block)] = block
-                    (work / (name + ".raw")).unlink()
-                    return target
-                return bytearray(source)
-
-            def fill_band(target, low, high, value):
-                # Original first-layer V plane; end-to-end output must witness
-                # this attention input, while remaining layers execute normally.
-                row = struct.pack(
-                    "<" + "e" * (plane_token_bytes // 2),
-                    *([value] * (plane_token_bytes // 2)),
-                )
-                for position in range(low, high):
-                    offset = (
-                        kv_begin
-                        + (pool_capacity + physical_position(position))
-                        * plane_token_bytes
-                    )
-                    (target.data if mapped_state else target)[
-                        offset : offset + plane_token_bytes
-                    ] = row
-
-            history = copied_state("history", initial_state)
-            position = context - 2
-            width = min(128, position // 4)
-            fill_band(history, 0, width, 1.0)
-            fill_band(history, position - width, position, -1.0)
-            if not mapped_state:
-                history = bytes(history)
-            first, first_state = run("late_first", 0, 0, position, [100], history)
-            if args.phi_preflight:
-                del first_state, history
-                os.close(fd)
-                continue
-            dependent = struct.unpack("<i", bytes.fromhex(first[2]))[0]
-            late_tokens = [100, dependent]
-            whole, whole_state = run("late_whole", 0, 0, position, late_tokens, history)
-            appended, appended_state = run(
-                "late_append", 0, 0, position + 1, [dependent], first_state
-            )
-            assert whole[1:] == appended[1:], (form, "late append state/output")
-            # Only the final residual row is shared by the two call shapes.
-            assert last_residual["late_whole"] == last_residual["late_append"]
-            del whole_state, first_state, appended_state
-            for name, low, high in (
-                ("early", 0, width),
-                ("far", position - width, position),
-            ):
-                perturbed = copied_state("perturbed_" + name, history)
-                fill_band(perturbed, low, high, 64.0)
-                if not mapped_state:
-                    perturbed = bytes(perturbed)
-                run("late_" + name, 0, 0, position, late_tokens, perturbed)
-                assert (
-                    observations["late_" + name][0] != observations["late_whole"][0]
-                ), (form, name, "history had no observable effect")
-                del perturbed
-            run("late_rejected_position", 0, 0, context, [400], history, rejected=True)
-            run(
-                "late_rejected_crossing",
-                0,
-                0,
-                context - 1,
-                [400, 500],
-                history,
-                rejected=True,
-            )
-            run("late_rejected_input_span", 7, 0, 0, [400, 500], history, rejected=True)
-            run(
-                "late_rejected_row_count",
-                0,
-                0,
-                0,
-                [400] * (tokens_capacity + 1),
-                history,
-                rejected=True,
-            )
-            run("late_rejected_negative_slot", 0, -1, 0, [400], history, rejected=True)
-            run("late_fresh", 0, 0, 0, [100, 200, 300], initial_state)
-            run("late_reset", 0, 0, 0, [100, 200, 300], history)
-            assert observations["late_fresh"] == observations["late_reset"], (
+            run_phi_late_history(
+                run,
+                args,
                 form,
-                "active reset replay",
+                initial_state,
+                context,
+                kv_begin,
+                last_residual,
+                mapped_state,
+                observations,
+                physical_position,
+                plane_token_bytes,
+                pool_capacity,
+                state_begin,
+                state_bytes,
+                tokens_capacity,
+                work,
             )
-            del history
             os.close(fd)
             continue
 
         if args.lfm3_window_continuation:
-            chunks = [[100 + 100 * part + i for i in range(128)] for part in range(3)]
-
-            def predicted(proof):
-                assert proof[2] is not None
-                token = struct.unpack("<i", bytes.fromhex(proof[2]))[0]
-                assert 0 <= token < vocabulary and token != eos, (
-                    form,
-                    "fixed feedback workload terminated; do not feed EOS or skip a step",
-                )
-                return token
-
-            _, state = run("lfm3_window_prefix0", 0, 0, 0, chunks[0], initial_state)
-            _, prefix_state = run("lfm3_window_prefix128", 0, 0, 128, chunks[1], state)
-            bulk, bulk_state = run(
-                "lfm3_window_continuation256", 0, 7, 256, chunks[2], prefix_state
-            )
-            d1, state = run(
-                "lfm3_window_decode384", 0, 0, 384, [predicted(bulk)], bulk_state
-            )
-            _, state = run("lfm3_window_decode385", 0, 7, 385, [predicted(d1)], state)
-            _, replay = run(
-                "lfm3_window_reset_prefix0", 0, 0, 0, chunks[0], initial_state
-            )
-            _, replay = run("lfm3_window_reset_prefix128", 0, 0, 128, chunks[1], replay)
-            reset, replay = run(
-                "lfm3_window_reset_continuation256", 0, 7, 256, chunks[2], replay
-            )
-            assert reset == bulk and replay == bulk_state, (form, "window reset replay")
-            ranges = lfm3_expired_local_ranges(
-                lfm3_windows,
+            run_lfm3_window_continuation(
+                run,
+                form,
+                initial_state,
+                eos,
                 kv_begin,
-                pool_capacity,
+                lfm3_windows,
+                physical_position,
                 plane_token_bytes,
-                physical_position(0),
+                pool_capacity,
+                publish,
+                record,
+                vocabulary,
             )
-            assert len(ranges) == 10
-            poison_records = []
-            for label, word in (("a", 0x7E55), ("b", 0x7E66)):
-                poisoned = bytearray(prefix_state)
-                for low, high in ranges:
-                    poisoned[low:high] = struct.pack("<H", word) * ((high - low) // 2)
-                poisoned = bytes(poisoned)
-                proof, poisoned_state = run(
-                    "lfm3_window_expired_local_" + label,
-                    0,
-                    7,
-                    256,
-                    chunks[2],
-                    poisoned,
-                )
-                assert proof[0] == bulk[0] and proof[2] == bulk[2], (
-                    form,
-                    label,
-                    "expired local KV changed output or selection",
-                )
-                normalized = lfm3_restore_injected_copy(
-                    prefix_state, poisoned, poisoned_state, ranges
-                )
-                assert normalized == bulk_state, (form, label, "normalized whole state")
-                poison_records.append(
-                    {
-                        "case": "lfm3_window_expired_local_" + label,
-                        "f16_payload": word,
-                        "injected_ranges": ranges,
-                        "input_state_sha256": state_digest(poisoned),
-                        "raw_output_state_sha256": state_digest(poisoned_state),
-                        "normalized_copy_state_sha256": state_digest(normalized),
-                        "baseline_output_state_sha256": state_digest(bulk_state),
-                        "injected_bytes_unchanged": True,
-                        "active_and_selected_equal": True,
-                        "normalized_whole_state_equal": True,
-                    }
-                )
-            record.setdefault("lfm3_window_continuation", []).append(
-                {
-                    "form": form,
-                    "prompt_tokens": 384,
-                    "full_chunks": 3,
-                    "selected_continuation_base": 256,
-                    "selected_continuation_count": 128,
-                    "dependent_decode_steps": 2,
-                    "attention_windows": lfm3_windows,
-                    "reset_replay_matches": True,
-                    "expired_local_poison": poison_records,
-                    "numerical_scope": "actual generated command/state/IDs; independent arithmetic remains operation-owned",
-                }
-            )
-            publish()
             os.close(fd)
             continue
 
         if args.llama_continuation:
-            # These are the maintained runner's existing valid-ID seed pattern.
-            # A full third chunk crosses native's absolute256 arithmetic bound.
-            chunks = [[100 + 100 * part + i for i in range(128)] for part in range(3)]
-
-            def predicted(proof):
-                assert proof[2] is not None
-                token = struct.unpack("<i", bytes.fromhex(proof[2]))[0]
-                assert 0 <= token < vocabulary and token != eos, (
-                    form,
-                    "fixed feedback workload terminated; do not feed EOS or skip a step",
-                )
-                return token
-
-            _, state = run("llama_prefix0", 0, 0, 0, chunks[0], initial_state)
-            _, state = run("llama_prefix128", 0, 0, 128, chunks[1], state)
-            bulk, bulk_state = run("llama_continuation256", 0, 7, 256, chunks[2], state)
-            d1, state = run("llama_decode384", 0, 0, 384, [predicted(bulk)], bulk_state)
-            _, state = run("llama_decode385", 0, 7, 385, [predicted(d1)], state)
-            # Restore exact visible inputs and replay the original three chunks;
-            # compare to chunk3 BEFORE dependent decode changed its state.
-            _, replay = run("llama_reset_prefix0", 0, 0, 0, chunks[0], initial_state)
-            _, replay = run("llama_reset_prefix128", 0, 0, 128, chunks[1], replay)
-            reset, replay = run(
-                "llama_reset_continuation256", 0, 7, 256, chunks[2], replay
+            run_llama_continuation(
+                run, form, initial_state, eos, publish, record, vocabulary
             )
-            assert reset == bulk and state_digest(replay) == state_digest(bulk_state), (
-                form,
-                "three-chunk initial-state reset/replay",
-            )
-            record.setdefault("llama_continuation", []).append(
-                {
-                    "form": form,
-                    "prompt_tokens": 384,
-                    "full_chunks": 3,
-                    "selected_continuation_base": 256,
-                    "selected_continuation_count": 128,
-                    "dependent_decode_steps": 2,
-                    "reset_replay_matches": True,
-                    "numerical_scope": "actual generated command/state/IDs; independent arithmetic remains operation-owned",
-                }
-            )
-            publish()
             os.close(fd)
             continue
 
@@ -2567,90 +1529,7 @@ def validate(args):
             or args.specialized_qwen
             or (args.ordinary_shapes and tokens_capacity == 128)
         ):
-
-            def prediction(proof):
-                assert proof[2] is not None
-                return struct.unpack("<i", bytes.fromhex(proof[2]))[0]
-
-            full, full_state = run(
-                "full_prefill", 0, 0, 0, [100 + i for i in range(128)], initial_state
-            )
-            d1, state = run(
-                "decode_after_full", 0, 7, 128, [prediction(full)], full_state
-            )
-            d2, state = run("second_decode", 0, 0, 129, [prediction(d1)], state)
-            partial, state = run(
-                "partial_prefill_after_decode",
-                0,
-                0,
-                130,
-                [200 + i for i in range(17)],
-                state,
-            )
-            next_position = 147
-            if args.ordinary_shapes:
-                partial, state = run(
-                    "small_tail_after_partial", 0, 7, 147, [300, 301, 302], state
-                )
-                next_position = 150
-                for live in (2, 3, 5, 9, 33):
-                    run(
-                        f"small_shape_{live}",
-                        0,
-                        0,
-                        0,
-                        [100 + i for i in range(live)],
-                        initial_state,
-                    )
-            d3, state = run(
-                "decode_after_partial",
-                0,
-                0,
-                next_position,
-                [prediction(partial)],
-                state,
-            )
-            _, state = run(
-                "no_output_decode",
-                0,
-                0,
-                next_position + 1,
-                [prediction(d3)],
-                state,
-                False,
-            )
-            run("decode_after_no_output", 0, 0, next_position + 2, [401], state)
-            # Independent fresh chains cross a real64-row physical page boundary.
-            prefix, prefix_state = run(
-                "page_prefix", 0, 0, 0, [100 + i for i in range(63)], initial_state
-            )
-            edge, edge_state = run(
-                "decode_page63", 0, 0, 63, [prediction(prefix)], prefix_state
-            )
-            across, _ = run("decode_page64", 0, 0, 64, [prediction(edge)], edge_state)
-            poison_a, _ = run(
-                "suffix_poison_a",
-                0,
-                7,
-                128,
-                [prediction(full)],
-                full_state,
-                poison_word=0x7FC50001,
-            )
-            poison_b, _ = run(
-                "suffix_poison_b",
-                0,
-                7,
-                128,
-                [prediction(full)],
-                full_state,
-                poison_word=0x7FC60002,
-            )
-            assert poison_a == poison_b
-            fresh, _ = run(
-                "reset_replay", 0, 0, 0, [100 + i for i in range(128)], initial_state
-            )
-            assert fresh == full
+            run_grown_shape_epochs(run, args, initial_state)
             os.close(fd)
             continue
 

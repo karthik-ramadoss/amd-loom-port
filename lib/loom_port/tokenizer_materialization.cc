@@ -8,6 +8,7 @@
 #include "iree/tokenizer/vocab/vocab.h"
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <map>
 #include <memory>
 #include <set>
@@ -162,38 +163,6 @@ std::string AddedToken(uint64_t id, std::string_view piece, bool special) {
          (special ? "true}" : "false}");
 }
 
-// A greedy run of CRLF/LF units already ends where another unit cannot
-// match. Drop that redundant lookahead, retaining the original Split behavior.
-iree_status_t CompatibleSplit(void *opaque, iree_host_size_t, View value) {
-  Fields fields;
-  IREE_RETURN_IF_ERROR(iree_json_enumerate_object(value, Field, &fields));
-  const auto type = fields.values.find("type");
-  if (type == fields.values.end())
-    return iree_ok_status();
-  if (iree_string_view_equal(type->second, IREE_SV("Sequence"))) {
-    const auto children = fields.values.find("pretokenizers");
-    if (children != fields.values.end())
-      return iree_json_enumerate_array(children->second, CompatibleSplit,
-                                       opaque);
-  }
-  if (!iree_string_view_equal(type->second, IREE_SV("Split")))
-    return iree_ok_status();
-  const auto pattern = fields.values.find("pattern");
-  if (pattern == fields.values.end())
-    return iree_ok_status();
-  char decoded[64];
-  iree_host_size_t size = 0;
-  if (Ok(iree_json_lookup_string(
-             pattern->second, IREE_SV("Regex"),
-             iree_make_mutable_string_view(decoded, sizeof(decoded)), &size),
-         nullptr) &&
-      std::string_view(decoded, size) == R"((?:\r?\n)+(?!\r?\n))") {
-    static_cast<std::vector<std::pair<View, std::string>> *>(opaque)
-        ->emplace_back(pattern->second, R"({"Regex":"(?:\\r?\\n)+"})");
-  }
-  return iree_ok_status();
-}
-
 // ByteLevel maps the remaining bytes after printable Latin-1 to successive
 // Unicode codepoints starting at 256.
 const auto &ByteAlphabet() {
@@ -216,97 +185,6 @@ const auto &ByteAlphabet() {
     return pieces;
   }();
   return alphabet;
-}
-
-void ClearUnreachableUnknown(const Fields &root,
-                             std::vector<std::pair<View, std::string>> *edits) {
-  const auto model = root.values.find("model");
-  const auto pre = root.values.find("pre_tokenizer");
-  if (model == root.values.end() || pre == root.values.end())
-    return;
-  Fields config, pre_config;
-  if (!Ok(iree_json_enumerate_object(model->second, Field, &config), nullptr) ||
-      !Ok(iree_json_enumerate_object(pre->second, Field, &pre_config), nullptr))
-    return;
-  const auto unk = config.values.find("unk_token");
-  const auto vocab = config.values.find("vocab");
-  const auto type = config.values.find("type");
-  const auto children = pre_config.values.find("pretokenizers");
-  if (unk == config.values.end() || vocab == config.values.end() ||
-      type == config.values.end() ||
-      !iree_string_view_equal(type->second, IREE_SV("BPE")) ||
-      children == pre_config.values.end())
-    return;
-  for (const char *key : {"continuing_subword_prefix", "end_of_word_suffix"}) {
-    const auto at = config.values.find(key);
-    if (at != config.values.end() && at->second.size &&
-        !iree_string_view_equal(at->second, IREE_SV("null")))
-      return;
-  }
-  View last{};
-  if (!Ok(iree_json_enumerate_array(
-              children->second,
-              [](void *out, iree_host_size_t, View value) {
-                *static_cast<View *>(out) = value;
-                return iree_ok_status();
-              },
-              &last),
-          nullptr))
-    return;
-  Fields segmenter;
-  if (!Ok(iree_json_enumerate_object(last, Field, &segmenter), nullptr) ||
-      !segmenter.values.count("type") ||
-      !iree_string_view_equal(segmenter.values.at("type"),
-                              IREE_SV("ByteLevel")))
-    return;
-  std::string spelling(unk->second.size, '\0');
-  iree_host_size_t size = 0;
-  if (!Ok(iree_json_lookup_string(
-              model->second, IREE_SV("unk_token"),
-              iree_make_mutable_string_view(spelling.data(), spelling.size()),
-              &size),
-          nullptr) ||
-      !size)
-    return;
-  spelling.resize(size);
-  Fields words;
-  if (!Ok(iree_json_enumerate_object(vocab->second, Field, &words), nullptr) ||
-      words.values.count(spelling))
-    return;
-  for (const auto &byte : ByteAlphabet())
-    if (!words.values.count(byte))
-      return;
-  if (const auto at = root.values.find("added_tokens");
-      at != root.values.end()) {
-    bool present = false;
-    std::pair<std::string_view, bool *> search{spelling, &present};
-    if (!Ok(iree_json_enumerate_array(
-                at->second,
-                [](void *opaque, iree_host_size_t, View row) {
-                  const auto &[name, found] =
-                      *static_cast<std::pair<std::string_view, bool *> *>(
-                          opaque);
-                  std::string content(name.size(), '\0');
-                  iree_host_size_t size = 0;
-                  if (Ok(iree_json_lookup_string(
-                             row, IREE_SV("content"),
-                             iree_make_mutable_string_view(content.data(),
-                                                           content.size()),
-                             &size),
-                         nullptr) &&
-                      std::string_view(content.data(), size) == name)
-                    *found = true;
-                  return iree_ok_status();
-                },
-                &search),
-            nullptr) ||
-        present)
-      return;
-  }
-  // The JSON field view excludes quotes. Replace the entire string literal.
-  edits->emplace_back(
-      iree_make_string_view(unk->second.data - 1, unk->second.size + 2),
-      "null");
 }
 
 bool HasByteAlphabet(const std::unordered_map<std::string, uint64_t> &vocab,
@@ -373,6 +251,230 @@ bool AppendSpecialProcessor(const model::TextMetadata &metadata, bool add_bos,
   *json += "}}";
   return true;
 }
+bool ReconstructSentencePieceBpe(FILE *gguf,
+                                 const model::TextMetadata &metadata,
+                                 std::string *out, std::string *error) {
+  constexpr size_t kMaxEntries = 1 << 20;
+  constexpr size_t kMaxPieceBytes = 512;
+  constexpr std::string_view kMarker = u8"▁";
+  constexpr std::string_view kHex = "0123456789ABCDEF";
+  const auto fail = [&](std::string_view reason) {
+    return ReconstructionError(reason, error);
+  };
+  if (!metadata.vocabulary || !metadata.vocabulary->count() ||
+      metadata.vocabulary->count() > kMaxEntries || !metadata.token_types)
+    return fail("SentencePiece requires a bounded classified vocabulary");
+  const auto count = metadata.vocabulary->count();
+  if ((!metadata.scores && !metadata.integer_scores) ||
+      (metadata.scores && metadata.scores->count() != count) ||
+      (metadata.integer_scores && metadata.integer_scores->count() != count))
+    return fail("SentencePiece requires one score per vocabulary ID");
+
+  const auto scheme = metadata.metaspace_prepend_scheme.value_or("never");
+  if (scheme != "never" && scheme != "always" && scheme != "first")
+    return fail("unknown SentencePiece metaspace prepend scheme");
+  const bool prefix = metadata.add_space_prefix.value_or(true);
+
+  std::vector<float> scores;
+  scores.reserve(count);
+  const auto read_score = [&](uint64_t, float score, std::string *reason) {
+    if (!std::isfinite(score)) {
+      *reason = "nonfinite SentencePiece score";
+      return false;
+    }
+    scores.push_back(score);
+    return true;
+  };
+  if (metadata.scores
+          ? !model::VisitGgufFloat32Array(gguf, *metadata.scores, read_score,
+                                          error)
+          : !model::VisitGgufInt32Array(
+                gguf, *metadata.integer_scores,
+                [&](uint64_t id, int32_t score, std::string *reason) {
+                  return read_score(id, static_cast<float>(score), reason);
+                },
+                error))
+    return fail(*error);
+
+  std::vector<int32_t> types;
+  types.reserve(count);
+  if (!model::VisitGgufInt32Array(
+          gguf, *metadata.token_types,
+          [&](uint64_t, int32_t type, std::string *reason) {
+            if (type < 1 || type > 6) {
+              *reason = "unknown SentencePiece token type";
+              return false;
+            }
+            types.push_back(type);
+            return true;
+          },
+          error))
+    return fail(*error);
+
+  std::vector<std::string> pieces;
+  pieces.reserve(count);
+  std::unordered_map<std::string_view, size_t> ids;
+  ids.reserve(count);
+  if (!model::VisitGgufStringArray(
+          gguf, *metadata.vocabulary,
+          [&](uint64_t id, std::string_view piece, std::string *reason) {
+            if (piece.empty() || piece.size() > kMaxPieceBytes ||
+                !iree_unicode_utf8_validate(V(piece))) {
+              *reason = "empty, overlong or invalid UTF-8 SentencePiece token";
+              return false;
+            }
+            pieces.emplace_back(piece);
+            if (!ids.emplace(pieces.back(), id).second) {
+              *reason = "duplicate SentencePiece token";
+              return false;
+            }
+            return true;
+          },
+          error))
+    return fail(*error);
+
+  std::array<bool, 256> bytes{};
+  std::vector<size_t> unused;
+  std::string unknown = "null", added, vocabulary;
+  for (size_t id = 0; id < pieces.size(); ++id) {
+    const std::string_view piece = pieces[id];
+    const auto type = types[id];
+    const auto token = Quote(piece);
+    if (id)
+      vocabulary += ',';
+    vocabulary += token + ':' + std::to_string(id);
+    const bool byte_spelling = piece.size() == 6 &&
+                               piece.substr(0, 3) == "<0x" && piece[5] == '>' &&
+                               kHex.find(piece[3]) != std::string_view::npos &&
+                               kHex.find(piece[4]) != std::string_view::npos;
+    if (byte_spelling != (type == 6))
+      return fail(
+          "SentencePiece byte fallback requires classified <0xNN> tokens");
+    if (type == 6) {
+      bytes[kHex.find(piece[3]) * 16 + kHex.find(piece[4])] = true;
+    } else if (type == 5) {
+      unused.push_back(id);
+    } else if (type != 1) {
+      if (piece.find(kMarker) != std::string_view::npos)
+        return fail("SentencePiece added token contains the whitespace marker");
+      if (type == 2) {
+        if (unknown != "null")
+          return fail("multiple SentencePiece unknown tokens");
+        unknown = token;
+      }
+      if (!added.empty())
+        added += ',';
+      added +=
+          R"({"id":)" + std::to_string(id) + R"(,"content":)" + token +
+          R"(,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":)" +
+          (type == 4 ? "false}" : "true}");
+    }
+  }
+  if (!std::all_of(bytes.begin(), bytes.end(), [](bool byte) { return byte; }))
+    return fail("SentencePiece requires the complete byte fallback alphabet");
+
+  const auto replace = [](std::string_view from, std::string_view to) {
+    return R"({"type":"Replace","pattern":{"String":)" + Quote(from) +
+           R"(},"content":)" + Quote(to) + "}";
+  };
+  std::string json =
+      R"({"version":"1.0","truncation":null,"padding":null,"normalizer":)";
+  if (prefix && scheme != "first") {
+    json += R"({"type":"Sequence","normalizers":[)" + replace(" ", kMarker) +
+            R"(,{"type":"Prepend","prepend":)" + Quote(kMarker) + "}]}";
+  } else {
+    json += replace(" ", kMarker);
+  }
+  json += R"(,"added_tokens":[)" + added + ']';
+  model::TextMetadata framing;
+  framing.tokens = metadata.tokens;
+  framing.token_pieces = metadata.token_pieces;
+  for (const auto &entry : {std::pair{"tokenizer.ggml.bos_token_id", 1u},
+                            std::pair{"tokenizer.ggml.eos_token_id", 2u}}) {
+    if (entry.second < pieces.size() &&
+        std::none_of(
+            framing.tokens.begin(), framing.tokens.end(),
+            [&](const auto &role) { return role.source_key == entry.first; })) {
+      framing.tokens.push_back({entry.first, 4, entry.second});
+      framing.token_pieces.emplace(entry.second, pieces[entry.second]);
+    }
+  }
+  if (!AppendSpecialProcessor(framing, metadata.add_bos.value_or(true),
+                              metadata.add_eos.value_or(false), &json, error))
+    return false;
+  json += R"(,"pre_tokenizer":)";
+  json +=
+      prefix && scheme == "first"
+          ? R"({"type":"Metaspace","replacement":"▁","prepend_scheme":"first","split":false})"
+          : "null";
+  json += R"(,"decoder":{"type":"Sequence","decoders":[)";
+  // The legacy decoder suppresses unused pieces without matching them as
+  // added tokens. A pre-Fuse replacement is exact only for isolated pieces.
+  // The HRX decoder accepts eight token transforms, including marker
+  // replacement and ByteFallback.
+  if (unused.size() > 6)
+    return fail("too many unused SentencePiece tokens for isolated decoding");
+  for (const auto id : unused) {
+    if (pieces[id].size() > 16 ||
+        std::any_of(pieces.begin(), pieces.end(), [&](const auto &piece) {
+          return &piece != &pieces[id] &&
+                 piece.find(pieces[id]) != std::string::npos;
+        }))
+      return fail(
+          "unused SentencePiece token is too long or overlaps another piece");
+    json += replace(pieces[id], "") + ',';
+  }
+  json += replace(kMarker, " ") + R"(,{"type":"ByteFallback"},{"type":"Fuse"})";
+  if (prefix || scheme == "first")
+    json += R"(,{"type":"Strip","content":" ","start":1,"stop":0})";
+  if (metadata.clean_spaces.value_or(false))
+    for (const auto &[from, to] :
+         std::initializer_list<std::pair<std::string_view, std::string_view>>{
+             {" ?", "?"},
+             {" !", "!"},
+             {" .", "."},
+             {" ,", ","},
+             {" ' ", "'"},
+             {" 's", "'s"},
+             {" 'm", "'m"},
+             {" 're", "'re"},
+             {" 've", "'ve"}})
+      json += ',' + replace(from, to);
+  json += R"(]},"model":{"type":"BPE","byte_fallback":true,"unk_token":)" +
+          unknown + R"(,"vocab":{)" + vocabulary + R"(},"ranked_merges":[)";
+
+  // The legacy SPM queue scores the concatenated piece. Retain every
+  // vocabulary-backed decomposition on UTF-8 boundaries at that same rank.
+  auto priorities = scores;
+  std::sort(priorities.begin(), priorities.end(), std::greater<float>{});
+  priorities.erase(std::unique(priorities.begin(), priorities.end()),
+                   priorities.end());
+  size_t merges = 0;
+  for (size_t id = 0; id < pieces.size(); ++id) {
+    const std::string_view piece = pieces[id];
+    const auto rank = std::lower_bound(priorities.begin(), priorities.end(),
+                                       scores[id], std::greater<float>{}) -
+                      priorities.begin();
+    for (size_t i = 1; i < piece.size(); ++i) {
+      if ((static_cast<unsigned char>(piece[i]) & 0xc0) == 0x80)
+        continue;
+      const auto left = piece.substr(0, i), right = piece.substr(i);
+      if (!ids.count(left) || !ids.count(right))
+        continue;
+      if (merges == kMaxEntries)
+        return fail(
+            "SentencePiece merge table exceeds the reconstruction limit");
+      if (merges++)
+        json += ',';
+      json += '[' + Quote(left) + ',' + Quote(right) + ',' +
+              std::to_string(rank) + ']';
+    }
+  }
+  json += "]}}";
+  *out = std::move(json);
+  error->clear();
+  return true;
+}
 } // namespace
 
 bool ReconstructTokenizer(FILE *gguf, const model::TextMetadata &metadata,
@@ -399,14 +501,15 @@ bool ReconstructTokenizer(FILE *gguf, const model::TextMetadata &metadata,
   const bool llama_bpe = metadata.pre_tokenizer == "llama-bpe";
   const bool smaug =
       metadata.pre_tokenizer == "smaug-bpe" || metadata.pre_tokenizer == "dbrx";
-  const bool tekken = metadata.pre_tokenizer == "tekken";
+  const bool tekken_num3 = metadata.pre_tokenizer == "tekken-num3";
+  const bool tekken = metadata.pre_tokenizer == "tekken" || tekken_num3;
   const bool gpt4o =
       metadata.pre_tokenizer == "llama4" || metadata.pre_tokenizer == "gpt-4o";
   const bool granite = metadata.pre_tokenizer == "granite-docling";
   const bool gpt2 = metadata.pre_tokenizer == "gpt-2";
   const bool default_bos = lfm2 || llama_bpe || tekken;
   const bool ignore_merges = default_bos || minicpm5 || qwen4;
-  if (!gemma4 && !hybrid_dna &&
+  if (!metadata.IsSentencePieceBpe() && !gemma4 && !hybrid_dna &&
       (metadata.tokenizer_model != "gpt2" ||
        !(gpt2_default || qwen2 || qwen35_split || lfm2 || laguna || mellum2 ||
          llama_bpe || smaug || tekken || gpt4o || granite || minicpm5 || gpt2)))
@@ -421,6 +524,15 @@ bool ReconstructTokenizer(FILE *gguf, const model::TextMetadata &metadata,
     if (!issues->empty())
       return ReconstructionError(
           issues->front().source_key + ": " + issues->front().message, error);
+
+  if (metadata.IsSentencePieceBpe())
+    return ReconstructSentencePieceBpe(gguf, metadata, out, error);
+
+  if (tekken && metadata.merges && !metadata.merges->count())
+    return ReconstructionError(
+        "compact Tekken GGUF has no BPE merge table; a matching Hugging Face "
+        "tokenizer.json is required",
+        error);
 
   constexpr uint64_t kMaxBpeEntries = 1 << 20;
   if (!metadata.vocabulary || !metadata.merges || !metadata.token_types ||
@@ -546,22 +658,33 @@ bool ReconstructTokenizer(FILE *gguf, const model::TextMetadata &metadata,
   std::string regex;
   if (tekken || gpt4o) {
     // The reference excludes ASCII lower/upper letters from its two word
-    // classes. Non-ASCII letters belong to both classes.
+    // classes. Non-ASCII letters belong to both classes in llama.cpp's
+    // GGUF Tekken convention. Native Tekken instead uses Unicode case
+    // subcategories, which the pinned tokenizer regex cannot distinguish.
     constexpr std::string_view kPrefix = R"([^\r\n\p{L}\p{N}]?)";
-    constexpr std::string_view kUpper =
-        R"([^a-z\s\p{M}\p{N}\p{P}\p{S}\p{Z}\p{C}])";
-    constexpr std::string_view kLower =
-        R"([^A-Z\s\p{M}\p{N}\p{P}\p{S}\p{Z}\p{C}])";
+    const std::string_view upper =
+        tekken_num3 ? R"([^a-z\s\p{N}\p{P}\p{S}\p{Z}\p{C}])"
+                    : R"([^a-z\s\p{M}\p{N}\p{P}\p{S}\p{Z}\p{C}])";
+    const std::string_view lower =
+        tekken_num3 ? R"([^A-Z\s\p{N}\p{P}\p{S}\p{Z}\p{C}])"
+                    : R"([^A-Z\s\p{M}\p{N}\p{P}\p{S}\p{Z}\p{C}])";
     const auto suffix = gpt4o ? std::string(kContractions) + "?" : "";
-    regex = std::string(kPrefix) + std::string(kUpper) + "*" +
-            std::string(kLower) + "+" + suffix + "|" + std::string(kPrefix) +
-            std::string(kUpper) + "+" + std::string(kLower) + "*" + suffix;
+    regex = std::string(kPrefix) + std::string(upper) + "*" +
+            std::string(lower) + "+" + suffix + "|" + std::string(kPrefix) +
+            std::string(upper) + "+" + std::string(lower) + "*" + suffix;
+    // Keep the overlapping word alternatives together. The native engine's
+    // branch tracking for the later whitespace lookahead can otherwise end
+    // an accented uppercase word before its final ASCII uppercase letters.
+    if (tekken_num3)
+      regex = "(?:" + regex + ')';
   } else {
     regex = std::string(kContractions) + R"(|[^\r\n\p{L}\p{N}]?)" +
             (qwen35_split ? R"([\p{L}\p{M}]+)" : R"(\p{L}+)");
   }
   regex += R"(|\p{N})";
-  if (grouped_digits)
+  if (tekken_num3)
+    regex += '+';
+  else if (grouped_digits)
     regex += "{1,3}";
   else if (minicpm5)
     regex += '+';
@@ -593,6 +716,13 @@ bool ReconstructTokenizer(FILE *gguf, const model::TextMetadata &metadata,
     split(kGpt2Split);
   } else if (!gemma4 && !hybrid_dna) {
     split(regex);
+  }
+  if (tekken_num3) {
+    // Isolate the longest suffix whose length is a multiple of three, then
+    // split that piece into triples. The leading one or two digits remain a
+    // separate piece, as in Tekken's right-aligned number lookahead.
+    split(R"((?:\p{N}\p{N}\p{N})+$)");
+    split(R"(\p{N}{3})");
   }
   constexpr std::string_view kByteLevel =
       R"({"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false})";
@@ -802,7 +932,7 @@ bool MaterializeTokenizer(std::string_view original, const TokenConventions &c,
   Fields root;
   if (!Ok(iree_json_enumerate_object(object, Field, &root), error))
     return false;
-  std::vector<std::pair<View, std::string>> edits;
+  std::string compatible;
   if (const auto at = root.values.find("normalizer"); at != root.values.end()) {
     Fields normalizer;
     const auto value = at->second;
@@ -810,28 +940,13 @@ bool MaterializeTokenizer(std::string_view original, const TokenConventions &c,
         normalizer.values.size() == 1 && normalizer.values.count("type") &&
         iree_string_view_equal(normalizer.values.at("type"), IREE_SV("NFKC"))) {
       // Compatibility decomposition followed by canonical composition is NFKC.
-      edits.emplace_back(
-          value,
+      compatible = original;
+      compatible.replace(
+          size_t(value.data - original.data()), value.size,
           R"({"type":"Sequence","normalizers":[{"type":"NFKD"},{"type":"NFC"}]})");
     }
   }
-  const size_t normalizer_edits = edits.size();
-  if (const auto at = root.values.find("pre_tokenizer");
-      at != root.values.end() &&
-      !iree_string_view_equal(at->second, IREE_SV("null")) &&
-      !Ok(CompatibleSplit(&edits, 0, at->second), error))
-    return false;
-  if (edits.size() > normalizer_edits)
-    ClearUnreachableUnknown(root, &edits);
-  std::string compatible;
-  if (!edits.empty()) {
-    compatible = original;
-    std::sort(edits.begin(), edits.end(), [](const auto &a, const auto &b) {
-      return a.first.data > b.first.data;
-    });
-    for (const auto &[value, replacement] : edits)
-      compatible.replace(size_t(value.data - original.data()), value.size,
-                         replacement);
+  if (!compatible.empty()) {
     original = compatible;
     root.values.clear();
     if (!Ok(iree_json_enumerate_object(iree_string_view_trim(V(original)),

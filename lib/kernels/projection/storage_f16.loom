@@ -21,7 +21,7 @@ template.decl @ggml.qk.f16_fma16(%tag: index, %weight: buffer, %row_origin: offs
 
 template.decl @ggml.block32.word(%tag: index, %weight: buffer, %row_origin: offset, %block: index, %word: index) -> (vector<4xi8>, f32, f32)
 
-func.def inline @ggml_block32_staged_half(%tag: index, %weight: buffer, %row_origin: offset, %column: index) -> (vector<16xf16>) {
+func.def public inline @ggml_block32_values16(%tag: index, %weight: buffer, %row_origin: offset, %column: index) -> (vector<16xf32>) {
   %zero = index.constant 0 : index
   %one = index.constant 1 : index
   %four = index.constant 4 : index
@@ -52,12 +52,48 @@ func.def inline @ggml_block32_staged_half(%tag: index, %weight: buffer, %row_ori
     }
     scf.yield %next : vector<16xf32>
   }
+  func.return %values : vector<16xf32>
+}
+
+func.def inline @ggml_block32_staged_half(%tag: index, %weight: buffer, %row_origin: offset, %column: index) -> (vector<16xf16>) {
+  %values = func.call @ggml_block32_values16(%tag, %weight, %row_origin, %column) : (index, buffer, offset, index) -> (vector<16xf32>)
   %half = vector.fptrunc %values : vector<16xf32> to vector<16xf16>
   func.return %half : vector<16xf16>
 }
 
 template.def<@ggml.qk.f16_fma16> device @ggml_classic_staged_half_2(%tag: index, %weight: buffer, %row_origin: offset, %column: index) -> (vector<16xf16>) where [eq(%tag, 2)] {
-  %half = func.call @ggml_block32_staged_half(%tag, %weight, %row_origin, %column) : (index, buffer, offset, index) -> (vector<16xf16>)
+  %block_width = index.constant 32 : index
+  %half_width = index.constant 16 : index
+  %four = index.constant 4 : index
+  %block_bytes = index.constant 18 : offset
+  %scale_bytes = index.constant 2 : offset
+  %block = index.div %column, %block_width : index
+  %local = index.rem %column, %block_width : index
+  %bank = index.div %local, %half_width : index
+  %shift_bits = index.mul %bank, %four : index
+  %shift_i16 = index.cast %shift_bits : index to i16
+  %shift = vector.splat %shift_i16 : vector<8xi16>
+  %offset = index.scale %block, %block_bytes : index, offset -> offset
+  %base = index.add %row_origin, %offset : offset
+  %payload = index.add %base, %scale_bytes : offset
+  %scale = buffer.view %weight[%base] : buffer -> view<1xf16>
+  %codes = buffer.view %weight[%payload] : buffer -> view<8xi16>
+  %d = view.load %scale[0] : view<1xf16> -> f16
+  %packed = vector.load %codes[0] : view<8xi16> -> vector<8xi16>
+  %shifted = vector.shrui %packed, %shift : vector<8xi16>
+  %mask = vector.splati 3855 : vector<8xi16>
+  %nibbles = vector.andi %shifted, %mask : vector<8xi16>
+  %bytes = vector.bitcast %nibbles : vector<8xi16> to vector<16xi8>
+  %wide = vector.extui %bytes : vector<16xi8> to vector<16xi16>
+  // The nibble is the low mantissa of 1024 + n. Subtract 1032 to
+  // recover the signed value in packed F16 without integer conversions.
+  %bias = vector.splati 25600 : vector<16xi16>
+  %bits = vector.ori %wide, %bias : vector<16xi16>
+  %biased = vector.bitcast %bits : vector<16xi16> to vector<16xf16>
+  %midpoint = vector.splatf 1032.0 : vector<16xf16>
+  %values = vector.subf %biased, %midpoint : vector<16xf16>
+  %scales = vector.splat %d : vector<16xf16>
+  %half = vector.mulf %values, %scales : vector<16xf16>
   template.return %half : vector<16xf16>
 }
 

@@ -1,6 +1,6 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
-// Unchanged finite dense block32 F32 reduction and selected launch wrappers.
+// Dense block32 F32 reduction with one codec block per workitem.
 // Historical symbols/target ABI retained; grouped expert execution stays separate.
 target.decl @llm.platform.target.wave32
 
@@ -10,8 +10,8 @@ func.decl @llm.experts.store_row(%y: buffer, %tokens: index, %n: index, %token: 
 
 func.decl @gemma4_block32_values(%tag: index, %w: buffer, %origin: offset, %within: index) -> (vector<32xf32>)
 
-func.def inline @gemma4_dense_down_block32(%n_arg: index, %tokens_arg: index, %count: buffer, %x: buffer, %w: buffer, %y: buffer, %row_bytes: offset, %block_bytes: offset, %encoding_tag: index) {
-  %n = index.assume %n_arg [eq(%n_arg, 2816)] : index
+func.def inline @llm.projection.block32_raw_body(%n_arg: index, %tokens_arg: index, %width_arg: index, %count: buffer, %x: buffer, %w: buffer, %y: buffer, %block_bytes: offset, %encoding_tag: index) {
+  %n = index.assume %n_arg [range(%n_arg, 64, 32768), multiple_of(%n_arg, 64)] : index
   %tokens = index.assume %tokens_arg [range(%tokens_arg, 1, 512), multiple_of(%tokens_arg, 1)] : index
   %group_id = kernel.workgroup.id<y> : index
   %a_id = kernel.workgroup.id<x> : index
@@ -37,19 +37,22 @@ func.def inline @gemma4_dense_down_block32(%n_arg: index, %tokens_arg: index, %c
     %cE1_i32 = scalar.constant 127 : i32
     %e_off = index.constant 0 : offset
     %xr = index.assume %a [lt(%a, %tokens)] : index
-    %cgroups = index.constant 66 : index
-    %x_view = buffer.view %x[%zero] : buffer -> view<[%tokens]x66x32xf32>
+    %width = index.assume %width_arg [range(%width_arg, 64, 3072), multiple_of(%width_arg, 64)] : index
+    %block_width = index.constant 32 : index
+    %cgroups = index.div %width, %block_width : index
+    %row_bytes = index.scale %cgroups, %block_bytes : index, offset -> offset
+    %x_view = buffer.view %x[%zero] : buffer -> view<[%tokens]x[%cgroups]x32xf32>
     %row_base = index.mul %group_id, %rows_per : index
     %ok = index.cmp ult, %workitem, %cgroups : index
-    %g_last = index.constant 65 : index
+    %g_last = index.sub %cgroups, %c1 : index
     %g_c = index.min %workitem, %g_last : index
-    %g = index.assume %g_c [range(%g_c, 0, 65)] : index
+    %g = index.assume %g_c [range(%g_c, 0, 95), lt(%g_c, %cgroups)] : index
     %cgpb = index.constant 1 : index
     %blk = index.div %g, %cgpb : index
     %within = index.rem %g, %cgpb : index
     %ba = index.scale %blk, %block_bytes : index, offset -> offset
     %xg = scf.if %ok -> (vector<32xf32>) {
-      %v = vector.load %x_view[%xr, %g, %c0] : view<[%tokens]x66x32xf32> -> vector<32xf32>
+      %v = vector.load %x_view[%xr, %g, %c0] : view<[%tokens]x[%cgroups]x32xf32> -> vector<32xf32>
       scf.yield %v : vector<32xf32>
     } else {
       scf.yield %zero32 : vector<32xf32>
@@ -112,10 +115,10 @@ func.def inline @gemma4_dense_down_block32(%n_arg: index, %tokens_arg: index, %c
 }
 
 func.def inline @gemma4_dense_down_q5_0.body(%n_arg: index, %tokens_arg: index, %count: buffer, %x: buffer, %w: buffer, %y: buffer) {
-  %row_bytes = index.constant 1452 : offset
+  %width = index.constant 2112 : index
   %block_bytes = index.constant 22 : offset
   %encoding_tag = index.constant 6 : index
-  func.call @gemma4_dense_down_block32(%n_arg, %tokens_arg, %count, %x, %w, %y, %row_bytes, %block_bytes, %encoding_tag) : (index, index, buffer, buffer, buffer, buffer, offset, offset, index)
+  func.call @llm.projection.block32_raw_body(%n_arg, %tokens_arg, %width, %count, %x, %w, %y, %block_bytes, %encoding_tag) : (index, index, index, buffer, buffer, buffer, buffer, offset, index)
   func.return
 }
 
@@ -130,36 +133,11 @@ kernel.def target(@llm.platform.target.wave32) @gemma4_dense_down_q5_0(%n: index
   kernel.return
 }
 
-kernel.def target(@llm.platform.target.wave32) @gemma4_dense_down_q4_0.selected(%n: index, %tokens: index, %launch_rows: index) {
-  %c1 = index.constant 1 : index
-  %lanes = index.constant 96 : index
-  %rows_per = index.constant 2 : index
-  %row_groups = index.div %n, %rows_per : index
-  kernel.launch.config workgroups(%launch_rows, %row_groups, %c1) workgroup_size(%lanes, %c1, %c1) : index
-} launch(%n_arg: index, %tokens_arg: index, %count: buffer, %x: buffer, %w: buffer, %y: buffer) {
-  %row_bytes = index.constant 1188 : offset
-  %block_bytes = index.constant 18 : offset
-  %encoding_tag = index.constant 2 : index
-  func.call @gemma4_dense_down_block32(%n_arg, %tokens_arg, %count, %x, %w, %y, %row_bytes, %block_bytes, %encoding_tag) : (index, index, buffer, buffer, buffer, buffer, offset, offset, index)
-  kernel.return
-}
-
-kernel.def target(@llm.platform.target.wave32) @gemma4_dense_down_q5_0.selected(%n: index, %tokens: index, %launch_rows: index) {
-  %c1 = index.constant 1 : index
-  %lanes = index.constant 96 : index
-  %rows_per = index.constant 2 : index
-  %row_groups = index.div %n, %rows_per : index
-  kernel.launch.config workgroups(%launch_rows, %row_groups, %c1) workgroup_size(%lanes, %c1, %c1) : index
-} launch(%n_arg: index, %tokens_arg: index, %count: buffer, %x: buffer, %w: buffer, %y: buffer) {
-  func.call @gemma4_dense_down_q5_0.body(%n_arg, %tokens_arg, %count, %x, %w, %y) : (index, index, buffer, buffer, buffer, buffer)
-  kernel.return
-}
-
 func.def inline @gemma4_dense_down_q8_0.body(%n_arg: index, %tokens_arg: index, %count: buffer, %x: buffer, %w: buffer, %y: buffer) {
-  %row_bytes = index.constant 2244 : offset
+  %width = index.constant 2112 : index
   %block_bytes = index.constant 34 : offset
   %encoding_tag = index.constant 8 : index
-  func.call @gemma4_dense_down_block32(%n_arg, %tokens_arg, %count, %x, %w, %y, %row_bytes, %block_bytes, %encoding_tag) : (index, index, buffer, buffer, buffer, buffer, offset, offset, index)
+  func.call @llm.projection.block32_raw_body(%n_arg, %tokens_arg, %width, %count, %x, %w, %y, %block_bytes, %encoding_tag) : (index, index, index, buffer, buffer, buffer, buffer, offset, index)
   func.return
 }
 
@@ -174,13 +152,38 @@ kernel.def target(@llm.platform.target.wave32) @gemma4_dense_down_q8_0(%n: index
   kernel.return
 }
 
-kernel.def target(@llm.platform.target.wave32) @gemma4_dense_down_q8_0.selected(%n: index, %tokens: index, %launch_rows: index) {
-  %c1 = index.constant 1 : index
-  %lanes = index.constant 96 : index
-  %rows_per = index.constant 2 : index
-  %row_groups = index.div %n, %rows_per : index
-  kernel.launch.config workgroups(%launch_rows, %row_groups, %c1) workgroup_size(%lanes, %c1, %c1) : index
-} launch(%n_arg: index, %tokens_arg: index, %count: buffer, %x: buffer, %w: buffer, %y: buffer) {
-  func.call @gemma4_dense_down_q8_0.body(%n_arg, %tokens_arg, %count, %x, %w, %y) : (index, index, buffer, buffer, buffer, buffer)
+kernel.def target(@llm.platform.target.wave32) @llm.projection.block32_raw_q4_0(%columns: index, %launch_rows: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 96 : index
+  %columns_per_group = index.constant 2 : index
+  %column_groups = index.div %columns, %columns_per_group : index
+  kernel.launch.config workgroups(%launch_rows, %column_groups, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%columns_arg: index, %capacity: index, %width: index, %block_bytes: offset, %count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %tag = index.constant 2 : index
+  func.call @llm.projection.block32_raw_body(%columns_arg, %capacity, %width, %count, %input, %weight, %output, %block_bytes, %tag) : (index, index, index, buffer, buffer, buffer, buffer, offset, index)
+  kernel.return
+}
+
+kernel.def target(@llm.platform.target.wave32) @llm.projection.block32_raw_q5_0(%columns: index, %launch_rows: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 96 : index
+  %columns_per_group = index.constant 2 : index
+  %column_groups = index.div %columns, %columns_per_group : index
+  kernel.launch.config workgroups(%launch_rows, %column_groups, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%columns_arg: index, %capacity: index, %width: index, %block_bytes: offset, %count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %tag = index.constant 6 : index
+  func.call @llm.projection.block32_raw_body(%columns_arg, %capacity, %width, %count, %input, %weight, %output, %block_bytes, %tag) : (index, index, index, buffer, buffer, buffer, buffer, offset, index)
+  kernel.return
+}
+
+kernel.def target(@llm.platform.target.wave32) @llm.projection.block32_raw_q8_0(%columns: index, %launch_rows: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 96 : index
+  %columns_per_group = index.constant 2 : index
+  %column_groups = index.div %columns, %columns_per_group : index
+  kernel.launch.config workgroups(%launch_rows, %column_groups, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%columns_arg: index, %capacity: index, %width: index, %block_bytes: offset, %count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %tag = index.constant 8 : index
+  func.call @llm.projection.block32_raw_body(%columns_arg, %capacity, %width, %count, %input, %weight, %output, %block_bytes, %tag) : (index, index, index, buffer, buffer, buffer, buffer, offset, index)
   kernel.return
 }

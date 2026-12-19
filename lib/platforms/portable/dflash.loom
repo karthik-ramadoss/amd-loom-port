@@ -1,0 +1,20 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+kernel.decl @qwen38_output_normalize_spans(%rows: index) launch(%epoch: buffer, %epsilon: f32, %input: buffer, %weight: buffer, %output: buffer)
+
+kernel.decl @ggml_quantize_q8_1_x4_f32(%rows: index, %width: index) launch(%rows_arg: index, %width_arg: index, %input: buffer, %output: buffer)
+
+template.decl @llm.platform.dflash.pack_verifier(%rows: index, %width: index, %epsilon: f32, %epoch: buffer, %input: buffer, %gamma: view<[%width]xf32>, %packed: buffer)
+
+// The normalizer owns every selected or inactive row. Pack from that
+// contiguous F32 buffer to the original canonical Q8_1x4 layout.
+template.def<@llm.platform.dflash.pack_verifier> priority(10) @llm_portable_dflash_pack_verifier(%rows: index, %width: index, %epsilon: f32, %epoch: buffer, %input: buffer, %gamma: view<[%width]xf32>, %packed: buffer) {
+  %elements = index.mul %rows, %width : index
+  %word = index.constant 4 : offset
+  %bytes = index.scale %elements, %word : index, offset -> offset
+  %normalized = buffer.alloca<global> align(16) %bytes : buffer
+  kernel.launch @qwen38_output_normalize_spans[%rows](%epoch, %epsilon, %input, %gamma, %normalized) : [index](buffer, f32, buffer, view<[%width]xf32>, buffer)
+  kernel.launch @ggml_quantize_q8_1_x4_f32[%rows, %width](%rows, %width, %normalized, %packed) : [index, index](index, index, buffer, buffer)
+  template.return
+}

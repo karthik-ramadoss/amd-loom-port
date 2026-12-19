@@ -40,7 +40,6 @@ _NUMERICAL_SOURCES = [
     "//lib/kernels/qwen/attention:attention_prefill.loom",
     "//lib/kernels/qwen/attention:attention_prefill_wmma.loom",
     "//lib/kernels/qwen/attention:attention_spans.loom",
-    "//lib/kernels/qwen/attention:attention_split.loom",
     "//lib/programs/attention:decode_qwen.loom",
     "//lib/kernels/attention:core.loom",
     "//lib/kernels/qwen:output/interface.loom",
@@ -184,12 +183,27 @@ loom_merge(
     name = "dflash_implementation",
     srcs = [
         ":implementation_sources",
+        ":dflash_overlay_sources",
+    ],
+)
+
+filegroup(
+    name = "dflash_overlay_sources",
+    srcs = [
+        ":dflash_target_sources",
+        "dflash_replay.loom",
+        "//lib/kernels/qwen/gdn:speculation.loom",
+        "//lib/programs/qwen35:gdn_commit.loom",
+    ],
+)
+
+filegroup(
+    name = "dflash_target_sources",
+    srcs = [
         "dflash_epoch.loom",
         "dflash_output.loom",
-        "//lib/kernels/qwen/gdn:speculation.loom",
         "//lib/kernels/qwen/speculation:core_sources",
         "//lib/programs/dflash:sources",
-        "//lib/programs/qwen35:gdn_commit.loom",
     ],
 )
 

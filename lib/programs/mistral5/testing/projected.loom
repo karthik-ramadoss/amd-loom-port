@@ -1,0 +1,26 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+template.decl @mistral5.projected_sparse_attention(%rows: index, %hidden: index, %capacity: index, %pool: index, %stride: index, %control_origin: offset, %map_origin: offset, %index_origin: offset, %key_origin: offset, %value_origin: offset, %q_tag: index, %q_bytes: index, %k_tag: index, %k_bytes: index, %w_tag: index, %w_bytes: index, %control: buffer, %count: buffer, %map: buffer, %input: buffer, %q_gamma: buffer, %q_bias: buffer, %k_gamma: buffer, %k_bias: buffer, %wq: view<[%q_bytes]xi8>, %wk: view<[%k_bytes]xi8>, %ww: view<[%w_bytes]xi8>, %query: buffer, %key: buffer, %value: buffer, %arena: buffer, %selected: buffer, %output: buffer)
+
+command.def public @mistral5_projected_prefill() launch(%control: buffer, %map: buffer, %input: buffer, %q_gamma: buffer, %q_bias: buffer, %k_gamma: buffer, %k_bias: buffer, %wq: buffer, %wk: buffer, %ww: buffer, %query: buffer, %key: buffer, %value: buffer, %arena: buffer, %selected: buffer, %output: buffer) {
+  %rows = index.constant 512 : index
+  %hidden = index.constant 3072 : index
+  %capacity = index.constant 4096 : index
+  %pool = index.constant 0 : index
+  %zero = index.constant 0 : offset
+  %ko = index.constant 1048576 : offset
+  %vo = index.constant 3145728 : offset
+  %qt = index.constant 12 : index
+  %kt = index.constant 30 : index
+  %wt = index.constant 0 : index
+  %qb = index.constant 884736 : index
+  %kb = index.constant 786432 : index
+  %wb = index.constant 49152 : index
+  %qv = buffer.view %wq[%zero] : buffer -> view<[%qb]xi8>
+  %kv = buffer.view %wk[%zero] : buffer -> view<[%kb]xi8>
+  %wv = buffer.view %ww[%zero] : buffer -> view<[%wb]xi8>
+  %stride = index.constant 128 : index
+  template.apply<@mistral5.projected_sparse_attention>(%rows, %hidden, %capacity, %pool, %stride, %zero, %zero, %zero, %ko, %vo, %qt, %qb, %kt, %kb, %wt, %wb, %control, %control, %map, %input, %q_gamma, %q_bias, %k_gamma, %k_bias, %qv, %kv, %wv, %query, %key, %value, %arena, %selected, %output) : (index, index, index, index, index, offset, offset, offset, offset, offset, index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, view<[%qb]xi8>, view<[%kb]xi8>, view<[%wb]xi8>, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}

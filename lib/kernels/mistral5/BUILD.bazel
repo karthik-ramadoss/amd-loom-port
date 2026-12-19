@@ -1,0 +1,9 @@
+# Copyright 2026 AMD ROCm™ Software
+# SPDX-License-Identifier: MIT
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "sparse_attention.loom",
+    "sparse_indexer.loom",
+    "wide_residual.loom",
+])

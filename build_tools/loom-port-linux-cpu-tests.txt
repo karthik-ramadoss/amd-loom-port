@@ -1,0 +1,9 @@
+# Copyright 2026 AMD ROCm™ Software
+# SPDX-License-Identifier: MIT
+//...
+
+# Explicit selection requires the SPIR-V-gated closure tests to be compatible.
+//lib/platforms/portable/attention/testing:offline_test
+//lib/platforms/portable/recurrent/testing:offline_test
+//lib/platforms/portable/testing:model_offline_test
+//lib/platforms/portable/testing:scorecard_offline_test

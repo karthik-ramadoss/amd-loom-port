@@ -40,13 +40,13 @@ kernel.def @llm.rmsnorm.active_in_place(%rows: index, %hidden: index) {
   kernel.return
 }
 
-template.decl @loom_port.decoder.run_layers(%rows: index, %hidden: index, %phase: index, %descriptor_origin: offset, %parameters: buffer, %residual: buffer, %epoch: buffer, %map: buffer, %cache: buffer, %count: buffer)
+template.decl @loom_port.decoder.run_layers(%rows: index, %hidden: index, %phase: index, %descriptor_origin: offset, %first_prepared: i1, %first_input: buffer, %parameters: buffer, %residual: buffer, %epoch: buffer, %map: buffer, %cache: buffer, %count: buffer)
 
 command.decl @loom_port.decoder.layer(%layer: index, %phase: index, %rows: index, %control_origin: offset) launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %map: buffer, %cache: buffer, %count: buffer)
 
-template.decl @loom_port.decoder.run_stack(%rows: index, %hidden: index, %phase: index, %descriptor_origin: offset, %parameters: buffer, %residual: buffer, %epoch: buffer, %map: buffer, %cache: buffer, %count: buffer, %gamma: view<[%hidden]xf32>)
+template.decl @loom_port.decoder.run_stack(%rows: index, %hidden: index, %phase: index, %descriptor_origin: offset, %first_prepared: i1, %first_input: buffer, %parameters: buffer, %residual: buffer, %epoch: buffer, %map: buffer, %cache: buffer, %count: buffer, %gamma: view<[%hidden]xf32>)
 
-template.def<@loom_port.decoder.run_stack> @loom_port_decoder_run_stack(%rows: index, %hidden: index, %phase: index, %descriptor_origin: offset, %parameters: buffer, %residual: buffer, %epoch: buffer, %map: buffer, %cache: buffer, %count: buffer, %gamma: view<[%hidden]xf32>) {
+template.def<@loom_port.decoder.run_stack> @loom_port_decoder_run_stack(%rows: index, %hidden: index, %phase: index, %descriptor_origin: offset, %first_prepared: i1, %first_input: buffer, %parameters: buffer, %residual: buffer, %epoch: buffer, %map: buffer, %cache: buffer, %count: buffer, %gamma: view<[%hidden]xf32>) {
   %zero = index.constant 0 : index
   %one = index.constant 1 : index
   %layers = config.get @loom_port.model.layer_count : index
@@ -86,8 +86,8 @@ template.def<@loom_port.decoder.run_stack> @loom_port_decoder_run_stack(%rows: i
   template.return
 }
 
-template.def<@loom_port.decoder.run_layers> priority(10) @loom_port_decoder_run_repeated_stack(%rows: index, %hidden: index, %phase: index, %descriptor_origin: offset, %parameters: buffer, %residual: buffer, %epoch: buffer, %map: buffer, %cache: buffer, %count: buffer) {
+template.def<@loom_port.decoder.run_layers> priority(10) @loom_port_decoder_run_repeated_stack(%rows: index, %hidden: index, %phase: index, %descriptor_origin: offset, %first_prepared: i1, %first_input: buffer, %parameters: buffer, %residual: buffer, %epoch: buffer, %map: buffer, %cache: buffer, %count: buffer) {
   %gamma = command.parameter %parameters, "output_norm.weight" : view<[%hidden]xf32>
-  template.apply<@loom_port.decoder.run_stack>(%rows, %hidden, %phase, %descriptor_origin, %parameters, %residual, %epoch, %map, %cache, %count, %gamma) : (index, index, index, offset, buffer, buffer, buffer, buffer, buffer, buffer, view<[%hidden]xf32>)
+  template.apply<@loom_port.decoder.run_stack>(%rows, %hidden, %phase, %descriptor_origin, %first_prepared, %first_input, %parameters, %residual, %epoch, %map, %cache, %count, %gamma) : (index, index, index, offset, i1, buffer, buffer, buffer, buffer, buffer, buffer, buffer, view<[%hidden]xf32>)
   template.return
 }

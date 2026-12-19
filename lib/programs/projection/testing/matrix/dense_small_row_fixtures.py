@@ -47,7 +47,12 @@ def weights(tag, width, columns, role=0):
         sign = -1 if (column + role) % 2 else 1
         d = (column % 4 + role + 1) / 4096
         code = 1 + (column + role) % 7
-        if tag == 12:
+        if tag == 8:
+            d *= sign
+            block = struct.pack("<e", d) + bytes([code] * 32)
+            block *= 8
+            coefficient, minimum = d * code, 0.0
+        elif tag == 12:
             d *= sign
             minimum = d * (role + 1) / 2
             if column == 0 and role == 0:
@@ -263,6 +268,17 @@ def catalog():
                 add(p, 1, 1, (tag,), width=2048)
     for c, a in ((1, 1), (4, 0), (4, 3), (8, 7), (16, 16), (17, 9)):
         add(1, c, a, (13,), columns=13)
+    # Medium-width singleton production matrices own their raw F32 input and
+    # may therefore select the split-Q8 packet without exposing it to a
+    # canonical Q8_1 consumer. Odd N and non-dyadic inputs cover the tails and
+    # metadata precision at that boundary.
+    for tag in (8, 12, 13):
+        add(1, 1, 1, (tag,), width=4096, columns=511, caller="matrix")
+        add(1, 1, 1, (tag,), width=4096, columns=4096, caller="matrix")
+    # Exercise every wave in the packet at the minimum split width and
+    # check the displaced-bandwidth geometry through the public matrix route.
+    add(1, 1, 1, (12,), width=3584, columns=4096, caller="matrix")
+    add(1, 1, 1, (12,), width=4096, columns=8192, caller="matrix")
     add(1, 8, 8, (13,), width=1024, columns=3584)
     add(1, 8, 8, (13,), width=3584, columns=1024, cut="prepared")
     for tags in ((12, 12), (12, 14), (14, 12), (14, 14)):

@@ -1,7 +1,7 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 // Complete nongated/global native partition composition.
-// Enable the existing Wave32 producer for admitted four-query KV groups.
+// Enable the Wave32 producer that shares KV loads across four query heads.
 config.def @llm.platform.attention.grouped_h128_decode = 0 : %enabled: index where [range(%enabled, 0, 1)]
 
 config.decl @loom_port.attention.grouped_h128_gqa7 : %enabled: index where [range(%enabled, 0, 1)]
@@ -88,16 +88,25 @@ template.def<@llm.attention.decode_native_body> @llm_attention_decode_native_bod
     %enabled = index.cmp ne, %setting, %zero : index
     %one = index.constant 1 : index
     %four = index.constant 4 : index
-    %group_heads = index.mul %KH, %four : index
-    %fits = index.cmp eq, %QH, %group_heads : index
-    %shape = scalar.andi %fits, %capacity_fits : i1
-    %group4_route = scalar.andi %enabled, %shape : i1
-    %route = scalar.ori %group4_route, %seven_route : i1
+    %eight = index.constant 8 : index
+    %heads4 = index.mul %KH, %four : index
+    %heads8 = index.mul %KH, %eight : index
+    %group4 = index.cmp eq, %QH, %heads4 : index
+    %group8 = index.cmp eq, %QH, %heads8 : index
+    %group_shape = scalar.ori %group4, %group8 : i1
+    // GQA8 uses two four-query waves per KV head. Share reads once the
+    // prefix is long enough to amortize the smaller grid.
+    %large_visible = index.constant 12288 : index
+    %minimum = scf.select %group8, %large_visible, %minimum_visible : index
+    %group_capacity = index.cmp uge, %capacity, %minimum : index
+    %fits = scalar.andi %group_shape, %group_capacity : i1
+    %group_route = scalar.andi %enabled, %fits : i1
+    %route = scalar.ori %group_route, %seven_route : i1
     // The grouped and whole-head producers publish the same partial format.
     // Device-derived grids keep the unselected producer from writing it.
     %native_parts, %shared_heads = scf.if %route -> (index, index) {
       %valid, %position = func.call readonly @llm.attention.descriptor_position(%zero, %one, %capacity, %co, %control) : (index, index, index, offset, buffer) -> (i1, index)
-      %first_position = index.sub %minimum_visible, %one : index
+      %first_position = index.sub %minimum, %one : index
       %group4_end = index.constant 32768 : index
       // The GQA7 crossover was qualified through a 32-token decode at 2048.
       %group7_end = index.constant 2080 : index

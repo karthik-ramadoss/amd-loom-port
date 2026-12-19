@@ -1,5 +1,8 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
+
+func.decl pure @llm.arithmetic.bf16_dot_pairs_4(%a: vector<4xbf16>, %b: vector<4xbf16>, %c: vector<2xf32>) -> (vector<2xf32>)
+
 // Ordinary numerical closure adapted from Flash-Next donor279afe36.
 config.decl @loom_port.model.token_capacity : %value: index where [range(%value, 1, 32768)]
 
@@ -41,14 +44,7 @@ func.def public pure inline @qwen4exp_qsa_score_layout(%tokens: index, %context:
   func.return %rows, %output_bytes, %workspace_bytes : index, offset, offset
 }
 
-// The intersection of the packed prefix with a score tile, in query rows.
-func.def public pure inline @qwen4exp_qsa_tile_rows(%end: index, %begin: index, %capacity: index) -> (index) {
-  %live_begin = index.min %begin, %end : index
-  %remaining = index.sub %end, %live_begin : index
-  %clipped = index.min %remaining, %capacity : index
-  %rows = index.assume %clipped [range(%clipped, 0, %capacity)] : index
-  func.return %rows : index
-}
+func.decl pure @llm.attention.score_tile_rows(%end: index, %begin: index, %capacity: index) -> (index)
 
 // Each wave visits its share of completed blocks through the resident page map.
 kernel.def target(@llm.platform.target.wave32) @qwen4exp_qsa_score_blocks(%tile_rows: index) {
@@ -69,7 +65,7 @@ kernel.def target(@llm.platform.target.wave32) @qwen4exp_qsa_score_blocks(%tile_
   %query_capacity, %output_bytes, %workspace_bytes = func.call pure @qwen4exp_qsa_score_layout(%tokens, %capacity) : (index, index) -> (index, offset, offset)
   %end = func.call @llm.epoch.recurrent_token_count(%span, %tokens) : (buffer, index) -> (index)
   %query_begin = index.assume %query_begin_arg [range(%query_begin_arg, 0, %tokens)] : index
-  %live_rows = func.call pure @qwen4exp_qsa_tile_rows(%end, %query_begin, %query_capacity) : (index, index, index) -> (index)
+  %live_rows = func.call pure @llm.attention.score_tile_rows(%end, %query_begin, %query_capacity) : (index, index, index) -> (index)
   %row_worker = kernel.workgroup.id<y> : index
   %row_workers = kernel.workgroup.count<y> : index
   %key_worker = kernel.workgroup.id<x> : index
@@ -77,46 +73,206 @@ kernel.def target(@llm.platform.target.wave32) @qwen4exp_qsa_score_blocks(%tile_
   scf.for %row = [%row_worker to %live_rows step %row_workers] {
     %token_value = index.add %query_begin, %row : index
     %token = index.assume %token_value [lt(%token_value, %tokens)] : index
-    %c0_index = index.constant 0 : index
-    %c1 = index.constant 1 : index
-    %c4 = index.constant 4 : index
-    %budget = index.constant 512 : index
-    %position, %resident_row, %begin, %first = func.call @qwen4exp_qsa_token_binding(%mapping, %token) : (buffer, index) -> (index, index, index, index)
-    %visible = index.add %position, %c1 : index
-    %complete_value = index.div %visible, %c4 : index
-    %capacity_blocks = index.div %capacity, %c4 : index
-    %complete = index.assume %complete_value [range(%complete_value, 0, %capacity_blocks)] : index
-    %block_capacity = index.div %capacity, %c4 : index
-    %sparse = index.cmp ugt, %complete, %budget : index
-    %key_count = scf.select %sparse, %complete, %c0_index : index
-    scf.for %block = [%key_worker to %key_count step %key_workers] {
-      %lane = kernel.subgroup.lane.id : index
-      %channel = index.mul %lane, %c4 : index
+    %one = index.constant 1 : index
+    %position, %resident, %begin, %first = func.call @qwen4exp_qsa_token_binding(%mapping, %token) : (buffer, index) -> (index, index, index, index)
+    func.call @qwen4exp_qsa_score_span(%row, %token, %one, %position, %resident, %key_worker, %key_workers, %index_origin, %rows, %queries, %arena, %scores) : (index, index, index, index, index, index, index, offset, buffer, buffer, buffer, buffer)
+  }
+  kernel.return
+}
+
+// The query has four independent index heads. Keep their lane-local
+// operands live across the key loop instead of reloading them per key.
+func.def inline @qwen4exp_qsa_score_query(%tokens: index, %token0: index, %channel: index, %queries: buffer) -> (vector<16xbf16>) {
+  %origin = index.constant 0 : offset
+  %token = index.assume %token0 [lt(%token0, %tokens)] : index
+  %query = buffer.view %queries[%origin] : buffer -> view<[%tokens]x4x128xbf16>
+  %q0 = vector.load %query[%token, 0, %channel] : view<[%tokens]x4x128xbf16> -> vector<4xbf16>
+  %q1 = vector.load %query[%token, 1, %channel] : view<[%tokens]x4x128xbf16> -> vector<4xbf16>
+  %q2 = vector.load %query[%token, 2, %channel] : view<[%tokens]x4x128xbf16> -> vector<4xbf16>
+  %q3 = vector.load %query[%token, 3, %channel] : view<[%tokens]x4x128xbf16> -> vector<4xbf16>
+  %low = vector.concat<0> %q0, %q1 : vector<4xbf16>, vector<4xbf16> -> vector<8xbf16>
+  %high = vector.concat<0> %q2, %q3 : vector<4xbf16>, vector<4xbf16> -> vector<8xbf16>
+  %packed = vector.concat<0> %low, %high : vector<8xbf16>, vector<8xbf16> -> vector<16xbf16>
+  func.return %packed : vector<16xbf16>
+}
+
+func.def inline @qwen4exp_qsa_score_head(%query: vector<4xbf16>, %key: vector<4xbf16>) -> (f32) {
+  %zero = scalar.constant 0.0 : f32
+  %zeros = vector.splatf 0.0 : vector<2xf32>
+  %pairs = func.call pure @llm.arithmetic.bf16_dot_pairs_4(%query, %key, %zeros) : (vector<4xbf16>, vector<4xbf16>, vector<2xf32>) -> (vector<2xf32>)
+  %partial = vector.reduce<addf> %pairs, %zero : vector<2xf32>, f32
+  %dot = kernel.subgroup.reduce<addf> %partial : f32
+  %score = scalar.maxnumf %dot, %zero : f32
+  func.return %score : f32
+}
+
+func.def inline @qwen4exp_qsa_score_emit(%position: index, %row: index, %block: index, %tile_rows: index, %block_capacity: index, %leader: i1, %query: vector<16xbf16>, %key: vector<4xbf16>, %scores: buffer) {
+  %zero = scalar.constant 0.0 : f32
+  %one = index.constant 1 : index
+  %four = index.constant 4 : index
+  %budget = index.constant 512 : index
+  %visible = index.add %position, %one : index
+  %complete = index.div %visible, %four : index
+  %sparse = index.cmp ugt, %complete, %budget : index
+  %causal = index.cmp ult, %block, %complete : index
+  %live = scalar.andi %sparse, %causal : i1
+  scf.if %live {
+    %q0 = vector.slice %query[0] : vector<16xbf16> -> vector<4xbf16>
+    %q1 = vector.slice %query[4] : vector<16xbf16> -> vector<4xbf16>
+    %q2 = vector.slice %query[8] : vector<16xbf16> -> vector<4xbf16>
+    %q3 = vector.slice %query[12] : vector<16xbf16> -> vector<4xbf16>
+    %h0 = func.call @qwen4exp_qsa_score_head(%q0, %key) : (vector<4xbf16>, vector<4xbf16>) -> (f32)
+    %h1 = func.call @qwen4exp_qsa_score_head(%q1, %key) : (vector<4xbf16>, vector<4xbf16>) -> (f32)
+    %h2 = func.call @qwen4exp_qsa_score_head(%q2, %key) : (vector<4xbf16>, vector<4xbf16>) -> (f32)
+    %h3 = func.call @qwen4exp_qsa_score_head(%q3, %key) : (vector<4xbf16>, vector<4xbf16>) -> (f32)
+    %s0 = scalar.addf %zero, %h0 : f32
+    %s1 = scalar.addf %s0, %h1 : f32
+    %s2 = scalar.addf %s1, %h2 : f32
+    %s3 = scalar.addf %s2, %h3 : f32
+    scf.if %leader {
       %origin = index.constant 0 : offset
-      %query_view = buffer.view %queries[%origin] : buffer -> view<[%tokens]x4x128xbf16>
-      %logical = index.mul %block, %c4 : index
-      %physical_token = func.call @qwen4exp_qsa_physical_token(%rows, %resident_row, %logical) : (buffer, index, index) -> (index)
-      %physical_block = index.div %physical_token, %c4 : index
-      %cache_origin = func.call @qwen4exp_qsa_cache_origin(%rows, %resident_row, %index_origin) : (buffer, index, offset) -> (offset)
-      %pool = config.get @loom_port.model.context_capacity : index
-      %physical_blocks = index.div %pool, %c4 : index
-      %block_view = buffer.view %arena[%cache_origin] : buffer -> view<[%physical_blocks]x128xbf16>
-      %score_view = buffer.view %scores[%origin] : buffer -> view<[%query_capacity]x[%block_capacity]xf32>
-      %key = vector.load %block_view[%physical_block, %channel] : view<[%physical_blocks]x128xbf16> -> vector<4xbf16>
-      %c0v = vector.splatf 0.0 : vector<2xf32>
-      %c0 = scalar.constant 0.0 : f32
-      %score = scf.for %head = [%c0_index to %c4 step %c1](%accumulator = %c0 : f32) -> (f32) {
-        %query = vector.load %query_view[%token, %head, %channel] : view<[%tokens]x4x128xbf16> -> vector<4xbf16>
-        %pairs = vector.dot2f %query, %key, %c0v : vector<4xbf16>, vector<4xbf16>, vector<2xf32>
-        %partial = vector.reduce<addf> %pairs, %c0 : vector<2xf32>, f32
-        %dot = kernel.subgroup.reduce<addf> %partial : f32
-        %positive = scalar.maxnumf %dot, %c0 : f32
-        %next = scalar.addf %accumulator, %positive : f32
-        scf.yield %next : f32
+      %output_row = index.assume %row [lt(%row, %tile_rows)] : index
+      %score_view = buffer.view %scores[%origin] : buffer -> view<[%tile_rows]x[%block_capacity]xf32>
+      view.store %s3, %score_view[%output_row, %block] : f32, view<[%tile_rows]x[%block_capacity]xf32>
+    }
+  }
+  func.return
+}
+
+// One packet-row interval contained in a single span. Keep the original
+// BF16 dot2, subgroup reduction, per-head ReLU and head-add order. The same
+// key value can now feed up to four query rows before advancing.
+func.def inline @qwen4exp_qsa_score_span(%row: index, %token: index, %members: index, %position: index, %resident: index, %key_worker: index, %key_workers: index, %index_origin: offset, %rows: buffer, %queries: buffer, %arena: buffer, %scores: buffer) {
+  %tokens = config.get @loom_port.model.token_capacity : index
+  %capacity = config.get @loom_port.model.context_capacity : index
+  %query_capacity, %output_bytes, %workspace_bytes = func.call pure @qwen4exp_qsa_score_layout(%tokens, %capacity) : (index, index) -> (index, offset, offset)
+  %zero = index.constant 0 : index
+  %four = index.constant 4 : index
+  %budget = index.constant 512 : index
+  %block_capacity = index.div %capacity, %four : index
+  %visible = index.add %position, %members : index
+  %complete_value = index.div %visible, %four : index
+  %complete = index.assume %complete_value [range(%complete_value, 0, %block_capacity)] : index
+  %sparse = index.cmp ugt, %complete, %budget : index
+  scf.if %sparse {
+    %lane = kernel.subgroup.lane.id : index
+    %channel = index.mul %lane, %four : index
+    %cache_origin = func.call @qwen4exp_qsa_cache_origin(%rows, %resident, %index_origin) : (buffer, index, offset) -> (offset)
+    %block_view = buffer.view %arena[%cache_origin] : buffer -> view<[%block_capacity]x128xbf16>
+    %leader = index.cmp eq, %lane, %zero : index
+    %query0 = func.call @qwen4exp_qsa_score_query(%tokens, %token, %channel, %queries) : (index, index, index, buffer) -> (vector<16xbf16>)
+    %member1 = index.constant 1 : index
+    %has1 = index.cmp ugt, %members, %member1 : index
+    %query1 = scf.if %has1 -> (vector<16xbf16>) {
+      %qi = index.add %token, %member1 : index
+      %q = func.call @qwen4exp_qsa_score_query(%tokens, %qi, %channel, %queries) : (index, index, index, buffer) -> (vector<16xbf16>)
+      scf.yield %q : vector<16xbf16>
+    } else {
+      scf.yield %query0 : vector<16xbf16>
+    }
+    %member2 = index.constant 2 : index
+    %has2 = index.cmp ugt, %members, %member2 : index
+    %query2 = scf.if %has2 -> (vector<16xbf16>) {
+      %qi = index.add %token, %member2 : index
+      %q = func.call @qwen4exp_qsa_score_query(%tokens, %qi, %channel, %queries) : (index, index, index, buffer) -> (vector<16xbf16>)
+      scf.yield %q : vector<16xbf16>
+    } else {
+      scf.yield %query0 : vector<16xbf16>
+    }
+    %member3 = index.constant 3 : index
+    %has3 = index.cmp ugt, %members, %member3 : index
+    %query3 = scf.if %has3 -> (vector<16xbf16>) {
+      %qi = index.add %token, %member3 : index
+      %q = func.call @qwen4exp_qsa_score_query(%tokens, %qi, %channel, %queries) : (index, index, index, buffer) -> (vector<16xbf16>)
+      scf.yield %q : vector<16xbf16>
+    } else {
+      scf.yield %query0 : vector<16xbf16>
+    }
+    scf.for %block = [%key_worker to %complete step %key_workers] {
+      %logical = index.mul %block, %four : index
+      %physical_token = func.call @qwen4exp_qsa_physical_token(%rows, %resident, %logical) : (buffer, index, index) -> (index)
+      %physical_block = index.div %physical_token, %four : index
+      %key = vector.load %block_view[%physical_block, %channel] : view<[%block_capacity]x128xbf16> -> vector<4xbf16>
+      func.call @qwen4exp_qsa_score_emit(%position, %row, %block, %query_capacity, %block_capacity, %leader, %query0, %key, %scores) : (index, index, index, index, index, i1, vector<16xbf16>, vector<4xbf16>, buffer)
+      scf.if %has1 {
+        %member_position = index.add %position, %member1 : index
+        %member_row = index.add %row, %member1 : index
+        func.call @qwen4exp_qsa_score_emit(%member_position, %member_row, %block, %query_capacity, %block_capacity, %leader, %query1, %key, %scores) : (index, index, index, index, index, i1, vector<16xbf16>, vector<4xbf16>, buffer)
       }
-      %leader = index.cmp eq, %lane, %c0_index : index
-      scf.if %leader {
-        view.store %score, %score_view[%row, %block] : f32, view<[%query_capacity]x[%block_capacity]xf32>
+      scf.if %has2 {
+        %member_position = index.add %position, %member2 : index
+        %member_row = index.add %row, %member2 : index
+        func.call @qwen4exp_qsa_score_emit(%member_position, %member_row, %block, %query_capacity, %block_capacity, %leader, %query2, %key, %scores) : (index, index, index, index, index, i1, vector<16xbf16>, vector<4xbf16>, buffer)
+      }
+      scf.if %has3 {
+        %member_position = index.add %position, %member3 : index
+        %member_row = index.add %row, %member3 : index
+        func.call @qwen4exp_qsa_score_emit(%member_position, %member_row, %block, %query_capacity, %block_capacity, %leader, %query3, %key, %scores) : (index, index, index, index, index, i1, vector<16xbf16>, vector<4xbf16>, buffer)
+      }
+    }
+  }
+  func.return
+}
+
+// Mixed windows fall back to one member at a time. A common packed span
+// start proves the intervening queries share both the cache and position base.
+kernel.def target(@llm.platform.target.wave32) @qwen4exp_qsa_score_blocks_cohort(%tile_rows: index, %cohort: index) {
+  %capacity = config.get @loom_port.model.context_capacity : index
+  %four = index.constant 4 : index
+  %blocks = index.div %capacity, %four : index
+  %threads = index.constant 32 : index
+  %one = index.constant 1 : index
+  %row_limit = index.constant 16 : index
+  %round = index.sub %cohort, %one : index
+  %rounded = index.add %tile_rows, %round : index
+  %groups = index.div %rounded, %cohort : index
+  %row_workers = index.min %groups, %row_limit : index
+  %owners = index.max %row_workers, %one : index
+  %units = target.execution.unit.count : index
+  %key_workers = func.call pure @llm.epoch.recurrent_token_workers(%blocks, %owners, %units) : (index, index, index) -> (index)
+  kernel.launch.config workgroups(%key_workers, %row_workers, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%cohort_arg: index, %query_begin_arg: index, %index_origin: offset, %span: buffer, %mapping: buffer, %rows: buffer, %queries: buffer, %arena: buffer, %scores: buffer) {
+  %tokens = config.get @loom_port.model.token_capacity : index
+  %capacity = config.get @loom_port.model.context_capacity : index
+  %query_capacity, %output_bytes, %workspace_bytes = func.call pure @qwen4exp_qsa_score_layout(%tokens, %capacity) : (index, index) -> (index, offset, offset)
+  %end = func.call @llm.epoch.recurrent_token_count(%span, %tokens) : (buffer, index) -> (index)
+  %query_begin = index.assume %query_begin_arg [range(%query_begin_arg, 0, %tokens)] : index
+  %live_rows = func.call pure @llm.attention.score_tile_rows(%end, %query_begin, %query_capacity) : (index, index, index) -> (index)
+  %cohort = index.assume %cohort_arg [range(%cohort_arg, 1, 4)] : index
+  %one = index.constant 1 : index
+  %row_worker = kernel.workgroup.id<y> : index
+  %row_workers = kernel.workgroup.count<y> : index
+  %key_worker = kernel.workgroup.id<x> : index
+  %key_workers = kernel.workgroup.count<x> : index
+  %first_row = index.mul %row_worker, %cohort : index
+  %row_step = index.mul %row_workers, %cohort : index
+  scf.for %row = [%first_row to %live_rows step %row_step] {
+    %token_value = index.add %query_begin, %row : index
+    %token = index.assume %token_value [lt(%token_value, %tokens)] : index
+    %position, %resident, %begin, %first = func.call @qwen4exp_qsa_token_binding(%mapping, %token) : (buffer, index) -> (index, index, index, index)
+    %room = index.sub %live_rows, %row : index
+    %members = index.min %room, %cohort : index
+    %multiple = index.cmp ugt, %members, %one : index
+    %shared_span = scf.if %multiple -> (i1) {
+      %distance = index.sub %members, %one : index
+      %last_value = index.add %token, %distance : index
+      %last = index.assume %last_value [lt(%last_value, %tokens)] : index
+      %last_position, %last_resident, %last_begin, %last_first = func.call @qwen4exp_qsa_token_binding(%mapping, %last) : (buffer, index) -> (index, index, index, index)
+      %same = index.cmp eq, %begin, %last_begin : index
+      scf.yield %same : i1
+    } else {
+      %yes = scalar.constant true : i1
+      scf.yield %yes : i1
+    }
+    scf.if %shared_span {
+      func.call @qwen4exp_qsa_score_span(%row, %token, %members, %position, %resident, %key_worker, %key_workers, %index_origin, %rows, %queries, %arena, %scores) : (index, index, index, index, index, index, index, offset, buffer, buffer, buffer, buffer)
+    } else {
+      %limit = index.add %row, %members : index
+      scf.for %member = [%row to %limit step %one] {
+        %member_token0 = index.add %query_begin, %member : index
+        %member_token = index.assume %member_token0 [lt(%member_token0, %tokens)] : index
+        %member_position, %member_resident, %member_begin, %member_first = func.call @qwen4exp_qsa_token_binding(%mapping, %member_token) : (buffer, index) -> (index, index, index, index)
+        func.call @qwen4exp_qsa_score_span(%member, %member_token, %one, %member_position, %member_resident, %key_worker, %key_workers, %index_origin, %rows, %queries, %arena, %scores) : (index, index, index, index, index, index, index, offset, buffer, buffer, buffer, buffer)
       }
     }
   }
@@ -305,6 +461,64 @@ func.def inline @qwen4exp_qsa_histogram_candidates(%source: buffer, %origin: off
   func.return
 }
 
+// Near the sparse boundary each wave reads adjacent scores. A narrow radix
+// histogram avoids clearing and scanning thousands of bins for a few scores
+// per lane, and still leaves ties to the ordered selector below.
+func.def inline @qwen4exp_qsa_striped_threshold(%source: buffer, %origin: offset, %capacity: index, %complete: index, %threads: index) -> (i32, i32) {
+  %zero = index.constant 0 : index
+  %eight = index.constant 8 : index
+  %bits = index.constant 32 : index
+  %bins = index.constant 256 : index
+  %shared = index.constant 0 : offset
+  %histogram_bytes = index.constant 1024 : offset
+  %state_bytes = index.constant 16 : offset
+  %histogram = buffer.alloca<workgroup> align(16) %histogram_bytes : buffer
+  %state = buffer.alloca<workgroup> align(16) %state_bytes : buffer
+  %keys = buffer.view %source[%origin] : buffer -> view<[%capacity]xi32>
+  %counts = buffer.view %histogram[%shared] : buffer -> view<256xi32>
+  %thread = kernel.workitem.id<x> : index
+  %zero32 = scalar.constant 0 : i32
+  %one32 = scalar.constant 1 : i32
+  %wanted = scalar.constant 512 : i32
+  %all = scalar.constant -1 : i32
+  %digit_mask = scalar.constant 255 : i32
+  %unused_bits, %threshold, %ties, %unused_count = scf.while(%before_bits = %bits : index, %before_prefix = %zero32 : i32, %before_rank = %wanted : i32, %before_count = %zero32 : i32) -> (index, i32, i32, i32) {
+    %has_bits = index.cmp ugt, %before_bits, %zero : index
+    %partial = scalar.cmpi ne, %before_rank, %before_count : i32
+    %more = scalar.andi %has_bits, %partial : i1
+    scf.condition %more, %before_bits, %before_prefix, %before_rank, %before_count : i1, index, i32, i32, i32
+  } do(%old_bits: index, %prefix: i32, %rank: i32, %old_count: i32) {
+    %next_bits = index.sub %old_bits, %eight : index
+    %shift = index.cast %next_bits : index to i32
+    %low_bits = scalar.shli %digit_mask, %shift : i32
+    %high_bits = scalar.shli %all, %shift : i32
+    %prefix_mask = scalar.xori %high_bits, %low_bits : i32
+    scf.for %bin = [%thread to %bins step %threads] {
+      view.store %zero32, %counts[%bin] : i32, view<256xi32>
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    scf.for %position = [%thread to %complete step %threads] {
+      %key = view.load %keys[%position] : view<[%capacity]xi32> -> i32
+      %leading = scalar.andi %key, %prefix_mask : i32
+      %matches = scalar.cmpi eq, %leading, %prefix : i32
+      scf.if %matches {
+        %shifted = scalar.shrui %key, %shift : i32
+        %digit = scalar.andi %shifted, %digit_mask : i32
+        %bin_value = index.cast %digit : i32 to index
+        %bin = index.assume %bin_value [range(%bin_value, 0, 255)] : index
+        view.atomic.reduce<addi> %one32, %counts[%bin] {ordering = relaxed, scope = workgroup} : i32, view<256xi32>
+      }
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %digit, %next_rank, %next_count = func.call @qwen4exp_qsa_histogram_rank(%histogram, %state, %bins, %threads, %rank) : (buffer, buffer, index, index, i32) -> (i32, i32, i32)
+    %value = scalar.shli %digit, %shift : i32
+    %next_prefix = scalar.ori %prefix, %value : i32
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    scf.yield %next_bits, %next_prefix, %next_rank, %next_count : index, i32, i32, i32
+  }
+  func.return %threshold, %ties : i32, i32
+}
+
 // Sampling only places the first histogram window; every causal key is counted.
 // Clipped winning bins repeat over the full range. Refinement retains the
 // winning prefix and its remaining rank, using bounded LDS candidates when
@@ -449,7 +663,7 @@ kernel.def target(@llm.platform.target.wave32) @qwen4exp_qsa_select_blocks(%tile
   %threads = func.call pure @qwen4exp_qsa_histogram_threads(%query_capacity) : (index) -> (index)
   %end = func.call @llm.epoch.recurrent_token_count(%span, %tokens) : (buffer, index) -> (index)
   %query_begin = index.assume %query_begin_arg [range(%query_begin_arg, 0, %tokens)] : index
-  %rows = func.call pure @qwen4exp_qsa_tile_rows(%end, %query_begin, %query_capacity) : (index, index, index) -> (index)
+  %rows = func.call pure @llm.attention.score_tile_rows(%end, %query_begin, %query_capacity) : (index, index, index) -> (index)
   %worker = kernel.workgroup.id<x> : index
   %workers = kernel.workgroup.count<x> : index
   scf.for %row = [%worker to %rows step %workers] {
@@ -481,7 +695,16 @@ kernel.def target(@llm.platform.target.wave32) @qwen4exp_qsa_select_blocks(%tile
     scf.if %sparse {
       %row_elements = index.mul %row, %blocks : index
       %score_origin = index.scale %row_elements, %element_bytes : index, offset -> offset
-      %threshold, %ties_needed = func.call @qwen4exp_qsa_histogram_threshold(%scores, %score_origin, %blocks, %complete, %threads) : (buffer, offset, index, index, index) -> (i32, i32)
+      %loads_per_thread = index.constant 4 : index
+      %striped_limit = index.mul %threads, %loads_per_thread : index
+      %striped = index.cmp ule, %complete, %striped_limit : index
+      %threshold, %ties_needed = scf.if %striped -> (i32, i32) {
+        %key, %ties = func.call @qwen4exp_qsa_striped_threshold(%scores, %score_origin, %blocks, %complete, %threads) : (buffer, offset, index, index, index) -> (i32, i32)
+        scf.yield %key, %ties : i32, i32
+      } else {
+        %key, %ties = func.call @qwen4exp_qsa_histogram_threshold(%scores, %score_origin, %blocks, %complete, %threads) : (buffer, offset, index, index, index) -> (i32, i32)
+        scf.yield %key, %ties : i32, i32
+      }
       %chunk_size = index.mul %threads, %chunk_width : index
       %thread_begin = index.mul %thread, %chunk_width : index
       %unused_ties, %unused_selected = scf.for %chunk = [%c0_index to %complete step %chunk_size](%seen_ties = %c0 : i32, %seen_selected = %c0 : i32) -> (i32, i32) {

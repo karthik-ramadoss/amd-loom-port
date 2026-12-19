@@ -57,6 +57,13 @@ bool EmitRequestAdapters(std::string_view source_name,
 
   std::set<std::string> protected_bindings(protected_names.begin(),
                                            protected_names.end());
+  for (const auto &name : analysis.lossless_output_omissions) {
+    if (globals.strings.count(name))
+      return Fail(source_name,
+                  "lossless output option collides with a template global",
+                  diagnostic);
+    protected_bindings.insert(name);
+  }
   protected_bindings.insert(workers.begin(), workers.end());
   protected_bindings.insert(adaptation_selector.protected_bindings.begin(),
                             adaptation_selector.protected_bindings.end());

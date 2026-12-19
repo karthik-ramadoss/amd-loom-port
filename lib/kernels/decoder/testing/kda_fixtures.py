@@ -118,6 +118,7 @@ def emit(
     position,
     separate=False,
     benchmark=False,
+    positions=(),
 ):
     pack, seed, consts = helper.pack, helper.seed, helper.consts
     weights = series(3 * heads * width * taps, 1)
@@ -147,22 +148,29 @@ def emit(
         history = list(struct.unpack(f"<{len(history)}f", pack("f", history)))
         state = list(struct.unpack(f"<{len(state)}f", pack("f", state)))
     data = inputs(rows, heads, width)
-    result, next_history, next_state = golden(
-        (count, position),
-        rows,
-        heads,
-        width,
-        taps,
-        data,
-        weights,
-        a,
-        bias,
-        norm,
-        history,
-        state,
-    )
+    descriptors = [(count, value) for value in (positions or (position,))]
+    next_history, next_state = history, state
+    for descriptor in descriptors:
+        result, next_history, next_state = golden(
+            descriptor,
+            rows,
+            heads,
+            width,
+            taps,
+            data,
+            weights,
+            a,
+            bias,
+            norm,
+            next_history,
+            next_state,
+        )
+        next_history = list(
+            struct.unpack(f"<{len(next_history)}f", pack("f", next_history))
+        )
+        next_state = list(struct.unpack(f"<{len(next_state)}f", pack("f", next_state)))
     initial = {
-        "control": pack("i", [count, position]),
+        "control": pack("i", [word for desc in descriptors for word in desc]),
         **{key: pack("f", values) for key, values in data.items()},
         "weights": pack("f", weights),
         "a": pack("f", a),
@@ -194,7 +202,7 @@ def emit(
     seed(out, name + ".init", initial)
     seed(out, name + ".expected", {**initial, **expected})
     signature = ", ".join(f"%{key}: buffer" for key in initial)
-    out.add(f"command.def @{name}.actual() launch({signature}) {{")
+    out.add(f"command.def public @{name}.actual() launch({signature}) {{")
     consts(out, rows=rows, heads=heads, width=width, taps=taps)
     out.add(
         f"  %epsilon = scalar.constant {EPS} : f32\n"
@@ -207,7 +215,6 @@ def emit(
         state_origin = 40 + len(history) * 4
         out.add(
             "  %zero = index.constant 0 : offset\n"
-            "  %control_origin = index.constant 20 : offset\n"
             "  %history_origin = index.constant 20 : offset\n"
             f"  %state_origin = index.constant {state_origin} : offset"
         )
@@ -232,13 +239,15 @@ def emit(
             + [f"view<[{views[key]}]xf32>" for key in ("a", "bias", "norm")]
             + ["buffer"] * 3
         )
-        out.add(
-            "  template.apply<@llm.decoder.kda_separate>(%rows, %heads, %width, %taps, "
-            "%channels, %conv_channels, %epsilon, %lower, %control, %q, %k, %v, "
-            "%decay, %beta, %gate, %conv_q_view, %conv_k_view, %conv_v_view, "
-            "%control_origin, %history_origin, %state_origin, %a_view, %bias_view, "
-            f"%norm_view, %arena, %arena, %output) : ({', '.join(types)})"
-        )
+        for step in range(len(descriptors)):
+            out.add(f"  %control{step} = index.constant {20 + 8 * step} : offset")
+            out.add(
+                "  template.apply<@llm.decoder.kda_separate>(%rows, %heads, %width, %taps, "
+                "%channels, %conv_channels, %epsilon, %lower, %control, %q, %k, %v, "
+                "%decay, %beta, %gate, %conv_q_view, %conv_k_view, %conv_v_view, "
+                f"%control{step}, %history_origin, %state_origin, %a_view, %bias_view, "
+                f"%norm_view, %arena, %arena, %output) : ({', '.join(types)})"
+            )
     else:
         args = ", ".join("%" + arg for arg in BUFFERS)
         types = ", ".join(["index"] * 4 + ["f32"] * 2 + ["buffer"] * len(BUFFERS))
@@ -289,7 +298,21 @@ def main():
     emit(out, helper, "kda_prefill", 4, 2, 7, 4, 3, 0)
     emit(out, helper, "kda_decode", 1, 2, 7, 4, 1, 3)
     emit(out, helper, "kda_continuation", 3, 2, 65, 3, 2, 2)
+    emit(out, helper, "kda_vector_prefill", 4, 2, 64, 3, 4, 0, separate=True)
     emit(out, helper, "kda_full_wave_decode", 1, 1, 128, 4, 1, 2)
+    emit(
+        out,
+        helper,
+        "kda_decode_reset_replay",
+        1,
+        2,
+        64,
+        3,
+        1,
+        0,
+        separate=True,
+        positions=(0, 1, 2, 0, 1),
+    )
     emit(out, helper, "kda_empty", 2, 1, 5, 2, 0, 0)
     emit(out, helper, "kda_invalid_count", 2, 1, 5, 2, 3, 0)
     emit(out, helper, "kda_invalid_position", 2, 1, 5, 2, 1, -1)

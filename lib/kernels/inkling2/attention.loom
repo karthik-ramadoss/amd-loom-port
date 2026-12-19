@@ -1,5 +1,7 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
+func.decl pure @llm.arithmetic.mul_add(%a: f32, %b: f32, %c: f32) -> (f32)
+
 // Inkling NoPE attention. Full layers scale Q and relative Q by the
 // position-dependent temperature. Sliding-window layers use unit scale.
 func.decl @llm.experts.active(%rows: index, %multiplier: index, %row: index, %count: buffer) -> (i1)
@@ -111,24 +113,32 @@ kernel.def @llm.inkling2.publish_kv(%T: index) {
   kernel.return
 }
 
-kernel.def @llm.inkling2.attend(%T: index) {
-  %heads = index.constant 24 : index
-  %one = index.constant 1 : index
-  %threads = index.constant 128 : index
-  kernel.launch.config workgroups(%heads, %T, %one) workgroup_size(%threads, %one, %one) : index
-} launch(%T0: index, %capacity: index, %pool: index, %window: index, %key_origin: offset, %value_origin: offset, %map_origin: offset, %control_origin: offset, %count: buffer, %epoch: buffer, %map: buffer, %query: buffer, %relative: buffer, %table: buffer, %sink: buffer, %cache: buffer, %output: buffer) {
+// Vulkan reduces a head within one wave by giving each lane four adjacent values.
+config.def @llm.platform.attention.inkling2_packed_head = 0 : index
+
+config.def @llm.platform.attention.inkling2_packed_decode = 0 : index
+
+template.decl @inkling2.attend_body(%packet: index, %splits: index, %T0: index, %capacity: index, %pool: index, %window: index, %key_origin: offset, %value_origin: offset, %map_origin: offset, %control_origin: offset, %count: buffer, %epoch: buffer, %map: buffer, %query: buffer, %relative: buffer, %table: buffer, %sink: buffer, %cache: buffer, %output: buffer)
+
+template.def<@inkling2.attend_body> @inkling2_attend_body(%packet: index, %splits: index, %T0: index, %capacity: index, %pool: index, %window: index, %key_origin: offset, %value_origin: offset, %map_origin: offset, %control_origin: offset, %count: buffer, %epoch: buffer, %map: buffer, %query: buffer, %relative: buffer, %table: buffer, %sink: buffer, %cache: buffer, %output: buffer) {
   %T = index.assume %T0 [range(%T0, 1, 512)] : index
   %r0 = kernel.workgroup.id<y> : index
+  %s0 = kernel.workgroup.id<z> : index
+  %split = index.assume %s0 [lt(%s0, %splits)] : index
   %h0 = kernel.workgroup.id<x> : index
   %l0 = kernel.workitem.id<x> : index
   %row = index.assume %r0 [lt(%r0, %T)] : index
   %head = index.assume %h0 [range(%h0, 0, 23)] : index
-  %lane = index.assume %l0 [range(%l0, 0, 127)] : index
   %origin = index.constant 0 : offset
   %zero = index.constant 0 : index
   %one = index.constant 1 : index
   %three = index.constant 3 : index
   %H = index.constant 128 : index
+  %threads = index.div %H, %packet : index
+  %lane = index.assume %l0 [lt(%l0, %threads)] : index
+  %h_last = index.sub %H, %packet : index
+  %head_base = index.mul %lane, %packet : index
+  %component = index.assume %head_base [le(%head_base, %h_last), multiple_of(%head_base, %packet)] : index
   %extent = index.constant 1024 : index
   %relative_width = index.constant 16 : index
   %zero_f = scalar.constant 0.0 : f32
@@ -138,7 +148,13 @@ kernel.def @llm.inkling2.attend(%T: index) {
   %valid, %position = func.call @llm.decoder.position(%row, %T, %capacity, %control_origin, %epoch) : (index, index, index, offset, buffer) -> (i1, index)
   %live = scalar.andi %active, %valid : i1
   %out = buffer.view %output[%origin] : buffer -> view<[%T]x24x128xf32>
-  %result = scf.if %live -> (f32) {
+  %empty = vector.splatf 0.0 : vector<[%packet]xf32>
+  %partitioned = index.cmp ugt, %splits, %one : index
+  %first = index.cmp eq, %split, %zero : index
+  // Count the attention sink exactly once. A zero max is safe in each
+  // partition because the combined softmax includes a zero-score sink.
+  %initial_z = scf.select %first, %one_f, %zero_f : f32
+  %max_value, %sum, %accumulator = scf.if %live -> (f32, f32, vector<[%packet]xf32>) {
     %q = buffer.view %query[%origin] : buffer -> view<[%T]x24x128xf32>
     %r = buffer.view %relative[%origin] : buffer -> view<[%T]x24x16xf32>
     %bias = buffer.view %table[%origin] : buffer -> view<1024x16xf32>
@@ -147,8 +163,10 @@ kernel.def @llm.inkling2.attend(%T: index) {
     %vc = buffer.view %cache[%value_origin] : buffer -> view<[%pool]x1024xf16>
     %sink_value = view.load %sinks[%row, %head] : view<[%T]x24xf32> -> f32
     %kh = index.div %head, %three : index
-    %c0 = index.madd %kh, %H, %lane : index
-    %column = index.assume %c0 [range(%c0, 0, 1023)] : index
+    %c0 = index.madd %kh, %H, %component : index
+    %cache_width = index.constant 1024 : index
+    %cache_last = index.sub %cache_width, %packet : index
+    %column = index.assume %c0 [le(%c0, %cache_last), multiple_of(%c0, %packet)] : index
     %end = index.add %position, %one : index
     %local = index.cmp ne, %window, %zero : index
     %floor = index.constant 8192 : index
@@ -169,41 +187,89 @@ kernel.def @llm.inkling2.attend(%T: index) {
     } else {
       scf.yield %one_f : f32
     }
-    %query_value = view.load %q[%row, %head, %lane] : view<[%T]x24x128xf32> -> f32
-    %qv = scalar.mulf %query_value, %tau : f32
+    %query_value = vector.load %q[%row, %head, %component] : view<[%T]x24x128xf32> -> vector<[%packet]xf32>
+    %temperature = vector.splat %tau : vector<[%packet]xf32>
+    %qv = scf.if %partitioned -> (vector<[%packet]xf32>) {
+      %scaled_tau = scalar.mulf %tau, %scale : f32
+      %scaled_temperature = vector.splat %scaled_tau : vector<[%packet]xf32>
+      %scaled = vector.mulf %query_value, %scaled_temperature : vector<[%packet]xf32>
+      scf.yield %scaled : vector<[%packet]xf32>
+    } else {
+      %unscaled = vector.mulf %query_value, %temperature : vector<[%packet]xf32>
+      scf.yield %unscaled : vector<[%packet]xf32>
+    }
+    %relative_lane = index.cmp ult, %lane, %relative_width : index
+    %relative_query = scf.if %relative_lane -> (f32) {
+      %relative_component = index.assume %lane [range(%lane, 0, 15)] : index
+      %rv = view.load %r[%row, %head, %relative_component] : view<[%T]x24x16xf32> -> f32
+      %scaled = scalar.mulf %rv, %tau : f32
+      scf.yield %scaled : f32
+    } else {
+      scf.yield %zero_f : f32
+    }
+    %scalar_packet = index.cmp eq, %packet, %one : index
     // Clamp before subtraction, following the shared attention core's gfx11
     // schedule-safe window formulation.
     %requested = scf.select %local, %window, %end : index
     %shorter = index.cmp ult, %requested, %end : index
     %retained = scf.select %shorter, %requested, %end : index
     %start = index.sub %end, %retained : index
+    %split_round = index.sub %splits, %one : index
+    %rounded = index.add %retained, %split_round : index
+    %chunk = index.div %rounded, %splits : index
+    %begin0 = index.madd %split, %chunk, %start : index
+    %finish0 = index.add %begin0, %chunk : index
+    %begin = index.min %begin0, %end : index
+    %finish = index.min %finish0, %end : index
     // All lanes share max/denominator; each lane owns one value component.
-    %maximum, %denominator, %numerator = scf.for %k0 = [%start to %end step %one](%m = %zero_f : f32, %z = %one_f : f32, %a = %zero_f : f32) -> (f32, f32, f32) {
-      %logical = index.assume %k0 [range(%k0, 0, 32767), lt(%k0, %capacity)] : index
+    %maximum, %denominator, %numerator = scf.for %k0 = [%begin to %finish step %one](%m = %zero_f : f32, %z = %initial_z : f32, %a = %empty : vector<[%packet]xf32>) -> (f32, f32, vector<[%packet]xf32>) {
+      // Absolute cache positions use the full export context range. The
+      // relative table below is indexed only by guarded distance.
+      %logical = index.assume %k0 [range(%k0, 0, 4194303), lt(%k0, %capacity)] : index
       %p = func.call @qwen38_kv_position(%capacity, %map, %map_origin, %logical, %pool) : (index, buffer, offset, index, index) -> (index)
       %physical = index.assume %p [range(%p, 0, 4194303), lt(%p, %pool)] : index
-      %k16 = view.load %kc[%physical, %column] : view<[%pool]x1024xf16> -> f16
-      %k = scalar.extf %k16 : f16 to f32
-      %product = scalar.mulf %qv, %k : f32
-      %dot = kernel.workgroup.reduce<addf> %product : f32
+      %k16 = vector.load %kc[%physical, %column] : view<[%pool]x1024xf16> -> vector<[%packet]xf16>
+      %k = vector.extf %k16 : vector<[%packet]xf16> to vector<[%packet]xf32>
+      %products = vector.mulf %qv, %k : vector<[%packet]xf32>
+      %partial = scf.if %scalar_packet -> (f32) {
+        %single = vector.extract %products[%zero] : vector<[%packet]xf32> -> f32
+        scf.yield %single : f32
+      } else {
+        %sum = vector.reduce<addf> %products, %zero_f : vector<[%packet]xf32>, f32
+        scf.yield %sum : f32
+      }
       %distance0 = index.sub %position, %logical : index
       %near = index.cmp ult, %distance0, %extent : index
-      %relative_lane = index.cmp ult, %lane, %relative_width : index
-      %has_bias = scalar.andi %near, %relative_lane : i1
-      %term = scf.if %has_bias -> (f32) {
-        %distance = index.assume %distance0 [range(%distance0, 0, 1023)] : index
-        %component = index.assume %lane [range(%lane, 0, 15)] : index
-        %rv = view.load %r[%row, %head, %component] : view<[%T]x24x16xf32> -> f32
-        %bv = view.load %bias[%distance, %component] : view<1024x16xf32> -> f32
-        %scaled_rv = scalar.mulf %rv, %tau : f32
-        %v = scalar.mulf %scaled_rv, %bv : f32
-        scf.yield %v : f32
+      %relative_term = scf.if %near -> (f32) {
+        %term = scf.if %relative_lane -> (f32) {
+          %distance = index.assume %distance0 [range(%distance0, 0, 1023)] : index
+          %relative_component = index.assume %lane [range(%lane, 0, 15)] : index
+          %bv = view.load %bias[%distance, %relative_component] : view<1024x16xf32> -> f32
+          %v = scalar.mulf %relative_query, %bv : f32
+          scf.yield %v : f32
+        } else {
+          scf.yield %zero_f : f32
+        }
+        scf.yield %term : f32
       } else {
         scf.yield %zero_f : f32
       }
-      %relative_dot = kernel.workgroup.reduce<addf> %term : f32
-      %scaled_dot = scalar.mulf %dot, %scale : f32
-      %biased = scalar.addf %scaled_dot, %relative_dot : f32
+      %biased = scf.if %partitioned -> (f32) {
+        %lane_score = scalar.addf %partial, %relative_term : f32
+        %reduced = kernel.workgroup.reduce<addf> %lane_score : f32
+        scf.yield %reduced : f32
+      } else {
+        %dot = kernel.workgroup.reduce<addf> %partial : f32
+        %relative_dot = scf.if %near -> (f32) {
+          %reduced = kernel.workgroup.reduce<addf> %relative_term : f32
+          scf.yield %reduced : f32
+        } else {
+          scf.yield %zero_f : f32
+        }
+        %scaled_dot = scalar.mulf %dot, %scale : f32
+        %combined = scalar.addf %scaled_dot, %relative_dot : f32
+        scf.yield %combined : f32
+      }
       %score = scalar.subf %biased, %sink_value : f32
       %next_m = scalar.maxnumf %m, %score : f32
       %old_delta = scalar.subf %m, %next_m : f32
@@ -212,17 +278,160 @@ kernel.def @llm.inkling2.attend(%T: index) {
       %weight = scalar.expf<afn> %new_delta : f32
       %old_z = scalar.mulf %z, %old_weight : f32
       %next_z = scalar.addf %old_z, %weight : f32
-      %v16 = view.load %vc[%physical, %column] : view<[%pool]x1024xf16> -> f16
-      %v = scalar.extf %v16 : f16 to f32
-      %old_a = scalar.mulf %a, %old_weight : f32
-      %next_a = scalar.fmaf %weight, %v, %old_a : f32
-      scf.yield %next_m, %next_z, %next_a : f32, f32, f32
+      %v16 = vector.load %vc[%physical, %column] : view<[%pool]x1024xf16> -> vector<[%packet]xf16>
+      %v = vector.extf %v16 : vector<[%packet]xf16> to vector<[%packet]xf32>
+      %weights = vector.splat %weight : vector<[%packet]xf32>
+      %old_weights = vector.splat %old_weight : vector<[%packet]xf32>
+      %old_a = vector.mulf %a, %old_weights : vector<[%packet]xf32>
+      %next_a = scf.if %scalar_packet -> (vector<[%packet]xf32>) {
+        %scalar_v = vector.extract %v[%zero] : vector<[%packet]xf32> -> f32
+        %scalar_old_a = vector.extract %old_a[%zero] : vector<[%packet]xf32> -> f32
+        %acc = func.call pure @llm.arithmetic.mul_add(%weight, %scalar_v, %scalar_old_a) : (f32, f32, f32) -> (f32)
+        %packed = vector.splat %acc : vector<[%packet]xf32>
+        scf.yield %packed : vector<[%packet]xf32>
+      } else {
+        %weighted = vector.mulf %v, %weights : vector<[%packet]xf32>
+        %acc = vector.addf %old_a, %weighted : vector<[%packet]xf32>
+        scf.yield %acc : vector<[%packet]xf32>
+      }
+      scf.yield %next_m, %next_z, %next_a : f32, f32, vector<[%packet]xf32>
     }
-    %value = scalar.divf %numerator, %denominator : f32
-    scf.yield %value : f32
+    scf.yield %maximum, %denominator, %numerator : f32, f32, vector<[%packet]xf32>
   } else {
-    scf.yield %zero_f : f32
+    scf.yield %zero_f, %initial_z, %empty : f32, f32, vector<[%packet]xf32>
   }
-  view.store %result, %out[%row, %head, %lane] : f32, view<[%T]x24x128xf32>
+  scf.if %partitioned {
+    %partial_out = buffer.view %output[%origin] : buffer -> view<[%T]x24x[%splits]x132xf32>
+    vector.store %accumulator, %partial_out[%row, %head, %split, %component] : vector<[%packet]xf32>, view<[%T]x24x[%splits]x132xf32>
+    %first_lane = index.cmp eq, %lane, %zero : index
+    scf.if %first_lane {
+      view.store %max_value, %partial_out[%row, %head, %split, 128] : f32, view<[%T]x24x[%splits]x132xf32>
+      view.store %sum, %partial_out[%row, %head, %split, 129] : f32, view<[%T]x24x[%splits]x132xf32>
+    }
+  } else {
+    %divisor = vector.splat %sum : vector<[%packet]xf32>
+    %result = vector.divf %accumulator, %divisor : vector<[%packet]xf32>
+    vector.store %result, %out[%row, %head, %component] : vector<[%packet]xf32>, view<[%T]x24x128xf32>
+  }
+  template.return
+}
+
+kernel.def @llm.inkling2.attend(%T: index) {
+  %heads = index.constant 24 : index
+  %one = index.constant 1 : index
+  %threads = index.constant 128 : index
+  kernel.launch.config workgroups(%heads, %T, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%T0: index, %capacity: index, %pool: index, %window: index, %key_origin: offset, %value_origin: offset, %map_origin: offset, %control_origin: offset, %count: buffer, %epoch: buffer, %map: buffer, %query: buffer, %relative: buffer, %table: buffer, %sink: buffer, %cache: buffer, %output: buffer) {
+  %packet = index.constant 1 : index
+  %splits = index.constant 1 : index
+  template.apply<@inkling2.attend_body>(%packet, %splits, %T0, %capacity, %pool, %window, %key_origin, %value_origin, %map_origin, %control_origin, %count, %epoch, %map, %query, %relative, %table, %sink, %cache, %output) : (index, index, index, index, index, index, offset, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   kernel.return
+}
+
+// Contiguous four-component packets fit a head in one 32-lane group.
+// Keep the group size static so score reductions stay within the wave.
+kernel.def @llm.inkling2.attend_packed(%T: index) {
+  %heads = index.constant 24 : index
+  %one = index.constant 1 : index
+  %threads = index.constant 32 : index
+  kernel.launch.config workgroups(%heads, %T, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%T0: index, %capacity: index, %pool: index, %window: index, %key_origin: offset, %value_origin: offset, %map_origin: offset, %control_origin: offset, %count: buffer, %epoch: buffer, %map: buffer, %query: buffer, %relative: buffer, %table: buffer, %sink: buffer, %cache: buffer, %output: buffer) {
+  %packet = index.constant 4 : index
+  %splits = index.constant 1 : index
+  template.apply<@inkling2.attend_body>(%packet, %splits, %T0, %capacity, %pool, %window, %key_origin, %value_origin, %map_origin, %control_origin, %count, %epoch, %map, %query, %relative, %table, %sink, %cache, %output) : (index, index, index, index, index, index, offset, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+// Give singleton decode enough waves to distribute the cache across CUs.
+kernel.def @llm.inkling2.attend_split(%T: index, %splits: index) {
+  %heads = index.constant 24 : index
+  %one = index.constant 1 : index
+  %threads = index.constant 32 : index
+  kernel.launch.config workgroups(%heads, %T, %splits) workgroup_size(%threads, %one, %one) : index
+} launch(%T0: index, %partitions: index, %capacity: index, %pool: index, %window: index, %key_origin: offset, %value_origin: offset, %map_origin: offset, %control_origin: offset, %count: buffer, %epoch: buffer, %map: buffer, %query: buffer, %relative: buffer, %table: buffer, %sink: buffer, %cache: buffer, %output: buffer) {
+  %packet = index.constant 4 : index
+  template.apply<@inkling2.attend_body>(%packet, %partitions, %T0, %capacity, %pool, %window, %key_origin, %value_origin, %map_origin, %control_origin, %count, %epoch, %map, %query, %relative, %table, %sink, %cache, %output) : (index, index, index, index, index, index, offset, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+// Fold the small stack of partial states by rescaling to the largest logit.
+kernel.def @llm.inkling2.combine_split(%T: index) {
+  %heads = index.constant 24 : index
+  %one = index.constant 1 : index
+  %threads = index.constant 32 : index
+  kernel.launch.config workgroups(%heads, %T, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%T: index, %splits: index, %partial: buffer, %output: buffer) {
+  %h = kernel.workgroup.id<x> : index
+  %r = kernel.workgroup.id<y> : index
+  %l = kernel.workitem.id<x> : index
+  %head = index.assume %h [range(%h, 0, 23)] : index
+  %row = index.assume %r [lt(%r, %T)] : index
+  %lane = index.assume %l [range(%l, 0, 31)] : index
+  %four = index.constant 4 : index
+  %base = index.mul %lane, %four : index
+  %column = index.assume %base [range(%base, 0, 124), multiple_of(%base, 4)] : index
+  %origin = index.constant 0 : offset
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %zero_f = scalar.constant 0.0 : f32
+  %empty = vector.splatf 0.0 : vector<4xf32>
+  %states = buffer.view %partial[%origin] : buffer -> view<[%T]x24x[%splits]x132xf32>
+  %out = buffer.view %output[%origin] : buffer -> view<[%T]x24x128xf32>
+  %maximum = scf.for %s = [%zero to %splits step %one](%acc = %zero_f : f32) -> (f32) {
+    %m = view.load %states[%row, %head, %s, 128] : view<[%T]x24x[%splits]x132xf32> -> f32
+    %next = scalar.maxnumf %acc, %m : f32
+    scf.yield %next : f32
+  }
+  %denom, %numerator = scf.for %s = [%zero to %splits step %one](%z = %zero_f : f32, %a = %empty : vector<4xf32>) -> (f32, vector<4xf32>) {
+    %m = view.load %states[%row, %head, %s, 128] : view<[%T]x24x[%splits]x132xf32> -> f32
+    %d = view.load %states[%row, %head, %s, 129] : view<[%T]x24x[%splits]x132xf32> -> f32
+    %v = vector.load %states[%row, %head, %s, %column] : view<[%T]x24x[%splits]x132xf32> -> vector<4xf32>
+    %delta = scalar.subf %m, %maximum : f32
+    %weight = scalar.expf<afn> %delta : f32
+    %weighted_d = scalar.mulf %d, %weight : f32
+    %next_z = scalar.addf %z, %weighted_d : f32
+    %weights = vector.splat %weight : vector<4xf32>
+    %weighted_v = vector.mulf %v, %weights : vector<4xf32>
+    %next_a = vector.addf %a, %weighted_v : vector<4xf32>
+    scf.yield %next_z, %next_a : f32, vector<4xf32>
+  }
+  %divisor = vector.splat %denom : vector<4xf32>
+  %result = vector.divf %numerator, %divisor : vector<4xf32>
+  vector.store %result, %out[%row, %head, %column] : vector<4xf32>, view<[%T]x24x128xf32>
+  kernel.return
+}
+
+template.decl @llm.inkling2.relative_attention_route(%packed: index, %packed_decode: index, %T: index, %capacity: index, %pool: index, %window: index, %key_origin: offset, %value_origin: offset, %map_origin: offset, %control_origin: offset, %count: buffer, %epoch: buffer, %map: buffer, %query: buffer, %relative: buffer, %table: view<1024x16xf32>, %sink: buffer, %cache: buffer, %output: buffer)
+
+template.def<@llm.inkling2.relative_attention_route> @inkling2_relative_attention(%packed: index, %packed_decode: index, %T: index, %capacity: index, %pool: index, %window: index, %key_origin: offset, %value_origin: offset, %map_origin: offset, %control_origin: offset, %count: buffer, %epoch: buffer, %map: buffer, %query: buffer, %relative: buffer, %table: view<1024x16xf32>, %sink: buffer, %cache: buffer, %output: buffer) {
+  kernel.launch @llm.inkling2.attend[%T](%T, %capacity, %pool, %window, %key_origin, %value_origin, %map_origin, %control_origin, %count, %epoch, %map, %query, %relative, %table, %sink, %cache, %output) : [index](index, index, index, index, offset, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, view<1024x16xf32>, buffer, buffer, buffer)
+  template.return
+}
+
+template.def<@llm.inkling2.relative_attention_route> priority(10) @inkling2_relative_attention_packed(%packed: index, %packed_decode: index, %T: index, %capacity: index, %pool: index, %window: index, %key_origin: offset, %value_origin: offset, %map_origin: offset, %control_origin: offset, %count: buffer, %epoch: buffer, %map: buffer, %query: buffer, %relative: buffer, %table: view<1024x16xf32>, %sink: buffer, %cache: buffer, %output: buffer) where [ne(%packed, 0)] {
+  kernel.launch @llm.inkling2.attend_packed[%T](%T, %capacity, %pool, %window, %key_origin, %value_origin, %map_origin, %control_origin, %count, %epoch, %map, %query, %relative, %table, %sink, %cache, %output) : [index](index, index, index, index, offset, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, view<1024x16xf32>, buffer, buffer, buffer)
+  template.return
+}
+
+// Native packed scheduling is restricted to singleton decode.
+template.def<@llm.inkling2.relative_attention_route> priority(20) @inkling2_relative_attention_packed_decode(%packed: index, %packed_decode: index, %T: index, %capacity: index, %pool: index, %window: index, %key_origin: offset, %value_origin: offset, %map_origin: offset, %control_origin: offset, %count: buffer, %epoch: buffer, %map: buffer, %query: buffer, %relative: buffer, %table: view<1024x16xf32>, %sink: buffer, %cache: buffer, %output: buffer) where [eq(%T, 1), ne(%packed_decode, 0)] {
+  %splits = index.constant 16 : index
+  %head_state = index.constant 3168 : index
+  %words_per_row = index.mul %splits, %head_state : index
+  %words = index.mul %T, %words_per_row : index
+  %word = index.constant 4 : offset
+  %bytes = index.scale %words, %word : index, offset -> offset
+  %partial = buffer.alloca<global> align(256) %bytes : buffer
+  kernel.launch @llm.inkling2.attend_split[%T, %splits](%T, %splits, %capacity, %pool, %window, %key_origin, %value_origin, %map_origin, %control_origin, %count, %epoch, %map, %query, %relative, %table, %sink, %cache, %partial) : [index, index](index, index, index, index, index, offset, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, view<1024x16xf32>, buffer, buffer, buffer)
+  kernel.launch @llm.inkling2.combine_split[%T](%T, %splits, %partial, %output) : [index](index, index, buffer, buffer)
+  template.return
+}
+
+template.decl @llm.inkling2.relative_attention(%T: index, %capacity: index, %pool: index, %window: index, %key_origin: offset, %value_origin: offset, %map_origin: offset, %control_origin: offset, %count: buffer, %epoch: buffer, %map: buffer, %query: buffer, %relative: buffer, %table: view<1024x16xf32>, %sink: buffer, %cache: buffer, %output: buffer)
+
+template.def<@llm.inkling2.relative_attention> @inkling2_relative_attention_dispatch(%T: index, %capacity: index, %pool: index, %window: index, %key_origin: offset, %value_origin: offset, %map_origin: offset, %control_origin: offset, %count: buffer, %epoch: buffer, %map: buffer, %query: buffer, %relative: buffer, %table: view<1024x16xf32>, %sink: buffer, %cache: buffer, %output: buffer) {
+  %packed = config.get @llm.platform.attention.inkling2_packed_head : index
+  %packed_decode = config.get @llm.platform.attention.inkling2_packed_decode : index
+  template.apply<@llm.inkling2.relative_attention_route>(%packed, %packed_decode, %T, %capacity, %pool, %window, %key_origin, %value_origin, %map_origin, %control_origin, %count, %epoch, %map, %query, %relative, %table, %sink, %cache, %output) : (index, index, index, index, index, index, offset, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, view<1024x16xf32>, buffer, buffer, buffer)
+  template.return
 }

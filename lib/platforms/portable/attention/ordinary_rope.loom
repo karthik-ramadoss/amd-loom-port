@@ -1,0 +1,35 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// Opt-in for full-width, unscaled NeoX Q/K normalization. The stock
+// generated table is command rodata and cannot become a launch binding
+// in the portable command schedule. Derive the same frequencies from
+// the caller's resolved log step. Publishers that already own a device
+// table may bind it directly to the portable kernel.
+config.decl @loom_port.model.head_size : index
+
+func.decl pure @llm.attention.descriptor_cache_plane_bytes(%capacity: index, %pool: index, %stride: offset) -> (offset)
+
+func.decl pure @llm.attention.kv_plane_origins(%layer: index, %plane_bytes: offset, %base: offset) -> (offset, offset)
+
+kernel.decl @llm.portable.rope.publish(%rows: index, %QH$11: index, %KH$12: index) launch(%H: index, %C: index, %QH$15: index, %KH$16: index, %capacity: index, %pool: index, %pairs: index, %interleaved: i1, %normalize: i1, %epsilon: f32, %use_table: i1, %step: f32, %stride: offset, %ko: offset, %vo: offset, %mo: offset, %co: offset, %fo: offset, %control: buffer, %map: buffer, %q: buffer, %k: buffer, %v: buffer, %q_gamma: buffer, %k_gamma: buffer, %frequencies: buffer, %query: buffer, %cache: buffer)
+
+template.decl @llm.decoder.prepare_attention(%variant: index, %layer: index, %rows: index, %control_origin: offset, %capacity: index, %qwidth: index, %kv: index, %qh: index, %kh: index, %layers: index, %pool: index, %cache_base: offset, %map_origin: offset, %rope_step: f32, %epsilon: f32, %parameters: buffer, %q: buffer, %k: buffer, %v: buffer, %query: buffer, %count: buffer, %epoch: buffer, %map: buffer, %cache: buffer)
+
+template.def<@llm.decoder.prepare_attention> priority(10) @llm_portable_prepare_attention_neox(%variant: index, %layer: index, %rows: index, %control_origin: offset, %capacity: index, %qwidth: index, %kv: index, %qh: index, %kh: index, %layers: index, %pool: index, %cache_base: offset, %map_origin: offset, %rope_step: f32, %epsilon: f32, %parameters: buffer, %q: buffer, %k: buffer, %v: buffer, %query: buffer, %count: buffer, %epoch: buffer, %map: buffer, %cache: buffer) where [eq(%variant, 2)] {
+  %H = config.get @loom_port.model.head_size : index
+  %two = index.constant 2 : index
+  %pairs = index.div %H, %two : index
+  %origin = index.constant 0 : offset
+  %half_bytes = index.constant 2 : offset
+  %normalize = scalar.constant true : i1
+  %neox = scalar.constant false : i1
+  %use_table = scalar.constant false : i1
+  %q_gamma = command.parameter %parameters, "blk.{}.attn_q_norm.weight"[%layer] : view<[%H]xf32>
+  %k_gamma = command.parameter %parameters, "blk.{}.attn_k_norm.weight"[%layer] : view<[%H]xf32>
+  %stride = index.scale %kv, %half_bytes : index, offset -> offset
+  %plane = func.call pure @llm.attention.descriptor_cache_plane_bytes(%capacity, %pool, %stride) : (index, index, offset) -> (offset)
+  %ko, %vo = func.call pure @llm.attention.kv_plane_origins(%layer, %plane, %cache_base) : (index, offset, offset) -> (offset, offset)
+  kernel.launch @llm.portable.rope.publish[%rows, %qh, %kh](%H, %rows, %qh, %kh, %capacity, %pool, %pairs, %neox, %normalize, %epsilon, %use_table, %rope_step, %stride, %ko, %vo, %map_origin, %control_origin, %origin, %epoch, %map, %q, %k, %v, %q_gamma, %k_gamma, %q, %query, %cache) : [index, index, index](index, index, index, index, index, index, index, i1, i1, f32, i1, f32, offset, offset, offset, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, view<[%H]xf32>, view<[%H]xf32>, buffer, buffer, buffer)
+  template.return
+}

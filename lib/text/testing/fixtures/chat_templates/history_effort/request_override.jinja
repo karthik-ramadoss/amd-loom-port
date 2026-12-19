@@ -1,0 +1,51 @@
+{# Copyright 2026 AMD ROCm™ Software
+   SPDX-License-Identifier: MIT #}
+{%- set modes = ['xhigh', 'medium', 'low', 'extended'] -%}
+{%- set thinking_default = 'xhigh' -%}
+{%- set state = namespace(rows=[], effort='', thinking=true) -%}
+{%- for row in messages -%}
+  {%- set raw = row.content.split('{REASON:')[1].split('}')[0]
+                 if row.role == 'user' and '{REASON:' in row.content else '' -%}
+  {%- set key = raw[1:] if raw.startswith('i') else raw -%}
+  {%- if raw and key in modes -%}
+    {%- set marker = '{REASON:' + raw + '}' -%}
+    {%- set state.rows = state.rows + [{'role': row.role, 'content': row.content.replace(marker, '') | trim}] -%}
+    {%- if raw.startswith('i') -%}
+      {%- set state.effort = raw[1:] -%}
+      {%- set state.thinking = false -%}
+    {%- else -%}
+      {%- set state.effort = raw -%}
+      {%- set state.thinking = true -%}
+    {%- endif -%}
+  {%- else -%}
+    {%- set state.rows = state.rows + [row] -%}
+  {%- endif -%}
+{%- endfor -%}
+{%- set messages = state.rows -%}
+{%- if state.effort -%}
+  {%- set reasoning_effort = state.effort -%}
+  {%- set enable_thinking = state.thinking -%}
+{%- endif -%}
+{%- set instruction = '' -%}
+{%- if enable_thinking is undefined or enable_thinking is true -%}
+  {%- set resolved = reasoning_effort | default(thinking_default) -%}
+  {%- if resolved not in modes -%}{{- raise_exception('unsupported effort') -}}{%- endif -%}
+  {%- set instruction = 'think:' + resolved -%}
+{%- endif -%}
+{%- if enable_thinking is false -%}
+  {%- set resolved = reasoning_effort | default('medium') -%}
+  {%- if resolved not in modes -%}{{- raise_exception('unsupported effort') -}}{%- endif -%}
+  {%- set instruction = 'answer:' + resolved -%}
+{%- endif -%}
+{{- '<options>' + instruction + '</options>' -}}
+{%- for row in messages -%}
+  {{- '<turn>' + row.role + ':' -}}
+  {%- if row.role == 'assistant' -%}
+    {{- '<think>' + (row.reasoning_content | default('')) + '</think>' -}}
+  {%- endif -%}
+  {{- row.content + '</turn>' -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+  {{- '<turn>assistant:<think>' -}}
+  {%- if enable_thinking is false -%}{{- '</think>' -}}{%- endif -%}
+{%- endif -%}

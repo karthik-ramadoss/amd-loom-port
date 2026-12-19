@@ -14,6 +14,7 @@ filegroup(
     name = "attention_sources",
     srcs = [
         "attention.loom",
+        "//lib/kernels/elementwise:portable_arithmetic.loom",
         "//lib/kernels/decoder:implementation_sources",
         "//lib/kernels/experts:common.loom",
     ],
@@ -23,6 +24,7 @@ filegroup(
     name = "convolution_sources",
     srcs = [
         "convolution.loom",
+        "//lib/kernels/elementwise:portable_arithmetic.loom",
         "//lib/kernels/convolution:shortconv3.loom",
     ],
 )
@@ -31,6 +33,7 @@ filegroup(
     name = "controller_sources",
     srcs = [
         "controller.loom",
+        "//lib/kernels/elementwise:portable_arithmetic.loom",
         "//lib/kernels/projection:block32.loom",
         "//lib/kernels/normalization:rmsnorm_row.loom",
         "//lib/kernels/experts:common.loom",

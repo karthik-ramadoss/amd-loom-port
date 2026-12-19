@@ -18,6 +18,7 @@ filegroup(
         "//lib/programs/projection:matrix_sources",
         "//lib/programs/decoder:attention_workspace.loom",
         "//lib/programs/decoder:scaled_attention_sources",
+        "//lib/programs/decoder:qk_rope_store_sources",
         "//lib/programs/output:last_greedy.loom",
         "//lib/programs/output:configured_norm.loom",
         "//lib/serving:model_config.loom",

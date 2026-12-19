@@ -1,0 +1,236 @@
+# Copyright 2026 AMD ROCm™ Software
+# SPDX-License-Identifier: MIT
+
+load("@rules_python//python:defs.bzl", "py_test")
+load("//build_tools:loom_merge.bzl", "loom_merge")
+
+package(default_visibility = ["//visibility:private"])
+
+genrule(
+    name = "fixture",
+    testonly = True,
+    srcs = ["fixture.py"],
+    outs = [
+        "portable_expert_commands.loom",
+        "portable_expert_kernels.loom",
+        "portable_expert_targets_spirv.loom",
+    ],
+    cmd = "$(LOOM_PORT_PYTHON) $(location fixture.py) $(location portable_expert_commands.loom) $(location portable_expert_kernels.loom) $(location portable_expert_targets_spirv.loom)",
+)
+
+_COMMON_TOOLS = [
+    "@hrx_system//loom/src/loom/tools/loom-link",
+    "@hrx_system//loom/src/loom/tools/loom-compile",
+]
+
+_COMMON_INPUTS = [
+    ":portable_expert_commands.loom",
+    ":portable_expert_kernels.loom",
+    "//lib/platforms/portable/experts:grouped_generic.loom",
+    "//lib/kernels/experts:common.loom",
+    "//lib/kernels/experts:grouped_half_epilogue.loom",
+    "//lib/kernels/experts:mxfp4.loom",
+    "//lib/kernels/projection:q8_values.loom",
+    "//lib/kernels/projection:q5k_codec.loom",
+]
+
+py_test(
+    name = "offline_test",
+    srcs = ["offline_test.py"],
+    args = select({
+        "@hrx_system//loom/config/arch:spirv": ["$(rootpath %s)" % label for label in _COMMON_TOOLS + [
+            "@@hrx++http_archive+spirv_tools//:spirv-val",
+            "@@hrx++http_archive+spirv_tools//:spirv-dis",
+            ":portable_expert_commands.loom",
+            ":portable_expert_kernels.loom",
+            ":portable_expert_targets_spirv.loom",
+            "//lib/platforms/portable/experts:grouped_generic.loom",
+            "//lib/kernels/experts:common.loom",
+            "//lib/kernels/projection:q8_values.loom",
+            "//lib/kernels/projection:q5k_codec.loom",
+            "//lib/kernels/experts:mxfp4.loom",
+            "//lib/kernels/experts:grouped_half_epilogue.loom",
+        ]] + ["--spirv"],
+        "//conditions:default": ["$(rootpath %s)" % label for label in _COMMON_TOOLS + [
+            ":portable_expert_commands.loom",
+            ":portable_expert_kernels.loom",
+            "//lib/platforms/portable/experts:targets_amdgpu.loom",
+            "//lib/platforms/portable/experts:grouped_generic.loom",
+            "//lib/kernels/experts:common.loom",
+            "//lib/kernels/projection:q8_values.loom",
+            "//lib/kernels/projection:q5k_codec.loom",
+            "//lib/kernels/experts:mxfp4.loom",
+            "//lib/kernels/experts:grouped_half_epilogue.loom",
+        ]] + ["--amdgpu"],
+    }),
+    data = _COMMON_TOOLS + _COMMON_INPUTS + select({
+        "@hrx_system//loom/config/arch:spirv": [
+            "@@hrx++http_archive+spirv_tools//:spirv-val",
+            "@@hrx++http_archive+spirv_tools//:spirv-dis",
+            ":portable_expert_targets_spirv.loom",
+        ],
+        "//conditions:default": ["//lib/platforms/portable/experts:targets_amdgpu.loom"],
+    }),
+    main = "offline_test.py",
+)
+
+_HELPERS = "//lib/platforms/portable/attention/testing:fixture.py"
+
+_MMA = "//lib/platforms/portable/experts:mma.loom"
+
+_Q8 = "//lib/kernels/projection:q8_values.loom"
+
+genrule(
+    name = "mma_fixture",
+    testonly = True,
+    srcs = [
+        "mma_fixture.py",
+        _HELPERS,
+        _MMA,
+    ],
+    outs = ["portable_moe_mma_checks.loom"],
+    cmd = "PYTHONDONTWRITEBYTECODE=1 $(LOOM_PORT_PYTHON) $(location mma_fixture.py) $(location %s) $(location %s) $@" % (_HELPERS, _MMA),
+)
+
+_MMA_INPUTS = [
+    "@hrx_system//loom/src/loom/tools/loom-link",
+    "//lib/loom_port:reflect_parameters",
+    "@hrx_system//loom/src/loom/tools/loom-compile",
+    "//lib/platforms/portable/experts:targets_amdgpu.loom",
+    ":mma_fixture",
+    "//lib/kernels/experts/testing:mxfp4_decode_residual_packed_fixtures",
+    "//lib/kernels/experts:mxfp4_biased.loom",
+    "//lib/kernels/experts:pack_split_q8.loom",
+    "//lib/kernels/quantization:split_q8.loom",
+    "//lib/programs/ffn:mxfp4_biased_experts.loom",
+    "//lib/kernels/experts:mxfp4.loom",
+    "//lib/platforms/portable/experts:cooperative",
+    "//lib/kernels/experts:common.loom",
+    "//lib/kernels/experts:grouped_half_epilogue.loom",
+    _Q8,
+]
+
+_MMA_SPIRV = [
+    "@@hrx++http_archive+spirv_tools//:spirv-val",
+    "@@hrx++http_archive+spirv_tools//:spirv-dis",
+    "//lib/platforms/portable/attention:targets_spirv",
+]
+
+_INDEXED_EXPERTS = "//lib/kernels/experts:all_sources"
+
+py_test(
+    name = "mma_offline_test",
+    srcs = ["mma_offline_test.py"],
+    args = ["$(rootpath %s)" % label for label in _MMA_INPUTS] + [
+        "$(rootpaths %s)" % _INDEXED_EXPERTS,
+    ] + select({
+        "@hrx_system//loom/config/arch:spirv": ["$(rootpath %s)" % label for label in _MMA_SPIRV] + ["--spirv"],
+        "//conditions:default": [],
+    }),
+    data = _MMA_INPUTS + [_INDEXED_EXPERTS] + select({
+        "@hrx_system//loom/config/arch:spirv": _MMA_SPIRV,
+        "//conditions:default": [],
+    }),
+)
+
+genrule(
+    name = "decode_fixture",
+    testonly = True,
+    srcs = [
+        "decode_fixture.py",
+        "mma_fixture.py",
+        "//lib/programs/projection/testing/matrix:canonical_fixtures.py",
+        "//lib/programs/projection/testing:fixture_config.py",
+        "//lib/programs/projection/testing/matrix:preparation_subjects_fixtures.py",
+        "//tools/bench:fixture_support.py",
+    ],
+    outs = ["portable_moe_decode_checks.loom"],
+    cmd = "PYTHONDONTWRITEBYTECODE=1 $(LOOM_PORT_PYTHON) $(location decode_fixture.py) $@ .",
+)
+
+_DIRECT = "//lib/programs/ffn:direct_routed_sources"
+
+_DECODE_TOOLS = [
+    "@hrx_system//loom/src/loom/tools/loom-link",
+    "//lib/loom_port:reflect_parameters",
+    "@hrx_system//loom/src/loom/tools/loom-compile",
+]
+
+_DECODE_INPUTS = [
+    ":decode_fixture",
+    "//lib/platforms/portable/experts:implementation",
+    "//lib/kernels/experts:grouped_geometry.loom",
+    "//lib/programs/ffn:routed_selection.loom",
+]
+
+_DECODE_AMD = "//lib/platforms/portable/experts:targets_amdgpu.loom"
+
+_DECODE_SPIRV = [
+    "//lib/platforms/spirv:targets.loom",
+    "@@hrx++http_archive+spirv_tools//:spirv-val",
+    "@@hrx++http_archive+spirv_tools//:spirv-dis",
+]
+
+py_test(
+    name = "decode_offline_test",
+    srcs = ["decode_offline_test.py"],
+    args = ["$(rootpath %s)" % label for label in _DECODE_TOOLS + _DECODE_INPUTS] + [
+        "$(rootpath %s)" % _DECODE_AMD,
+        "$(rootpaths %s)" % _DIRECT,
+    ] + select({
+        "@hrx_system//loom/config/arch:spirv": ["--spirv"] + ["$(rootpath %s)" % label for label in _DECODE_SPIRV],
+        "//conditions:default": [],
+    }),
+    data = _DECODE_TOOLS + _DECODE_INPUTS + [
+        _DIRECT,
+        _DECODE_AMD,
+    ] + select({
+        "@hrx_system//loom/config/arch:spirv": _DECODE_SPIRV,
+        "//conditions:default": [],
+    }),
+)
+
+_SITU_TOOLS = [
+    "@hrx_system//loom/src/loom/tools/loom-link",
+    "//lib/loom_port:reflect_parameters",
+    "@hrx_system//loom/src/loom/tools/loom-compile",
+] + _MMA_SPIRV
+
+_SITU_PRODUCTS = [
+    "//lib/kernels/experts:compressed_f32.loom",
+    "//lib/kernels/experts:situ_decode_rows.loom",
+    "//lib/platforms/portable/experts:compressed_mma.loom",
+    "//lib/platforms/portable/experts:situ_decode.loom",
+    "//lib/platforms/portable/projection:codecs.loom",
+    "//lib/programs/ffn:direct_situ_experts_sources",
+    "//lib/programs/ffn:scaled_situ_experts_sources",
+    "//lib/programs/projection:matrix_sources",
+    "//lib/programs/projection:packed_sources",
+    "//lib/programs/projection:prepared_rows_sources",
+]
+
+loom_merge(
+    name = "situ_portable_provider",
+    testonly = True,
+    srcs = _SITU_PRODUCTS,
+)
+
+_SITU_INPUTS = [
+    ":situ_portable_provider",
+    "//lib/kernels/experts/testing:compressed_mma_fixtures",
+    "//lib/kernels/experts/testing:direct_situ_fixtures",
+]
+
+py_test(
+    name = "situ_offline_test",
+    srcs = ["situ_offline_test.py"],
+    args = ["$(rootpath %s)" % label for label in _SITU_TOOLS] + [
+        "$(rootpaths %s)" % label
+        for label in _SITU_INPUTS
+    ],
+    data = _SITU_TOOLS + _SITU_INPUTS,
+    target_compatible_with = select({
+        "@hrx_system//loom/config/arch:spirv": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)

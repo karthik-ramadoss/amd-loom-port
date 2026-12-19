@@ -16,7 +16,6 @@ _CXXOPTS = select({
 
 cc_binary(
     name = "reflect_parameters",
-    testonly = True,
     srcs = ["//lib/loom_port/testing:reflect_parameters.cc"],
     cxxopts = _CXXOPTS,
     visibility = ["//visibility:public"],
@@ -99,6 +98,7 @@ iree_cc_library(
         "architectures/ffn_binding.cc",
         "architectures/ffn_binding.h",
         "architectures/ordinary_decoder.cc",
+        "architectures/mistral5.cc",
         "architectures/semantic_hooks.cc",
         "architectures/ordinary_decoder.h",
         "configuration_internal.h",
@@ -128,7 +128,10 @@ iree_cc_library(
 
 iree_cc_library(
     name = "configuration",
-    srcs = ["configuration.cc"],
+    srcs = [
+        "configuration.cc",
+        "configuration_internal.h",
+    ],
     cxxopts = _CXXOPTS,
     visibility = [
         "//lib/architectures/d1:__pkg__",
@@ -268,6 +271,7 @@ cc_test(
         ":architecture_selection",
         ":configuration",
         ":configuration_fixture",
+        ":gguf_numerical_builder",
         "//lib/loom_port/testing:gemma3_fixture",
         "//lib/loom_port/testing:qwen2_fixture",
         "//lib/loom_port/testing:qwen3_fixture",
@@ -396,13 +400,28 @@ cc_test(
 
 iree_cc_library(
     name = "platforms",
-    srcs = ["platforms.cc"],
+    srcs = ["platforms.cc"] + select({
+        "@hrx_system//runtime/config/hal:driver_vulkan": ["vulkan_capabilities.cc"],
+        "//conditions:default": [],
+    }),
     cxxopts = _CXXOPTS,
+    local_defines = select({
+        "@hrx_system//runtime/config/hal:driver_vulkan": ["LOOM_PORT_VULKAN_DISCOVERY"],
+        "//conditions:default": [],
+    }),
     visibility = ["//tools/loom-port:__pkg__"],
     deps = [
         ":architecture_types",
         "//lib/serving:library_resources",
-    ],
+    ] + select({
+        "@hrx_system//runtime/config/hal:driver_vulkan": [
+            "@hrx_system//runtime/src/iree/base",
+            "@hrx_system//runtime/src/iree/hal/driver/vulkan",
+            "@hrx_system//runtime/src/iree/hal/driver/vulkan:headers",
+            "@hrx_system//runtime/src/iree/hal/driver/vulkan/util:libvulkan",
+        ],
+        "//conditions:default": [],
+    }),
 )
 
 # Numerical selection/linking has no package compiler or tokenizer dependency.
@@ -860,7 +879,10 @@ cc_test(
     size = "small",
     srcs = ["//lib/loom_port/testing:minicpm3_configuration_test.cc"],
     copts = _CXXOPTS,
-    defines = ["LOOM_PORT_MINICPM3_REAL_ASSETS=1"] if real else [],
+    defines = (["LOOM_PORT_MINICPM3_REAL_ASSETS=1"] if real else []) + select({
+        "@hrx_system//loom/config/arch:spirv": ["LOOM_PORT_TEST_HAS_SPIRV"],
+        "//conditions:default": [],
+    }),
     linkstatic = True,
     tags = ["manual"] if real else [],
     deps = [
@@ -913,6 +935,7 @@ iree_cc_library(
 [cc_test(
     name = name,
     size = "small",
+    timeout = None if real else "moderate",
     srcs = ["//lib/loom_port/testing:mellum_configuration_test.cc"],
     copts = _CXXOPTS,
     defines = ["LOOM_PORT_MELLUM_REAL_ASSETS=1"] if real else [],
@@ -1162,6 +1185,10 @@ cc_test(
     size = "small",
     srcs = ["//lib/loom_port/testing:deepseek2_configuration_test.cc"],
     copts = _CXXOPTS,
+    defines = select({
+        "@hrx_system//loom/config/arch:spirv": ["LOOM_PORT_TEST_HAS_SPIRV"],
+        "//conditions:default": [],
+    }),
     linkstatic = True,
     deps = [
         ":configuration",
@@ -1184,5 +1211,26 @@ cc_test(
         "//lib/loom_port/testing:bailingmoe3_fixture",
         "//tools/model:model_descriptor",
         "@googletest//:gtest_main",
+    ],
+)
+
+cc_binary(
+    name = "portable_model_facts",
+    testonly = True,
+    srcs = ["//lib/platforms/portable/testing:model_facts.cc"],
+    cxxopts = _CXXOPTS,
+    visibility = ["//lib/platforms/portable/testing:__pkg__"],
+    deps = [
+        ":architecture_selection",
+        ":configuration",
+        ":configuration_fixture",
+        ":native_linking",
+        ":platforms",
+        ":schedule_router",
+        "//lib/loom_port/testing:gemma3_fixture",
+        "//lib/loom_port/testing:qwen3_fixture",
+        "//lib/loom_port/testing:qwen3moe_fixture",
+        "@hrx_system//loom/binding/c:loomc",
+        "@hrx_system//loom/binding/c/target/amdgpu",
     ],
 )

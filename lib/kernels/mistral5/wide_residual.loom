@@ -1,0 +1,386 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+func.decl @llm.decoder.active_row(%row: index, %rows: index, %count: buffer) -> (i1)
+
+func.def inline @llm.mistral5.sigmoid(%x: f32) -> (f32) {
+  %one = scalar.constant 1.0 : f32
+  %zero = scalar.constant 0.0 : f32
+  %magnitude = scalar.absf %x : f32
+  %negative = scalar.negf %magnitude : f32
+  %e = scalar.expf<afn> %negative : f32
+  %denominator = scalar.addf %one, %e : f32
+  %positive = scalar.cmpf oge, %x, %zero : f32
+  %numerator = scf.select %positive, %one, %e : f32
+  %result = scalar.divf %numerator, %denominator : f32
+  func.return %result : f32
+}
+
+func.def inline @llm.mistral5.read_scale(%baked: i1, %stream: index, %weights: buffer) -> (f32) {
+  %origin = index.constant 0 : offset
+  %view = buffer.view %weights[%origin] : buffer -> view<3xf32>
+  %value = view.load %view[%stream] : view<3xf32> -> f32
+  %scale = scf.if %baked -> (f32) {
+    scf.yield %value : f32
+  } else {
+    %decoded = func.call @llm.mistral5.sigmoid(%value) : (f32) -> (f32)
+    scf.yield %decoded : f32
+  }
+  func.return %scale : f32
+}
+
+// The hc_mix wire layout is a verified diagonal matrix with precomputed
+// retention. F32 read and write weights from the same converter are baked too.
+func.def inline @llm.mistral5.write_scales(%encoding: index, %stream: index, %write: buffer, %retention: buffer) -> (f32, f32) {
+  %origin = index.constant 0 : offset
+  %zero = index.constant 0 : index
+  %half_matrix = index.constant 2 : index
+  %raw = index.cmp eq, %encoding, %zero : index
+  %half = index.cmp eq, %encoding, %half_matrix : index
+  %write_view = buffer.view %write[%origin] : buffer -> view<3xf32>
+  %w = view.load %write_view[%stream] : view<3xf32> -> f32
+  %retained, %written = scf.if %raw -> (f32, f32) {
+    %retention_view = buffer.view %retention[%origin] : buffer -> view<3xf32>
+    %logit = view.load %retention_view[%stream] : view<3xf32> -> f32
+    %negative = scalar.negf %logit : f32
+    %forget = func.call @llm.mistral5.sigmoid(%negative) : (f32) -> (f32)
+    %max_forget = scalar.constant 0.10000000000000001 : f32
+    %loss = scalar.mulf %max_forget, %forget : f32
+    %one = scalar.constant 1.0 : f32
+    %factor = scalar.subf %one, %loss : f32
+    %write_sigmoid = func.call @llm.mistral5.sigmoid(%w) : (f32) -> (f32)
+    %two = scalar.constant 2.0 : f32
+    %gain = scalar.mulf %two, %write_sigmoid : f32
+    scf.yield %factor, %gain : f32, f32
+  } else {
+    %factor = scf.if %half -> (f32) {
+      %matrix = buffer.view %retention[%origin] : buffer -> view<3x3xf16>
+      %element = view.load %matrix[%stream, %stream] : view<3x3xf16> -> f16
+      %wide = scalar.extf %element : f16 to f32
+      scf.yield %wide : f32
+    } else {
+      %matrix = buffer.view %retention[%origin] : buffer -> view<3x3xf32>
+      %element = view.load %matrix[%stream, %stream] : view<3x3xf32> -> f32
+      scf.yield %element : f32
+    }
+    scf.yield %factor, %w : f32, f32
+  }
+  func.return %retained, %written : f32, f32
+}
+
+func.def inline @llm.mistral5.row_scales(%stream: index, %read: i1, %write: i1, %encoding: index, %baked_read: i1, %read_weights: buffer, %write_weights: buffer, %retention: buffer) -> (f32, f32, f32) {
+  %zero = scalar.constant 0.0 : f32
+  %read_scale = scf.if %read -> (f32) {
+    %coefficient = func.call @llm.mistral5.read_scale(%baked_read, %stream, %read_weights) : (i1, index, buffer) -> (f32)
+    scf.yield %coefficient : f32
+  } else {
+    scf.yield %zero : f32
+  }
+  %keep, %gain = scf.if %write -> (f32, f32) {
+    %retained, %written = func.call @llm.mistral5.write_scales(%encoding, %stream, %write_weights, %retention) : (index, index, buffer, buffer) -> (f32, f32)
+    scf.yield %retained, %written : f32, f32
+  } else {
+    scf.yield %zero, %zero : f32, f32
+  }
+  func.return %read_scale, %keep, %gain : f32, f32, f32
+}
+
+func.def inline @llm.mistral5.stream_element(%rows: index, %width: index, %row: index, %column: index, %stream: index, %read: i1, %write: i1, %read_scale: f32, %keep: f32, %gain: f32, %change: f32, %streams: view<[%rows]x3x[%width]xf32>) -> (f32) {
+  %old = view.load %streams[%row, %stream, %column] : view<[%rows]x3x[%width]xf32> -> f32
+  %value = scf.if %write -> (f32) {
+    %previous = scalar.mulf %keep, %old : f32
+    %increment = scalar.mulf %gain, %change : f32
+    %next = scalar.addf %previous, %increment : f32
+    view.store %next, %streams[%row, %stream, %column] : f32, view<[%rows]x3x[%width]xf32>
+    scf.yield %next : f32
+  } else {
+    scf.yield %old : f32
+  }
+  %term = scf.if %read -> (f32) {
+    %weighted = scalar.mulf %read_scale, %value : f32
+    scf.yield %weighted : f32
+  } else {
+    %empty = scalar.constant 0.0 : f32
+    scf.yield %empty : f32
+  }
+  func.return %term : f32
+}
+
+func.def inline @llm.mistral5.stream_packet(%rows: index, %width: index, %row: index, %column: index, %stream: index, %read: i1, %write: i1, %read_scale: f32, %keep: f32, %gain: f32, %change: vector<4xf32>, %streams: view<[%rows]x3x[%width]xf32>) -> (vector<4xf32>) {
+  %old = vector.load %streams[%row, %stream, %column] : view<[%rows]x3x[%width]xf32> -> vector<4xf32>
+  %value = scf.if %write -> (vector<4xf32>) {
+    %keeps = vector.splat %keep : vector<4xf32>
+    %gains = vector.splat %gain : vector<4xf32>
+    %previous = vector.mulf %keeps, %old : vector<4xf32>
+    %increment = vector.mulf %gains, %change : vector<4xf32>
+    %next = vector.addf %previous, %increment : vector<4xf32>
+    vector.store %next, %streams[%row, %stream, %column] : vector<4xf32>, view<[%rows]x3x[%width]xf32>
+    scf.yield %next : vector<4xf32>
+  } else {
+    scf.yield %old : vector<4xf32>
+  }
+  %term = scf.if %read -> (vector<4xf32>) {
+    %scales = vector.splat %read_scale : vector<4xf32>
+    %weighted = vector.mulf %scales, %value : vector<4xf32>
+    scf.yield %weighted : vector<4xf32>
+  } else {
+    %empty = vector.splatf 0.0 : vector<4xf32>
+    scf.yield %empty : vector<4xf32>
+  }
+  func.return %term : vector<4xf32>
+}
+
+func.def inline @llm.mistral5.seed_streams(%rows: index, %width: index, %lane: index, %threads: index, %packet: i1, %count: buffer, %input: buffer, %state: buffer) {
+  %group = kernel.workgroup.id<x> : index
+  %row = index.assume %group [lt(%group, %rows)] : index
+  %zero = index.constant 0 : index
+  %three = index.constant 3 : index
+  %one = index.constant 1 : index
+  %four = index.constant 4 : index
+  %origin = index.constant 0 : offset
+  %active = func.call @llm.decoder.active_row(%row, %rows, %count) : (index, index, buffer) -> (i1)
+  %source = buffer.view %input[%origin] : buffer -> view<[%rows]x[%width]xf32>
+  %streams = buffer.view %state[%origin] : buffer -> view<[%rows]x3x[%width]xf32>
+  %remainder = index.rem %width, %four : index
+  %multiple = index.cmp eq, %remainder, %zero : index
+  %packed = scalar.andi %multiple, %packet : i1
+  scf.if %packed {
+    %column0 = index.mul %lane, %four : index
+    %step = index.mul %threads, %four : index
+    %zeros = vector.splatf 0.0 : vector<4xf32>
+    scf.for %column = [%column0 to %width step %step] {
+      %value = scf.if %active -> (vector<4xf32>) {
+        %loaded = vector.load %source[%row, %column] : view<[%rows]x[%width]xf32> -> vector<4xf32>
+        scf.yield %loaded : vector<4xf32>
+      } else {
+        scf.yield %zeros : vector<4xf32>
+      }
+      scf.for %stream = [%zero to %three step %one] {
+        vector.store %value, %streams[%row, %stream, %column] : vector<4xf32>, view<[%rows]x3x[%width]xf32>
+      }
+    }
+  } else {
+    scf.for %column = [%lane to %width step %threads] {
+      %value = scf.if %active -> (f32) {
+        %loaded = view.load %source[%row, %column] : view<[%rows]x[%width]xf32> -> f32
+        scf.yield %loaded : f32
+      } else {
+        %empty = scalar.constant 0.0 : f32
+        scf.yield %empty : f32
+      }
+      scf.for %stream = [%zero to %three step %one] {
+        view.store %value, %streams[%row, %stream, %column] : f32, view<[%rows]x3x[%width]xf32>
+      }
+    }
+  }
+  func.return
+}
+
+kernel.def @llm.mistral5.wide_seed(%rows: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 128 : index
+  kernel.launch.config workgroups(%rows, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%rows: index, %width: index, %count: buffer, %input: buffer, %state: buffer) {
+  %threads = index.constant 128 : index
+  %lane = kernel.workitem.id<x> : index
+  %packet = scalar.constant true : i1
+  func.call @llm.mistral5.seed_streams(%rows, %width, %lane, %threads, %packet, %count, %input, %state) : (index, index, index, index, i1, buffer, buffer, buffer)
+  kernel.return
+}
+
+kernel.def @llm.mistral5.wide_seed_serial(%rows: index) {
+  %one = index.constant 1 : index
+  kernel.launch.config workgroups(%rows, %one, %one) workgroup_size(%one, %one, %one) : index
+} launch(%rows: index, %width: index, %count: buffer, %input: buffer, %state: buffer) {
+  %threads = index.constant 1 : index
+  %lane = index.constant 0 : index
+  %packet = scalar.constant false : i1
+  func.call @llm.mistral5.seed_streams(%rows, %width, %lane, %threads, %packet, %count, %input, %state) : (index, index, index, index, i1, buffer, buffer, buffer)
+  kernel.return
+}
+
+// In the normalized modes the output row also stages the scalar read. Each
+// workitem normalizes the same elements it wrote after the row reduction.
+func.def inline @llm.mistral5.wide_row_body(%rows: index, %width: index, %threads: index, %mode: index, %encoding: index, %baked_read: i1, %epsilon: f32, %count: buffer, %update: buffer, %read_weights: buffer, %write_weights: buffer, %retention: buffer, %gamma: buffer, %state: buffer, %output: buffer) {
+  %group = kernel.workgroup.id<x> : index
+  %row = index.assume %group [lt(%group, %rows)] : index
+  %unit = index.constant 1 : index
+  %single = index.cmp eq, %threads, %unit : index
+  %lane = scf.if %single -> (index) {
+    %start = index.constant 0 : index
+    scf.yield %start : index
+  } else {
+    %thread = kernel.workitem.id<x> : index
+    scf.yield %thread : index
+  }
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %three = index.constant 3 : index
+  %four = index.constant 4 : index
+  %origin = index.constant 0 : offset
+  %empty = scalar.constant 0.0 : f32
+  %remainder = index.rem %width, %four : index
+  %multiple = index.cmp eq, %remainder, %zero : index
+  %vectorized = scf.if %single -> (i1) {
+    %disabled = scalar.constant false : i1
+    scf.yield %disabled : i1
+  } else {
+    scf.yield %multiple : i1
+  }
+  %write_only = index.cmp eq, %mode, %one : index
+  %read = index.cmp ne, %mode, %one : index
+  %write_read = index.cmp eq, %mode, %two : index
+  %write_norm = index.cmp eq, %mode, %four : index
+  %write_first = scalar.ori %write_only, %write_read : i1
+  %write = scalar.ori %write_first, %write_norm : i1
+  %norm = index.cmp uge, %mode, %three : index
+  %active = func.call @llm.decoder.active_row(%row, %rows, %count) : (index, index, buffer) -> (i1)
+  %streams = buffer.view %state[%origin] : buffer -> view<[%rows]x3x[%width]xf32>
+  %out = buffer.view %output[%origin] : buffer -> view<[%rows]x[%width]xf32>
+  scf.if %active {
+    %delta = buffer.view %update[%origin] : buffer -> view<[%rows]x[%width]xf32>
+    %r0, %k0, %w0 = func.call @llm.mistral5.row_scales(%zero, %read, %write, %encoding, %baked_read, %read_weights, %write_weights, %retention) : (index, i1, i1, index, i1, buffer, buffer, buffer) -> (f32, f32, f32)
+    %r1, %k1, %w1 = func.call @llm.mistral5.row_scales(%one, %read, %write, %encoding, %baked_read, %read_weights, %write_weights, %retention) : (index, i1, i1, index, i1, buffer, buffer, buffer) -> (f32, f32, f32)
+    %r2, %k2, %w2 = func.call @llm.mistral5.row_scales(%two, %read, %write, %encoding, %baked_read, %read_weights, %write_weights, %retention) : (index, i1, i1, index, i1, buffer, buffer, buffer) -> (f32, f32, f32)
+    %thread_sum = scf.if %vectorized -> (f32) {
+      %column0 = index.mul %lane, %four : index
+      %step = index.mul %threads, %four : index
+      %zeros = vector.splatf 0.0 : vector<4xf32>
+      %sum = scf.for %column = [%column0 to %width step %step](%acc = %empty : f32) -> (f32) {
+        %change = scf.if %write -> (vector<4xf32>) {
+          %value = vector.load %delta[%row, %column] : view<[%rows]x[%width]xf32> -> vector<4xf32>
+          scf.yield %value : vector<4xf32>
+        } else {
+          scf.yield %zeros : vector<4xf32>
+        }
+        %stream0 = func.call @llm.mistral5.stream_packet(%rows, %width, %row, %column, %zero, %read, %write, %r0, %k0, %w0, %change, %streams) : (index, index, index, index, index, i1, i1, f32, f32, f32, vector<4xf32>, view<[%rows]x3x[%width]xf32>) -> (vector<4xf32>)
+        %stream1 = func.call @llm.mistral5.stream_packet(%rows, %width, %row, %column, %one, %read, %write, %r1, %k1, %w1, %change, %streams) : (index, index, index, index, index, i1, i1, f32, f32, f32, vector<4xf32>, view<[%rows]x3x[%width]xf32>) -> (vector<4xf32>)
+        %stream2 = func.call @llm.mistral5.stream_packet(%rows, %width, %row, %column, %two, %read, %write, %r2, %k2, %w2, %change, %streams) : (index, index, index, index, index, i1, i1, f32, f32, f32, vector<4xf32>, view<[%rows]x3x[%width]xf32>) -> (vector<4xf32>)
+        %partial = vector.addf %stream0, %stream1 : vector<4xf32>
+        %combined = vector.addf %partial, %stream2 : vector<4xf32>
+        scf.if %read {
+          vector.store %combined, %out[%row, %column] : vector<4xf32>, view<[%rows]x[%width]xf32>
+        }
+        %next_sum = scf.if %norm -> (f32) {
+          %square = vector.mulf %combined, %combined : vector<4xf32>
+          %packet_sum = vector.reduce<addf> %square, %empty : vector<4xf32>, f32
+          %next = scalar.addf %acc, %packet_sum : f32
+          scf.yield %next : f32
+        } else {
+          scf.yield %acc : f32
+        }
+        scf.yield %next_sum : f32
+      }
+      scf.yield %sum : f32
+    } else {
+      %sum = scf.for %column = [%lane to %width step %threads](%acc = %empty : f32) -> (f32) {
+        %change = scf.if %write -> (f32) {
+          %value = view.load %delta[%row, %column] : view<[%rows]x[%width]xf32> -> f32
+          scf.yield %value : f32
+        } else {
+          scf.yield %empty : f32
+        }
+        %stream0 = func.call @llm.mistral5.stream_element(%rows, %width, %row, %column, %zero, %read, %write, %r0, %k0, %w0, %change, %streams) : (index, index, index, index, index, i1, i1, f32, f32, f32, f32, view<[%rows]x3x[%width]xf32>) -> (f32)
+        %stream1 = func.call @llm.mistral5.stream_element(%rows, %width, %row, %column, %one, %read, %write, %r1, %k1, %w1, %change, %streams) : (index, index, index, index, index, i1, i1, f32, f32, f32, f32, view<[%rows]x3x[%width]xf32>) -> (f32)
+        %stream2 = func.call @llm.mistral5.stream_element(%rows, %width, %row, %column, %two, %read, %write, %r2, %k2, %w2, %change, %streams) : (index, index, index, index, index, i1, i1, f32, f32, f32, f32, view<[%rows]x3x[%width]xf32>) -> (f32)
+        %partial = scalar.addf %stream0, %stream1 : f32
+        %combined = scalar.addf %partial, %stream2 : f32
+        scf.if %read {
+          view.store %combined, %out[%row, %column] : f32, view<[%rows]x[%width]xf32>
+        }
+        %next_sum = scf.if %norm -> (f32) {
+          %square = scalar.mulf %combined, %combined : f32
+          %next = scalar.addf %acc, %square : f32
+          scf.yield %next : f32
+        } else {
+          scf.yield %acc : f32
+        }
+        scf.yield %next_sum : f32
+      }
+      scf.yield %sum : f32
+    }
+    scf.if %norm {
+      %sum = scf.if %single -> (f32) {
+        scf.yield %thread_sum : f32
+      } else {
+        %reduced = kernel.workgroup.reduce<addf> %thread_sum : f32
+        scf.yield %reduced : f32
+      }
+      %width_i32 = index.cast %width : index to i32
+      %divisor = scalar.uitofp %width_i32 : i32 to f32
+      %mean = scalar.divf %sum, %divisor : f32
+      %biased = scalar.addf %mean, %epsilon : f32
+      %inverse = scalar.rsqrtf<afn> %biased : f32
+      %gamma_view = buffer.view %gamma[%origin] : buffer -> view<[%width]xf32>
+      scf.if %vectorized {
+        %column0 = index.mul %lane, %four : index
+        %step = index.mul %threads, %four : index
+        %inverses = vector.splat %inverse : vector<4xf32>
+        scf.for %column = [%column0 to %width step %step] {
+          %value = vector.load %out[%row, %column] : view<[%rows]x[%width]xf32> -> vector<4xf32>
+          %scale = vector.load %gamma_view[%column] : view<[%width]xf32> -> vector<4xf32>
+          %unit = vector.mulf %value, %inverses : vector<4xf32>
+          %result = vector.mulf %unit, %scale : vector<4xf32>
+          vector.store %result, %out[%row, %column] : vector<4xf32>, view<[%rows]x[%width]xf32>
+        }
+      } else {
+        scf.for %column = [%lane to %width step %threads] {
+          %value = view.load %out[%row, %column] : view<[%rows]x[%width]xf32> -> f32
+          %scale = view.load %gamma_view[%column] : view<[%width]xf32> -> f32
+          %unit = scalar.mulf %value, %inverse : f32
+          %result = scalar.mulf %unit, %scale : f32
+          view.store %result, %out[%row, %column] : f32, view<[%rows]x[%width]xf32>
+        }
+      }
+    }
+  } else {
+    scf.if %vectorized {
+      %column0 = index.mul %lane, %four : index
+      %step = index.mul %threads, %four : index
+      %zeros = vector.splatf 0.0 : vector<4xf32>
+      scf.for %column = [%column0 to %width step %step] {
+        scf.if %write {
+          scf.for %stream = [%zero to %three step %one] {
+            vector.store %zeros, %streams[%row, %stream, %column] : vector<4xf32>, view<[%rows]x3x[%width]xf32>
+          }
+        }
+        scf.if %read {
+          vector.store %zeros, %out[%row, %column] : vector<4xf32>, view<[%rows]x[%width]xf32>
+        }
+      }
+    } else {
+      scf.for %column = [%lane to %width step %threads] {
+        scf.if %write {
+          scf.for %stream = [%zero to %three step %one] {
+            view.store %empty, %streams[%row, %stream, %column] : f32, view<[%rows]x3x[%width]xf32>
+          }
+        }
+        scf.if %read {
+          view.store %empty, %out[%row, %column] : f32, view<[%rows]x[%width]xf32>
+        }
+      }
+    }
+  }
+  func.return
+}
+
+kernel.def @llm.mistral5.wide_row(%rows: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 128 : index
+  kernel.launch.config workgroups(%rows, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%rows: index, %width: index, %mode: index, %encoding: index, %baked_read: i1, %epsilon: f32, %count: buffer, %update: buffer, %read_weights: buffer, %write_weights: buffer, %retention: buffer, %gamma: buffer, %state: buffer, %output: buffer) {
+  %threads = index.constant 128 : index
+  func.call @llm.mistral5.wide_row_body(%rows, %width, %threads, %mode, %encoding, %baked_read, %epsilon, %count, %update, %read_weights, %write_weights, %retention, %gamma, %state, %output) : (index, index, index, index, index, i1, f32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+kernel.def @llm.mistral5.wide_row_serial(%rows: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 1 : index
+  kernel.launch.config workgroups(%rows, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%rows: index, %width: index, %mode: index, %encoding: index, %baked_read: i1, %epsilon: f32, %count: buffer, %update: buffer, %read_weights: buffer, %write_weights: buffer, %retention: buffer, %gamma: buffer, %state: buffer, %output: buffer) {
+  %threads = index.constant 1 : index
+  func.call @llm.mistral5.wide_row_body(%rows, %width, %threads, %mode, %encoding, %baked_read, %epsilon, %count, %update, %read_weights, %write_weights, %retention, %gamma, %state, %output) : (index, index, index, index, index, i1, f32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}

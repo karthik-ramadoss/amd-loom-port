@@ -702,6 +702,18 @@ std::vector<Input> Inputs() {
       dense_case(16, 64, 1, true);
     }
   }
+  for (const auto &[tag, row_bytes] :
+       std::vector<std::pair<int, int>>{{8, 4352}, {12, 2304}, {13, 2816}}) {
+    Input v;
+    v.name = "medium_split_q8_codec" + std::to_string(tag);
+    v.tag = tag;
+    v.width = 4096;
+    v.rows = v.capacity = 1;
+    v.columns = 4096;
+    v.bytes = row_bytes * v.columns;
+    v.matrix_route = true;
+    cases.push_back(v);
+  }
   // Paired routes validate each operand's own codec and byte extent.
   for (const auto &[gate, up, wide] :
        std::vector<std::tuple<int, int, bool>>{{13, 13, false},
@@ -1348,6 +1360,12 @@ TEST_P(ProjectionMaterializationTest,
     const auto bytes = loomc_source_contents(printed.get());
     const std::string text(reinterpret_cast<const char *>(bytes.data),
                            bytes.data_length);
+    const bool q5_prefill = input.dense_arithmetic == 1 && input.tag == 13 &&
+                            input.rows >= 256 && input.rows <= 512 &&
+                            input.rows % 256 == 0 && input.width >= 1024 &&
+                            input.width <= 32768 && input.width % 256 == 0 &&
+                            input.columns >= 512 && input.columns <= 32768 &&
+                            input.columns % 128 == 0;
     const bool integer_q8_q5 =
         input.dense_arithmetic == 1 && (input.tag == 8 || input.tag == 13) &&
         input.rows >= 256 && input.rows % 256 == 0 && input.width >= 1024 &&
@@ -1360,7 +1378,7 @@ TEST_P(ProjectionMaterializationTest,
         input.columns % 128 == 0;
     const bool integer_m256 = integer_q8_q5 || integer_iq4_xs;
     const bool half = input.dense_arithmetic == 1 && input.rows > 16 &&
-                      input.width % 32 == 0 && !integer_m256;
+                      input.width % 32 == 0 && !integer_m256 && !q5_prefill;
     EXPECT_EQ(text.find("kernel.launch @llm.platform." +
                         std::string("regular_projection.codec") +
                         std::to_string(input.tag) + "[") != std::string::npos,
@@ -1372,7 +1390,11 @@ TEST_P(ProjectionMaterializationTest,
         << text;
     EXPECT_EQ(text.find("kernel.launch @llm.platform.q5_integer_m256[") !=
                   std::string::npos,
-              integer_m256 && input.tag == 13)
+              integer_m256 && input.tag == 13 && !q5_prefill)
+        << text;
+    EXPECT_EQ(text.find("kernel.launch @llm.platform.q5k_prefill_m256[") !=
+                  std::string::npos,
+              q5_prefill)
         << text;
     EXPECT_EQ(text.find("kernel.launch @llm.platform.iq4_xs_integer_m256[") !=
                   std::string::npos,
@@ -1578,6 +1600,32 @@ TEST_P(ProjectionMaterializationTest,
           << text;
     }
   }
+  if (succeeded && input.name.find("medium_split_q8_codec") == 0) {
+    loomc_source_t *raw_text = nullptr;
+    status = loomc_module_serialize_text_to_source(
+        module.get(), nullptr, loomc_allocator_system(), &raw_text);
+    ASSERT_TRUE(loomc_status_is_ok(status)) << Message(status);
+    Owner<loomc_source_t, loomc_source_release> printed(raw_text,
+                                                        loomc_source_release);
+    const auto bytes = loomc_source_contents(printed.get());
+    const std::string text(reinterpret_cast<const char *>(bytes.data),
+                           bytes.data_length);
+    const bool split = input.tag == 12;
+    EXPECT_EQ(text.find("kernel.launch "
+                        "@llm.platform.projection.pack_split_q8_wave[") !=
+                  std::string::npos,
+              split)
+        << text;
+    EXPECT_EQ(
+        text.find("kernel.launch @llm.platform.projection.split_q8_gemv_") !=
+            std::string::npos,
+        split)
+        << text;
+    EXPECT_EQ(text.find("kernel.launch @ggml_quantize_q8_1_x4_counted_f32[") !=
+                  std::string::npos,
+              !split)
+        << text;
+  }
   if (succeeded && input.tag == 30 && input.name.find("regular_codec") != 0) {
     loomc_source_t *raw_text = nullptr;
     status = loomc_module_serialize_text_to_source(
@@ -1699,7 +1747,7 @@ TEST_P(ProjectionMaterializationTest,
         << text;
     EXPECT_EQ(
         count(input.name == "regular_codec_pair_local_c128"
-                  ? "kernel.launch @llm.platform.paired_projection.local_m128["
+                  ? "kernel.launch @llm.platform.paired_projection.full_m128["
               : input.regular_pair
                   ? "kernel.launch @llm.platform.paired_projection["
                   : "kernel.launch @llm.platform.regular_projection.codec" +

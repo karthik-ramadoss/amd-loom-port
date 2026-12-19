@@ -1,0 +1,54 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+template.decl @llm.platform.recurrent.kda_state(%pitch: index, %width: index, %channel: index, %reset: i1, %v: f32, %beta: f32, %states: view<[%width]x[%pitch]xf32>, %q: view<[%width]xf32>, %k: view<[%width]xf32>, %decay: view<[%width]xf32>) -> (f32)
+
+// Four adjacent key states are consumed by the same value lane. The
+// transposed state and bank-padded prefill workspace retain the same ABI.
+template.def<@llm.platform.recurrent.kda_state> device priority(10) @llm_portable_kda_state(%pitch: index, %width: index, %channel: index, %reset: i1, %v: f32, %beta: f32, %states: view<[%width]x[%pitch]xf32>, %q: view<[%width]xf32>, %k: view<[%width]xf32>, %decay: view<[%width]xf32>) -> (f32) where [multiple_of(%width, 4)] {
+  %zero = index.constant 0 : index
+  %packet = index.constant 4 : index
+  %last = index.sub %width, %packet : index
+  %empty = scalar.constant 0.0 : f32
+  %zeros = vector.splatf 0.0 : vector<4xf32>
+  %prediction = scf.if %reset -> (f32) {
+    scf.yield %empty : f32
+  } else {
+    %parts = scf.for %j = [%zero to %width step %packet](%sum = %zeros : vector<4xf32>) -> (vector<4xf32>) {
+      %i = index.assume %j [le(%j, %last), multiple_of(%j, 4)] : index
+      %old = vector.load %states[%channel, %i] : view<[%width]x[%pitch]xf32> -> vector<4xf32>
+      %d = vector.load %decay[%i] : view<[%width]xf32> -> vector<4xf32>
+      %keys = vector.load %k[%i] : view<[%width]xf32> -> vector<4xf32>
+      %decayed = vector.mulf %old, %d : vector<4xf32>
+      %products = vector.mulf %decayed, %keys : vector<4xf32>
+      %next = vector.addf %sum, %products : vector<4xf32>
+      scf.yield %next : vector<4xf32>
+    }
+    %total = vector.reduce<addf> %parts, %empty : vector<4xf32>, f32
+    scf.yield %total : f32
+  }
+  %residual = scalar.subf %v, %prediction : f32
+  %delta = scalar.mulf %beta, %residual : f32
+  %scale = vector.splat %delta : vector<4xf32>
+  %parts = scf.for %j = [%zero to %width step %packet](%sum = %zeros : vector<4xf32>) -> (vector<4xf32>) {
+    %i = index.assume %j [le(%j, %last), multiple_of(%j, 4)] : index
+    %prior = scf.if %reset -> (vector<4xf32>) {
+      scf.yield %zeros : vector<4xf32>
+    } else {
+      %old = vector.load %states[%channel, %i] : view<[%width]x[%pitch]xf32> -> vector<4xf32>
+      %d = vector.load %decay[%i] : view<[%width]xf32> -> vector<4xf32>
+      %decayed = vector.mulf %old, %d : vector<4xf32>
+      scf.yield %decayed : vector<4xf32>
+    }
+    %keys = vector.load %k[%i] : view<[%width]xf32> -> vector<4xf32>
+    %queries = vector.load %q[%i] : view<[%width]xf32> -> vector<4xf32>
+    %correction = vector.mulf %keys, %scale : vector<4xf32>
+    %updated = vector.addf %prior, %correction : vector<4xf32>
+    vector.store %updated, %states[%channel, %i] : vector<4xf32>, view<[%width]x[%pitch]xf32>
+    %products = vector.mulf %updated, %queries : vector<4xf32>
+    %next = vector.addf %sum, %products : vector<4xf32>
+    scf.yield %next : vector<4xf32>
+  }
+  %answer = vector.reduce<addf> %parts, %empty : vector<4xf32>, f32
+  template.return %answer : f32
+}

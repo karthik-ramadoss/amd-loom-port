@@ -46,9 +46,20 @@ config.decl @ggml.linear_q6k_q8_1_x4.output_capacity : index
 
 template.decl @llm.projection.contract(%bytes: index, %expected: index, %rows: index, %row_limit: index, %width: index, %width_limit: index)
 
+template.decl @llm.platform.projection.bulk_mma(%policy: index, %weight_tag: index, %launch_rows: index, %row_capacity: index, %input_width: index, %output_width: index, %weight_bytes: index, %row_origin: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %packed: buffer, %weight: view<[%weight_bytes]xi8>, %output: buffer) -> (i1)
+
+template.def<@llm.platform.projection.bulk_mma> @llm_projection_no_bulk_mma(%policy: index, %weight_tag: index, %launch_rows: index, %row_capacity: index, %input_width: index, %output_width: index, %weight_bytes: index, %row_origin: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %packed: buffer, %weight: view<[%weight_bytes]xi8>, %output: buffer) -> (i1) {
+  %no = scalar.constant false : i1
+  template.return %no : i1
+}
+
 template.def<@llm.projection.bulk_packed> @llm_projection_bulk_packed(%policy: index, %weight_tag: index, %launch_rows: index, %row_capacity: index, %input_width: index, %output_width: index, %weight_bytes: index, %row_origin: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %packed: buffer, %weight: view<[%weight_bytes]xi8>, %output: buffer) {
+  %mma = template.apply<@llm.platform.projection.bulk_mma>(%policy, %weight_tag, %launch_rows, %row_capacity, %input_width, %output_width, %weight_bytes, %row_origin, %fixed_count, %count_origin, %count, %packed, %weight, %output) : (index, index, index, index, index, index, index, index, i32, offset, buffer, buffer, view<[%weight_bytes]xi8>, buffer) -> (i1)
+  %no = scalar.constant false : i1
+  %fallback = scalar.cmpi eq, %mma, %no : i1
   %eligible = func.call pure @llm.projection.bulk_prefix(%policy, %launch_rows, %row_capacity, %input_width, %output_width, %weight_tag, %row_origin, %fixed_count, %count_origin) : (index, index, index, index, index, index, index, i32, offset) -> (i1)
-  scf.if %eligible {
+  %bulk = scalar.andi %eligible, %fallback : i1
+  scf.if %bulk {
     %q4 = index.constant 12 : index
     %zero = index.constant 0 : index
     %block = index.constant 256 : index
@@ -104,7 +115,9 @@ template.def<@llm.projection.bulk_packed> @llm_projection_bulk_packed(%policy: i
       }
     }
   } else {
-    template.apply<@llm.projection.project_packed>(%policy, %weight_tag, %launch_rows, %row_capacity, %input_width, %output_width, %weight_bytes, %row_origin, %fixed_count, %count_origin, %count, %packed, %weight, %output) : (index, index, index, index, index, index, index, index, i32, offset, buffer, buffer, view<[%weight_bytes]xi8>, buffer)
+    scf.if %fallback {
+      template.apply<@llm.projection.project_packed>(%policy, %weight_tag, %launch_rows, %row_capacity, %input_width, %output_width, %weight_bytes, %row_origin, %fixed_count, %count_origin, %count, %packed, %weight, %output) : (index, index, index, index, index, index, index, index, i32, offset, buffer, buffer, view<[%weight_bytes]xi8>, buffer)
+    }
   }
   template.return
 }

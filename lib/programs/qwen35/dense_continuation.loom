@@ -89,8 +89,11 @@ command.def @loom_port.qwen.ffn_add_continuation(%rows: index, %schedule: index,
     %gamma = command.parameter %parameters, "blk.{}.post_attention_norm.weight"[%layer] : view<[%hidden]xf32>
     %gate = command.parameter %parameters, "blk.{}.ffn_gate.weight"[%layer] : view<[%GB]xi8>
     %up = command.parameter %parameters, "blk.{}.ffn_up.weight"[%layer] : view<[%UB]xi8>
-    %packet_bytes = index.constant 262144 : offset
-    %scale_bytes = index.constant 1024 : offset
+    %two_bytes = index.constant 2 : offset
+    %pair_bytes = index.constant 8 : offset
+    %elements = index.mul %physical, %hidden : index
+    %packet_bytes = index.scale %elements, %two_bytes : index, offset -> offset
+    %scale_bytes = index.scale %physical, %pair_bytes : index, offset -> offset
     %half = buffer.alloca<global> align(256) %packet_bytes : buffer
     %scales = buffer.alloca<global> align(256) %scale_bytes : buffer
     %swiglu = buffer.alloca<global> align(256) %ffn_bytes : buffer

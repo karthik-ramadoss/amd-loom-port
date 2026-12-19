@@ -51,7 +51,7 @@ def _case_id(op):
     return f"model_{op.kind}_{op.phase.lower()}_{digest}"
 
 
-def plan_subject(op):
+def plan_subject(op, *, generic_attention=False):
     mode, dims = op.kind, op.dimensions
     plan_facts = ()
     configs = ()
@@ -59,16 +59,23 @@ def plan_subject(op):
     provider = mode
     if mode == "attention":
         rows, context, head, value, qh, kh, window = dims
+        expanded = (
+            generic_attention
+            and op.architecture == "minicpm3"
+            and (0 < value < 128 and 0 < head < 128 and qh == kh and not window)
+        )
         if (
             not 1 <= rows <= min(context, 512)
             or context > 262144
             or not 1 <= kh <= qh <= 128
             or qh % kh
-            or head != value
+            or (head != value and not expanded)
         ):
             return None, "invalid prepared attention shape"
         pitch = op.facts[0] if op.facts else 0
-        if op.architecture == "gemma4" and head in (256, 512) and pitch >= head * kh:
+        if expanded:
+            route = "expanded_mla"
+        elif op.architecture == "gemma4" and head in (256, 512) and pitch >= head * kh:
             route = "padded"
         elif op.architecture == "gpt-oss" and head == 64:
             route = "sink"
@@ -79,6 +86,20 @@ def plan_subject(op):
             or (op.architecture == "qwen3" and head == 128)
         ):
             route = "ordinary_prefill" if head == 128 else "ordinary"
+        elif generic_attention and op.architecture == "laguna":
+            route = "softplus"
+        elif generic_attention and op.architecture == "spark2_5":
+            route = "portable_sigmoid"
+        elif generic_attention and head == 48:
+            route = "portable"
+        elif generic_attention and head in (256, 512):
+            route = "padded"
+        elif generic_attention and head in (64, 128):
+            route = (
+                "window"
+                if window
+                else ("ordinary_prefill" if head == 128 and rows > 1 else "ordinary")
+            )
         else:
             return (
                 None,
@@ -176,12 +197,17 @@ def plan_subject(op):
             and (hidden, width, experts, top) == (2880, 2880, 32, 4)
             and biases
             == (((width, experts, 1, 1), 0),) * 2 + (((hidden, experts, 1, 1), 0),)
-            and (rows == 1 or rows > 8)
         ):
             route, provider = "mxfp4", "mxfp4"
         elif (
             mode == "moe"
-            and op.architecture in ("lfm2moe", "qwen35moe")
+            and (
+                op.architecture in ("lfm2moe", "qwen35moe")
+                or (
+                    generic_attention
+                    and op.architecture in ("qwen3moe", "laguna", "qwen4exp")
+                )
+            )
             and not biases
             and 2048 <= hidden <= 8192
             and hidden % 256 == 0
@@ -252,7 +278,11 @@ def plan_subject(op):
             len(shapes) == 2,
         )
     elif mode == "gdn":
-        if len(op.facts) != 5 or op.architecture not in ("qwen35", "qwen35moe"):
+        if len(op.facts) != 5 or op.architecture not in (
+            "qwen35",
+            "qwen35moe",
+            "qwen4exp",
+        ):
             return None, "GDN recurrent descriptor or provider is missing"
         rows, _, heads = dims
         key_heads, value_heads, width, state, _ = op.facts
@@ -271,6 +301,15 @@ def plan_subject(op):
             + rows * (2 * key_heads * state + 2 * width + 2 * value_heads)
         )
         plan_facts = op.facts
+        if op.architecture == "qwen4exp":
+            if key_heads != 16 or state != 128 or op.facts[-1]:
+                return (
+                    None,
+                    "BF16 GDN provider requires its four-tap, H128 packet geometry",
+                )
+            mode = "gdn_bf16"
+            provider = "gdn_bf16"
+            traffic += 2 * rows * (2 * key_heads * state + width)
     elif mode == "shortconv":
         rows, width, taps = dims
         if (
@@ -336,7 +375,7 @@ LATENT_PROVIDER = (
 )
 
 
-def plan_fixture(op):
+def plan_fixture(op, *, generic_attention=False):
     if op.kind in (
         "attention",
         "mla",
@@ -349,7 +388,7 @@ def plan_fixture(op):
         "moe_router",
         "gdn",
     ):
-        return plan_subject(op)
+        return plan_subject(op, generic_attention=generic_attention)
     supported, reason = supported_fixture(op)
     if not supported:
         return None, reason

@@ -1,0 +1,22 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+config.def @loom_port.model.head_size = 128 : index
+
+template.decl @llm.decoder.prepare_attention(%variant: index, %layer: index, %rows: index, %control_origin: offset, %capacity: index, %qwidth: index, %kv: index, %qh: index, %kh: index, %layers: index, %pool: index, %cache_base: offset, %map_origin: offset, %rope_step: f32, %epsilon: f32, %parameters: buffer, %q: buffer, %k: buffer, %v: buffer, %query: buffer, %count: buffer, %epoch: buffer, %map: buffer, %cache: buffer)
+
+command.def public @portable.rope_ordinary() launch(%parameters: buffer, %q: buffer, %k: buffer, %v: buffer, %query: buffer, %epoch: buffer, %map: buffer, %cache: buffer) {
+  %mode = index.constant 2 : index
+  %layer = index.constant 0 : index
+  %rows = index.constant 3 : index
+  %origin = index.constant 0 : offset
+  %capacity = index.constant 67 : index
+  %qwidth = index.constant 4096 : index
+  %kv = index.constant 1024 : index
+  %qh = index.constant 32 : index
+  %kh = index.constant 8 : index
+  %pool = index.constant 128 : index
+  %step = scalar.constant -0.125 : f32
+  %epsilon = scalar.constant 1.0000000000000001e-05 : f32
+  template.apply<@llm.decoder.prepare_attention>(%mode, %layer, %rows, %origin, %capacity, %qwidth, %kv, %qh, %kh, %kh, %pool, %origin, %origin, %step, %epsilon, %parameters, %q, %k, %v, %query, %epoch, %epoch, %map, %cache) : (index, index, index, offset, index, index, index, index, index, index, index, offset, offset, f32, f32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}

@@ -117,7 +117,7 @@ func.def inline @ggml.iq3_xxs.sign_mask(%table: buffer, %aux: i32, %shift: i32) 
   func.return %result : i32
 }
 
-func.def inline @ggml.iq3_xxs.codes32(%weight: buffer, %origin: offset, %group: index) -> (vector<32xi8>, f32) {
+func.def public inline @ggml.iq3_xxs.codes32_bound(%weight: buffer, %origin: offset, %group: index, %grid: buffer, %table: buffer) -> (vector<32xi8>, f32) {
   %g = index.assume %group [range(%group, 0, 7)] : index
   %codes_stride = index.constant 8 : offset
   %codes_base = index.constant 2 : offset
@@ -135,7 +135,6 @@ func.def inline @ggml.iq3_xxs.codes32(%weight: buffer, %origin: offset, %group: 
   %abytes = vector.load %aview[0] : view<4xi8> -> vector<4xi8>
   %aword = vector.bitcast %abytes : vector<4xi8> to vector<1xi32>
   %aux = vector.extract %aword[0] : vector<1xi32> -> i32
-  %grid = global.load @ggml.iq3_xxs.grid : buffer
   %q0 = view.load %codes[0] : view<8xi8> -> i8
   %w0 = func.call @ggml.iq3_xxs.grid_word(%grid, %q0) : (buffer, i8) -> (i32)
   %q1 = view.load %codes[1] : view<8xi8> -> i8
@@ -154,7 +153,6 @@ func.def inline @ggml.iq3_xxs.codes32(%weight: buffer, %origin: offset, %group: 
   %w7 = func.call @ggml.iq3_xxs.grid_word(%grid, %q7) : (buffer, i8) -> (i32)
   %words = vector.from_elements %w0, %w1, %w2, %w3, %w4, %w5, %w6, %w7 : vector<8xi32>
   %magnitudes = vector.bitcast %words : vector<8xi32> to vector<32xi8>
-  %table = global.load @ggml.iq3_xxs.signs : buffer
   %s0 = scalar.constant 0 : i32
   %s1 = scalar.constant 7 : i32
   %s2 = scalar.constant 14 : i32
@@ -196,12 +194,26 @@ func.def inline @ggml.iq3_xxs.codes32(%weight: buffer, %origin: offset, %group: 
   func.return %signed_codes, %db : vector<32xi8>, f32
 }
 
-func.def inline @ggml.iq3_xxs.values(%weight: buffer, %origin: offset, %group: index) -> (vector<32xf32>) {
-  %codes, %db = func.call @ggml.iq3_xxs.codes32(%weight, %origin, %group) : (buffer, offset, index) -> (vector<32xi8>, f32)
+func.def inline @ggml.iq3_xxs.codes32(%weight: buffer, %origin: offset, %group: index) -> (vector<32xi8>, f32) {
+  %grid = global.load @ggml.iq3_xxs.grid : buffer
+  %table = global.load @ggml.iq3_xxs.signs : buffer
+  %result0, %result1 = func.call @ggml.iq3_xxs.codes32_bound(%weight, %origin, %group, %grid, %table) : (buffer, offset, index, buffer, buffer) -> (vector<32xi8>, f32)
+  func.return %result0, %result1 : vector<32xi8>, f32
+}
+
+func.def public inline @ggml.iq3_xxs.values_bound(%weight: buffer, %origin: offset, %group: index, %grid: buffer, %table: buffer) -> (vector<32xf32>) {
+  %codes, %db = func.call @ggml.iq3_xxs.codes32_bound(%weight, %origin, %group, %grid, %table) : (buffer, offset, index, buffer, buffer) -> (vector<32xi8>, f32)
   %signed = vector.sitofp %codes : vector<32xi8> to vector<32xf32>
   %scale = vector.splat %db : vector<32xf32>
   %values = vector.mulf %signed, %scale : vector<32xf32>
   func.return %values : vector<32xf32>
+}
+
+func.def inline @ggml.iq3_xxs.values(%weight: buffer, %origin: offset, %group: index) -> (vector<32xf32>) {
+  %grid = global.load @ggml.iq3_xxs.grid : buffer
+  %table = global.load @ggml.iq3_xxs.signs : buffer
+  %result0 = func.call @ggml.iq3_xxs.values_bound(%weight, %origin, %group, %grid, %table) : (buffer, offset, index, buffer, buffer) -> (vector<32xf32>)
+  func.return %result0 : vector<32xf32>
 }
 
 template.def<@ggml.iq256.values> device @ggml.q2_k.group(%tag: index, %weight: buffer, %origin: offset, %group: index) -> (vector<32xf32>) where [eq(%tag, 10)] {

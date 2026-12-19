@@ -192,7 +192,7 @@ def write_fixture(
 
 def check_offline_platforms(run, converter, linker, gguf, root):
     options = ["--prefill-capacity=8", "--context-capacity=64"]
-    for platform in ("gfx11-generic", "gfx1100", "gfx1151"):
+    for platform in ("gfx11-generic", "gfx1100", "gfx1151", "gfx1201"):
         for fmt, suffix in (("loom", "loom"), ("bc", "loombc")):
             output = root / f"{platform}.{suffix}"
             run(
@@ -210,17 +210,20 @@ def check_offline_platforms(run, converter, linker, gguf, root):
                 source = output
             text = source.read_text(encoding="utf-8")
             assert "@generated.llama_epoch" in text, (platform, fmt)
-            assert "amdgpu.target<gfx11-generic>" in text, (platform, fmt)
+            target = "gfx11-generic" if platform == "gfx1151" else platform
+            assert f"amdgpu.target<{target}>" in text, (platform, fmt)
+            if platform in ("gfx1100", "gfx1201"):
+                assert "amdgpu.target<gfx11-generic>" not in text, (platform, fmt)
             if platform != "gfx1151":
                 assert "amdgpu.target<gfx1151>" not in text, (platform, fmt)
 
-    unsupported = root / "unsupported-gfx12.loom"
+    unsupported = root / "unsupported-gfx1200.loom"
     result = subprocess.run(
         [
             converter,
             gguf,
             *options,
-            "--platform=amdgpu:gfx1201",
+            "--platform=amdgpu:gfx1200",
             "--format=loom",
             f"--output={unsupported}",
         ],
@@ -230,8 +233,34 @@ def check_offline_platforms(run, converter, linker, gguf, root):
         timeout=120,
     )
     assert result.returncode, result.stderr
-    assert "unsupported platform 'amdgpu:gfx1201'" in result.stderr, result.stderr
+    assert "unsupported platform 'amdgpu:gfx1200'" in result.stderr, result.stderr
     assert not unsupported.exists()
+
+
+def check_context_limit_diagnostics(converter, gguf, root):
+    output = root / "invalid-context.loombc"
+    for capacity, constraint in (
+        (63, "context aligned to 64 tokens"),
+        (1048576, "training context 64"),
+    ):
+        result = subprocess.run(
+            [
+                converter,
+                gguf,
+                "--platform=amdgpu:gfx11-generic",
+                "--prefill-capacity=8",
+                f"--context-capacity={capacity}",
+                f"--output={output}",
+            ],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert result.returncode, result.stderr
+        assert f"requested token=8, context={capacity}" in result.stderr, result.stderr
+        assert constraint in result.stderr, result.stderr
+        assert not output.exists()
 
 
 def check_missing_template(run, converter, options, root):
@@ -300,6 +329,7 @@ def main():
             return subprocess.run(args, cwd=root, check=True, timeout=120, **kwargs)
 
         check_offline_platforms(run, converter, linker, gguf, root)
+        check_context_limit_diagnostics(converter, gguf, root)
 
         package = root / "package"
         bytecode = root / "standalone.loombc"

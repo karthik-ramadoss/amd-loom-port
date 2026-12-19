@@ -1,0 +1,212 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+target.decl @llm.platform.target.wave32
+
+kernel.decl @llm.attention.attend_latent_prefix(%rows$13: index, %heads$14: index, %width$15: index, %launch_y: index) launch(%rows$16: index, %heads$17: index, %width$18: index, %prefix: index, %capacity: index, %pool: index, %slots: index, %cache_origin: offset, %control_origin: offset, %map_origin: offset, %scale: f32, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %state: buffer, %output: buffer)
+
+kernel.decl @llm.attention.publish_latent_key(%rows$0: index, %width$1: index) launch(%rows$2: index, %width$3: index, %capacity: index, %pool: index, %cache_origin: offset, %control_origin: offset, %map_origin: offset, %control: buffer, %map: buffer, %key: buffer, %cache: buffer)
+
+func.decl readonly @llm.attention.descriptor_position(%row: index, %rows: index, %capacity: index, %origin: offset, %epoch: buffer) -> (i1, index)
+
+func.decl pure @llm.attention.descriptor_cache_plane_bytes(%capacity: index, %pool: index, %stride: offset) -> (offset)
+
+func.decl pure @llm.attention.kv_plane_origins(%layer: index, %plane_bytes: offset, %base: offset) -> (offset, offset)
+
+func.decl @llm.portable.projection.decode_weights16(%tag: index, %weight: buffer, %origin: offset, %column: index) -> (vector<16xf32>)
+
+template.decl @llm.attention.rope_neox_sincos(%pair: index, %log_frequency_step: f32, %position: i32, %factor: f32) -> (f32, f32)
+
+template.decl @llm.attention.rope_neox_rotate(%value: f32, %partner_value: f32, %sine: f32, %cosine: f32, %is_low_half: i1) -> (f32)
+
+template.decl @llm.attention.latent_prefix(%rows: index, %heads: index, %width: index, %prefix: index, %capacity: index, %pool: index, %cache_origin: offset, %control_origin: offset, %map_origin: offset, %scale: f32, %control: buffer, %map: buffer, %query: buffer, %key: buffer, %cache: buffer, %output: buffer)
+
+template.decl @llm.attention.try_tiled_latent(%rows: index, %heads: index, %width: index, %prefix: index, %capacity: index, %pool: index, %cache_origin: offset, %control_origin: offset, %map_origin: offset, %scale: f32, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %output: buffer) -> (i1)
+
+// kv_b holds contiguous rows of K followed by V for each query head. The
+// query contracts across the K rows, retaining the contiguous latent axis.
+kernel.def target(@llm.platform.target.wave32) @llm.portable.attention.absorb_combined_key(%rows: index, %heads: index) {
+  %one = index.constant 1 : index
+  %groups = index.add %heads, %one : index
+  %lanes = target.subgroup.size : index
+  kernel.launch.config workgroups(%groups, %rows, %one) workgroup_size(%lanes, %one, %one) : index
+} launch(%rows: index, %heads: index, %rank: index, %nonrot: index, %rope: index, %value: index, %tag: index, %capacity: index, %step: f32, %epsilon: f32, %co: offset, %row_bytes: offset, %epoch: buffer, %qb: buffer, %latent: buffer, %positional: buffer, %gamma: buffer, %factors: buffer, %weight: buffer, %query: buffer, %key: buffer) {
+  %origin = index.constant 0 : offset
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %packet = index.constant 16 : index
+  %lanes = target.subgroup.size : index
+  %packet_step = index.mul %lanes, %packet : index
+  %lane = kernel.workitem.id<x> : index
+  %row0 = kernel.workgroup.id<y> : index
+  %row = index.assume %row0 [lt(%row0, %rows)] : index
+  %group = kernel.workgroup.id<x> : index
+  %is_query = index.cmp ult, %group, %heads : index
+  %valid, %position = func.call @llm.attention.descriptor_position(%row, %rows, %capacity, %co, %epoch) : (index, index, index, offset, buffer) -> (i1, index)
+  scf.if %valid {
+    %width = index.add %rank, %rope : index
+    %qwidth = index.add %nonrot, %rope : index
+    %kvrows = index.add %nonrot, %value : index
+    %half = index.div %rope, %two : index
+    %source = buffer.view %qb[%origin] : buffer -> view<[%rows]x[%heads]x[%qwidth]xf32>
+    %rotary = buffer.view %positional[%origin] : buffer -> view<[%rows]x[%rope]xf32>
+    %divisors = buffer.view %factors[%origin] : buffer -> view<[%half]xf32>
+    %raw_latent = buffer.view %latent[%origin] : buffer -> view<[%rows]x[%rank]xf32>
+    %norm_weights = buffer.view %gamma[%origin] : buffer -> view<[%rank]xf32>
+    %q = buffer.view %query[%origin] : buffer -> view<[%rows]x[%heads]x[%width]xf32>
+    %k = buffer.view %key[%origin] : buffer -> view<[%rows]x[%width]xf32>
+    scf.if %is_query {
+      %head = index.assume %group [lt(%group, %heads)] : index
+      %head_row = index.mul %head, %kvrows : index
+      %first = index.mul %lane, %packet : index
+      %last = index.sub %rank, %packet : index
+      %empty = vector.splatf 0.0 : vector<16xf32>
+      scf.for %block = [%first to %rank step %packet_step] {
+        %column = index.assume %block [le(%block, %last), multiple_of(%block, 16)] : index
+        %projected = scf.for %i = [%zero to %nonrot step %one](%acc = %empty : vector<16xf32>) -> (vector<16xf32>) {
+          %weight_row = index.add %head_row, %i : index
+          %byte = index.scale %weight_row, %row_bytes : index, offset -> offset
+          %coefficients = func.call @llm.portable.projection.decode_weights16(%tag, %weight, %byte, %column) : (index, buffer, offset, index) -> (vector<16xf32>)
+          %x = view.load %source[%row, %head, %i] : view<[%rows]x[%heads]x[%qwidth]xf32> -> f32
+          %xs = vector.splat %x : vector<16xf32>
+          %products = vector.mulf %coefficients, %xs : vector<16xf32>
+          %sum = vector.addf %acc, %products : vector<16xf32>
+          scf.yield %sum : vector<16xf32>
+        }
+        vector.store %projected, %q[%row, %head, %column] : vector<16xf32>, view<[%rows]x[%heads]x[%width]xf32>
+      }
+    } else {
+      %fzero = scalar.constant 0.0 : f32
+      %local = scf.for %i = [%lane to %rank step %lanes](%before = %fzero : f32) -> (f32) {
+        %x = view.load %raw_latent[%row, %i] : view<[%rows]x[%rank]xf32> -> f32
+        %square = scalar.mulf %x, %x : f32
+        %next = scalar.addf %before, %square : f32
+        scf.yield %next : f32
+      }
+      %sum = kernel.subgroup.reduce<addf> %local : f32
+      %rank32 = index.cast %rank : index to i32
+      %divisor = scalar.uitofp %rank32 : i32 to f32
+      %mean = scalar.divf %sum, %divisor : f32
+      %biased = scalar.addf %mean, %epsilon : f32
+      %factor = scalar.rsqrtf<afn> %biased : f32
+      scf.for %i = [%lane to %rank step %lanes] {
+        %x = view.load %raw_latent[%row, %i] : view<[%rows]x[%rank]xf32> -> f32
+        %weight = view.load %norm_weights[%i] : view<[%rank]xf32> -> f32
+        %normalized = scalar.mulf %x, %factor : f32
+        %value = scalar.mulf %normalized, %weight : f32
+        view.store %value, %k[%row, %i] : f32, view<[%rows]x[%width]xf32>
+      }
+    }
+    %p32 = index.cast %position : index to i32
+    scf.for %i = [%lane to %rope step %lanes] {
+      %pair = index.rem %i, %half : index
+      %low = index.cmp ult, %i, %half : index
+      %high = index.add %pair, %half : index
+      %other = scf.select %low, %high, %pair : index
+      %factor = view.load %divisors[%pair] : view<[%half]xf32> -> f32
+      %sine, %cosine = template.apply<@llm.attention.rope_neox_sincos>(%pair, %step, %p32, %factor) : (index, f32, i32, f32) -> (f32, f32)
+      %dest = index.add %rank, %i : index
+      scf.if %is_query {
+        %head = index.assume %group [lt(%group, %heads)] : index
+        %a = index.add %nonrot, %i : index
+        %b = index.add %nonrot, %other : index
+        %x = view.load %source[%row, %head, %a] : view<[%rows]x[%heads]x[%qwidth]xf32> -> f32
+        %y = view.load %source[%row, %head, %b] : view<[%rows]x[%heads]x[%qwidth]xf32> -> f32
+        %rotated = template.apply<@llm.attention.rope_neox_rotate>(%x, %y, %sine, %cosine, %low) : (f32, f32, f32, f32, i1) -> (f32)
+        view.store %rotated, %q[%row, %head, %dest] : f32, view<[%rows]x[%heads]x[%width]xf32>
+      } else {
+        %x = view.load %rotary[%row, %i] : view<[%rows]x[%rope]xf32> -> f32
+        %y = view.load %rotary[%row, %other] : view<[%rows]x[%rope]xf32> -> f32
+        %rotated = template.apply<@llm.attention.rope_neox_rotate>(%x, %y, %sine, %cosine, %low) : (f32, f32, f32, f32, i1) -> (f32)
+        view.store %rotated, %k[%row, %dest] : f32, view<[%rows]x[%width]xf32>
+      }
+    }
+  }
+  kernel.return
+}
+
+kernel.def target(@llm.platform.target.wave32) @llm.portable.attention.project_combined_value(%rows: index, %heads: index) {
+  %one = index.constant 1 : index
+  %lanes = target.subgroup.size : index
+  kernel.launch.config workgroups(%heads, %rows, %one) workgroup_size(%lanes, %one, %one) : index
+} launch(%rows: index, %heads: index, %rank: index, %nonrot: index, %value: index, %tag: index, %row_bytes: offset, %input: buffer, %weight: buffer, %output: buffer) {
+  %zero = index.constant 0 : index
+  %origin = index.constant 0 : offset
+  %packet = index.constant 16 : index
+  %lanes = target.subgroup.size : index
+  %lane = kernel.workitem.id<x> : index
+  %row0 = kernel.workgroup.id<y> : index
+  %head0 = kernel.workgroup.id<x> : index
+  %row = index.assume %row0 [lt(%row0, %rows)] : index
+  %head = index.assume %head0 [lt(%head0, %heads)] : index
+  %block_rows = index.add %nonrot, %value : index
+  %value_start = index.madd %head, %block_rows, %nonrot : index
+  %in = buffer.view %input[%origin] : buffer -> view<[%rows]x[%heads]x[%rank]xf32>
+  %out = buffer.view %output[%origin] : buffer -> view<[%rows]x[%heads]x[%value]xf32>
+  %last = index.sub %rank, %packet : index
+  %empty = vector.splatf 0.0 : vector<16xf32>
+  %fzero = scalar.constant 0.0 : f32
+  scf.for %i = [%lane to %value step %lanes] {
+    %weight_row = index.add %value_start, %i : index
+    %byte = index.scale %weight_row, %row_bytes : index, offset -> offset
+    %dot = scf.for %block = [%zero to %rank step %packet](%acc = %empty : vector<16xf32>) -> (vector<16xf32>) {
+      %column = index.assume %block [le(%block, %last), multiple_of(%block, 16)] : index
+      %xs = vector.load %in[%row, %head, %column] : view<[%rows]x[%heads]x[%rank]xf32> -> vector<16xf32>
+      %ws = func.call @llm.portable.projection.decode_weights16(%tag, %weight, %byte, %column) : (index, buffer, offset, index) -> (vector<16xf32>)
+      %products = vector.mulf %xs, %ws : vector<16xf32>
+      %sum = vector.addf %acc, %products : vector<16xf32>
+      scf.yield %sum : vector<16xf32>
+    }
+    %sum = vector.reduce<addf> %dot, %fzero : vector<16xf32>, f32
+    view.store %sum, %out[%row, %head, %i] : f32, view<[%rows]x[%heads]x[%value]xf32>
+  }
+  kernel.return
+}
+
+template.decl @llm.minicpm3.evaluate_attention(%kv_prepacked: i1, %kv_packet: buffer, %rows: index, %heads: index, %rank: index, %nonrot: index, %rope: index, %factor_count: index, %value: index, %tag: index, %bytes: index, %layer: index, %layers: index, %capacity: index, %pool: index, %epsilon: f32, %step: f32, %scale: f32, %cache_base: offset, %control_origin: offset, %map_origin: offset, %epoch: buffer, %count: buffer, %map: buffer, %qb: buffer, %latent: view<[%rows]x[%rank]xf32>, %positional: view<[%rows]x[%rope]xf32>, %gamma: view<[%rank]xf32>, %factors: view<[%factor_count]xf32>, %weight: view<[%bytes]xi8>, %cache: buffer, %compact: buffer)
+
+template.def<@llm.minicpm3.evaluate_attention> priority(10) @llm_portable_minicpm3_absorbed(%kv_prepacked: i1, %kv_packet: buffer, %rows: index, %heads: index, %rank: index, %nonrot: index, %rope: index, %factor_count: index, %value: index, %tag: index, %bytes: index, %layer: index, %layers: index, %capacity: index, %pool: index, %epsilon: f32, %step: f32, %scale: f32, %cache_base: offset, %control_origin: offset, %map_origin: offset, %epoch: buffer, %count: buffer, %map: buffer, %qb: buffer, %latent: view<[%rows]x[%rank]xf32>, %positional: view<[%rows]x[%rope]xf32>, %gamma: view<[%rank]xf32>, %factors: view<[%factor_count]xf32>, %weight: view<[%bytes]xi8>, %cache: buffer, %compact: buffer) where [range(%rows, 1, 512), range(%heads, 4, 128), range(%rank, 256, 768), multiple_of(%rank, 256), range(%rope, 32, 128), multiple_of(%rope, 32), range(%tag, 12, 14), range(%capacity, 1, 262144), range(%pool, 0, 4194304), multiple_of(%pool, 64)] {
+  %word = index.constant 4 : offset
+  %stride128 = index.constant 256 : offset
+  %width = index.add %rank, %rope : index
+  %qrows = index.mul %rows, %heads : index
+  %query_elements = index.mul %qrows, %width : index
+  %key_elements = index.mul %rows, %width : index
+  %value_elements = index.mul %qrows, %rank : index
+  %query_bytes = index.scale %query_elements, %word : index, offset -> offset
+  %key_bytes = index.scale %key_elements, %word : index, offset -> offset
+  %value_bytes = index.scale %value_elements, %word : index, offset -> offset
+  %query = buffer.alloca<global> align(256) %query_bytes : buffer
+  %key = buffer.alloca<global> align(256) %key_bytes : buffer
+  %attended = buffer.alloca<global> align(256) %value_bytes : buffer
+  %kvrows = index.add %nonrot, %value : index
+  %total = index.mul %heads, %kvrows : index
+  %row_size = index.div %bytes, %total : index
+  %row_bytes = index.cast %row_size : index to offset
+  // The retained row occupies the legacy K/V slot. Its two 128-channel
+  // planes per head leave room for rank + rope (at most 896 channels)
+  // with four or more heads.
+  %legacy_stride = index.scale %heads, %stride128 : index, offset -> offset
+  %plane = func.call pure @llm.attention.descriptor_cache_plane_bytes(%capacity, %pool, %legacy_stride) : (index, index, offset) -> (offset)
+  %cache_origin, %unused = func.call pure @llm.attention.kv_plane_origins(%layer, %plane, %cache_base) : (index, offset, offset) -> (offset, offset)
+  kernel.launch @llm.portable.attention.absorb_combined_key[%rows, %heads](%rows, %heads, %rank, %nonrot, %rope, %value, %tag, %capacity, %step, %epsilon, %control_origin, %row_bytes, %epoch, %qb, %latent, %positional, %gamma, %factors, %weight, %query, %key) : [index, index](index, index, index, index, index, index, index, index, f32, f32, offset, offset, buffer, buffer, view<[%rows]x[%rank]xf32>, view<[%rows]x[%rope]xf32>, view<[%rank]xf32>, view<[%factor_count]xf32>, view<[%bytes]xi8>, buffer, buffer)
+  %one = index.constant 1 : index
+  %prefill = index.cmp ugt, %rows, %one : index
+  scf.if %prefill {
+    // A single absorbed K/V plane is reused across heads. For this wide
+    // attention, streaming the F16 cache in F32 is faster than staging the
+    // wide score and value products separately for cooperative matrices.
+    kernel.launch @llm.attention.publish_latent_key[%rows, %width](%rows, %width, %capacity, %pool, %cache_origin, %control_origin, %map_origin, %epoch, %map, %key, %cache) : [index, index](index, index, index, index, offset, offset, offset, buffer, buffer, buffer, buffer)
+    %tiled = template.apply<@llm.attention.try_tiled_latent>(%rows, %heads, %width, %rank, %capacity, %pool, %cache_origin, %control_origin, %map_origin, %scale, %epoch, %map, %query, %cache, %attended) : (index, index, index, index, index, index, offset, offset, offset, f32, buffer, buffer, buffer, buffer, buffer) -> (i1)
+    %no = scalar.constant false : i1
+    %fallback = scalar.cmpi eq, %tiled, %no : i1
+    scf.if %fallback {
+      kernel.launch @llm.attention.attend_latent_prefix[%rows, %heads, %width, %rows](%rows, %heads, %width, %rank, %capacity, %pool, %one, %cache_origin, %control_origin, %map_origin, %scale, %epoch, %map, %query, %cache, %attended, %attended) : [index, index, index, index](index, index, index, index, index, index, index, offset, offset, offset, f32, buffer, buffer, buffer, buffer, buffer, buffer)
+    }
+  } else {
+    template.apply<@llm.attention.latent_prefix>(%rows, %heads, %width, %rank, %capacity, %pool, %cache_origin, %control_origin, %map_origin, %scale, %epoch, %map, %query, %key, %cache, %attended) : (index, index, index, index, index, index, offset, offset, offset, f32, buffer, buffer, buffer, buffer, buffer, buffer)
+  }
+  kernel.launch @llm.portable.attention.project_combined_value[%rows, %heads](%rows, %heads, %rank, %nonrot, %value, %tag, %row_bytes, %attended, %weight, %compact) : [index, index](index, index, index, index, index, index, offset, buffer, view<[%bytes]xi8>, buffer)
+  template.return
+}

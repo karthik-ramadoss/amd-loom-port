@@ -1,7 +1,29 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
+config.def @llm.routing.separate_accumulation = 0 : index
+
 // Shared finite F32 router projection; public operations admit exact profiles.
 // Caller supplies invocation-local logits, active guard and following barrier.
+config.def @llm.platform.routing.portable_dot = 0 : index
+
+func.def inline @llm.routing.dot32(%lhs: vector<32xf32>, %rhs: vector<32xf32>, %initial: f32) -> (f32) {
+  %mode = config.get @llm.platform.routing.portable_dot : index
+  %zero = index.constant 0 : index
+  %portable = index.cmp ne, %mode, %zero : index
+  %accumulation = config.get @llm.routing.separate_accumulation : index
+  %separate_requested = index.cmp ne, %accumulation, %zero : index
+  %separate = scalar.ori %portable, %separate_requested : i1
+  %dot = scf.if %separate -> (f32) {
+    %product = vector.mulf %lhs, %rhs : vector<32xf32>
+    %result = vector.reduce<addf> %product, %initial : vector<32xf32>, f32
+    scf.yield %result : f32
+  } else {
+    %result = vector.dotf<reassoc|contract> %lhs, %rhs, %initial : vector<32xf32>, vector<32xf32>, f32
+    scf.yield %result : f32
+  }
+  func.return %dot : f32
+}
+
 func.def public inline @llm.routing.project_f32(%tokens: index, %token: index, %experts_arg: index, %width_arg: index, %x: buffer, %w: buffer, %lg: buffer) {
   %width = index.assume %width_arg [range(%width_arg, 512, 8192), multiple_of(%width_arg, 32)] : index
   %wave_id = kernel.subgroup.id : index
@@ -42,13 +64,13 @@ func.def public inline @llm.routing.project_f32(%tokens: index, %token: index, %
       %wv1 = vector.load %w_view[%ex1, %bg, %c0] : view<[%cE]x[%cHG]x32xf32> -> vector<32xf32>
       %wv2 = vector.load %w_view[%ex2, %bg, %c0] : view<[%cE]x[%cHG]x32xf32> -> vector<32xf32>
       %wv3 = vector.load %w_view[%ex3, %bg, %c0] : view<[%cE]x[%cHG]x32xf32> -> vector<32xf32>
-      %d0 = vector.dotf<reassoc|contract> %wv0, %xv, %zero_f : vector<32xf32>, vector<32xf32>, f32
+      %d0 = func.call @llm.routing.dot32(%wv0, %xv, %zero_f) : (vector<32xf32>, vector<32xf32>, f32) -> (f32)
       %nx0 = scalar.addf %acc0, %d0 : f32
-      %d1 = vector.dotf<reassoc|contract> %wv1, %xv, %zero_f : vector<32xf32>, vector<32xf32>, f32
+      %d1 = func.call @llm.routing.dot32(%wv1, %xv, %zero_f) : (vector<32xf32>, vector<32xf32>, f32) -> (f32)
       %nx1 = scalar.addf %acc1, %d1 : f32
-      %d2 = vector.dotf<reassoc|contract> %wv2, %xv, %zero_f : vector<32xf32>, vector<32xf32>, f32
+      %d2 = func.call @llm.routing.dot32(%wv2, %xv, %zero_f) : (vector<32xf32>, vector<32xf32>, f32) -> (f32)
       %nx2 = scalar.addf %acc2, %d2 : f32
-      %d3 = vector.dotf<reassoc|contract> %wv3, %xv, %zero_f : vector<32xf32>, vector<32xf32>, f32
+      %d3 = func.call @llm.routing.dot32(%wv3, %xv, %zero_f) : (vector<32xf32>, vector<32xf32>, f32) -> (f32)
       %nx3 = scalar.addf %acc3, %d3 : f32
       scf.yield %nx0, %nx1, %nx2, %nx3 : f32, f32, f32, f32
     }
@@ -79,7 +101,7 @@ func.def public inline @llm.routing.project_f32_expert_wave(%tokens: index, %tok
     %g = index.assume %group [range(%group, 0, 255), lt(%group, %groups)] : index
     %xv = vector.load %x[%token, %g, %zero] : view<[%tokens]x[%groups]x32xf32> -> vector<32xf32>
     %wv = vector.load %w[%expert, %g, %zero] : view<[%experts]x[%groups]x32xf32> -> vector<32xf32>
-    %dot = vector.dotf<reassoc|contract> %xv, %wv, %initial : vector<32xf32>, vector<32xf32>, f32
+    %dot = func.call @llm.routing.dot32(%xv, %wv, %initial) : (vector<32xf32>, vector<32xf32>, f32) -> (f32)
     %next = scalar.addf %acc, %dot : f32
     scf.yield %next : f32
   }
@@ -127,7 +149,7 @@ func.def public inline @llm.routing.project_f32_pair(%width_arg: index, %experts
   %waves = index.constant 8 : index
   %experts_per_wave = index.div %experts, %waves : index
   %expert_base = index.mul %wave, %experts_per_wave : index
-  %width = index.assume %width_arg [range(%width_arg, 2048, 2304), multiple_of(%width_arg, 256)] : index
+  %width = index.assume %width_arg [range(%width_arg, 2048, 3072), multiple_of(%width_arg, 256)] : index
   %fragments = index.div %width, %c32 : index
   %global = buffer.view %input[%origin] : buffer -> view<512x[%width]xf32>
   // The four-word pad keeps each vector read aligned while distributing
@@ -155,15 +177,15 @@ func.def public inline @llm.routing.project_f32_pair(%width_arg: index, %experts
     %e = index.add %expert_base, %j : index
     %e1 = index.add %e, %c1 : index
     %partial00, %partial01, %partial10, %partial11 = scf.for %g = [%lane to %fragments step %c32](%a00 = %zero : f32, %a01 = %zero : f32, %a10 = %zero : f32, %a11 = %zero : f32) -> (f32, f32, f32, f32) {
-      %group = index.assume %g [range(%g, 0, 71), lt(%g, %fragments)] : index
+      %group = index.assume %g [range(%g, 0, 95), lt(%g, %fragments)] : index
       %x0 = vector.load %x[%c0, %group, %c0] : view<2x[%fragments]x36xf32> -> vector<32xf32>
       %x1 = vector.load %x[%c1, %group, %c0] : view<2x[%fragments]x36xf32> -> vector<32xf32>
       %w0 = vector.load %w[%e, %group, %c0] : view<[%experts]x[%fragments]x32xf32> -> vector<32xf32>
-      %d00 = vector.dotf<reassoc|contract> %w0, %x0, %zero : vector<32xf32>, vector<32xf32>, f32
-      %d10 = vector.dotf<reassoc|contract> %w0, %x1, %zero : vector<32xf32>, vector<32xf32>, f32
+      %d00 = func.call @llm.routing.dot32(%w0, %x0, %zero) : (vector<32xf32>, vector<32xf32>, f32) -> (f32)
+      %d10 = func.call @llm.routing.dot32(%w0, %x1, %zero) : (vector<32xf32>, vector<32xf32>, f32) -> (f32)
       %w1 = vector.load %w[%e1, %group, %c0] : view<[%experts]x[%fragments]x32xf32> -> vector<32xf32>
-      %d01 = vector.dotf<reassoc|contract> %w1, %x0, %zero : vector<32xf32>, vector<32xf32>, f32
-      %d11 = vector.dotf<reassoc|contract> %w1, %x1, %zero : vector<32xf32>, vector<32xf32>, f32
+      %d01 = func.call @llm.routing.dot32(%w1, %x0, %zero) : (vector<32xf32>, vector<32xf32>, f32) -> (f32)
+      %d11 = func.call @llm.routing.dot32(%w1, %x1, %zero) : (vector<32xf32>, vector<32xf32>, f32) -> (f32)
       %sum00 = scalar.addf %a00, %d00 : f32
       %sum01 = scalar.addf %a01, %d01 : f32
       %sum10 = scalar.addf %a10, %d10 : f32

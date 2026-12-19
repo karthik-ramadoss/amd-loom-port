@@ -3,11 +3,16 @@
 # SPDX-License-Identifier: MIT
 """Complete FFN capability witnesses; shapes are fixtures, never production profiles."""
 
+import argparse
 import importlib.util
 import math
 from pathlib import Path
 
 ROOT = Path(__file__).parent
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--programs-dir", type=Path, help="write only the program modules")
+args = parser.parse_args()
+programs_dir = args.programs_dir or ROOT
 COMMON = ROOT.parents[2] / "kernels/qwen/testing/common"
 spec = importlib.util.spec_from_file_location(
     "fixture_helpers", COMMON / "fixture_helpers.py"
@@ -74,7 +79,7 @@ for name, hidden, intermediate, compatible, down_tags in [
     bank = 2 * (2 * gate_bytes + max(down_bytes) + hidden * 4) + 1048576
     capacity_spec = importlib.util.spec_from_file_location(
         "projection_fixture_config",
-        Path(__file__).resolve().parents[2] / "projection/testing/fixture_config.py",
+        ROOT.parents[1] / "projection/testing/fixture_config.py",
     )
     capacity_defaults = importlib.util.module_from_spec(capacity_spec)
     capacity_spec.loader.exec_module(capacity_defaults)
@@ -91,8 +96,8 @@ for name, hidden, intermediate, compatible, down_tags in [
         )
     )
     h.emit(f"""config.def @loom_port.ffn.profile = {0 if compatible else 1} : index
-config.def @{"loom_port" if compatible else family}.model.hidden_size = {hidden} : index
-config.def @{"loom_port" if compatible else family}.model.rms_epsilon = 0.000001 : f32
+config.def @loom_port.model.hidden_size = {hidden} : index
+config.def @loom_port.model.rms_epsilon = 0.000001 : f32
 """)
     if not compatible:
         h.emit(f"config.def @qwen.model.hidden_divisor = {float(hidden)} : f32\n")
@@ -125,11 +130,13 @@ command.decl @loom_port.{family}.ffn(%layer: index, %phase: index, %rows: index)
                 suffix += f"_active{active}"
             body = (
                 h.prefix()
-                + h.weight_body(12, hidden, "gate", "gate", "g")
-                + h.weight_body(12, hidden, "up", "up", "u")
+                + h.weight_body(12, hidden, "gate", "gate", "g", scalar_stores=True)
+                + h.weight_body(12, hidden, "up", "up", "u", scalar_stores=True)
             )
             body += f"  %hidden = index.constant {hidden} : index\n  %small = index.cmp ult, %channel, %hidden : index\n  scf.if %small {{\n"
-            body += h.weight_body(down_tag, intermediate, "down", "down", "d")
+            body += h.weight_body(
+                down_tag, intermediate, "down", "down", "d", scalar_stores=True
+            )
             body += f"""    %gamma_view = buffer.view %gamma[%origin] : buffer -> view<{hidden}xf32>
     %gamma_value = scalar.constant 3.96875 : f32
     view.store %gamma_value, %gamma_view[%channel] : f32, view<{hidden}xf32>
@@ -215,5 +222,10 @@ check.scenario @{suffix} {{
 }}
 """
             )
-    (ROOT / f"capability_{name}_programs.loom").write_text("".join(h.out))
-    (ROOT / f"capability_{name}_checks.loom").write_text("".join(checks))
+    (programs_dir / f"capability_{name}_programs.loom").write_text(
+        "".join(h.out), encoding="utf-8"
+    )
+    if args.programs_dir is None:
+        (ROOT / f"capability_{name}_checks.loom").write_text(
+            "".join(checks), encoding="utf-8"
+        )

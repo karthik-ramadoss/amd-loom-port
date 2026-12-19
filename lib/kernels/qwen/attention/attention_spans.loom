@@ -28,12 +28,26 @@ template.decl @qwen38.attention.wmma(%logical_capacity: index, %query_tile: inde
 
 config.decl @loom_port.attention.cache_capacity : %value: index where [range(%value, 1, 262144)]
 
-config.decl @loom_port.attention.pool_capacity : %value: index where [range(%value, 0, 4194304)]
+config.decl @loom_port.attention.pool_capacity : %value: index where [range(%value, 0, 8388608)]
 
 target.decl @llm.platform.target.wave64
 
 // Dense projections use compact token rows; normalization and RoPE use the
 // span's absolute position without changing that compact output placement.
+func.def inline @qwen38_attention_query_prepare_spans_head(%head_value: index, %epoch: buffer, %epsilon: f32, %projection: buffer, %weight: buffer, %query: buffer, %gate: buffer) {
+  %span = kernel.workgroup.id<z> : index
+  %active = func.call @qwen38_span_active(%epoch, %span) : (buffer, index) -> (i1)
+  scf.if %active {
+    %head = index.assume %head_value [range(%head_value, 0, 31)] : index
+    %token = kernel.workgroup.id<y> : index
+    %lane_value = kernel.workitem.id<x> : index
+    %lane = index.assume %lane_value [range(%lane_value, 0, 255)] : index
+    %control_origin, %token_begin, %row = func.call @qwen38_span_binding(%epoch, %span) : (buffer, index) -> (offset, index, index)
+    template.apply<@qwen38.attention.query_prepare>(%head, %token, %lane, %epoch, %epsilon, %projection, %weight, %query, %gate, %control_origin, %token_begin) : (index, index, index, buffer, f32, buffer, buffer, buffer, buffer, offset, index)
+  }
+  func.return
+}
+
 kernel.def export("qwen38_attention_query_prepare_spans") @qwen38_attention_query_prepare_spans(%token_capacity: index, %span_capacity: index) {
   %tokens = index.assume %token_capacity [range(%token_capacity, 1, 512)] : index
   %spans = index.assume %span_capacity [range(%span_capacity, 1, 64)] : index
@@ -42,34 +56,17 @@ kernel.def export("qwen38_attention_query_prepare_spans") @qwen38_attention_quer
   %one = index.constant 1 : index
   kernel.launch.config workgroups(%heads, %tokens, %spans) workgroup_size(%threads, %one, %one) : index
 } launch(%epoch: buffer, %epsilon: f32, %projection: buffer, %weight: buffer, %query: buffer, %gate: buffer) {
-  %span = kernel.workgroup.id<z> : index
-  %active = func.call @qwen38_span_active(%epoch, %span) : (buffer, index) -> (i1)
-  scf.if %active {
-    %head_value = kernel.workgroup.id<x> : index
-    %head = index.assume %head_value [range(%head_value, 0, 31)] : index
-    %token = kernel.workgroup.id<y> : index
-    %lane_value = kernel.workitem.id<x> : index
-    %lane = index.assume %lane_value [range(%lane_value, 0, 255)] : index
-    %control_origin, %token_begin, %row = func.call @qwen38_span_binding(%epoch, %span) : (buffer, index) -> (offset, index, index)
-    template.apply<@qwen38.attention.query_prepare>(%head, %token, %lane, %epoch, %epsilon, %projection, %weight, %query, %gate, %control_origin, %token_begin) : (index, index, index, buffer, f32, buffer, buffer, buffer, buffer, offset, index)
-  }
+  %head_value = kernel.workgroup.id<x> : index
+  func.call @qwen38_attention_query_prepare_spans_head(%head_value, %epoch, %epsilon, %projection, %weight, %query, %gate) : (index, buffer, f32, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
 // Each span publishes only its own session's appended K/V range. Completion
 // precedes attention reads through the command's ordinary dispatch dependency.
-kernel.def export("qwen38_attention_kv_prepare_spans") @qwen38_attention_kv_prepare_spans(%token_capacity: index, %span_capacity: index) {
-  %tokens = index.assume %token_capacity [range(%token_capacity, 1, 512)] : index
-  %spans = index.assume %span_capacity [range(%span_capacity, 1, 64)] : index
-  %heads = config.get @loom_port.model.kv_heads : index
-  %threads = index.constant 256 : index
-  %one = index.constant 1 : index
-  kernel.launch.config workgroups(%heads, %tokens, %spans) workgroup_size(%threads, %one, %one) : index
-} launch(%epoch: buffer, %rows: buffer, %layer_origin: offset, %epsilon: f32, %key_projection: buffer, %value_projection: buffer, %weight: buffer, %state: buffer) {
+func.def inline @qwen38_attention_kv_prepare_spans_head(%head_value: index, %epoch: buffer, %rows: buffer, %layer_origin: offset, %epsilon: f32, %key_projection: buffer, %value_projection: buffer, %weight: buffer, %state: buffer) {
   %span = kernel.workgroup.id<z> : index
   %active = func.call @qwen38_span_active(%epoch, %span) : (buffer, index) -> (i1)
   scf.if %active {
-    %head_value = kernel.workgroup.id<x> : index
     %head = index.assume %head_value [range(%head_value, 0, 3)] : index
     %token = kernel.workgroup.id<y> : index
     %lane_value = kernel.workitem.id<x> : index
@@ -87,6 +84,42 @@ kernel.def export("qwen38_attention_kv_prepare_spans") @qwen38_attention_kv_prep
     %cache_bytes = index.scale %cache_capacity, %cache_row_bytes : index, offset -> offset
     %value_origin = index.add %key_origin, %cache_bytes : offset
     template.apply<@qwen38.attention.kv_prepare>(%logical_capacity, %head, %token, %lane, %epoch, %epsilon, %key_projection, %value_projection, %weight, %state, %state, %control_origin, %token_begin, %key_origin, %value_origin, %rows, %map_origin, %pool_capacity) : (index, index, index, index, buffer, f32, buffer, buffer, buffer, buffer, buffer, offset, index, offset, offset, buffer, offset, index)
+  }
+  func.return
+}
+
+kernel.def export("qwen38_attention_kv_prepare_spans") @qwen38_attention_kv_prepare_spans(%token_capacity: index, %span_capacity: index) {
+  %tokens = index.assume %token_capacity [range(%token_capacity, 1, 512)] : index
+  %spans = index.assume %span_capacity [range(%span_capacity, 1, 64)] : index
+  %heads = config.get @loom_port.model.kv_heads : index
+  %threads = index.constant 256 : index
+  %one = index.constant 1 : index
+  kernel.launch.config workgroups(%heads, %tokens, %spans) workgroup_size(%threads, %one, %one) : index
+} launch(%epoch: buffer, %rows: buffer, %layer_origin: offset, %epsilon: f32, %key_projection: buffer, %value_projection: buffer, %weight: buffer, %state: buffer) {
+  %head_value = kernel.workgroup.id<x> : index
+  func.call @qwen38_attention_kv_prepare_spans_head(%head_value, %epoch, %rows, %layer_origin, %epsilon, %key_projection, %value_projection, %weight, %state) : (index, buffer, buffer, offset, f32, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+// Assign separate workgroups to query/gate preparation and KV publication.
+kernel.def @qwen38_attention_prepare_spans(%token_capacity: index, %span_capacity: index) {
+  %tokens = index.assume %token_capacity [range(%token_capacity, 1, 512)] : index
+  %spans = index.assume %span_capacity [range(%span_capacity, 1, 64)] : index
+  %qh = config.get @loom_port.model.query_heads : index
+  %kh = config.get @loom_port.model.kv_heads : index
+  %heads = index.add %qh, %kh : index
+  %threads = index.constant 256 : index
+  %one = index.constant 1 : index
+  kernel.launch.config workgroups(%heads, %tokens, %spans) workgroup_size(%threads, %one, %one) : index
+} launch(%epoch: buffer, %rows: buffer, %layer_origin: offset, %epsilon: f32, %projection: buffer, %key_projection: buffer, %value_projection: buffer, %q_weight: buffer, %k_weight: buffer, %query: buffer, %gate: buffer, %state: buffer) {
+  %group = kernel.workgroup.id<x> : index
+  %qh = config.get @loom_port.model.query_heads : index
+  %is_query = index.cmp ult, %group, %qh : index
+  scf.if %is_query {
+    func.call @qwen38_attention_query_prepare_spans_head(%group, %epoch, %epsilon, %projection, %q_weight, %query, %gate) : (index, buffer, f32, buffer, buffer, buffer, buffer)
+  } else {
+    %head = index.sub %group, %qh : index
+    func.call @qwen38_attention_kv_prepare_spans_head(%head, %epoch, %rows, %layer_origin, %epsilon, %key_projection, %value_projection, %k_weight, %state) : (index, buffer, buffer, offset, f32, buffer, buffer, buffer, buffer)
   }
   kernel.return
 }

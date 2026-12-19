@@ -27,7 +27,10 @@ loom-port model.gguf --output-dir=package
 The default `--platform=auto` chooses a recipe from the visible AMD GPU and
 uses the generic gfx11 recipe on offline hosts. Select
 `amdgpu:gfx11-generic`, `amdgpu:gfx1100`, or `amdgpu:gfx1151` explicitly
-for reproducible exports. Serve packages include a validated tokenizer. Supply
+for reproducible AMD exports. Select `--platform=spirv` for the portable Vulkan
+backend; it uses cooperative-matrix prefill when the visible device supports
+the required row and otherwise keeps the portable fallback. Serve packages
+include a validated tokenizer. Supply
 `--tokenizer=tokenizer.json` when the checkpoint needs an external tokenizer.
 Use `--check-control` with a local GGUF and tokenizer to validate text control
 independently. Checkpoint weights stay external.
@@ -54,6 +57,8 @@ bazel test -c opt --features=-thin_lto --test_tag_filters=-gpu,-amdgpu,-manual /
 The [build guide](build_tools/README.md) covers formatting, the standalone suite,
 and the TinyStories hardware smoke test. Use synthetic fixtures or geometry
 from a local GGUF header with the
-[operation benchmark runner](lib/docs/benchmarking.md#operation-benchmark-runner).
+[four-tier hardware onboarding runner](lib/docs/benchmarking.md#hardware-onboarding-ladder).
+Its primitive, operation, and layer tiers need no model weights; the model tier
+is the separate end-to-end qualification step.
 The [release guide](RELEASING.md) documents manylinux wheel verification and
 PyPI Trusted Publishing.

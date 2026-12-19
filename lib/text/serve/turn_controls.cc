@@ -3,7 +3,7 @@
 #include "lib/text/serve/template_analysis.h"
 #include "lib/text/serve/control_module.h"
 #include "lib/text/serve/discovery_support.h"
-#include "lib/text/serve/format_dispatch.h"
+#include "lib/text/serve/turn_controls_internal.h"
 #include "lib/text/serve/native_bindings.h"
 #include "lib/text/serve/pattern_lowering.h"
 #include "lib/jinja/source_template.h"
@@ -11,10 +11,7 @@
 #include "lib/jinja/ast_tools.h"
 #include <algorithm>
 #include <cstdint>
-#include <functional>
 #include <iterator>
-#include <limits>
-#include <map>
 #include <memory>
 #include <set>
 #include <string>
@@ -22,8 +19,6 @@
 #include <vector>
 
 namespace hrx::text::serve {
-using hrx::jinja::internal::LoomText;
-using hrx::jinja::internal::SymbolRef;
 namespace {
 using namespace hrx::jinja;
 using namespace hrx::text::analysis;
@@ -31,44 +26,6 @@ using namespace internal;
 using hrx::jinja::MakeMember;
 using hrx::jinja::MakeName;
 using TurnParts = std::vector<TextFormatPart>;
-Expr TurnInt(int value) {
-  Expr e;
-  e.kind = Expr::Kind::Integer;
-  e.text = std::to_string(value);
-  return e;
-}
-// Recipe equality deliberately retains source locations: namespace constructors
-// and closed regions use their original identity even when emitted text
-// matches.
-bool SameRecipeExpression(const Expr &a, const Expr &b) {
-  return a.kind == b.kind && a.text == b.text && a.offset == b.offset &&
-         a.end == b.end && a.keywords == b.keywords &&
-         a.comparison_operators == b.comparison_operators &&
-         a.args.size() == b.args.size() &&
-         std::equal(a.args.begin(), a.args.end(), b.args.begin(),
-                    SameRecipeExpression);
-}
-bool SameRecipeNode(const Node &a, const Node &b) {
-  return a.kind == b.kind && a.text == b.text && a.offset == b.offset &&
-         a.end == b.end && SameRecipeExpression(a.expression, b.expression) &&
-         a.predicate.has_value() == b.predicate.has_value() &&
-         (!a.predicate || SameRecipeExpression(*a.predicate, *b.predicate)) &&
-         a.parameters == b.parameters &&
-         a.defaults.size() == b.defaults.size() &&
-         std::equal(a.defaults.begin(), a.defaults.end(), b.defaults.begin(),
-                    SameRecipeExpression) &&
-         a.body.size() == b.body.size() &&
-         std::equal(a.body.begin(), a.body.end(), b.body.begin(),
-                    SameRecipeNode) &&
-         a.otherwise.size() == b.otherwise.size() &&
-         std::equal(a.otherwise.begin(), a.otherwise.end(), b.otherwise.begin(),
-                    SameRecipeNode);
-}
-bool SameRecipe(const Template &a, const Template &b) {
-  return a.body.size() == b.body.size() &&
-         std::equal(a.body.begin(), a.body.end(), b.body.begin(),
-                    SameRecipeNode);
-}
 std::optional<bool> TurnTruth(const Expr &e) {
   if (e.kind == Expr::Kind::Boolean)
     return e.text == "true";
@@ -104,7 +61,7 @@ Expr TurnSimplify(Expr e, const TextFormatAnalysis &analysis,
   if (calls) {
     if (e.kind == Expr::Kind::Filter && e.text == "length" &&
         e.args.size() == 1 && is_calls(e.args[0]))
-      return TurnInt(*calls);
+      return MakeInteger(*calls);
     if (is_calls(e))
       return MakeBoolean(*calls != 0);
   }
@@ -122,7 +79,7 @@ Expr TurnSimplify(Expr e, const TextFormatAnalysis &analysis,
       if (it->second == TextCapture::RepeatFirst)
         return MakeBoolean(*first);
       if (*first && it->second == TextCapture::RepeatIndex)
-        return TurnInt(0);
+        return MakeInteger(0);
     }
   }
   for (auto &arg : e.args)
@@ -189,7 +146,6 @@ bool TurnPromptOwned(const TextFormatPart &part,
   return false;
 }
 
-bool TurnNodesSame(const std::vector<Node> &a, const std::vector<Node> &b);
 void TurnSimplifyError(Template *statements, const TextFormatAnalysis &analysis,
                        const std::vector<Expr> &guards,
                        std::optional<bool> first, std::optional<int> calls) {
@@ -249,9 +205,9 @@ bool TurnPartsSame(const TurnParts &a, const TurnParts &b) {
         !SameExpressionIgnoringLocations(a[i].body_error, b[i].body_error) ||
         !SameExpressionIgnoringLocations(a[i].otherwise_error,
                                          b[i].otherwise_error) ||
-        !TurnNodesSame(a[i].body_error_statements.body,
+        !SameTurnNodes(a[i].body_error_statements.body,
                        b[i].body_error_statements.body) ||
-        !TurnNodesSame(a[i].otherwise_error_statements.body,
+        !SameTurnNodes(a[i].otherwise_error_statements.body,
                        b[i].otherwise_error_statements.body) ||
         !TurnPartsSame(a[i].body, b[i].body) ||
         !TurnPartsSame(a[i].otherwise, b[i].otherwise))
@@ -296,10 +252,12 @@ bool TurnCallsPresence(const Expr &e, const TextFormatAnalysis &analysis,
   // Only the complete Boolean comparison observes presence. Successful
   // render_tool fragments are nonempty, so their concatenation and the actual
   // call list agree on zero/nonzero length, never on arbitrary cardinality.
-  if (e.kind == Expr::Kind::Binary && e.text == ">" && e.args.size() == 2 &&
-      e.args[1].kind == Expr::Kind::Integer && e.args[1].text == "0" &&
-      e.args[0].kind == Expr::Kind::Filter && e.args[0].text == "length" &&
-      e.args[0].args.size() == 1 && TurnCallsName(e.args[0].args[0], analysis))
+  if (e.kind == Expr::Kind::Binary &&
+      (e.text == ">" || e.text == "==" || e.text == "!=" || e.text == "<=") &&
+      e.args.size() == 2 && e.args[1].kind == Expr::Kind::Integer &&
+      e.args[1].text == "0" && e.args[0].kind == Expr::Kind::Filter &&
+      e.args[0].text == "length" && e.args[0].args.size() == 1 &&
+      TurnCallsName(e.args[0].args[0], analysis))
     return true;
   if (e.kind == Expr::Kind::Unary && e.text == "not" && e.args.size() == 1)
     return TurnCallsPresence(e.args[0], analysis, true);
@@ -759,411 +717,6 @@ bool TurnObservesArgumentString(const TurnParts &parts,
   }
   return false;
 }
-// Compute only source control facts. Value-producing macros retain their full
-// bodies; removing their output would change assignments and branch truth.
-bool TurnNodesSame(const std::vector<Node> &a, const std::vector<Node> &b) {
-  if (a.size() != b.size())
-    return false;
-  for (size_t i = 0; i < a.size(); ++i) {
-    if (a[i].kind != b[i].kind || a[i].text != b[i].text ||
-        a[i].parameters != b[i].parameters ||
-        a[i].defaults.size() != b[i].defaults.size() ||
-        a[i].predicate.has_value() != b[i].predicate.has_value() ||
-        (a[i].predicate &&
-         !SameExpressionIgnoringLocations(*a[i].predicate, *b[i].predicate)) ||
-        !SameExpressionIgnoringLocations(a[i].expression, b[i].expression) ||
-        !TurnNodesSame(a[i].body, b[i].body) ||
-        !TurnNodesSame(a[i].otherwise, b[i].otherwise))
-      return false;
-    for (size_t d = 0; d < a[i].defaults.size(); ++d)
-      if (!SameExpressionIgnoringLocations(a[i].defaults[d], b[i].defaults[d]))
-        return false;
-  }
-  return true;
-}
-bool TurnLiveWrite(const std::vector<Node> &nodes,
-                   const TextFormatAnalysis &analysis) {
-  for (const auto &node : nodes) {
-    if (node.kind == Node::Kind::Set)
-      for (const auto &name : analysis.completion_output_dependencies)
-        if (name == node.text || name.rfind(node.text + ".", 0) == 0 ||
-            node.text.rfind(name + ".", 0) == 0)
-          return true;
-    if (TurnLiveWrite(node.body, analysis) ||
-        TurnLiveWrite(node.otherwise, analysis))
-      return true;
-  }
-  return false;
-}
-bool TurnHasOutput(const std::vector<Node> &nodes) {
-  for (const auto &node : nodes)
-    if ((node.kind == Node::Kind::Text && !node.text.empty()) ||
-        node.kind == Node::Kind::Output || TurnHasOutput(node.body) ||
-        TurnHasOutput(node.otherwise))
-      return true;
-  return false;
-}
-bool TurnHasReasoningOutput(const std::vector<Node> &nodes,
-                            const TextFormatAnalysis &analysis) {
-  for (const auto &node : nodes)
-    if (node.kind == Node::Kind::Output &&
-        analysis.completion_reasoning_outputs.count(node.offset))
-      return true;
-  return false;
-}
-bool TurnUnconditionalLiteral(const Expr &e, std::string_view text) {
-  if (e.kind == Expr::Kind::String)
-    return e.text.find(text) != std::string::npos;
-  // Concatenation always emits each operand. A marker merely present inside a
-  // conditional/filter/call does not prove this arm emits that framing.
-  if (e.kind == Expr::Kind::Binary && (e.text == "+" || e.text == "~"))
-    for (const auto &arg : e.args)
-      if (TurnUnconditionalLiteral(arg, text))
-        return true;
-  return false;
-}
-bool TurnUnconditionalLiteral(const std::vector<Node> &nodes,
-                              std::string_view text) {
-  for (const auto &node : nodes) {
-    if (node.kind == Node::Kind::Text &&
-        node.text.find(text) != std::string::npos)
-      return true;
-    if (node.kind == Node::Kind::Output &&
-        TurnUnconditionalLiteral(node.expression, text))
-      return true;
-  }
-  return false;
-}
-bool TurnLiteralContains(const Expr &e, std::string_view text) {
-  if (e.kind == Expr::Kind::String && e.text.find(text) != std::string::npos)
-    return true;
-  for (const auto &arg : e.args)
-    if (TurnLiteralContains(arg, text))
-      return true;
-  return false;
-}
-bool TurnLiteralContains(const std::vector<Node> &nodes,
-                         std::string_view text) {
-  for (const auto &node : nodes)
-    if ((node.kind == Node::Kind::Text &&
-         node.text.find(text) != std::string::npos) ||
-        TurnLiteralContains(node.expression, text) ||
-        TurnLiteralContains(node.body, text) ||
-        TurnLiteralContains(node.otherwise, text))
-      return true;
-  return false;
-}
-bool TurnTrailingWhitespaceRewrite(const Node &node) {
-  if (node.body.size() != 1 || node.otherwise.size() != 1 ||
-      node.body.front().kind != Node::Kind::Output ||
-      node.otherwise.front().kind != Node::Kind::Output)
-    return false;
-  const auto appends_whitespace = [](const Expr &longer, const Expr &shorter) {
-    return longer.kind == Expr::Kind::Binary &&
-           (longer.text == "+" || longer.text == "~") &&
-           longer.args.size() == 2 &&
-           SameExpressionIgnoringLocations(longer.args[0], shorter) &&
-           longer.args[1].kind == Expr::Kind::String &&
-           !longer.args[1].text.empty() &&
-           longer.args[1].text.find_first_not_of(" \t\r\n") ==
-               std::string::npos;
-  };
-  const auto &yes = node.body.front().expression;
-  const auto &no = node.otherwise.front().expression;
-  return appends_whitespace(yes, no) || appends_whitespace(no, yes);
-}
-bool TurnOptionalLiteralRewrite(const Node &node) {
-  if (node.body.size() != 1 || node.otherwise.size() != 1)
-    return false;
-  const auto &yes = node.body.front(), &no = node.otherwise.front();
-  return yes.kind == Node::Kind::Output && no.kind == Node::Kind::Output &&
-         yes.expression.kind == Expr::Kind::String &&
-         no.expression.kind == Expr::Kind::String &&
-         (yes.expression.text.empty() || no.expression.text.empty());
-}
-
-const Expr *TurnLiteralSuffixChoice(const Expr &expression) {
-  const Expr *tail = &expression;
-  while (tail->kind == Expr::Kind::Binary && tail->args.size() == 2 &&
-         (tail->text == "+" || tail->text == "~"))
-    tail = &tail->args[1];
-  if (tail->kind != Expr::Kind::Conditional || tail->args.size() != 3 ||
-      tail->args[1].kind != Expr::Kind::String ||
-      tail->args[2].kind != Expr::Kind::String ||
-      (!tail->args[1].text.empty() && !tail->args[2].text.empty()))
-    return nullptr;
-  return tail;
-}
-bool TurnReasoningRewrite(const Node &node,
-                          const TextFormatAnalysis &analysis) {
-  if (TurnLiveWrite(node.body, analysis) ||
-      TurnLiveWrite(node.otherwise, analysis))
-    return false;
-  for (const auto &format : analysis.alternatives) {
-    if (format.reasoning_open.empty() || format.reasoning_close.empty())
-      continue;
-    for (bool yes : {true, false}) {
-      const auto &framed = yes ? node.body : node.otherwise;
-      const auto &plain = yes ? node.otherwise : node.body;
-      if (TurnHasReasoningOutput(framed, analysis) &&
-          !TurnHasReasoningOutput(plain, analysis) &&
-          TurnUnconditionalLiteral(framed, format.reasoning_open) &&
-          TurnUnconditionalLiteral(framed, format.reasoning_close) &&
-          !TurnLiteralContains(plain, format.reasoning_open) &&
-          !TurnLiteralContains(plain, format.reasoning_close))
-        return true;
-    }
-  }
-  return false;
-}
-Expr TurnReplaceLast(Expr e, bool last) {
-  if (e.kind == Expr::Kind::GetAttr && e.text == "last" && e.args.size() == 1 &&
-      e.args[0].kind == Expr::Kind::Name && e.args[0].text == "loop")
-    return MakeBoolean(last);
-  for (auto &a : e.args)
-    a = TurnReplaceLast(std::move(a), last);
-  return e;
-}
-Expr TurnAsBoolean(Expr value) {
-  Expr not_value;
-  not_value.kind = Expr::Kind::Unary;
-  not_value.text = "not";
-  not_value.args.push_back(std::move(value));
-  Expr result;
-  result.kind = Expr::Kind::Unary;
-  result.text = "not";
-  result.args.push_back(std::move(not_value));
-  return result;
-}
-// A deliberately closed total-expression set. Each original concatenation
-// prefix must fit the same signed extent checked by jinja.concat_extent. Names,
-// conversions, lookups and calls remain observable, even for discarded bytes.
-std::optional<uint64_t> TurnDiscardedStringExtent(const Expr &expression) {
-  if (expression.kind == Expr::Kind::String)
-    return expression.text.size();
-  if (expression.kind != Expr::Kind::Binary || expression.args.size() != 2 ||
-      (expression.text != "+" && expression.text != "~"))
-    return std::nullopt;
-  const auto left = TurnDiscardedStringExtent(expression.args[0]);
-  const auto right = TurnDiscardedStringExtent(expression.args[1]);
-  const auto maximum =
-      static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
-  if (!left || !right || *left > maximum || *right > maximum - *left)
-    return std::nullopt;
-  return *left + *right;
-}
-void TurnReflowReads(const Expr &expression, std::set<std::string> *live) {
-  VisitSyntax(expression, [&](const Expr &value) {
-    if (value.kind == Expr::Kind::Name)
-      live->insert(value.text);
-  });
-}
-void TurnReflowDependencies(const std::vector<Node> &nodes,
-                            std::set<std::string> *live) {
-  VisitSyntax(
-      nodes,
-      [&](const Node &node) {
-        if (node.kind == Node::Kind::Set || node.kind == Node::Kind::Capture ||
-            node.kind == Node::Kind::For || node.kind == Node::Kind::Macro) {
-          const auto dot = node.text.find('.');
-          const auto comma = node.text.find(',');
-          live->insert(node.text.substr(0, std::min(dot, comma)));
-          if (comma != std::string::npos)
-            live->insert(node.text.substr(comma + 1));
-        }
-      },
-      [&](const Expr &value) {
-        if (value.kind == Expr::Kind::Name)
-          live->insert(value.text);
-      });
-}
-// Unknown effects and namespace writes stay roots. Loops retain every remaining
-// statement and contribute all reads/writes to outer liveness; no one-pass
-// approximation of loop-carried definitions is attempted. Macro/default reads
-// remain live at every point because invocation may be transitive or deferred.
-std::vector<Node> TurnPruneReflow(const std::vector<Node> &nodes,
-                                  const std::set<std::string> &macro_reads,
-                                  std::set<std::string> *live) {
-  std::vector<Node> result;
-  for (auto it = nodes.rbegin(); it != nodes.rend(); ++it) {
-    auto node = *it;
-    live->insert(macro_reads.begin(), macro_reads.end());
-    if (node.kind == Node::Kind::Set &&
-        node.text.find('.') == std::string::npos) {
-      if (!live->count(node.text) && TurnDiscardedStringExtent(node.expression))
-        continue;
-      live->erase(node.text);
-    }
-    if (node.kind == Node::Kind::If) {
-      auto yes = *live, no = *live;
-      node.body = TurnPruneReflow(node.body, macro_reads, &yes);
-      node.otherwise = TurnPruneReflow(node.otherwise, macro_reads, &no);
-      live->insert(yes.begin(), yes.end());
-      live->insert(no.begin(), no.end());
-      TurnReflowReads(node.expression, live);
-    } else if (node.kind == Node::Kind::Set &&
-               node.text.find('.') == std::string::npos) {
-      TurnReflowReads(node.expression, live);
-    } else {
-      TurnReflowDependencies({node}, live);
-    }
-    result.push_back(std::move(node));
-  }
-  std::reverse(result.begin(), result.end());
-  return result;
-}
-
-std::vector<Node> TurnReflowSlice(const std::vector<Node> &nodes,
-                                  const std::string &flag,
-                                  const std::string &discard,
-                                  const TextFormatAnalysis &analysis,
-                                  std::set<size_t> *handled,
-                                  std::map<size_t, std::string> *errors,
-                                  const std::string &message = {}) {
-  std::vector<Node> result;
-  for (const auto &node : nodes) {
-    if (node.kind == Node::Kind::Macro) {
-      result.push_back(node);
-      continue;
-    }
-    if (node.kind == Node::Kind::Text)
-      continue;
-    if (node.kind == Node::Kind::Output) {
-      if (const auto *suffix = TurnLiteralSuffixChoice(node.expression);
-          suffix && analysis.completion_last_conditions.count(suffix->offset)) {
-        Node branch;
-        branch.kind = Node::Kind::If;
-        branch.offset = suffix->offset;
-        branch.expression = suffix->args[0];
-        Node emit;
-        emit.kind = Node::Kind::Output;
-        emit.expression = suffix->args[1];
-        branch.body = {emit};
-        emit.expression = suffix->args[2];
-        branch.otherwise = {std::move(emit)};
-        auto reflow = TurnReflowSlice({std::move(branch)}, flag, discard,
-                                      analysis, handled, errors, message);
-        result.insert(result.end(), std::make_move_iterator(reflow.begin()),
-                      std::make_move_iterator(reflow.end()));
-      }
-      if (TurnDiscardedStringExtent(node.expression))
-        continue;
-      // Output expressions can invoke namespace-writing macros. Evaluate each
-      // once in its original scope, discarding bytes without discarding
-      // effects.
-      auto evaluate = node;
-      evaluate.kind = Node::Kind::Set;
-      evaluate.text = discard;
-      result.push_back(std::move(evaluate));
-      continue;
-    }
-    const auto condition =
-        analysis.completion_last_conditions.find(node.offset);
-    if (node.kind == Node::Kind::If &&
-        condition != analysis.completion_last_conditions.end()) {
-      handled->insert(node.offset);
-      const bool dead = !TurnHasOutput(node.body) &&
-                        !TurnHasOutput(node.otherwise) &&
-                        !TurnLiveWrite(node.body, analysis) &&
-                        !TurnLiveWrite(node.otherwise, analysis);
-      if (!dead && !TurnNodesSame(node.body, node.otherwise) &&
-          (message.empty() || !(TurnReasoningRewrite(node, analysis) ||
-                                TurnTrailingWhitespaceRewrite(node) ||
-                                TurnOptionalLiteralRewrite(node))))
-        (*errors)[node.offset] =
-            "a401 completion cannot qualify this source history rewrite";
-      if (!dead && !TurnNodesSame(node.body, node.otherwise) &&
-          !errors->count(node.offset)) {
-        Node changed;
-        changed.kind = Node::Kind::If;
-        changed.offset = node.offset;
-        Expr role;
-        role.kind = Expr::Kind::String;
-        role.text = "assistant";
-        auto assistant =
-            MakeBinary("==", MakeMember(MakeName(message), "role"), role);
-        auto last = MakeMember(MakeName("loop"), "last");
-        auto differs = MakeBinary(
-            "!=", TurnAsBoolean(TurnReplaceLast(condition->second, true)),
-            TurnAsBoolean(TurnReplaceLast(condition->second, false)));
-        changed.expression = MakeBinary(
-            "and", std::move(last),
-            MakeBinary("and", std::move(assistant), std::move(differs)));
-        Node remember;
-        remember.kind = Node::Kind::Set;
-        remember.text = flag + ".changed";
-        remember.expression = MakeBoolean(true);
-        changed.body.push_back(std::move(remember));
-        result.push_back(std::move(changed));
-      }
-    }
-    auto copy = node;
-    std::string nested_message = message;
-    if (node.kind == Node::Kind::For) {
-      nested_message.clear();
-      if (analysis.completion_message_loops.count(node.offset))
-        nested_message = node.text;
-    }
-    copy.body = TurnReflowSlice(node.body, flag, discard, analysis, handled,
-                                errors, nested_message);
-    copy.otherwise = TurnReflowSlice(node.otherwise, flag, discard, analysis,
-                                     handled, errors, nested_message);
-    result.push_back(std::move(copy));
-  }
-  return result;
-}
-bool TurnReflow(const SourceTemplate &source,
-                const TextFormatAnalysis &analysis, Template *out,
-                Diagnostic *diagnostic) {
-  std::string flag = "__loom_port_prior_reflow";
-  while (source.source_names().count(flag))
-    flag += '_';
-  std::string discard = "__loom_port_discarded_render";
-  while (source.source_names().count(discard) || discard == flag)
-    discard += '_';
-  Template result;
-  Node start;
-  start.kind = Node::Kind::Set;
-  start.text = flag;
-  start.expression.kind = Expr::Kind::Call;
-  start.expression.args = {MakeName("namespace"), MakeBoolean(false)};
-  start.expression.keywords = {"", "changed"};
-  result.body.push_back(std::move(start));
-  std::set<size_t> handled;
-  auto errors = analysis.completion_rewrite_diagnostics;
-  auto slice = TurnReflowSlice(source.ast().body, flag, discard, analysis,
-                               &handled, &errors);
-  for (const auto &[offset, condition] : analysis.completion_last_conditions)
-    if (!handled.count(offset))
-      errors[offset] =
-          "a401 completion cannot snapshot this source macro history rewrite";
-  if (!errors.empty())
-    return Fail(source.source(), source.source_name(), errors.begin()->first,
-                errors.begin()->second, diagnostic);
-  std::set<std::string> macro_reads, live;
-  VisitSyntax(
-      slice,
-      [&](const Node &node) {
-        if (node.kind == Node::Kind::Macro)
-          TurnReflowDependencies({node}, &macro_reads);
-      },
-      [](const Expr &) {});
-  slice = TurnPruneReflow(slice, macro_reads, &live);
-  result.body.insert(result.body.end(), slice.begin(), slice.end());
-  Node test;
-  test.kind = Node::Kind::If;
-  test.expression = MakeMember(MakeName(flag), "changed");
-  Node yes, no;
-  yes.kind = no.kind = Node::Kind::Text;
-  yes.text = "1";
-  no.text = "0";
-  test.body.push_back(std::move(yes));
-  test.otherwise.push_back(std::move(no));
-  result.body.push_back(std::move(test));
-  *out = std::move(result);
-  return true;
-}
-
 bool TurnAvailable(const GeneratedTemplate &product,
                    const TextFormatBindings &bindings,
                    const std::set<std::string> &runtime,
@@ -1188,6 +741,170 @@ bool TurnAvailable(const GeneratedTemplate &product,
       }
       return false;
     }
+  return true;
+}
+
+TurnParts WithoutFencedContentPrefix(TurnParts parts) {
+  TurnParts result;
+  for (auto &part : parts) {
+    part.body = WithoutFencedContentPrefix(std::move(part.body));
+    part.otherwise = WithoutFencedContentPrefix(std::move(part.otherwise));
+    const bool content_body =
+        TurnContainsCapture(part.body, TextCapture::Content);
+    const bool content_other =
+        TurnContainsCapture(part.otherwise, TextCapture::Content);
+    const auto tool_shape = [](const TurnParts &arm) {
+      return TurnContainsCapture(arm, TextCapture::FunctionName) &&
+             TurnContainsCapture(arm, TextCapture::Arguments);
+    };
+    if (part.capture == TextCapture::Choice && content_body != content_other &&
+        tool_shape(part.body) && tool_shape(part.otherwise)) {
+      auto selected =
+          content_body ? std::move(part.otherwise) : std::move(part.body);
+      result.insert(result.end(), std::make_move_iterator(selected.begin()),
+                    std::make_move_iterator(selected.end()));
+    } else {
+      result.push_back(std::move(part));
+    }
+  }
+  return result;
+}
+
+bool PartitionCallParts(const SourceTemplate &unit,
+                        const TextFormatAlternative &format,
+                        const TextFormatAnalysis &analysis,
+                        const std::vector<Expr> &guards,
+                        const std::string &ordinal_binding, TurnParts *prefix,
+                        TurnParts *body, Diagnostic *diagnostic) {
+  const auto source = unit.source(), name = unit.source_name();
+  auto call_body = format.tools.call_body;
+  const auto &message_calls = format.tools.tagged;
+  if (!message_calls.restore_header.empty()) {
+    // Analysis proved the terminal call-owned last choice. Move its final
+    // literal to completion and its intermediate literal before ordinal>0.
+    // The remaining formatter still rejects every other unavailable input.
+    if (call_body.empty() || call_body.back().capture != TextCapture::Choice)
+      return Fail(source, name, Offset(format),
+                  "message call ending lost its analyzed source choice",
+                  diagnostic);
+    call_body.pop_back();
+  }
+  if (format.tools.kind == TextToolKind::FencedJson) {
+    TextFormatPart ordinal;
+    ordinal.capture = TextCapture::Choice;
+    ordinal.predicate =
+        MakeBinary("==", MakeName(ordinal_binding), MakeInteger(0));
+    ordinal.body = WithoutFencedContentPrefix(
+        TurnSimplifyParts(call_body, analysis, guards, true));
+    ordinal.otherwise = WithoutFencedContentPrefix(
+        TurnSimplifyParts(call_body, analysis, guards, false));
+    *body = {std::move(ordinal)};
+  } else if (!call_body.empty() &&
+             !TurnSplitCall(TurnSimplifyParts(call_body, analysis, guards),
+                            analysis, prefix, body))
+    return Fail(
+        source, name, Offset(format),
+        "a401 render_tool cannot factor source call arms with different records",
+        diagnostic);
+  // Keep the invariant opening bytes in each genuine call fragment. Only
+  // content/ordinal-dependent spacing belongs to completion's first prefix.
+  const auto opening = TurnLiteralSuffix(*prefix);
+  if (!opening.empty()) {
+    if (!TurnRemoveSuffix(prefix, opening))
+      return Fail(source, name, Offset(format),
+                  "cannot factor source call opening", diagnostic);
+    TextFormatPart literal;
+    literal.capture = TextCapture::Literal;
+    literal.literal = opening;
+    body->insert(body->begin(), std::move(literal));
+  }
+  return true;
+}
+
+bool CompileAppendValidation(const SourceTemplate &unit,
+                             const TextFormatAnalysis &analysis,
+                             const TextFormatBindings &bindings,
+                             const std::set<std::string> &request_inputs,
+                             size_t id,
+                             std::vector<GeneratedTemplate> *products,
+                             std::set<std::string> *omitted,
+                             std::string *check_entry, std::string *error_entry,
+                             Diagnostic *diagnostic) {
+  const auto source = unit.source(), name = unit.source_name();
+  const auto &format = analysis.alternatives[id];
+  // Evaluate original-request-dependent append validation before its context
+  // disappears, retaining only validity. Rejection remains a completion hook
+  // effect, so a valid original prompt is never rejected by this preflight.
+  Template append_check;
+  if (!format.completion_guards.empty())
+    append_check.body.assign(analysis.selector_template.body.begin(),
+                             analysis.selector_template.body.begin() +
+                                 analysis.selector_prelude_size);
+  Node admitted;
+  admitted.kind = Node::Kind::If;
+  admitted.expression = MakeBoolean(true);
+  const Expr *append_error = nullptr;
+  for (const auto &guard : format.completion_guards) {
+    bool statement_error = false;
+    const auto *error =
+        TurnValidationError(format.assistant_pattern, guard, &statement_error);
+    if (statement_error)
+      return Fail(
+          source, name, Offset(format),
+          "completion cannot transport a source-statement append-validation error",
+          diagnostic);
+    // proof_guards also includes facts inferred from successful validation
+    // (for example nonfirst ordinal). Those are not separate runtime errors.
+    // Only a retained source error arm discharged by this exact guard needs
+    // the deferred validation fact; its implications simplify the turn below.
+    if (!error)
+      continue;
+    if (append_error && !SameExpressionIgnoringLocations(*append_error, *error))
+      return Fail(
+          source, name, Offset(format),
+          "completion backend cannot yet retain distinct source append-validation errors",
+          diagnostic);
+    admitted.expression =
+        MakeBinary("and", std::move(admitted.expression), guard);
+    append_error = error;
+  }
+  Node accepted, rejected;
+  accepted.kind = rejected.kind = Node::Kind::Text;
+  accepted.text = "1";
+  rejected.text = "0";
+  admitted.body.push_back(std::move(accepted));
+  admitted.otherwise.push_back(std::move(rejected));
+  append_check.body.push_back(std::move(admitted));
+  GeneratedTemplate check;
+  if (append_error) {
+    if (!CompileTemplateRenderer(source, name, append_check, &check, diagnostic,
+                                 "_append_check_" + std::to_string(id)))
+      return false;
+    products->push_back(check);
+  }
+  *check_entry = check.entrypoint;
+  if (append_error) {
+    RecipeBuilder error_builder(analysis, source);
+    TextFormatPart error_part;
+    error_part.capture = TextCapture::Expression;
+    error_part.value_expression = *append_error;
+    Template error_ast;
+    std::string error;
+    if (!error_builder.BuildTurn({error_part}, {}, &error_ast, &error))
+      return Fail(source, name, Offset(format), error, diagnostic);
+    GeneratedTemplate generated_error;
+    if (!CompileTemplateRenderer(source, name, error_ast, &generated_error,
+                                 diagnostic,
+                                 "_append_error_" + std::to_string(id)) ||
+        !TurnAvailable(generated_error, bindings,
+                       {error_builder.assistant_binding(),
+                        error_builder.formatted_tools_binding()},
+                       request_inputs, omitted, source, name, Offset(format),
+                       diagnostic))
+      return false;
+    *error_entry = generated_error.entrypoint;
+    products->push_back(std::move(generated_error));
+  }
   return true;
 }
 
@@ -1260,9 +977,7 @@ bool internal::EmitTextTurnControls(
   std::vector<std::string> turns;
   std::vector<bool> direct_turns;
   std::vector<std::string> append_checks, append_errors;
-  GeneratedTemplate formatter;
-  bool have_formatter = false;
-  bool deferred_formatter = false;
+  TurnToolRenderers renderers;
   const bool dialect_pair =
       std::any_of(analysis.alternatives.begin(), analysis.alternatives.end(),
                   [](const auto &f) {
@@ -1285,9 +1000,6 @@ bool internal::EmitTextTurnControls(
                   });
   std::string assistant_binding;
   std::string formatted_tools_binding, ordinal_binding;
-  bool mapped_arguments = false;
-  bool singleton_formatter = false;
-  bool factored_formatter = false;
   std::string formatter_header, formatter_suffix;
   GeneratedTemplate wrapper;
   wrapper.entrypoint = "complete_text";
@@ -1295,85 +1007,14 @@ bool internal::EmitTextTurnControls(
                                  "lib/text/common/json.loom",
                                  "lib/text/common/jinja.loom"};
   ControlModule module;
-  auto &code = module.body;
   for (size_t id = 0; id < analysis.alternatives.size(); ++id) {
     const auto &format = analysis.alternatives[id];
-    // Evaluate original-request-dependent append validation before its context
-    // disappears, retaining only validity. Rejection remains a completion hook
-    // effect, so a valid original prompt is never rejected by this preflight.
-    Template append_check;
-    if (!format.completion_guards.empty())
-      append_check.body.assign(analysis.selector_template.body.begin(),
-                               analysis.selector_template.body.begin() +
-                                   analysis.selector_prelude_size);
-    Node admitted;
-    admitted.kind = Node::Kind::If;
-    admitted.expression = MakeBoolean(true);
-    const Expr *append_error = nullptr;
-    for (const auto &guard : format.completion_guards) {
-      bool statement_error = false;
-      const auto *error = TurnValidationError(format.assistant_pattern, guard,
-                                              &statement_error);
-      if (statement_error)
-        return Fail(
-            source, name, Offset(format),
-            "completion cannot transport a source-statement append-validation error",
-            diagnostic);
-      // proof_guards also includes facts inferred from successful validation
-      // (for example nonfirst ordinal). Those are not separate runtime errors.
-      // Only a retained source error arm discharged by this exact guard needs
-      // the deferred validation fact; its implications simplify the turn below.
-      if (!error)
-        continue;
-      if (append_error &&
-          !SameExpressionIgnoringLocations(*append_error, *error))
-        return Fail(
-            source, name, Offset(format),
-            "completion backend cannot yet retain distinct source append-validation errors",
-            diagnostic);
-      admitted.expression =
-          MakeBinary("and", std::move(admitted.expression), guard);
-      append_error = error;
-    }
-    Node accepted, rejected;
-    accepted.kind = rejected.kind = Node::Kind::Text;
-    accepted.text = "1";
-    rejected.text = "0";
-    admitted.body.push_back(std::move(accepted));
-    admitted.otherwise.push_back(std::move(rejected));
-    append_check.body.push_back(std::move(admitted));
-    GeneratedTemplate check;
-    if (append_error) {
-      if (!CompileTemplateRenderer(source, name, append_check, &check,
-                                   diagnostic,
-                                   "_append_check_" + std::to_string(id)))
-        return false;
-      products.push_back(check);
-    }
-    append_checks.push_back(check.entrypoint);
-    std::string error_entry;
-    if (append_error) {
-      RecipeBuilder error_builder(analysis, source);
-      TextFormatPart error_part;
-      error_part.capture = TextCapture::Expression;
-      error_part.value_expression = *append_error;
-      Template error_ast;
-      std::string error;
-      if (!error_builder.BuildTurn({error_part}, {}, &error_ast, &error))
-        return Fail(source, name, Offset(format), error, diagnostic);
-      GeneratedTemplate generated_error;
-      if (!CompileTemplateRenderer(source, name, error_ast, &generated_error,
-                                   diagnostic,
-                                   "_append_error_" + std::to_string(id)) ||
-          !TurnAvailable(generated_error, bindings,
-                         {error_builder.assistant_binding(),
-                          error_builder.formatted_tools_binding()},
-                         request_inputs, &omitted, source, name, Offset(format),
-                         diagnostic))
-        return false;
-      error_entry = generated_error.entrypoint;
-      products.push_back(std::move(generated_error));
-    }
+    std::string check_entry, error_entry;
+    if (!CompileAppendValidation(unit, analysis, bindings, request_inputs, id,
+                                 &products, &omitted, &check_entry,
+                                 &error_entry, diagnostic))
+      return false;
+    append_checks.push_back(std::move(check_entry));
     append_errors.push_back(std::move(error_entry));
     auto guards = id < analysis.format_route_guards.size()
                       ? analysis.format_route_guards[id]
@@ -1405,79 +1046,12 @@ bool internal::EmitTextTurnControls(
           "a401 complete_text receives formatted calls, not call-list count, records or representation",
           diagnostic);
     TurnParts prefix, body;
-    auto call_body = format.tools.call_body;
     RecipeBuilder call_builder(analysis, source);
     ordinal_binding = call_builder.ordinal_binding();
+    if (!PartitionCallParts(unit, format, analysis, guards, ordinal_binding,
+                            &prefix, &body, diagnostic))
+      return false;
     const auto &message_calls = format.tools.tagged;
-    if (!message_calls.restore_header.empty()) {
-      // Analysis proved the terminal call-owned last choice. Move its final
-      // literal to completion and its intermediate literal before ordinal>0.
-      // The remaining formatter still rejects every other unavailable input.
-      if (call_body.empty() || call_body.back().capture != TextCapture::Choice)
-        return Fail(source, name, Offset(format),
-                    "message call ending lost its analyzed source choice",
-                    diagnostic);
-      call_body.pop_back();
-    }
-    if (format.tools.kind == TextToolKind::FencedJson) {
-      const auto without_content_prefix = [&](const auto &self,
-                                              TurnParts parts) -> TurnParts {
-        TurnParts result;
-        for (auto &part : parts) {
-          part.body = self(self, std::move(part.body));
-          part.otherwise = self(self, std::move(part.otherwise));
-          const bool content_body =
-              TurnContainsCapture(part.body, TextCapture::Content);
-          const bool content_other =
-              TurnContainsCapture(part.otherwise, TextCapture::Content);
-          const auto tool_shape = [](const TurnParts &arm) {
-            return TurnContainsCapture(arm, TextCapture::FunctionName) &&
-                   TurnContainsCapture(arm, TextCapture::Arguments);
-          };
-          if (part.capture == TextCapture::Choice &&
-              content_body != content_other && tool_shape(part.body) &&
-              tool_shape(part.otherwise)) {
-            auto selected =
-                content_body ? std::move(part.otherwise) : std::move(part.body);
-            result.insert(result.end(),
-                          std::make_move_iterator(selected.begin()),
-                          std::make_move_iterator(selected.end()));
-          } else {
-            result.push_back(std::move(part));
-          }
-        }
-        return result;
-      };
-      TextFormatPart ordinal;
-      ordinal.capture = TextCapture::Choice;
-      ordinal.predicate =
-          MakeBinary("==", MakeName(ordinal_binding), TurnInt(0));
-      ordinal.body = without_content_prefix(
-          without_content_prefix,
-          TurnSimplifyParts(call_body, analysis, guards, true));
-      ordinal.otherwise = without_content_prefix(
-          without_content_prefix,
-          TurnSimplifyParts(call_body, analysis, guards, false));
-      body = {std::move(ordinal)};
-    } else if (!call_body.empty() &&
-               !TurnSplitCall(TurnSimplifyParts(call_body, analysis, guards),
-                              analysis, &prefix, &body))
-      return Fail(
-          source, name, Offset(format),
-          "a401 render_tool cannot factor source call arms with different records",
-          diagnostic);
-    // Keep the invariant opening bytes in each genuine call fragment. Only
-    // content/ordinal-dependent spacing belongs to completion's first prefix.
-    const auto opening = TurnLiteralSuffix(prefix);
-    if (!opening.empty()) {
-      if (!TurnRemoveSuffix(&prefix, opening))
-        return Fail(source, name, Offset(format),
-                    "cannot factor source call opening", diagnostic);
-      TextFormatPart literal;
-      literal.capture = TextCapture::Literal;
-      literal.literal = opening;
-      body.insert(body.begin(), std::move(literal));
-    }
     auto first_prefix = TurnSimplifyParts(prefix, analysis, guards, true);
     RecipeBuilder turn_builder(analysis, source);
     Template turn_ast;
@@ -1491,7 +1065,8 @@ bool internal::EmitTextTurnControls(
         turn_recipes.begin(), turn_recipes.end(), [&](const auto &previous) {
           return previous.assistant == assistant_binding &&
                  previous.formatted_tools == formatted_tools_binding &&
-                 SameRecipe(previous.ast, turn_ast);
+                 SameTurnNodes(previous.ast.body, turn_ast.body,
+                               TurnSyntaxLocations::Preserve);
         });
     if (recipe == turn_recipes.end()) {
       GeneratedTemplate turn;
@@ -1549,7 +1124,7 @@ bool internal::EmitTextTurnControls(
       TextFormatPart separator;
       separator.capture = TextCapture::Choice;
       separator.predicate =
-          MakeBinary("!=", MakeName(ordinal_binding), TurnInt(0));
+          MakeBinary("!=", MakeName(ordinal_binding), MakeInteger(0));
       separator.body = std::move(following);
       TurnParts call_parts{std::move(separator)};
       call_parts.insert(call_parts.end(), body.begin(), body.end());
@@ -1559,7 +1134,8 @@ bool internal::EmitTextTurnControls(
         return Fail(source, name, Offset(format), error, diagnostic);
       const auto same = std::find_if(
           candidates.begin(), candidates.end(), [&](const auto &candidate) {
-            return SameRecipe(candidate.ast, call_ast);
+            return SameTurnNodes(candidate.ast.body, call_ast.body,
+                                 TurnSyntaxLocations::Preserve);
           });
       if (same != candidates.end()) {
         call = same->product;
@@ -1590,13 +1166,13 @@ bool internal::EmitTextTurnControls(
         TurnAbsentRoute(analysis.format_route_guards[id], omitted,
                         source_bindings))
       continue;
-    if (have_formatter &&
-        (candidate.product.source != formatter.source ||
-         candidate.mapping != mapped_arguments ||
-         candidate.factored_singleton != factored_formatter)) {
+    if (renderers.available &&
+        (candidate.product.source != renderers.common.source ||
+         candidate.mapping != renderers.maps_arguments ||
+         candidate.factored_singleton != renderers.factored)) {
       if ((dialect_pair || fenced_calls) && !format.historical_single_call &&
-          !singleton_formatter) {
-        deferred_formatter = true;
+          !renderers.singleton) {
+        renderers.deferred = true;
       } else {
         return Fail(
             source, name, Offset(format),
@@ -1604,47 +1180,46 @@ bool internal::EmitTextTurnControls(
             diagnostic);
       }
     }
-    formatter = candidate.product;
-    mapped_arguments = candidate.mapping;
-    if (have_formatter && singleton_formatter != format.historical_single_call)
+    renderers.common = candidate.product;
+    renderers.maps_arguments = candidate.mapping;
+    if (renderers.available &&
+        renderers.singleton != format.historical_single_call)
       return Fail(
           source, name, Offset(format),
           "a401 render_tool source routes disagree about singleton call framing",
           diagnostic);
-    singleton_formatter = format.historical_single_call;
-    factored_formatter = candidate.factored_singleton;
-    if (singleton_formatter) {
+    renderers.singleton = format.historical_single_call;
+    renderers.factored = candidate.factored_singleton;
+    if (renderers.singleton) {
       formatter_header = format.assistant_header;
       formatter_suffix = format.historical_frame_suffix;
     }
-    have_formatter = true;
+    renderers.available = true;
   }
-  if (!candidates.empty() && !have_formatter)
+  if (!candidates.empty() && !renderers.available)
     return Fail(
         source, name, 0,
         "a401 render_tool has no source route in the admitted request domain",
         diagnostic);
-  std::vector<GeneratedTemplate> formatters;
-  std::vector<bool> formatter_mapping;
-  if (deferred_formatter) {
-    formatters.resize(analysis.alternatives.size());
-    formatter_mapping.resize(analysis.alternatives.size());
+  if (renderers.deferred) {
+    renderers.by_format.resize(analysis.alternatives.size());
+    renderers.maps_by_format.resize(analysis.alternatives.size());
     for (const auto &candidate : candidates) {
       auto product = candidate.product;
       if (!jinja::internal::SuffixGeneratedTemplate(
               product, "_" + std::to_string(candidate.alternative), diagnostic))
         return false;
-      formatters[candidate.alternative] = product;
-      formatter_mapping[candidate.alternative] = candidate.mapping;
+      renderers.by_format[candidate.alternative] = product;
+      renderers.maps_by_format[candidate.alternative] = candidate.mapping;
       products.push_back(std::move(product));
     }
-  } else if (have_formatter) {
-    products.push_back(formatter);
+  } else if (renderers.available) {
+    products.push_back(renderers.common);
   }
   GeneratedTemplate reflow;
   Template reflow_ast;
   if (allow_terminal_reuse) {
-    if (!TurnReflow(unit, analysis, &reflow_ast, diagnostic))
+    if (!BuildPriorReflow(unit, analysis, &reflow_ast, diagnostic))
       return false;
   } else {
     // This slice computes only the prior-reflow bit used by reusable
@@ -1665,508 +1240,10 @@ bool internal::EmitTextTurnControls(
   module.Literal("turn.ordinal_key", ordinal_binding);
   module.Literal("turn.call_header", formatter_header);
   module.Literal("turn.call_suffix", formatter_suffix);
-  {
-    module.Declare({"text.json_quote"}, {{"buffer"}, {"buffer"}, {"value"}});
-    module.Declare({"text.input_set_member"}, {{"buffer", "buffer", "buffer"},
-                                               {"buffer"},
-                                               {"object", "key", "value"}});
-    module.Declare({"text.equal"}, {{"buffer", "buffer"}, {"i1"}, {"a", "b"}});
-    module.Declare({"text.join8"}, {{"buffer", "buffer", "buffer", "buffer",
-                                     "buffer", "buffer", "buffer", "buffer"},
-                                    {"buffer"},
-                                    {"a", "b", "c", "d", "e", "f", "g", "h"}});
-    module.Declare(
-        {"text.slice"},
-        {{"buffer", "offset", "offset"}, {"buffer"}, {"text", "begin", "end"}});
-    module.Declare({"jinja.integer"}, {{"i64"}, {"buffer"}, {"a0"}});
-    module.Declare(
-        {"require"},
-        {{"i32", "buffer"}, {}, {"condition", "diagnostic"}, "input", false});
-    code += module.Functions(
-        {"text.turn_check", "text.turn_set", "text.turn_environment",
-         "text.turn_prefix", "text.append_valid"},
-        LoomText{"\n\nfunc.def inline "} + SymbolRef{"text.turn_check"} +
-            R"LOOM((%valid: i1) {
-  %flag = scalar.extui %valid : i1 to i32
-  %error = buffer.constant utf8("invalid source-derived turn completion") : buffer
-  func.call )LOOM" +
-            SymbolRef{"require"} +
-            "(%flag, %error) : (i32, buffer)\n  func.return\n}\n\nfunc.def inline " +
-            SymbolRef{"text.turn_set"} +
-            R"LOOM((%object: buffer, %key: buffer, %value: buffer) -> (buffer) {
-  %quoted = func.call )LOOM" +
-            SymbolRef{"text.json_quote"} +
-            "(%value) : (buffer) -> (buffer)\n  %result = func.call " +
-            SymbolRef{"text.input_set_member"} +
-            R"LOOM((%object, %key, %quoted) : (buffer, buffer, buffer) -> (buffer)
-  func.return %result : buffer
-}
-func.def inline )LOOM" +
-            SymbolRef{"text.turn_environment"} +
-            R"LOOM((%content: buffer, %reasoning: buffer, %tools: buffer) -> (buffer) {
-  %empty_object = buffer.constant utf8("{}") : buffer
-  %content_key = buffer.constant utf8("content") : buffer
-  %reason_key = buffer.constant utf8("reasoning_content") : buffer
-  %calls_key = buffer.constant utf8("tool_calls") : buffer
-  %zero = index.constant 0 : offset
-  %content_bytes = buffer.length %content
-  %empty_content = index.cmp eq, %content_bytes, %zero : offset
-  %tool_bytes = buffer.length %tools
-  %has_tools = index.cmp ne, %tool_bytes, %zero : offset
-  // Successful generated render_tool fragments are nonempty. Native completion
-  // concatenates exactly those fragments, so this preserves its NULL content
-  // rule for tool-only assistants without changing original history values.
-  %null_content = scalar.andi %empty_content, %has_tools : i1
-  %content_object = scf.if %null_content -> (buffer) {
-    %null = buffer.constant utf8("null") : buffer
-    %updated = func.call )LOOM" +
-            SymbolRef{"text.input_set_member"} +
-            R"LOOM((%empty_object, %content_key, %null) : (buffer, buffer, buffer) -> (buffer)
-    scf.yield %updated : buffer
-  } else {
-    %updated = func.call )LOOM" +
-            SymbolRef{"text.turn_set"} +
-            R"LOOM((%empty_object, %content_key, %content) : (buffer, buffer, buffer) -> (buffer)
-    scf.yield %updated : buffer
-  }
-  %reason_bytes = buffer.length %reasoning
-  %has_reason = index.cmp ne, %reason_bytes, %zero : offset
-  %with_reason = scf.if %has_reason -> (buffer) {
-    %updated = func.call )LOOM" +
-            SymbolRef{"text.turn_set"} +
-            R"LOOM((%content_object, %reason_key, %reasoning) : (buffer, buffer, buffer) -> (buffer)
-    scf.yield %updated : buffer
-  } else { scf.yield %content_object : buffer }
-  %assistant = scf.if %has_tools -> (buffer) {
-    %updated = func.call )LOOM" +
-            SymbolRef{"text.turn_set"} +
-            R"LOOM((%with_reason, %calls_key, %tools) : (buffer, buffer, buffer) -> (buffer)
-    scf.yield %updated : buffer
-  } else { scf.yield %with_reason : buffer }
-  %globals = func.call )LOOM" +
-            SymbolRef{"text.template_globals"} +
-            "() : () -> (buffer)\n  %assistant_key = global.load " +
-            SymbolRef{"turn.assistant_key"} +
-            " : buffer\n  %with_assistant = func.call " +
-            SymbolRef{"text.input_set_member"} +
-            R"LOOM((%globals, %assistant_key, %assistant) : (buffer, buffer, buffer) -> (buffer)
-  %tools_key = global.load )LOOM" +
-            SymbolRef{"turn.formatted_tools_key"} +
-            " : buffer\n  %environment = func.call " +
-            SymbolRef{"text.turn_set"} +
-            R"LOOM((%with_assistant, %tools_key, %tools) : (buffer, buffer, buffer) -> (buffer)
-  func.return %environment : buffer
-}
-func.def inline )LOOM" +
-            SymbolRef{"text.turn_prefix"} +
-            R"LOOM((%prompt: buffer, %tail: buffer) -> (buffer) {
-  %length = buffer.length %prompt
-  %tail_length = buffer.length %tail
-  %fits = index.cmp ule, %tail_length, %length : offset
-  func.call )LOOM" +
-            SymbolRef{"text.turn_check"} + R"LOOM((%fits) : (i1)
-  %end = index.sub %length, %tail_length : offset
-  %actual = func.call )LOOM" +
-            SymbolRef{"text.slice"} +
-            R"LOOM((%prompt, %end, %length) : (buffer, offset, offset) -> (buffer)
-  %exact = func.call )LOOM" +
-            SymbolRef{"text.equal"} +
-            "(%actual, %tail) : (buffer, buffer) -> (i1)\n  func.call " +
-            SymbolRef{"text.turn_check"} +
-            "(%exact) : (i1)\n  %zero = index.constant 0 : offset\n  %prefix = func.call " +
-            SymbolRef{"text.slice"} +
-            R"LOOM((%prompt, %zero, %end) : (buffer, offset, offset) -> (buffer)
-  func.return %prefix : buffer
-}
-func.def )LOOM" +
-            SymbolRef{"text.append_valid"} +
-            R"LOOM((%environment: buffer, %state: i64) -> (i1) {
-  %shift = scalar.constant 32 : i64
-  %format = scalar.shrui %state, %shift : i64
-)LOOM");
-  }
-  AppendFormatDispatch(
-      code, append_checks.size(), "  ", {"valid"}, "i1",
-      [&](size_t id, const std::string &indent) {
-        if (append_checks[id].empty()) {
-          code += indent + "  %ok = scalar.constant true : i1\n";
-        } else {
-          code += indent + "  %checked = func.call " +
-                  SymbolRef{append_checks[id]} +
-                  "(%environment) : (buffer) -> (buffer)\n";
-          code += indent + "  %one = buffer.constant utf8(\"1\") : buffer\n";
-          code += indent +
-                  (LoomText{"  %ok = func.call "} + SymbolRef{"text.equal"} +
-                   "(%checked, %one) : (buffer, buffer) -> (i1)\n");
-        }
-        code += indent + "  scf.yield %ok : i1\n";
-      },
-      [&](const std::string &indent) {
-        code += indent + "%invalid = scalar.constant false : i1\n";
-        code += indent + (LoomText{"func.call "} +
-                          SymbolRef{"text.turn_check"} + "(%invalid) : (i1)\n");
-        code += indent + "scf.yield %invalid : i1\n";
-      });
-  code += module.Functions(
-      {"text.completion_initial"},
-      LoomText{"\n  func.return %valid0 : i1\n}\nfunc.def public "} +
-          SymbolRef{"text.completion_initial"} +
-          "(%environment: buffer, %state: i64) -> (i64) {\n");
-  code += "  %reflow = func.call " + SymbolRef{reflow_entry} +
-          "(%environment) : (buffer) -> (buffer)\n";
-  code += module.Functions(
-      {"complete_text"},
-      LoomText{
-          "\n  %one = buffer.constant utf8(\"1\") : buffer\n  %changed = func.call "} +
-          SymbolRef{"text.equal"} +
-          R"LOOM((%reflow, %one) : (buffer, buffer) -> (i1)
-  %flag = scalar.constant 8 : i64
-  %zero = scalar.constant 0 : i64
-  %bits = scf.select %changed, %flag, %zero : i64
-  %append_valid = func.call )LOOM" +
-          SymbolRef{"text.append_valid"} +
-          R"LOOM((%environment, %state) : (buffer, i64) -> (i1)
-  %invalid_bit = scalar.constant 16 : i64
-  %append_bits = scf.select %append_valid, %zero, %invalid_bit : i64
-  %metadata = scalar.ori %bits, %append_bits : i64
-  %result = scalar.ori %state, %metadata : i64
-  func.return %result : i64
-}
-func.def public )LOOM" +
-          SymbolRef{"complete_text"} +
-          R"LOOM((%prompt: buffer, %response: buffer, %content: buffer, %reasoning: buffer, %tools: buffer, %initial_state: i64, %final_state: i64) -> (buffer, i32) {
-  %shift = scalar.constant 32 : i64
-  %format = scalar.shrui %initial_state, %shift : i64
-)LOOM");
-  const std::string completion_tools =
-      deferred_formatter ? "%formatted_tools" : "%tools";
-  if (deferred_formatter)
-    code += (LoomText{"  %formatted_tools = func.call "} +
-             SymbolRef{"text.turn_format_tools"} +
-             "(%tools, %format) : (buffer, i64) -> (buffer)\n");
-  const bool all_direct = std::all_of(direct_turns.begin(), direct_turns.end(),
-                                      [](bool value) { return value; });
-  if (all_direct)
-    code += (LoomText{"  %environment = func.call "} +
-             SymbolRef{"text.template_globals"} + "() : () -> (buffer)\n");
-  else
-    code += (LoomText{"  %environment = func.call "} +
-             SymbolRef{"text.turn_environment"} + "(%content, %reasoning, ") +
-            completion_tools + ") : (buffer, buffer, buffer) -> (buffer)\n";
-  code += R"(
-
-  %append_mask = scalar.constant 16 : i64
-  %append_bits = scalar.andi %initial_state, %append_mask : i64
-  %zero64 = scalar.constant 0 : i64
-  %append_invalid = scalar.cmpi ne, %append_bits, %zero64 : i64
-)";
-  AppendFormatDispatch(
-      code, turns.size(), "  ", {"canonical"}, "buffer",
-      [&](size_t id, const std::string &indent) {
-        const auto n = std::to_string(id);
-        code += indent + "  %tail = global.load " +
-                SymbolRef{"turn.generation." + n} + " : buffer\n";
-        code += indent + (LoomText{"  %prefix = func.call "} +
-                          SymbolRef{"text.turn_prefix"} +
-                          "(%prompt, %tail) : (buffer, buffer) -> (buffer)\n");
-        code += indent + "  %turn = scf.if %append_invalid -> (buffer) {\n";
-        if (!append_errors[id].empty()) {
-          if (all_direct)
-            code += indent +
-                    (LoomText{"    %error_environment = func.call "} +
-                     SymbolRef{"text.turn_environment"} +
-                     "(%content, %reasoning, ") +
-                    completion_tools +
-                    ") : (buffer, buffer, buffer) -> (buffer)\n";
-          code += indent + "    %error = func.call " +
-                  SymbolRef{append_errors[id]} +
-                  (all_direct ? "(%error_environment)" : "(%environment)") +
-                  " : (buffer) -> (buffer)\n";
-          code += indent + "    scf.yield %error : buffer\n";
-        } else {
-          code += indent + "    %valid = scalar.constant false : i1\n";
-          code += indent + (LoomText{"    func.call "} +
-                            SymbolRef{"text.turn_check"} + "(%valid) : (i1)\n");
-          code += indent + "    %empty = buffer.constant utf8(\"\") : buffer\n";
-          code += indent + "    scf.yield %empty : buffer\n";
-        }
-        code += indent + "  } else {\n";
-        code += indent + "    %rendered = func.call " + SymbolRef{turns[id]} +
-                (direct_turns[id] ? "(%environment, %content, %reasoning, " +
-                                        completion_tools +
-                                        ") : (buffer, buffer, buffer, buffer)"
-                                  : "(%environment) : (buffer)") +
-                " -> (buffer)\n";
-        code += indent + "    scf.yield %rendered : buffer\n";
-        code += indent + "  }\n";
-        code += indent + "  %empty = buffer.constant utf8(\"\") : buffer\n";
-        code += indent + "  %frame_tail = global.load " +
-                SymbolRef{"turn.frame_tail." + n} + " : buffer\n";
-        code +=
-            indent +
-            (LoomText{"  %result = func.call "} + SymbolRef{"text.join8"} +
-             R"LOOM((%prefix, %frame_tail, %turn, %empty, %empty, %empty, %empty, %empty) : (buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer) -> (buffer)
-)LOOM");
-        code += indent + "  scf.yield %result : buffer\n";
-      },
-      [&](const std::string &indent) {
-        code += indent + "%invalid = scalar.constant false : i1\n";
-        code += indent + (LoomText{"func.call "} +
-                          SymbolRef{"text.turn_check"} + "(%invalid) : (i1)\n");
-        code += indent + "%empty = buffer.constant utf8(\"\") : buffer\n";
-        code += indent + "scf.yield %empty : buffer\n";
-      });
-  code +=
-      (LoomText{"\n  %terminal = func.call "} +
-       SymbolRef{"loom_port.tokens.terminal_marker"} +
-       R"LOOM(() : () -> (buffer)
-  %empty = buffer.constant utf8("") : buffer
-  %expected = func.call )LOOM" +
-       SymbolRef{"text.join8"} +
-       R"LOOM((%prompt, %response, %terminal, %empty, %empty, %empty, %empty, %empty) : (buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer) -> (buffer)
-  %exact = func.call )LOOM" +
-       SymbolRef{"text.equal"} +
-       "(%canonical0, %expected) : (buffer, buffer) -> (i1)\n  %visible = func.call " +
-       SymbolRef{"text.equal"} +
-       "(%response, %content) : (buffer, buffer) -> (i1)\n  %no_reason = func.call " +
-       SymbolRef{"text.equal"} +
-       "(%reasoning, %empty) : (buffer, buffer) -> (i1)\n  %no_tools = func.call " +
-       SymbolRef{"text.equal"} +
-       "(%tools, %empty) : (buffer, buffer) -> (i1)\n  %empty_terminal = func.call " +
-       SymbolRef{"text.equal"} +
-       R"LOOM((%terminal, %empty) : (buffer, buffer) -> (i1)
-  %true = scalar.constant true : i1
-  %has_terminal = scalar.xori %empty_terminal, %true : i1
-)LOOM");
-  code += std::string("  %reuse_allowed = scalar.constant ") +
-          (allow_terminal_reuse ? "true" : "false") + " : i1\n";
-  code += R"(
-  %usable_terminal = scalar.andi %has_terminal, %reuse_allowed : i1
-  %mask = scalar.constant 8 : i64
-  %reflow = scalar.andi %initial_state, %mask : i64
-  %zero = scalar.constant 0 : i64
-  %stable = scalar.cmpi eq, %reflow, %zero : i64
-  %same = scalar.andi %exact, %visible : i1
-  %plain = scalar.andi %no_reason, %no_tools : i1
-  %terminal_ok = scalar.andi %usable_terminal, %stable : i1
-  %eligible = scalar.andi %same, %plain : i1
-  %candidate = scalar.andi %eligible, %terminal_ok : i1
-  %candidate32 = scalar.extui %candidate : i1 to i32
-  func.return %canonical0, %candidate32 : buffer, i32
-}
-)";
-  if (!have_formatter) {
-    code += module.Functions(
-        {"render_tool"},
-        LoomText{"\nfunc.def public "} + SymbolRef{"render_tool"} +
-            R"LOOM((%name: buffer, %arguments: buffer, %ordinal: i64) -> (buffer, i64) {
-  %empty = buffer.constant utf8("") : buffer
-  %zero = scalar.constant 0 : i64
-  func.return %empty, %zero : buffer, i64
-}
-)LOOM");
-  } else {
-    const auto count = deferred_formatter ? formatters.size() : 1;
-    for (size_t id = 0; id < count; ++id) {
-      if (deferred_formatter) {
-        formatter = formatters[id];
-        mapped_arguments = formatter_mapping[id];
-        const auto hook_name = "text.turn_call_" + std::to_string(id);
-        module.Own(hook_name);
-        code +=
-            "func.def " + SymbolRef{hook_name} +
-            "(%name: buffer, %arguments: buffer, %ordinal: i64) -> (buffer, i64) {\n";
-      } else {
-        code += module.Functions(
-            {"render_tool"},
-            LoomText{"func.def public "} + SymbolRef{"render_tool"} +
-                "(%name: buffer, %arguments: buffer, %ordinal: i64) -> (buffer, i64) {\n");
-      }
-      code +=
-          (LoomText{R"LOOM(
-  %object = buffer.constant utf8("{}") : buffer
-  %name_key = buffer.constant utf8("name") : buffer
-  %arguments_key = buffer.constant utf8("arguments") : buffer
-  %function_key = buffer.constant utf8("function") : buffer
-  %with_name = func.call )LOOM"} +
-           SymbolRef{"text.turn_set"} +
-           "(%object, %name_key, %name) : (buffer, buffer, buffer) -> (buffer)\n");
-      code +=
-          "  %function = func.call " +
-          SymbolRef{mapped_arguments ? "text.input_set_member"
-                                     : "text.turn_set"} +
-          "(%with_name, %arguments_key, %arguments) : (buffer, buffer, buffer) -> (buffer)\n";
-      code +=
-          (LoomText{"\n  %call = func.call "} +
-           SymbolRef{"text.input_set_member"} +
-           R"LOOM((%object, %function_key, %function) : (buffer, buffer, buffer) -> (buffer)
-  %globals = func.call )LOOM" +
-           SymbolRef{"text.template_globals"} +
-           "() : () -> (buffer)\n  %assistant_key = global.load " +
-           SymbolRef{"turn.assistant_key"} +
-           " : buffer\n  %with_call = func.call " +
-           SymbolRef{"text.input_set_member"} +
-           R"LOOM((%globals, %assistant_key, %call) : (buffer, buffer, buffer) -> (buffer)
-  %ordinal_key = global.load )LOOM" +
-           SymbolRef{"turn.ordinal_key"} +
-           " : buffer\n  %ordinal_text = func.call " +
-           SymbolRef{"jinja.integer"} +
-           "(%ordinal) : (i64) -> (buffer)\n  %environment = func.call " +
-           SymbolRef{"text.input_set_member"} +
-           R"LOOM((%with_call, %ordinal_key, %ordinal_text) : (buffer, buffer, buffer) -> (buffer)
-)LOOM");
-      code += "  %rendered_call = func.call " +
-              SymbolRef{formatter.entrypoint} +
-              "(%environment) : (buffer) -> (buffer)\n";
-      if (singleton_formatter) {
-        code += (LoomText{R"LOOM(
-  %zero64 = scalar.constant 0 : i64
-  %first = scalar.cmpi eq, %ordinal, %zero64 : i64
-  func.call )LOOM"} +
-                 SymbolRef{"text.turn_check"} + "(%first) : (i1)\n ");
-        if (!factored_formatter) {
-          code +=
-              (LoomText{"\n  %header = global.load "} +
-               SymbolRef{"turn.call_header"} +
-               " : buffer\n  %suffix = global.load " +
-               SymbolRef{"turn.call_suffix"} +
-               " : buffer\n  %without_suffix = func.call " +
-               SymbolRef{"text.turn_prefix"} +
-               R"LOOM((%rendered_call, %suffix) : (buffer, buffer) -> (buffer)
-  %zero = index.constant 0 : offset
-  %header_length = buffer.length %header
-  %full_length = buffer.length %without_suffix
-  %fits = index.cmp ule, %header_length, %full_length : offset
-  func.call )LOOM" +
-               SymbolRef{"text.turn_check"} +
-               "(%fits) : (i1)\n  %actual_header = func.call " +
-               SymbolRef{"text.slice"} +
-               R"LOOM((%without_suffix, %zero, %header_length) : (buffer, offset, offset) -> (buffer)
-  %same_header = func.call )LOOM" +
-               SymbolRef{"text.equal"} +
-               "(%actual_header, %header) : (buffer, buffer) -> (i1)\n  func.call " +
-               SymbolRef{"text.turn_check"} +
-               "(%same_header) : (i1)\n  %result = func.call " +
-               SymbolRef{"text.slice"} +
-               R"LOOM((%without_suffix, %header_length, %full_length) : (buffer, offset, offset) -> (buffer)
-)LOOM");
-        }
-      }
-      const std::string result_name = singleton_formatter && !factored_formatter
-                                          ? "%result"
-                                          : "%rendered_call";
-      code += "  %length = buffer.length " + result_name + "\n";
-      code += "  %zero_length = index.constant 0 : offset\n";
-      code += "  %nonempty = index.cmp ne, %length, %zero_length : offset\n";
-      code += (LoomText{"  func.call "} + SymbolRef{"text.turn_check"} +
-               "(%nonempty) : (i1)\n");
-      code += "  %length64 = index.cast %length : offset to i64\n";
-      code += "  func.return " + result_name + ", %length64 : buffer, i64\n}\n";
-    }
-  }
-  if (deferred_formatter) {
-    {
-      module.Declare({"members"},
-                     {{"buffer"}, {"buffer", "i32", "i64"}, {"value"}, "json"});
-      module.Declare({"text.input_member"},
-                     {{"buffer", "buffer", "i64", "i64"},
-                      {"buffer", "buffer", "i64"},
-                      {"source", "members", "count", "ordinal"}});
-      module.Declare({"text.string"},
-                     {{"buffer", "buffer"}, {"buffer", "i1"}, {"json", "key"}});
-      code += module.Functions(
-          {"render_tool", "text.turn_format_tools"},
-          LoomText{R"LOOM(
-// Native concatenates source-owned fragments. They are not public tool JSON.
-func.def public )LOOM"} +
-              SymbolRef{"render_tool"} +
-              R"LOOM((%name: buffer, %arguments: buffer, %ordinal: i64) -> (buffer, i64) {
-  %object = buffer.constant utf8("{}") : buffer
-  %name_key = buffer.constant utf8("name") : buffer
-  %args_key = buffer.constant utf8("arguments") : buffer
-  %named = func.call )LOOM" +
-              SymbolRef{"text.turn_set"} +
-              R"LOOM((%object, %name_key, %name) : (buffer, buffer, buffer) -> (buffer)
-  %record = func.call )LOOM" +
-              SymbolRef{"text.turn_set"} +
-              R"LOOM((%named, %args_key, %arguments) : (buffer, buffer, buffer) -> (buffer)
-  %zero = scalar.constant 0 : i64
-  %valid = scalar.cmpi sge, %ordinal, %zero : i64
-  func.call )LOOM" +
-              SymbolRef{"text.turn_check"} + R"LOOM((%valid) : (i1)
-  %first = scalar.cmpi eq, %ordinal, %zero : i64
-  %empty = buffer.constant utf8("") : buffer
-  %comma = buffer.constant utf8(",") : buffer
-  %separator = scf.select %first, %empty, %comma : buffer
-  %result = func.call )LOOM" +
-              SymbolRef{"text.join8"} +
-              R"LOOM((%separator, %record, %empty, %empty, %empty, %empty, %empty, %empty) : (buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer) -> (buffer)
-  %length = buffer.length %result
-  %wide = index.cast %length : offset to i64
-  func.return %result, %wide : buffer, i64
-}
-func.def )LOOM" +
-              SymbolRef{"text.turn_format_tools"} +
-              R"LOOM((%fragments: buffer, %format: i64) -> (buffer) {
-  %open = buffer.constant utf8("[") : buffer
-  %close = buffer.constant utf8("]") : buffer
-  %empty = buffer.constant utf8("") : buffer
-  %array = func.call )LOOM" +
-              SymbolRef{"text.join8"} +
-              R"LOOM((%open, %fragments, %close, %empty, %empty, %empty, %empty, %empty) : (buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer) -> (buffer)
-  %records, %kind, %count0 = func.call )LOOM" +
-              SymbolRef{"members"} +
-              R"LOOM((%array) : (buffer) -> (buffer, i32, i64)
-  %array_kind = scalar.constant 3 : i32
-  %is_array = scalar.cmpi eq, %kind, %array_kind : i32
-  func.call )LOOM" +
-              SymbolRef{"text.turn_check"} + R"LOOM((%is_array) : (i1)
-  %count64 = scalar.assume %count0 [range(%count0, 0, 2147483647)] : i64
-  %count = index.cast %count64 : i64 to index
-  %zero = index.constant 0 : index
-  %one = index.constant 1 : index
-  %name_key = buffer.constant utf8("name") : buffer
-  %args_key = buffer.constant utf8("arguments") : buffer
-  %result = scf.for %i = [%zero to %count step %one](%prior = %empty : buffer) -> (buffer) {
-    %ordinal = index.cast %i : index to i64
-    %ignored, %record, %record_kind = func.call )LOOM" +
-              SymbolRef{"text.input_member"} +
-              R"LOOM((%array, %records, %count64, %ordinal) : (buffer, buffer, i64, i64) -> (buffer, buffer, i64)
-    %name, %has_name = func.call )LOOM" +
-              SymbolRef{"text.string"} +
-              R"LOOM((%record, %name_key) : (buffer, buffer) -> (buffer, i1)
-    %args, %has_args = func.call )LOOM" +
-              SymbolRef{"text.string"} +
-              R"LOOM((%record, %args_key) : (buffer, buffer) -> (buffer, i1)
-    %valid = scalar.andi %has_name, %has_args : i1
-    func.call )LOOM" +
-              SymbolRef{"text.turn_check"} + "(%valid) : (i1)\n");
-    }
-    AppendFormatDispatch(
-        code, formatters.size(), "    ", {"call"}, "buffer",
-        [&](size_t id, const std::string &indent) {
-          code +=
-              indent + "  %call, %length = func.call " +
-              SymbolRef{"text.turn_call_" + std::to_string(id)} +
-              "(%name, %args, %ordinal) : (buffer, buffer, i64) -> (buffer, i64)\n";
-          code += indent + "  scf.yield %call : buffer\n";
-        },
-        [&](const std::string &indent) {
-          code += indent + "%invalid = scalar.constant false : i1\n";
-          code +=
-              indent + (LoomText{"func.call "} + SymbolRef{"text.turn_check"} +
-                        "(%invalid) : (i1)\n");
-          code += indent + "scf.yield %empty : buffer\n";
-        });
-    code +=
-        (LoomText{"\n    %joined = func.call "} + SymbolRef{"text.join8"} +
-         R"LOOM((%prior, %call0, %empty, %empty, %empty, %empty, %empty, %empty) : (buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer) -> (buffer)
-    scf.yield %joined : buffer
-  }
-  func.return %result : buffer
-}
-)LOOM");
-  }
+  EmitAppendValidation(module, append_checks);
+  EmitCompletionHooks(module, turns, direct_turns, append_errors, reflow_entry,
+                      renderers.deferred, allow_terminal_reuse);
+  EmitToolHooks(module, renderers);
   for (auto &recipe : turn_recipes)
     products.push_back(std::move(recipe.product));
   if (!module.Publish(wrapper, diagnostic))

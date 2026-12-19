@@ -1,42 +1,82 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
+
+func.decl pure @llm.arithmetic.bf16_dot_pairs_32(%a: vector<32xbf16>, %b: vector<32xbf16>, %c: vector<16xf32>) -> (vector<16xf32>)
+
 // Original K32 signed codes are exact BF16. Apply the stored scale only after
 // each complete block dot, accumulating F32 in caller-selected lane order.
 func.decl @ggml.q8_0.codes16(%weight: buffer, %row_origin: offset, %column: index) -> (vector<16xi8>, f16)
 
-func.def inline @ggml.q8_0.bf16_block(%weight: buffer, %weight_origin: offset, %block_index: index) -> (vector<32xbf16>, f32) {
+func.decl @ggml.q8_0.panel16_codes32(%weight: buffer, %row_origin: offset, %block: index) -> (vector<32xi8>, f16)
+
+func.def inline @ggml.q8_0.bf16_block(%panel16: i1, %weight: buffer, %weight_origin: offset, %block_index: index) -> (vector<32xbf16>, f32) {
   %block = index.constant 32 : index
   %half_block = index.constant 16 : index
   %column = index.mul %block_index, %block : index
   %high = index.add %column, %half_block : index
-  %lo, %scale16 = func.call @ggml.q8_0.codes16(%weight, %weight_origin, %column) : (buffer, offset, index) -> (vector<16xi8>, f16)
-  %hi, %unused = func.call @ggml.q8_0.codes16(%weight, %weight_origin, %high) : (buffer, offset, index) -> (vector<16xi8>, f16)
-  %codes = vector.concat<0> %lo, %hi : vector<16xi8>, vector<16xi8> -> vector<32xi8>
+  %codes, %scale16 = scf.if %panel16 -> (vector<32xi8>, f16) {
+    %values, %scale = func.call @ggml.q8_0.panel16_codes32(%weight, %weight_origin, %block_index) : (buffer, offset, index) -> (vector<32xi8>, f16)
+    scf.yield %values, %scale : vector<32xi8>, f16
+  } else {
+    %lo, %scale = func.call @ggml.q8_0.codes16(%weight, %weight_origin, %column) : (buffer, offset, index) -> (vector<16xi8>, f16)
+    %hi, %unused = func.call @ggml.q8_0.codes16(%weight, %weight_origin, %high) : (buffer, offset, index) -> (vector<16xi8>, f16)
+    %values = vector.concat<0> %lo, %hi : vector<16xi8>, vector<16xi8> -> vector<32xi8>
+    scf.yield %values, %scale : vector<32xi8>, f16
+  }
   %wide = vector.sitofp %codes : vector<32xi8> to vector<32xf32>
   %exact = vector.fptrunc %wide : vector<32xf32> to vector<32xbf16>
   %scale = scalar.extf %scale16 : f16 to f32
   func.return %exact, %scale : vector<32xbf16>, f32
 }
 
-func.def inline @ggml.q8_0.bf16_block_dot(%input: buffer, %origin: offset, %exact: vector<32xbf16>, %scale: f32) -> (f32) {
+func.def inline @ggml.q8_0.bf16_block_values_dot(%values: vector<32xbf16>, %exact: vector<32xbf16>, %scale: f32) -> (f32) {
   %c0 = scalar.constant 0.0 : f32
-  %view = buffer.view %input[%origin] : buffer -> view<32xbf16>
-  %zero = index.constant 0 : index
-  %values = vector.load %view[%zero] : view<32xbf16> -> vector<32xbf16>
   %seed = vector.splatf 0.0 : vector<16xf32>
-  %pairs = vector.dot2f %exact, %values, %seed : vector<32xbf16>, vector<32xbf16>, vector<16xf32>
+  %pairs = func.call pure @llm.arithmetic.bf16_dot_pairs_32(%exact, %values, %seed) : (vector<32xbf16>, vector<32xbf16>, vector<16xf32>) -> (vector<16xf32>)
   %dot = vector.reduce<addf> %pairs, %c0 : vector<16xf32>, f32
   %scaled = scalar.mulf %dot, %scale : f32
   func.return %scaled : f32
 }
 
-func.def public inline @ggml.q8_0.bf16_partial(%width: index, %input_origin: offset, %weight_origin: offset, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (f32) {
+func.def inline @ggml.q8_0.bf16_block_dot(%input: buffer, %origin: offset, %exact: vector<32xbf16>, %scale: f32) -> (f32) {
+  %view = buffer.view %input[%origin] : buffer -> view<32xbf16>
+  %zero = index.constant 0 : index
+  %values = vector.load %view[%zero] : view<32xbf16> -> vector<32xbf16>
+  %dot = func.call @ggml.q8_0.bf16_block_values_dot(%values, %exact, %scale) : (vector<32xbf16>, vector<32xbf16>, f32) -> (f32)
+  func.return %dot : f32
+}
+
+// Two banks contract identical activations without reloading each input block.
+func.def public inline @ggml.q8_0.bf16_two_banks(%width: index, %input_origin: offset, %weight_origin: offset, %lane: index, %input: buffer, %gate: buffer, %up: buffer) -> (f32, f32) {
+  %raw = scalar.constant false : i1
+  %tile = index.constant 32 : index
+  %zero = index.constant 0 : index
+  %blocks = index.div %width, %tile : index
+  %input_bytes = index.constant 64 : offset
+  %c0 = scalar.constant 0.0 : f32
+  %gate_result, %up_result = scf.for %block = [%lane to %blocks step %tile](%g = %c0 : f32, %u = %c0 : f32) -> (f32, f32) {
+    %delta = index.scale %block, %input_bytes : index, offset -> offset
+    %origin = index.add %input_origin, %delta : offset
+    %view = buffer.view %input[%origin] : buffer -> view<32xbf16>
+    %values = vector.load %view[%zero] : view<32xbf16> -> vector<32xbf16>
+    %exact_g, %scale_g = func.call @ggml.q8_0.bf16_block(%raw, %gate, %weight_origin, %block) : (i1, buffer, offset, index) -> (vector<32xbf16>, f32)
+    %dot_g = func.call @ggml.q8_0.bf16_block_values_dot(%values, %exact_g, %scale_g) : (vector<32xbf16>, vector<32xbf16>, f32) -> (f32)
+    %exact_u, %scale_u = func.call @ggml.q8_0.bf16_block(%raw, %up, %weight_origin, %block) : (i1, buffer, offset, index) -> (vector<32xbf16>, f32)
+    %dot_u = func.call @ggml.q8_0.bf16_block_values_dot(%values, %exact_u, %scale_u) : (vector<32xbf16>, vector<32xbf16>, f32) -> (f32)
+    %next_g = scalar.addf %g, %dot_g : f32
+    %next_u = scalar.addf %u, %dot_u : f32
+    scf.yield %next_g, %next_u : f32, f32
+  }
+  func.return %gate_result, %up_result : f32, f32
+}
+
+func.def public inline @ggml.q8_0.bf16_partial_layout(%panel16: i1, %width: index, %input_origin: offset, %weight_origin: offset, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (f32) {
   %K = index.constant 32 : index
   %blocks = index.div %width, %K : index
   %input_bytes = index.constant 64 : offset
   %c0 = scalar.constant 0.0 : f32
   %result = scf.for %b = [%lane to %blocks step %stride](%acc = %c0 : f32) -> (f32) {
-    %exact, %scale = func.call @ggml.q8_0.bf16_block(%weight, %weight_origin, %b) : (buffer, offset, index) -> (vector<32xbf16>, f32)
+    %exact, %scale = func.call @ggml.q8_0.bf16_block(%panel16, %weight, %weight_origin, %b) : (i1, buffer, offset, index) -> (vector<32xbf16>, f32)
     %delta = index.scale %b, %input_bytes : index, offset -> offset
     %origin = index.add %input_origin, %delta : offset
     %scaled = func.call @ggml.q8_0.bf16_block_dot(%input, %origin, %exact, %scale) : (buffer, offset, vector<32xbf16>, f32) -> (f32)
@@ -46,21 +86,36 @@ func.def public inline @ggml.q8_0.bf16_partial(%width: index, %input_origin: off
   func.return %result : f32
 }
 
+func.def public inline @ggml.q8_0.bf16_partial(%width: index, %input_origin: offset, %weight_origin: offset, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (f32) {
+  %raw = scalar.constant false : i1
+  %value = func.call @ggml.q8_0.bf16_partial_layout(%raw, %width, %input_origin, %weight_origin, %lane, %stride, %input, %weight) : (i1, index, offset, offset, index, index, buffer, buffer) -> (f32)
+  func.return %value : f32
+}
+
 // Read each Q8 block once. Accumulate in the same order as two singleton dots.
-func.def public inline @ggml.q8_0.bf16_pair_partial(%width: index, %weight_origin: offset, %lane: index, %stride: index, %first: buffer, %second: buffer, %weight: buffer) -> (f32, f32) {
+func.def public inline @ggml.q8_0.bf16_pair_at(%width: index, %weight_origin: offset, %lane: index, %stride: index, %first_origin: offset, %second_origin: offset, %first_input: buffer, %second_input: buffer, %weight: buffer) -> (f32, f32) {
+  %raw = scalar.constant false : i1
   %K = index.constant 32 : index
   %blocks = index.div %width, %K : index
   %input_bytes = index.constant 64 : offset
   %zero = scalar.constant 0.0 : f32
   %a, %b = scf.for %block = [%lane to %blocks step %stride](%acc_a = %zero : f32, %acc_b = %zero : f32) -> (f32, f32) {
-    %exact, %scale = func.call @ggml.q8_0.bf16_block(%weight, %weight_origin, %block) : (buffer, offset, index) -> (vector<32xbf16>, f32)
-    %origin = index.scale %block, %input_bytes : index, offset -> offset
-    %da = func.call @ggml.q8_0.bf16_block_dot(%first, %origin, %exact, %scale) : (buffer, offset, vector<32xbf16>, f32) -> (f32)
-    %db = func.call @ggml.q8_0.bf16_block_dot(%second, %origin, %exact, %scale) : (buffer, offset, vector<32xbf16>, f32) -> (f32)
+    %exact, %scale = func.call @ggml.q8_0.bf16_block(%raw, %weight, %weight_origin, %block) : (i1, buffer, offset, index) -> (vector<32xbf16>, f32)
+    %delta = index.scale %block, %input_bytes : index, offset -> offset
+    %first = index.add %first_origin, %delta : offset
+    %second = index.add %second_origin, %delta : offset
+    %da = func.call @ggml.q8_0.bf16_block_dot(%first_input, %first, %exact, %scale) : (buffer, offset, vector<32xbf16>, f32) -> (f32)
+    %db = func.call @ggml.q8_0.bf16_block_dot(%second_input, %second, %exact, %scale) : (buffer, offset, vector<32xbf16>, f32) -> (f32)
     %next_a = scalar.addf %acc_a, %da : f32
     %next_b = scalar.addf %acc_b, %db : f32
     scf.yield %next_a, %next_b : f32, f32
   }
+  func.return %a, %b : f32, f32
+}
+
+func.def public inline @ggml.q8_0.bf16_pair_partial(%width: index, %weight_origin: offset, %lane: index, %stride: index, %first: buffer, %second: buffer, %weight: buffer) -> (f32, f32) {
+  %origin = index.constant 0 : offset
+  %a, %b = func.call @ggml.q8_0.bf16_pair_at(%width, %weight_origin, %lane, %stride, %origin, %origin, %first, %second, %weight) : (index, offset, index, index, offset, offset, buffer, buffer, buffer) -> (f32, f32)
   func.return %a, %b : f32, f32
 }
 
@@ -94,7 +149,7 @@ func.def public inline @ggml.q8_0.bf16_batch_partial(%width: index, %group_size:
 }
 
 // Each lane loads a block once and keeps the original per-row block order.
-func.def public inline @ggml.q8_0.bf16_rows_partial(%width: index, %group_size: index, %batch_size: index, %first: index, %end: index, %weight_origin: offset, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (vector<[%group_size]xf32>) {
+func.def public inline @ggml.q8_0.bf16_rows_partial_layout(%panel16: i1, %width: index, %group_size: index, %batch_size: index, %first: index, %end: index, %weight_origin: offset, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (vector<[%group_size]xf32>) {
   %zero = index.constant 0 : index
   %one = index.constant 1 : index
   %K = index.constant 32 : index
@@ -104,7 +159,7 @@ func.def public inline @ggml.q8_0.bf16_rows_partial(%width: index, %group_size: 
   %row_bytes = index.scale %width, %two : index, offset -> offset
   %empty = vector.splatf 0.0 : vector<[%group_size]xf32>
   %result = scf.for %block = [%lane to %blocks step %stride](%prior = %empty : vector<[%group_size]xf32>) -> (vector<[%group_size]xf32>) {
-    %codes, %scale = func.call @ggml.q8_0.bf16_block(%weight, %weight_origin, %block) : (buffer, offset, index) -> (vector<32xbf16>, f32)
+    %codes, %scale = func.call @ggml.q8_0.bf16_block(%panel16, %weight, %weight_origin, %block) : (i1, buffer, offset, index) -> (vector<32xbf16>, f32)
     %relative = index.scale %block, %block_bytes : index, offset -> offset
     %updated = scf.for %ordinal = [%zero to %batch_size step %one](%sums = %prior : vector<[%group_size]xf32>) -> (vector<[%group_size]xf32>) unroll schedule(linear) {
       %token = index.add %first, %ordinal : index
@@ -125,6 +180,12 @@ func.def public inline @ggml.q8_0.bf16_rows_partial(%width: index, %group_size: 
     scf.yield %updated : vector<[%group_size]xf32>
   }
   func.return %result : vector<[%group_size]xf32>
+}
+
+func.def public inline @ggml.q8_0.bf16_rows_partial(%width: index, %group_size: index, %batch_size: index, %first: index, %end: index, %weight_origin: offset, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (vector<[%group_size]xf32>) {
+  %raw = scalar.constant false : i1
+  %value = func.call @ggml.q8_0.bf16_rows_partial_layout(%raw, %width, %group_size, %batch_size, %first, %end, %weight_origin, %lane, %stride, %input, %weight) : (i1, index, index, index, index, index, offset, index, index, buffer, buffer) -> (vector<[%group_size]xf32>)
+  func.return %value : vector<[%group_size]xf32>
 }
 
 // Paired activations reuse a Q8_0 weight scan and reduce in wave order.

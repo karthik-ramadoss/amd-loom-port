@@ -1,0 +1,42 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+target.decl @llm.platform.target.wave32
+
+func.decl pure @llm.arithmetic.bf16_dot_pairs_4(%a: vector<4xbf16>, %b: vector<4xbf16>, %c: vector<2xf32>) -> (vector<2xf32>)
+
+func.decl pure @llm.arithmetic.mul_add(%a: f32, %b: f32, %c: f32) -> (f32)
+
+func.decl @qwen4exp_qsa_rotary_coefficients(%position: index, %pair: index) -> (bf16, bf16)
+
+kernel.def target(@llm.platform.target.wave32) @qwen4_arithmetic.kernel() {
+  %one = index.constant 1 : index
+  %lanes = index.constant 32 : index
+  kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%lanes, %one, %one) : index
+} launch(%inputs: buffer, %result: buffer) {
+  %offset = index.constant 0 : offset
+  %input = buffer.view %inputs[%offset] : buffer -> view<32x8xbf16>
+  %output = buffer.view %result[%offset] : buffer -> view<32xf32>
+  %lane_arg = kernel.workitem.id<x> : index
+  %lane = index.assume %lane_arg [range(%lane_arg, 0, 31)] : index
+  %base = index.constant 1048544 : index
+  %position = index.add %lane, %base : index
+  %a = vector.load %input[%lane, 0] : view<32x8xbf16> -> vector<4xbf16>
+  %b = vector.load %input[%lane, 4] : view<32x8xbf16> -> vector<4xbf16>
+  %seed = vector.splatf 1.0 : vector<2xf32>
+  %dot = func.call pure @llm.arithmetic.bf16_dot_pairs_4(%a, %b, %seed) : (vector<4xbf16>, vector<4xbf16>, vector<2xf32>) -> (vector<2xf32>)
+  %d0 = vector.extract %dot[0] : vector<2xf32> -> f32
+  %d1 = vector.extract %dot[1] : vector<2xf32> -> f32
+  %sb, %cb = func.call @qwen4exp_qsa_rotary_coefficients(%position, %lane) : (index, index) -> (bf16, bf16)
+  %sine = scalar.extf %sb : bf16 to f32
+  %cosine = scalar.extf %cb : bf16 to f32
+  %left = scalar.mulf %sine, %d0 : f32
+  %value = func.call pure @llm.arithmetic.mul_add(%cosine, %d1, %left) : (f32, f32, f32) -> (f32)
+  view.store %value, %output[%lane] : f32, view<32xf32>
+  kernel.return
+}
+
+command.def public @qwen4_arithmetic.actual() launch(%input: buffer, %output: buffer) {
+  kernel.launch @qwen4_arithmetic.kernel(%input, %output) : (buffer, buffer)
+  command.return
+}

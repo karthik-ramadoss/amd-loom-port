@@ -7,6 +7,7 @@
 #include "gtest/gtest.h"
 
 #include <algorithm>
+#include <cmath>
 #include <string>
 #include <utility>
 
@@ -32,6 +33,35 @@ TEST(BailingMoe3Configuration, SeparatesRecurrentAndAttentionArenas) {
   EXPECT_NE(facts.source.find("@loom_port.model.absorbed_adjacent_rope = 1"),
             std::string::npos);
   EXPECT_TRUE(facts.pool_geometry_valid);
+}
+
+TEST(BailingMoe3Configuration, SectionedYarnUsesOrdinaryRotaryScale) {
+  auto catalog = testing::BailingMoe3Catalog(true);
+  catalog.metadata.push_back(
+      {"bailingmoe3.rope.scaling.type", 8, std::string("yarn")});
+  catalog.metadata.push_back({"bailingmoe3.rope.scaling.factor", 6, 4.0});
+  catalog.metadata.push_back(
+      {"bailingmoe3.rope.scaling.original_context_length", 4,
+       uint64_t{262144}});
+  catalog.metadata.push_back(
+      {"bailingmoe3.rope.scaling.yarn_log_multiplier", 6, 1.0});
+  model::ModelDescriptor descriptor;
+  std::string error;
+  ASSERT_TRUE(model::LoadModelDescriptor(catalog, &descriptor, &error))
+      << error;
+  EXPECT_FLOAT_EQ(descriptor.rope.yarn_amplitude, 1);
+  ASSERT_TRUE(descriptor.low_rank_attention);
+  EXPECT_FLOAT_EQ(descriptor.low_rank_attention->score_scale,
+                  1 / std::sqrt(96.f));
+  descriptor.training_context = 40960;
+  ConfigurationFacts facts;
+  ASSERT_TRUE(
+      DeriveConfiguration(descriptor, "fixture", {512, 40960}, &facts, &error))
+      << error;
+  EXPECT_NE(facts.source.find("@loom_port.model.rope_yarn = 1 : index"),
+            std::string::npos);
+  EXPECT_NE(facts.source.find("@loom_port.model.absorbed_adjacent_rope = 0"),
+            std::string::npos);
 }
 
 TEST(BailingMoe3Configuration, RejectsUnsafeDecayAndAmbiguousProjection) {

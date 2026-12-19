@@ -1,0 +1,126 @@
+# Copyright 2026 AMD ROCm™ Software
+# SPDX-License-Identifier: MIT
+
+load("@rules_python//python:defs.bzl", "py_test")
+load("//build_tools:loom_merge.bzl", "loom_merge")
+
+package(default_visibility = ["//visibility:private"])
+
+_DISPATCH = "//lib/platforms/portable/recurrent:dispatch.loom"
+
+genrule(
+    name = "fixture",
+    testonly = True,
+    srcs = [
+        "fixture.py",
+        _DISPATCH,
+    ],
+    outs = ["portable_recurrent_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location fixture.py) $(location %s) $@" % _DISPATCH,
+)
+
+_AMD = "//lib/platforms/portable/recurrent:targets_amdgpu.loom"
+
+_SPIRV = "//lib/platforms/portable/recurrent:targets_spirv"
+
+_MODEL_FIXTURES = [
+    "//lib/architectures/nemotron_h/testing:mamba_checks",
+    "//lib/kernels/decoder/testing:kda_fixtures",
+]
+
+_PROVIDERS = [
+    "//lib/architectures/nemotron_h:mamba.loom",
+    "//lib/kernels/decoder:kda.loom",
+    "//lib/programs/decoder:kda.loom",
+    "//lib/platforms/portable/recurrent:implementation",
+    "//lib/architectures/qwen4exp:recurrent_packet.loom",
+    "//lib/kernels/epoch:recurrent_counts.loom",
+    "//lib/kernels/qwen:common/spans.loom",
+    "//lib/kernels/qwen/gdn:common.loom",
+    "//lib/kernels/qwen/gdn:prefill.loom",
+    "//lib/kernels/qwen/gdn:spans.loom",
+]
+
+_TOOLS = [
+    "@hrx_system//loom/src/loom/tools/loom-link",
+    "@hrx_system//loom/src/loom/tools/loom-compile",
+    "//lib/loom_port:reflect_parameters",
+    "@@hrx++http_archive+spirv_tools//:spirv-val",
+    "@@hrx++http_archive+spirv_tools//:spirv-dis",
+]
+
+py_test(
+    name = "offline_test",
+    srcs = ["offline_test.py"],
+    args = ["$(rootpath %s)" % label for label in _TOOLS + [
+        ":fixture",
+        _AMD,
+        _SPIRV,
+    ] + _MODEL_FIXTURES + _PROVIDERS],
+    data = _TOOLS + [
+        ":fixture",
+        _AMD,
+        _SPIRV,
+    ] + _MODEL_FIXTURES + _PROVIDERS,
+    shard_count = 2,
+    target_compatible_with = select({
+        "@hrx_system//loom/config/arch:spirv": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = ["//lib/platforms/portable/testing:offline_shards"],
+)
+
+[loom_merge(
+    name = "goldens_" + form,
+    testonly = True,
+    srcs = [
+        ":fixture",
+        _AMD,
+    ] + _MODEL_FIXTURES + _PROVIDERS,
+    output_format = form,
+) for form in [
+    "text",
+    "bc",
+]]
+
+[loom_merge(
+    name = "vulkan_goldens_" + form,
+    testonly = True,
+    srcs = [
+        ":fixture",
+        _SPIRV,
+    ] + _MODEL_FIXTURES + _PROVIDERS,
+    output_format = form,
+    target_compatible_with = select({
+        "@hrx_system//loom/config/arch:spirv": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+) for form in [
+    "text",
+    "bc",
+]]
+
+genrule(
+    name = "gfx11_convolution_fixture",
+    testonly = True,
+    srcs = [
+        "fixture.py",
+        _DISPATCH,
+    ],
+    outs = ["gfx11_convolution_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location fixture.py) $(location %s) $@ --gfx11-convolution" % _DISPATCH,
+)
+
+[loom_merge(
+    name = "gfx11_convolution_goldens_" + form,
+    testonly = True,
+    srcs = [
+        ":gfx11_convolution_fixture",
+        _AMD,
+        "//lib/platforms/amdgpu/gfx11:gdn_chunked_implementation",
+    ] + _PROVIDERS,
+    output_format = form,
+) for form in [
+    "text",
+    "bc",
+]]

@@ -368,6 +368,13 @@ TEST(Qwen4ExpFacts, ConfigurationRetainsAliasesFormatsAndLogicalRange) {
       EXPECT_FALSE(hrx::loom_port::EmitQwen4ExpConfiguration(
           descriptor, "primary", settings, &result, &error))
           << bad;
+      if (bad == 15)
+        EXPECT_NE(error.find("context aligned to 64 tokens"),
+                  std::string::npos);
+      if (bad == 21) {
+        EXPECT_NE(error.find("context=262208"), std::string::npos);
+        EXPECT_NE(error.find("kernel maximum 262144"), std::string::npos);
+      }
       EXPECT_EQ(result.source, "preserved");
       EXPECT_TRUE(result.parameters.empty());
     }

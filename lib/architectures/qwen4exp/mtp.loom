@@ -4,7 +4,7 @@
 // this file owns only predictor input fusion, its single auxiliary layer, and
 // batched greedy proposals.
 
-config.decl @loom_port.model.token_capacity : %v: index where [range(%v, 1, 512)]
+config.decl @loom_port.model.token_capacity : %v: index where [range(%v, 1, 2048)]
 
 config.decl @loom_port.model.hidden_size : index
 

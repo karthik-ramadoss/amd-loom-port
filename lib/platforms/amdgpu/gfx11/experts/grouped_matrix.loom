@@ -3,17 +3,107 @@
 // One group64 full-K owner. Formats and scalar profiles are static adapters.
 target.decl @llm.platform.target.wave32
 
+// Pairing shares the weight banks but needs another activation panel and more
+// accumulators. Keep the baseline launch for evenly distributed routing.
+config.def @llm.platform.experts.reuse_weight_panels = 0 : %enabled: index where [range(%enabled, 0, 1)]
+
 template.decl @llm.experts.grouped_half.values16(%tag: index, %weight: buffer, %origin: offset, %column: index) -> (vector<16xf16>)
 
 func.decl @llm.experts.grouped_half.epilogue(%kind: index, %gate: vector<8xf32>, %up: vector<8xf32>, %gate_bias: vector<8xf32>, %up_bias: vector<8xf32>, %activation_limit: f32) -> (vector<8xf32>)
 
-template.decl @llm.platform.matrix.f16.panel_contract_bound(%codec_binding: index, %products: index, %tag: index, %up_tag: index, %depth: index, %factor: index, %accumulation: index, %tile_rows_arg: index, %tile_cols_arg: index, %rrep: index, %crep: index, %rows_arg: index, %k_arg: index, %n_arg: index, %row_bytes: offset, %up_row_bytes: offset, %x: buffer, %w: buffer, %up: buffer, %x_stage: buffer, %w_stage: buffer, %up_stage: buffer, %gathered: index, %source_rows: index, %source_row: index, %source_live: i1, %weight_base: offset, %up_base: offset, %compute_wave: i1) -> (vector<[%products]x[%rrep]x[%crep]x2x8xf32>)
+template.decl @llm.platform.matrix.f16.panel_contract_bound(%codec_binding: index, %products: index, %tag: index, %up_tag: index, %depth: index, %factor: index, %accumulation: index, %tile_rows_arg: index, %tile_cols_arg: index, %rrep: index, %crep: index, %rows_arg: index, %k_arg: index, %n_arg: index, %row_bytes: offset, %up_row_bytes: offset, %x: buffer, %w: buffer, %up: buffer, %x_stage: buffer, %w_stage: buffer, %up_stage: buffer, %gathered: index, %source_rows: index, %source_row: index, %source_live: i1, %weight_base: offset, %up_base: offset, %compute_wave: i1, %second_source: index, %second_live: i1, %second_wave: i1) -> (vector<[%products]x[%rrep]x[%crep]x2x8xf32>)
 
 template.decl @llm.platform.experts.grouped_half.body(%G_arg: index, %M_arg: index, %K: index, %N: index, %X: index, %T: index, %tag: index, %kind: index, %row_bytes: offset, %expert_bytes: offset, %up_base: offset, %tiles: buffer, %map: buffer, %input: buffer, %factors: buffer, %weight: buffer, %weight_up: buffer, %bias: buffer, %bias_up: buffer, %output: buffer)
 
 template.decl @llm.platform.experts.grouped_half.roles.body_bound(%codec_binding: index, %G_arg: index, %M_arg: index, %K: index, %N: index, %X: index, %T: index, %tag: index, %up_tag: index, %kind: index, %row_bytes: offset, %up_row_bytes: offset, %expert_bytes: offset, %up_expert_bytes: offset, %up_base: offset, %tiles: buffer, %map: buffer, %input: buffer, %factors: buffer, %weight: buffer, %weight_up: buffer, %bias: buffer, %bias_up: buffer, %output: buffer, %clip: i1, %activation_limit: f32)
 
+template.decl @llm.platform.experts.grouped_half.tile(%repeat: index, %codec_binding: index, %G_arg: index, %M_arg: index, %K: index, %N: index, %X: index, %T: index, %tag: index, %up_tag: index, %kind: index, %row_bytes: offset, %up_row_bytes: offset, %expert_bytes: offset, %up_expert_bytes: offset, %up_base: offset, %tiles: buffer, %map: buffer, %input: buffer, %factors: buffer, %weight: buffer, %weight_up: buffer, %bias: buffer, %bias_up: buffer, %output: buffer, %activation_limit: f32, %lhs_bank: buffer, %rhs_bank: buffer, %up_bank: buffer)
+
 template.def<@llm.platform.experts.grouped_half.roles.body_bound> device @llm_grouped_half_roles_body_bound(%codec_binding: index, %G_arg: index, %M_arg: index, %K: index, %N: index, %X: index, %T: index, %tag: index, %up_tag: index, %kind: index, %row_bytes: offset, %up_row_bytes: offset, %expert_bytes: offset, %up_expert_bytes: offset, %up_base: offset, %tiles: buffer, %map: buffer, %input: buffer, %factors: buffer, %weight: buffer, %weight_up: buffer, %bias: buffer, %bias_up: buffer, %output: buffer, %clip: i1, %activation_limit: f32) {
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %tile = index.constant 64 : index
+  %origin = index.constant 0 : offset
+  %q8 = index.constant 8 : index
+  %gate_is_q8 = index.cmp eq, %tag, %q8 : index
+  %up_is_q8 = index.cmp eq, %up_tag, %q8 : index
+  %q8_only = scalar.andi %gate_is_q8, %up_is_q8 : i1
+  %no = scalar.constant false : i1
+  %eligible_codec = scalar.cmpi eq, %q8_only, %no : i1
+  %mode = config.get @llm.platform.experts.reuse_weight_panels : index
+  %enabled = index.cmp eq, %mode, %one : index
+  %grouped = scalar.andi %enabled, %clip : i1
+  %eligible = scalar.andi %grouped, %eligible_codec : i1
+  // Both tile paths use the same LDS addresses. The second input panel is
+  // reserved only in kernels that can merge the adjacent expert tiles.
+  %stage_bytes = index.constant 9216 : offset
+  %max_panels = scf.select %eligible, %two, %one : index
+  %lhs_bytes = index.scale %max_panels, %stage_bytes : index, offset -> offset
+  %lhs_bank = buffer.alloca<workgroup> align(16) %lhs_bytes : buffer
+  %rhs_bank = buffer.alloca<workgroup> align(16) %stage_bytes : buffer
+  %up_bank = buffer.alloca<workgroup> align(16) %stage_bytes : buffer
+  %pair, %owns_pair = scf.if %eligible -> (i1, i1) {
+    %groups = index.div %G_arg, %tile : index
+    %group_id = kernel.workgroup.id<y> : index
+    %group = index.assume %group_id [lt(%group_id, %groups)] : index
+    %low_bit = index.rem %group, %two : index
+    %zero = index.constant 0 : index
+    %even = index.cmp eq, %low_bit, %zero : index
+    // Only an even tile owns the pair. Odd tiles that share its expert
+    // return without writing a second copy of the output.
+    %pair_begin = index.sub %group, %low_bit : index
+    %pair_end = index.add %pair_begin, %one : index
+    %in_bounds = index.cmp ult, %pair_end, %groups : index
+    %same_expert = scf.if %in_bounds -> (i1) {
+      %first = index.assume %pair_begin [lt(%pair_begin, %groups)] : index
+      %second = index.assume %pair_end [lt(%pair_end, %groups)] : index
+      %tile_map = buffer.view %tiles[%origin] : buffer -> view<[%groups]xi32>
+      %a = view.load %tile_map[%first] : view<[%groups]xi32> -> i32
+      %b = view.load %tile_map[%second] : view<[%groups]xi32> -> i32
+      %same = scalar.cmpi eq, %a, %b : i32
+      %zero_i32 = scalar.constant 0 : i32
+      %nonnegative = scalar.cmpi sge, %a, %zero_i32 : i32
+      %expert_limit = index.cast %X : index to i32
+      %in_range = scalar.cmpi slt, %a, %expert_limit : i32
+      %valid = scalar.andi %nonnegative, %in_range : i1
+      %pair = scalar.andi %same, %valid : i1
+      scf.yield %pair : i1
+    } else {
+      scf.yield %no : i1
+    }
+    scf.yield %same_expert, %even : i1, i1
+  } else {
+    scf.yield %no, %no : i1, i1
+  }
+  scf.if %pair {
+    scf.if %owns_pair {
+      template.apply<@llm.platform.experts.grouped_half.tile>(%two, %codec_binding, %G_arg, %M_arg, %K, %N, %X, %T, %tag, %up_tag, %kind, %row_bytes, %up_row_bytes, %expert_bytes, %up_expert_bytes, %up_base, %tiles, %map, %input, %factors, %weight, %weight_up, %bias, %bias_up, %output, %activation_limit, %lhs_bank, %rhs_bank, %up_bank) : (index, index, index, index, index, index, index, index, index, index, index, offset, offset, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, f32, buffer, buffer, buffer)
+    }
+  } else {
+    template.apply<@llm.platform.experts.grouped_half.tile>(%one, %codec_binding, %G_arg, %M_arg, %K, %N, %X, %T, %tag, %up_tag, %kind, %row_bytes, %up_row_bytes, %expert_bytes, %up_expert_bytes, %up_base, %tiles, %map, %input, %factors, %weight, %weight_up, %bias, %bias_up, %output, %activation_limit, %lhs_bank, %rhs_bank, %up_bank) : (index, index, index, index, index, index, index, index, index, index, index, offset, offset, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, f32, buffer, buffer, buffer)
+  }
+  template.return
+}
+
+func.def pure inline @llm_grouped_half_source(%assignment32: i32, %limit: i32, %top: index, %packed_row: index, %gather_token: i1) -> (index, i1) {
+  %zero_i32 = scalar.constant 0 : i32
+  %first = index.constant 0 : index
+  %nonnegative = scalar.cmpi sge, %assignment32, %zero_i32 : i32
+  %within = scalar.cmpi slt, %assignment32, %limit : i32
+  %present = scalar.andi %nonnegative, %within : i1
+  %row = scf.if %present -> (index) {
+    %assignment0 = index.cast %assignment32 : i32 to index
+    %assignment = index.assume %assignment0 [range(%assignment0, 0, 5119)] : index
+    %token = index.div %assignment, %top : index
+    %source = scf.select %gather_token, %token, %packed_row : index
+    scf.yield %source : index
+  } else {
+    scf.yield %first : index
+  }
+  func.return %row, %present : index, i1
+}
+
+template.def<@llm.platform.experts.grouped_half.tile> device @llm_grouped_half_tile(%repeat: index, %codec_binding: index, %G_arg: index, %M_arg: index, %K: index, %N: index, %X: index, %T: index, %tag: index, %up_tag: index, %kind: index, %row_bytes: offset, %up_row_bytes: offset, %expert_bytes: offset, %up_expert_bytes: offset, %up_base: offset, %tiles: buffer, %map: buffer, %input: buffer, %factors: buffer, %weight: buffer, %weight_up: buffer, %bias: buffer, %bias_up: buffer, %output: buffer, %activation_limit: f32, %lhs_bank: buffer, %rhs_bank: buffer, %up_bank: buffer) {
   %G = index.assume %G_arg [range(%G_arg, 64, 37376), multiple_of(%G_arg, 64)] : index
   %M = index.assume %M_arg [range(%M_arg, 1, 512)] : index
   %c0 = index.constant 0 : index
@@ -23,17 +113,23 @@ template.def<@llm.platform.experts.grouped_half.roles.body_bound> device @llm_gr
   %c16 = index.constant 16 : index
   %c32 = index.constant 32 : index
   %c64 = index.constant 64 : index
+  %tile_rows = index.mul %repeat, %c64 : index
+  %double = index.cmp eq, %repeat, %c2 : index
   %c256 = index.constant 256 : index
   %origin = index.constant 0 : offset
   %zero_i32 = scalar.constant 0 : i32
   %zero_f32 = scalar.constant 0.0 : f32
   %one_f32 = scalar.constant 1.0 : f32
   %zero8 = vector.splatf 0.0 : vector<8xf32>
-  %paired = index.cmp uge, %kind, %c2 : index
+  %relu2_kind = index.constant 5 : index
+  %gathered_up = index.cmp eq, %kind, %relu2_kind : index
+  %pair_kind = index.cmp uge, %kind, %c2 : index
+  %paired = scalar.xori %pair_kind, %gathered_up : i1
+  %gather_token = scalar.ori %paired, %gathered_up : i1
   %biased_down = index.cmp eq, %kind, %c1 : index
   %oai = index.cmp eq, %kind, %c2 : index
   %has_bias = scalar.ori %biased_down, %oai : i1
-  %source_rows = scf.select %paired, %M, %G : index
+  %source_rows = scf.select %gather_token, %M, %G : index
   %assignment_count = index.mul %M, %T : index
   %assignment_limit = index.cast %assignment_count : index to i32
   %expert_limit = index.cast %X : index to i32
@@ -54,8 +150,6 @@ template.def<@llm.platform.experts.grouped_half.roles.body_bound> device @llm_gr
   %wave_col1 = index.add %wave_col, %c16 : index
   %row_origin = index.mul %group, %c64 : index
   %col_origin = index.mul %column, %c64 : index
-  %result_row0 = index.add %row_origin, %wave_row : index
-  %result_row = index.assume %result_row0 [lt(%result_row0, %G)] : index
   %result_col0 = index.add %col_origin, %wave_col : index
   %result_col1 = index.add %result_col0, %c16 : index
   %output_view = buffer.view %output[%origin] : buffer -> view<[%G]x[%N]xf32>
@@ -74,14 +168,7 @@ template.def<@llm.platform.experts.grouped_half.roles.body_bound> device @llm_gr
     %global_row = index.assume %global_row0 [lt(%global_row0, %G)] : index
     %row_map = buffer.view %map[%origin] : buffer -> view<[%G]xi32>
     %assignment32 = view.load %row_map[%global_row] : view<[%G]xi32> -> i32
-    %nonnegative = scalar.cmpi sge, %assignment32, %zero_i32 : i32
-    %in_assignments = scalar.cmpi slt, %assignment32, %assignment_limit : i32
-    %row_live = scalar.andi %nonnegative, %in_assignments : i1
     %scale_view = buffer.view %factors[%origin] : buffer -> view<[%source_rows]x2xf32>
-    %stage_bytes = index.constant 9216 : offset
-    %lhs_bank = buffer.alloca<workgroup> align(16) %stage_bytes : buffer
-    %rhs_bank = buffer.alloca<workgroup> align(16) %stage_bytes : buffer
-    %up_bank = buffer.alloca<workgroup> align(16) %stage_bytes : buffer
     %depth = index.constant 1 : index
     %factor = index.constant 4 : index
     %ordinary = index.constant 0 : index
@@ -89,47 +176,63 @@ template.def<@llm.platform.experts.grouped_half.roles.body_bound> device @llm_gr
     %products = scf.select %paired, %c2, %c1 : index
     %last_product = index.sub %products, %c1 : index
     // Resolve this staging lane's row once, before the shared panel traversal.
-    %source_row = scf.if %row_live -> (index) {
-      %assignment = index.cast %assignment32 : i32 to index
-      %token = index.div %assignment, %T : index
-      %row = scf.select %paired, %token, %global_row : index
-      scf.yield %row : index
+    %source_row, %row_live = func.call pure @llm_grouped_half_source(%assignment32, %assignment_limit, %T, %global_row, %gather_token) : (i32, i32, index, index, i1) -> (index, i1)
+    %second_source, %second_live = scf.if %double -> (index, i1) {
+      %second_row = index.add %global_row, %c64 : index
+      %valid_row = index.cmp ult, %second_row, %G : index
+      %source, %live = scf.if %valid_row -> (index, i1) {
+        %r = index.assume %second_row [lt(%second_row, %G)] : index
+        %mapped = view.load %row_map[%r] : view<[%G]xi32> -> i32
+        %source_row, %present = func.call pure @llm_grouped_half_source(%mapped, %assignment_limit, %T, %r, %gather_token) : (i32, i32, index, index, i1) -> (index, i1)
+        scf.yield %source_row, %present : index, i1
+      } else {
+        %no = scalar.constant false : i1
+        scf.yield %c0, %no : index, i1
+      }
+      scf.yield %source, %live : index, i1
     } else {
-      scf.yield %c0 : index
+      %no = scalar.constant false : i1
+      scf.yield %c0, %no : index, i1
     }
     %up_expert_at = index.scale %expert, %up_expert_bytes : index, offset -> offset
     %up_base_at = index.add %up_expert_at, %up_base : offset
-    %compute_wave = scf.if %clip -> (i1) {
-      %lane = kernel.subgroup.lane.id : index
-      %within_wave = index.rem %lane, %c16 : index
-      %mma_row0 = index.add %result_row, %within_wave : index
-      %mma_row = index.assume %mma_row0 [lt(%mma_row0, %G)] : index
-      %mma_assignment = view.load %row_map[%mma_row] : view<[%G]xi32> -> i32
-      %mma_nonnegative = scalar.cmpi sge, %mma_assignment, %zero_i32 : i32
-      %mma_in_range = scalar.cmpi slt, %mma_assignment, %assignment_limit : i32
-      %mma_live = scalar.andi %mma_nonnegative, %mma_in_range : i1
-      %one_i32 = scalar.constant 1 : i32
-      %vote = scf.select %mma_live, %one_i32, %zero_i32 : i32
-      %votes = kernel.subgroup.reduce<ori> %vote : i32
-      %wave_live = scalar.cmpi ne, %votes, %zero_i32 : i32
-      scf.yield %wave_live : i1
+    // Each wave owns the same 16-row slice in both panels. Vote once
+    // before traversing K and keep publishing zeros for padding rows.
+    %lane = kernel.subgroup.lane.id : index
+    %within_wave = index.rem %lane, %c16 : index
+    %wave_origin = index.add %row_origin, %wave_row : index
+    %mma_row0 = index.add %wave_origin, %within_wave : index
+    %mma_row = index.assume %mma_row0 [lt(%mma_row0, %G)] : index
+    %mma_assignment = view.load %row_map[%mma_row] : view<[%G]xi32> -> i32
+    %mma_live = scalar.cmpi ult, %mma_assignment, %assignment_limit : i32
+    %one_i32 = scalar.constant 1 : i32
+    %first_vote = scf.select %mma_live, %one_i32, %zero_i32 : i32
+    %second_vote = scf.if %double -> (i32) {
+      // A paired tile is admitted only when both 64-row panels fit.
+      %second_mma_row0 = index.add %mma_row, %c64 : index
+      %second_mma_row = index.assume %second_mma_row0 [lt(%second_mma_row0, %G)] : index
+      %assignment = view.load %row_map[%second_mma_row] : view<[%G]xi32> -> i32
+      %live = scalar.cmpi ult, %assignment, %assignment_limit : i32
+      %second_bit = scalar.constant 2 : i32
+      %vote = scf.select %live, %second_bit, %zero_i32 : i32
+      scf.yield %vote : i32
     } else {
-      %all = scalar.constant true : i1
-      scf.yield %all : i1
+      scf.yield %zero_i32 : i32
     }
-    %bank = template.apply<@llm.platform.matrix.f16.panel_contract_bound>(%codec_binding, %products, %tag, %up_tag, %depth, %factor, %ordinary, %c64, %c64, %c1, %c1, %G, %K, %N, %row_bytes, %up_row_bytes, %input, %weight, %weight_up, %lhs_bank, %rhs_bank, %up_bank, %gathered, %source_rows, %source_row, %row_live, %expert_at, %up_base_at, %compute_wave) : (index, index, index, index, index, index, index, index, index, index, index, index, index, index, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, index, index, index, i1, offset, offset, i1) -> (vector<[%products]x[%c1]x[%c1]x2x8xf32>)
-    %g0 = vector.extract %bank[%c0, %c0, %c0, %c0] : vector<[%products]x[%c1]x[%c1]x2x8xf32> -> vector<8xf32>
-    %g1 = vector.extract %bank[%c0, %c0, %c0, %c1] : vector<[%products]x[%c1]x[%c1]x2x8xf32> -> vector<8xf32>
-    %u0 = vector.extract %bank[%last_product, %c0, %c0, %c0] : vector<[%products]x[%c1]x[%c1]x2x8xf32> -> vector<8xf32>
-    %u1 = vector.extract %bank[%last_product, %c0, %c0, %c1] : vector<[%products]x[%c1]x[%c1]x2x8xf32> -> vector<8xf32>
+    %votes = scalar.ori %first_vote, %second_vote : i32
+    %wave_mask = kernel.subgroup.reduce<ori> %votes : i32
+    %first_mask = scalar.andi %wave_mask, %one_i32 : i32
+    %compute_wave = scalar.cmpi ne, %first_mask, %zero_i32 : i32
+    %second_mask_live = scalar.cmpi ugt, %wave_mask, %one_i32 : i32
+    %compute_second_wave = scalar.andi %double, %second_mask_live : i1
+    %bank = template.apply<@llm.platform.matrix.f16.panel_contract_bound>(%codec_binding, %products, %tag, %up_tag, %depth, %factor, %ordinary, %tile_rows, %c64, %repeat, %c1, %G, %K, %N, %row_bytes, %up_row_bytes, %input, %weight, %weight_up, %lhs_bank, %rhs_bank, %up_bank, %gathered, %source_rows, %source_row, %row_live, %expert_at, %up_base_at, %compute_wave, %second_source, %second_live, %compute_second_wave) : (index, index, index, index, index, index, index, index, index, index, index, index, index, index, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, index, index, index, i1, offset, offset, i1, index, i1, i1) -> (vector<[%products]x[%repeat]x[%c1]x2x8xf32>)
     // The K-loop's final barrier retires all three half banks. Reuse them for
     // exact row validity/inverse and broadcast bias; no extra LDS allocation.
-    %metadata = buffer.view %lhs_bank[%origin] : buffer -> view<64x32xf32>
+    %metadata = buffer.view %lhs_bank[%origin] : buffer -> view<[%tile_rows]x32xf32>
     %bias_stage = buffer.view %rhs_bank[%origin] : buffer -> view<16x64xf32>
     %up_bias_stage = buffer.view %up_bank[%origin] : buffer -> view<16x64xf32>
-    %writer = index.cmp ult, %tid, %c64 : index
-    scf.if %writer {
-      %meta_row0 = index.add %row_origin, %tid : index
+    scf.for %local_row = [%tid to %tile_rows step %c256] {
+      %meta_row0 = index.add %row_origin, %local_row : index
       %meta_row = index.assume %meta_row0 [lt(%meta_row0, %G)] : index
       %a = view.load %row_map[%meta_row] : view<[%G]xi32> -> i32
       %lo = scalar.cmpi sge, %a, %zero_i32 : i32
@@ -138,7 +241,7 @@ template.def<@llm.platform.experts.grouped_half.roles.body_bound> device @llm_gr
       %inverse = scf.if %valid -> (f32) {
         %ai = index.cast %a : i32 to index
         %token = index.div %ai, %T : index
-        %source0 = scf.select %paired, %token, %meta_row : index
+        %source0 = scf.select %gather_token, %token, %meta_row : index
         %source = index.assume %source0 [lt(%source0, %source_rows)] : index
         %v = view.load %scale_view[%source, %c1] : view<[%source_rows]x2xf32> -> f32
         scf.yield %v : f32
@@ -148,9 +251,9 @@ template.def<@llm.platform.experts.grouped_half.roles.body_bound> device @llm_gr
       %valid_f32 = scf.select %valid, %one_f32, %zero_f32 : f32
       %inverse16 = vector.splat %inverse : vector<16xf32>
       %valid16 = vector.splat %valid_f32 : vector<16xf32>
-      %mr = index.assume %tid [range(%tid, 0, 63)] : index
-      vector.store %inverse16, %metadata[%mr, %c0] : vector<16xf32>, view<64x32xf32>
-      vector.store %valid16, %metadata[%mr, %c16] : vector<16xf32>, view<64x32xf32>
+      %mr = index.assume %local_row [lt(%local_row, %tile_rows)] : index
+      vector.store %inverse16, %metadata[%mr, %c0] : vector<16xf32>, view<[%tile_rows]x32xf32>
+      vector.store %valid16, %metadata[%mr, %c16] : vector<16xf32>, view<[%tile_rows]x32xf32>
     }
     scf.if %has_bias {
       %bias_writer = index.cmp ult, %stage_row, %c16 : index
@@ -168,39 +271,57 @@ template.def<@llm.platform.experts.grouped_half.roles.body_bound> device @llm_gr
       }
     }
     kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-    %inverse_fragment = vector.fragment.load<result> %metadata[%wave_row, %c0] shape [%c16, %c16] : view<64x32xf32> -> vector<8xf32>
-    %valid_fragment = vector.fragment.load<result> %metadata[%wave_row, %c16] shape [%c16, %c16] : view<64x32xf32> -> vector<8xf32>
-    %r0 = vector.mulf %g0, %inverse_fragment : vector<8xf32>
-    %r1 = vector.mulf %g1, %inverse_fragment : vector<8xf32>
-    %r2 = vector.mulf %u0, %inverse_fragment : vector<8xf32>
-    %r3 = vector.mulf %u1, %inverse_fragment : vector<8xf32>
-    %gb0, %gb1, %ub0, %ub1 = scf.if %has_bias -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
-      %v0 = vector.fragment.load<result> %bias_stage[%c0, %wave_col] shape [%c16, %c16] : view<16x64xf32> -> vector<8xf32>
-      %v1 = vector.fragment.load<result> %bias_stage[%c0, %wave_col1] shape [%c16, %c16] : view<16x64xf32> -> vector<8xf32>
-      %u0, %u1 = scf.if %paired -> (vector<8xf32>, vector<8xf32>) {
-        %b0 = vector.fragment.load<result> %up_bias_stage[%c0, %wave_col] shape [%c16, %c16] : view<16x64xf32> -> vector<8xf32>
-        %b1 = vector.fragment.load<result> %up_bias_stage[%c0, %wave_col1] shape [%c16, %c16] : view<16x64xf32> -> vector<8xf32>
-        scf.yield %b0, %b1 : vector<8xf32>, vector<8xf32>
+    scf.for %ri = [%c0 to %repeat step %c1] unroll {
+      %epilogue_row = index.madd %ri, %c64, %wave_row : index
+      %result_row0 = index.add %row_origin, %epilogue_row : index
+      %last_fragment = index.sub %G, %c16 : index
+      %result_row = index.assume %result_row0 [le(%result_row0, %last_fragment)] : index
+      %first_panel = index.cmp eq, %ri, %c0 : index
+      %wave_live = scf.select %first_panel, %compute_wave, %compute_second_wave : i1
+      %stored0, %stored1 = scf.if %wave_live -> (vector<8xf32>, vector<8xf32>) {
+        %g0 = vector.extract %bank[%c0, %ri, %c0, %c0] : vector<[%products]x[%repeat]x[%c1]x2x8xf32> -> vector<8xf32>
+        %g1 = vector.extract %bank[%c0, %ri, %c0, %c1] : vector<[%products]x[%repeat]x[%c1]x2x8xf32> -> vector<8xf32>
+        %u0 = vector.extract %bank[%last_product, %ri, %c0, %c0] : vector<[%products]x[%repeat]x[%c1]x2x8xf32> -> vector<8xf32>
+        %u1 = vector.extract %bank[%last_product, %ri, %c0, %c1] : vector<[%products]x[%repeat]x[%c1]x2x8xf32> -> vector<8xf32>
+        %inverse_fragment = vector.fragment.load<result> %metadata[%epilogue_row, %c0] shape [%c16, %c16] : view<[%tile_rows]x32xf32> -> vector<8xf32>
+        %valid_fragment = vector.fragment.load<result> %metadata[%epilogue_row, %c16] shape [%c16, %c16] : view<[%tile_rows]x32xf32> -> vector<8xf32>
+        %r0 = vector.mulf %g0, %inverse_fragment : vector<8xf32>
+        %r1 = vector.mulf %g1, %inverse_fragment : vector<8xf32>
+        %r2 = vector.mulf %u0, %inverse_fragment : vector<8xf32>
+        %r3 = vector.mulf %u1, %inverse_fragment : vector<8xf32>
+        %gb0, %gb1, %ub0, %ub1 = scf.if %has_bias -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
+          %v0 = vector.fragment.load<result> %bias_stage[%c0, %wave_col] shape [%c16, %c16] : view<16x64xf32> -> vector<8xf32>
+          %v1 = vector.fragment.load<result> %bias_stage[%c0, %wave_col1] shape [%c16, %c16] : view<16x64xf32> -> vector<8xf32>
+          %u0, %u1 = scf.if %paired -> (vector<8xf32>, vector<8xf32>) {
+            %b0 = vector.fragment.load<result> %up_bias_stage[%c0, %wave_col] shape [%c16, %c16] : view<16x64xf32> -> vector<8xf32>
+            %b1 = vector.fragment.load<result> %up_bias_stage[%c0, %wave_col1] shape [%c16, %c16] : view<16x64xf32> -> vector<8xf32>
+            scf.yield %b0, %b1 : vector<8xf32>, vector<8xf32>
+          } else {
+            scf.yield %zero8, %zero8 : vector<8xf32>, vector<8xf32>
+          }
+          scf.yield %v0, %v1, %u0, %u1 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+        } else {
+          scf.yield %zero8, %zero8, %zero8, %zero8 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+        }
+        %out0 = func.call @llm.experts.grouped_half.epilogue(%kind, %r0, %r2, %gb0, %ub0, %activation_limit) : (index, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, f32) -> (vector<8xf32>)
+        %out1 = func.call @llm.experts.grouped_half.epilogue(%kind, %r1, %r3, %gb1, %ub1, %activation_limit) : (index, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, f32) -> (vector<8xf32>)
+        %live = vector.cmpf ogt, %valid_fragment, %zero8 : vector<8xf32> -> vector<8xi1>
+        %stored0 = vector.select %live, %out0, %zero8 : vector<8xf32>
+        %stored1 = vector.select %live, %out1, %zero8 : vector<8xf32>
+        scf.yield %stored0, %stored1 : vector<8xf32>, vector<8xf32>
       } else {
         scf.yield %zero8, %zero8 : vector<8xf32>, vector<8xf32>
       }
-      scf.yield %v0, %v1, %u0, %u1 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
-    } else {
-      scf.yield %zero8, %zero8, %zero8, %zero8 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+      vector.fragment.store<result> %stored0, %output_view[%result_row, %result_col0] shape [%c16, %c16] : vector<8xf32>, view<[%G]x[%N]xf32>
+      vector.fragment.store<result> %stored1, %output_view[%result_row, %result_col1] shape [%c16, %c16] : vector<8xf32>, view<[%G]x[%N]xf32>
     }
-    %out0 = func.call @llm.experts.grouped_half.epilogue(%kind, %r0, %r2, %gb0, %ub0, %activation_limit) : (index, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, f32) -> (vector<8xf32>)
-    %out1 = func.call @llm.experts.grouped_half.epilogue(%kind, %r1, %r3, %gb1, %ub1, %activation_limit) : (index, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, f32) -> (vector<8xf32>)
-    %live = vector.cmpf ogt, %valid_fragment, %zero8 : vector<8xf32> -> vector<8xi1>
-    %stored0 = vector.select %live, %out0, %zero8 : vector<8xf32>
-    %stored1 = vector.select %live, %out1, %zero8 : vector<8xf32>
-    vector.fragment.store<result> %stored0, %output_view[%result_row, %result_col0] shape [%c16, %c16] : vector<8xf32>, view<[%G]x[%N]xf32>
-    vector.fragment.store<result> %stored1, %output_view[%result_row, %result_col1] shape [%c16, %c16] : vector<8xf32>, view<[%G]x[%N]xf32>
   } else {
-    %elements = index.constant 4096 : index
+    %elements = index.mul %tile_rows, %c64 : index
     scf.for %element = [%tid to %elements step %c256] {
       %local_row = index.div %element, %c64 : index
       %local_col = index.rem %element, %c64 : index
-      %row = index.add %row_origin, %local_row : index
+      %row0 = index.add %row_origin, %local_row : index
+      %row = index.assume %row0 [lt(%row0, %G)] : index
       %col = index.add %col_origin, %local_col : index
       view.store %zero_f32, %output_view[%row, %col] : f32, view<[%G]x[%N]xf32>
     }

@@ -1,0 +1,418 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+func.decl @llm.portable.attention.position(%row: index, %start: index, %active: i1, %admitted: index, %capacity: index, %co: offset, %control: buffer) -> (i1, index)
+
+template.decl @llm.portable.attention.bindings(%span_layout: i1, %capacity: index, %ko: offset, %vo: offset, %mo: offset, %co: offset, %control: buffer, %map: buffer) -> (i1, index, offset, offset, offset, offset)
+
+target.decl @llm.platform.target.wave32
+
+func.decl @llm.attention.descriptor_position(%row: index, %rows: index, %capacity: index, %origin: offset, %epoch: buffer) -> (i1, index)
+
+func.decl @llm_portable_attention_kv_row(%logical: index, %capacity: index, %pool: index, %stride: offset, %origin: offset, %mo: offset, %map: buffer) -> (offset)
+
+// One cooperative subgroup owns 16 queries. The accumulator, row maxima,
+// normalizers, and intermediate scores live in LDS between KV tiles.
+// A validated tile has one contiguous query span. Its KV limit also
+// bounds the query positions, so the inner score loop needs no descriptor reads.
+func.def pure inline @llm_portable_attention_tile_position(%row: index, %first_row: index, %first_position: index, %limit: index) -> (i1, index) {
+  %relative = index.sub %row, %first_row : index
+  %position = index.add %first_position, %relative : index
+  %started = index.cmp uge, %row, %first_row : index
+  %before_end = index.cmp ult, %position, %limit : index
+  %live = scalar.andi %started, %before_end : i1
+  func.return %live, %position : i1, index
+}
+
+kernel.def target(@llm.platform.target.wave32) @llm.portable.attention.mma_prefill(%rows: index, %heads: index) {
+  %one = index.constant 1 : index
+  %rounding = index.constant 15 : index
+  %tile = index.constant 16 : index
+  %rounded = index.add %rows, %rounding : index
+  %groups = index.div %rounded, %tile : index
+  %width = target.subgroup.size : index
+  kernel.launch.config workgroups(%heads, %groups, %one) workgroup_size(%width, %one, %one) : index
+} launch(%H: index, %V: index, %C: index, %QH: index, %KH: index, %capacity: index, %window: index, %pool: index, %scale: f32, %cap: f32, %stride: offset, %ko_arg: offset, %vo_arg: offset, %mo_arg: offset, %co_arg: offset, %qo: offset, %oo: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %out: buffer, %strict_count: i1, %head_gate: i1, %gate_origin: offset, %gate: buffer, %with_sink: i1, %sinks: buffer, %element_gate: i1, %span_layout: i1) {
+  %active_span, %first_token, %ko, %vo, %mo, %co = template.apply<@llm.portable.attention.bindings>(%span_layout, %capacity, %ko_arg, %vo_arg, %mo_arg, %co_arg, %control, %map) : (i1, index, offset, offset, offset, offset, buffer, buffer) -> (i1, index, offset, offset, offset, offset)
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %tile = index.constant 16 : index
+  %cells = index.constant 256 : index
+  %chunk = index.constant 4 : index
+  %chunks = index.constant 64 : index
+  %last_chunk = index.constant 12 : index
+  %origin = index.constant 0 : offset
+  %half_bytes = index.constant 512 : offset
+  %short = index.constant 2 : offset
+  %query_slice_stride = index.constant 32 : offset
+  %float_bytes = index.constant 1024 : offset
+  %row_bytes = index.constant 64 : offset
+  %word = index.constant 4 : offset
+  %w = target.subgroup.size : index
+  %id = kernel.workitem.id<x> : index
+  %head_raw = kernel.workgroup.id<x> : index
+  %head = index.assume %head_raw [lt(%head_raw, %QH)] : index
+  %group = kernel.workgroup.id<y> : index
+  %begin = index.mul %group, %tile : index
+  %ratio = index.div %QH, %KH : index
+  %kh = index.div %head, %ratio : index
+  %qbase = index.mul %head, %H : index
+  %kvbase = index.mul %kh, %H : index
+  %qwidth = index.mul %QH, %H : index
+  %kvwidth = index.mul %KH, %H : index
+  %last_kv_chunk = index.sub %kvwidth, %chunk : index
+  %owidth = index.mul %QH, %V : index
+  %obase = index.mul %head, %V : index
+  %values = index.mul %tile, %V : index
+  %q_values = index.mul %tile, %H : index
+  %acc_bytes = index.scale %values, %word : index, offset -> offset
+  %q_bytes = index.scale %q_values, %short : index, offset -> offset
+  %q_mem = buffer.alloca<workgroup> align(16) %q_bytes : buffer
+  %lhs_mem = buffer.alloca<workgroup> align(16) %half_bytes : buffer
+  %rhs_mem = buffer.alloca<workgroup> align(16) %half_bytes : buffer
+  %zero_mem = buffer.alloca<workgroup> align(16) %float_bytes : buffer
+  %tile_mem = buffer.alloca<workgroup> align(16) %float_bytes : buffer
+  %acc_mem = buffer.alloca<workgroup> align(16) %acc_bytes : buffer
+  %max_mem = buffer.alloca<workgroup> align(16) %row_bytes : buffer
+  %sum_mem = buffer.alloca<workgroup> align(16) %row_bytes : buffer
+  %rescale_mem = buffer.alloca<workgroup> align(16) %row_bytes : buffer
+  %lhs_bits = buffer.view %lhs_mem[%origin] : buffer -> view<16x16xi16>
+  %rhs_bits = buffer.view %rhs_mem[%origin] : buffer -> view<16x16xi16>
+  %lhs_tile = buffer.view %lhs_mem[%origin] : buffer -> view<16x16xf16>
+  %rhs_tile = buffer.view %rhs_mem[%origin] : buffer -> view<16x16xf16>
+  %zero_tile = buffer.view %zero_mem[%origin] : buffer -> view<16x16xf32>
+  %score_tile = buffer.view %tile_mem[%origin] : buffer -> view<16x16xf32>
+  %acc = buffer.view %acc_mem[%origin] : buffer -> view<16x[%V]xf32>
+  %row_max = buffer.view %max_mem[%origin] : buffer -> view<16xf32>
+  %row_sum = buffer.view %sum_mem[%origin] : buffer -> view<16xf32>
+  %row_rescale = buffer.view %rescale_mem[%origin] : buffer -> view<16xf32>
+  %q = buffer.view %query[%qo] : buffer -> view<[%C]x[%qwidth]xf32>
+  %output = buffer.view %out[%oo] : buffer -> view<[%C]x[%owidth]xf32>
+  %max_count = index.constant 2147483647 : index
+  %admitted = scf.select %strict_count, %C, %max_count : index
+  %first_row = index.max %first_token, %begin : index
+  %tile_end = index.add %begin, %tile : index
+  %tile_limit = index.min %tile_end, %C : index
+  %overlaps = index.cmp ult, %first_row, %tile_limit : index
+  %active_tile = scalar.andi %overlaps, %active_span : i1
+  %first_live, %first_position = func.call @llm.portable.attention.position(%first_row, %first_token, %active_tile, %admitted, %capacity, %co, %control) : (index, index, i1, index, index, offset, buffer) -> (i1, index)
+  %limit = scf.if %first_live -> (index) {
+    %descriptor = buffer.view %control[%co] : buffer -> view<2xi32>
+    %count_word = view.load %descriptor[0] : view<2xi32> -> i32
+    %count = index.cast %count_word : i32 to index
+    %end = index.add %first_token, %count : index
+    %count_limit = index.min %end, %tile_limit : index
+    %tile_rows = index.sub %count_limit, %first_row : index
+    %through = index.add %first_position, %tile_rows : index
+    %bounded = index.min %through, %capacity : index
+    scf.yield %bounded : index
+  } else {
+    scf.yield %zero : index
+  }
+  %windowed = index.cmp ne, %window, %zero : index
+  %first_end = index.add %first_position, %one : index
+  %truncate = index.cmp ult, %window, %first_end : index
+  %clip_window = scalar.andi %windowed, %truncate : i1
+  %use_window = scalar.andi %clip_window, %first_live : i1
+  // A tile aligned to 16 cannot cross a 64-row KV page. The per-query
+  // window mask rejects any additional keys in the rounded prefix.
+  %aligned_start = scf.if %use_window -> (index) {
+    %oldest = index.sub %first_end, %window : index
+    %bounded = index.assume %oldest [range(%oldest, 0, 262143)] : index
+    %start_tile = index.div %bounded, %tile : index
+    %aligned = index.mul %start_tile, %tile : index
+    scf.yield %aligned : index
+  } else {
+    scf.yield %zero : index
+  }
+  %zero_f = scalar.constant 0.0 : f32
+  %one_f = scalar.constant 1.0 : f32
+  %sentinel = scalar.constant -3.4028234663852886e+38 : f32
+  %capped = scalar.cmpf ogt, %cap, %zero_f : f32
+  scf.for %i = [%id to %cells step %w] {
+    %a = index.div %i, %tile : index
+    %r = index.assume %a [range(%a, 0, 15)] : index
+    %c = index.rem %i, %tile : index
+    view.store %zero_f, %zero_tile[%r, %c] : f32, view<16x16xf32>
+  }
+  scf.for %i = [%id to %values step %w] {
+    %a = index.div %i, %V : index
+    %r = index.assume %a [range(%a, 0, 15)] : index
+    %c = index.rem %i, %V : index
+    view.store %zero_f, %acc[%r, %c] : f32, view<16x[%V]xf32>
+  }
+  %owns_row = index.cmp ult, %id, %tile : index
+  scf.if %owns_row {
+    %r = index.assume %id [range(%id, 0, 15)] : index
+    %row = index.add %begin, %r : index
+    %live, %position = func.call pure @llm_portable_attention_tile_position(%row, %first_row, %first_position, %limit) : (index, index, index, index) -> (i1, index)
+    %seed_sink = scalar.andi %with_sink, %live : i1
+    %initial_max, %initial_sum = scf.if %seed_sink -> (f32, f32) {
+      %sink_origin = index.constant 0 : offset
+      %sink_view = buffer.view %sinks[%sink_origin] : buffer -> view<[%QH]xf32>
+      %sink = view.load %sink_view[%head] : view<[%QH]xf32> -> f32
+      scf.yield %sink, %one_f : f32, f32
+    } else {
+      scf.yield %sentinel, %zero_f : f32, f32
+    }
+    view.store %initial_max, %row_max[%r] : f32, view<16xf32>
+    view.store %initial_sum, %row_sum[%r] : f32, view<16xf32>
+  }
+  // Stage the query once for the entire walk over the KV prefix. Each
+  // depth slice has the layout and alignment required by fragment.load.
+  scf.for %depth = [%zero to %H step %tile] {
+    %offset = index.scale %depth, %query_slice_stride : index, offset -> offset
+    %q_bits = buffer.view %q_mem[%offset] : buffer -> view<16x16xi16>
+    scf.for %cell = [%id to %cells step %w] {
+      %r0 = index.div %cell, %tile : index
+      %r = index.assume %r0 [range(%r0, 0, 15)] : index
+      %c = index.rem %cell, %tile : index
+      %row = index.add %begin, %r : index
+      %bounded = index.cmp ult, %row, %C : index
+      %live, %position = func.call pure @llm_portable_attention_tile_position(%row, %first_row, %first_position, %limit) : (index, index, index, index) -> (i1, index)
+      %read = scalar.andi %live, %bounded : i1
+      %q_half = scf.if %read -> (f16) {
+        %qrow = index.assume %row [lt(%row, %C)] : index
+        %d = index.add %depth, %c : index
+        %raw = index.add %qbase, %d : index
+        %channel = index.assume %raw [lt(%raw, %qwidth)] : index
+        %value = view.load %q[%qrow, %channel] : view<[%C]x[%qwidth]xf32> -> f32
+        %half = scalar.fptrunc %value : f32 to f16
+        scf.yield %half : f16
+      } else {
+        %zero_half = scalar.constant 0.0 : f16
+        scf.yield %zero_half : f16
+      }
+      %bits = scalar.bitcast %q_half : f16 to i16
+      view.store %bits, %q_bits[%r, %c] : i16, view<16x16xi16>
+    }
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  scf.for %key_begin = [%aligned_start to %limit step %tile] {
+    %logical = index.assume %key_begin [range(%key_begin, 0, 262143), lt(%key_begin, %capacity)] : index
+    %k_tile_base = func.call @llm_portable_attention_kv_row(%logical, %capacity, %pool, %stride, %origin, %mo, %map) : (index, index, index, offset, offset, offset, buffer) -> (offset)
+    %v_tile_base = index.add %k_tile_base, %vo : offset
+    %init = vector.fragment.load<init> %zero_tile[0, 0] shape [%tile, %tile] : view<16x16xf32> -> vector<8xf32>
+    %fragments = scf.for %depth = [%zero to %H step %tile](%previous = %init : vector<8xf32>) -> (vector<8xf32>) unroll {
+      // Read four adjacent channels per lane, then transpose into the
+      // cooperative right operand. A partial key tile still loads only live rows.
+      scf.for %i = [%id to %chunks step %w] {
+        %cell = index.mul %i, %chunk : index
+        %token_column = index.div %cell, %tile : index
+        %c = index.assume %token_column [range(%token_column, 0, 15)] : index
+        %channel_column = index.rem %cell, %tile : index
+        %r = index.assume %channel_column [range(%channel_column, 0, %last_chunk), multiple_of(%channel_column, 4)] : index
+        %token = index.add %key_begin, %c : index
+        %key_live = index.cmp ult, %token, %limit : index
+        %half = scf.if %key_live -> (vector<4xf16>) {
+          %delta = index.scale %c, %stride : index, offset -> offset
+          %physical = index.add %k_tile_base, %delta : offset
+          %row_offset = index.add %physical, %ko : offset
+          %k = buffer.view %cache[%row_offset] : buffer -> view<[%kvwidth]xf16>
+          %d = index.add %depth, %r : index
+          %raw = index.add %kvbase, %d : index
+          %channel = index.assume %raw [range(%raw, 0, %last_kv_chunk), multiple_of(%raw, 4)] : index
+          %values = vector.load %k[%channel] : view<[%kvwidth]xf16> -> vector<4xf16>
+          scf.yield %values : vector<4xf16>
+        } else {
+          %empty = vector.splatf 0.0 : vector<4xf16>
+          scf.yield %empty : vector<4xf16>
+        }
+        %bits = vector.bitcast %half : vector<4xf16> to vector<4xi16>
+        scf.for %j = [%zero to %chunk step %one] unroll {
+          %row_raw = index.add %r, %j : index
+          %row = index.assume %row_raw [range(%row_raw, 0, 15)] : index
+          %value = vector.extract %bits[%j] : vector<4xi16> -> i16
+          view.store %value, %rhs_bits[%row, %c] : i16, view<16x16xi16>
+        }
+      }
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      %offset = index.scale %depth, %query_slice_stride : index, offset -> offset
+      %q_tile = buffer.view %q_mem[%offset] : buffer -> view<16x16xf16>
+      %q_fragment = vector.fragment.load<lhs> %q_tile[0, 0] shape [%tile, %tile] : view<16x16xf16> -> vector<16xf16>
+      %k_fragment = vector.fragment.load<rhs> %rhs_tile[0, 0] shape [%tile, %tile] : view<16x16xf16> -> vector<16xf16>
+      %s = vector.mma %q_fragment, %k_fragment, %previous : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      scf.yield %s : vector<8xf32>
+    }
+    vector.fragment.store<result> %fragments, %score_tile[0, 0] shape [%tile, %tile] : vector<8xf32>, view<16x16xf32>
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    scf.for %i = [%id to %cells step %w] {
+      %a = index.div %i, %tile : index
+      %r = index.assume %a [range(%a, 0, 15)] : index
+      %c = index.rem %i, %tile : index
+      %row = index.add %begin, %r : index
+      %live, %position = func.call pure @llm_portable_attention_tile_position(%row, %first_row, %first_position, %limit) : (index, index, index, index) -> (i1, index)
+      %bounded = index.cmp ult, %row, %C : index
+      %token = index.add %key_begin, %c : index
+      %causal = index.cmp ule, %token, %position : index
+      %distance = index.sub %position, %token : index
+      %inside_window = index.cmp ult, %distance, %window : index
+      %unlimited = index.cmp eq, %window, %zero : index
+      %allowed = scalar.ori %inside_window, %unlimited : i1
+      %active = scalar.andi %live, %bounded : i1
+      %range = scalar.andi %causal, %allowed : i1
+      %visible = scalar.andi %active, %range : i1
+      %score = scf.if %visible -> (f32) {
+        %dot = view.load %score_tile[%r, %c] : view<16x16xf32> -> f32
+        %scaled = scalar.mulf %dot, %scale : f32
+        %soft = scf.if %capped -> (f32) {
+          %ratio = scalar.divf %scaled, %cap : f32
+          %tanh = scalar.tanhf<afn> %ratio : f32
+          %x = scalar.mulf %tanh, %cap : f32
+          scf.yield %x : f32
+        } else {
+          scf.yield %scaled : f32
+        }
+        scf.yield %soft : f32
+      } else {
+        scf.yield %sentinel : f32
+      }
+      view.store %score, %score_tile[%r, %c] : f32, view<16x16xf32>
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    scf.if %owns_row {
+      %r = index.assume %id [range(%id, 0, 15)] : index
+      %previous_max = view.load %row_max[%r] : view<16xf32> -> f32
+      %previous_sum = view.load %row_sum[%r] : view<16xf32> -> f32
+      %max = scf.for %c = [%zero to %tile step %one](%max0 = %previous_max : f32) -> (f32) {
+        %score = view.load %score_tile[%r, %c] : view<16x16xf32> -> f32
+        %next = scalar.maxnumf %max0, %score : f32
+        scf.yield %next : f32
+      }
+      %shift = scalar.subf %previous_max, %max : f32
+      %alpha = scalar.expf<afn> %shift : f32
+      %retained = scalar.mulf %alpha, %previous_sum : f32
+      %sum = scf.for %c = [%zero to %tile step %one](%acc = %retained : f32) -> (f32) {
+        %score = view.load %score_tile[%r, %c] : view<16x16xf32> -> f32
+        %delta = scalar.subf %score, %max : f32
+        %weight = scalar.expf<afn> %delta : f32
+        %visible = scalar.cmpf ogt, %score, %sentinel : f32
+        %prob = scf.select %visible, %weight, %zero_f : f32
+        %half = scalar.fptrunc %prob : f32 to f16
+        %bits = scalar.bitcast %half : f16 to i16
+        view.store %bits, %lhs_bits[%r, %c] : i16, view<16x16xi16>
+        %next = scalar.addf %acc, %prob : f32
+        scf.yield %next : f32
+      }
+      view.store %max, %row_max[%r] : f32, view<16xf32>
+      view.store %sum, %row_sum[%r] : f32, view<16xf32>
+      view.store %alpha, %row_rescale[%r] : f32, view<16xf32>
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %weights = vector.fragment.load<lhs> %lhs_tile[0, 0] shape [%tile, %tile] : view<16x16xf16> -> vector<16xf16>
+    scf.for %depth = [%zero to %V step %tile] {
+      scf.for %i = [%id to %chunks step %w] {
+        %cell = index.mul %i, %chunk : index
+        %r0 = index.div %cell, %tile : index
+        %r = index.assume %r0 [range(%r0, 0, 15)] : index
+        %c0 = index.rem %cell, %tile : index
+        %c = index.assume %c0 [range(%c0, 0, %last_chunk), multiple_of(%c0, 4)] : index
+        %token = index.add %key_begin, %r : index
+        %live = index.cmp ult, %token, %limit : index
+        %half = scf.if %live -> (vector<4xf16>) {
+          %delta = index.scale %r, %stride : index, offset -> offset
+          %at = index.add %v_tile_base, %delta : offset
+          %v = buffer.view %cache[%at] : buffer -> view<[%kvwidth]xf16>
+          %d = index.add %depth, %c : index
+          %raw = index.add %kvbase, %d : index
+          %channel = index.assume %raw [range(%raw, 0, %last_kv_chunk), multiple_of(%raw, 4)] : index
+          %values = vector.load %v[%channel] : view<[%kvwidth]xf16> -> vector<4xf16>
+          scf.yield %values : vector<4xf16>
+        } else {
+          %empty = vector.splatf 0.0 : vector<4xf16>
+          scf.yield %empty : vector<4xf16>
+        }
+        %bits = vector.bitcast %half : vector<4xf16> to vector<4xi16>
+        vector.store %bits, %rhs_bits[%r, %c] : vector<4xi16>, view<16x16xi16>
+      }
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      %v_fragment = vector.fragment.load<rhs> %rhs_tile[0, 0] shape [%tile, %tile] : view<16x16xf16> -> vector<16xf16>
+      %zero_fragment = vector.fragment.load<init> %zero_tile[0, 0] shape [%tile, %tile] : view<16x16xf32> -> vector<8xf32>
+      %value = vector.mma %weights, %v_fragment, %zero_fragment : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      vector.fragment.store<result> %value, %score_tile[0, 0] shape [%tile, %tile] : vector<8xf32>, view<16x16xf32>
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      scf.for %i = [%id to %cells step %w] {
+        %a = index.div %i, %tile : index
+        %r = index.assume %a [range(%a, 0, 15)] : index
+        %c = index.rem %i, %tile : index
+        %d0 = index.add %depth, %c : index
+        %d = index.assume %d0 [lt(%d0, %V)] : index
+        %old = view.load %acc[%r, %d] : view<16x[%V]xf32> -> f32
+        %alpha = view.load %row_rescale[%r] : view<16xf32> -> f32
+        %contribution = view.load %score_tile[%r, %c] : view<16x16xf32> -> f32
+        %retained = scalar.mulf %old, %alpha : f32
+        %next = scalar.addf %retained, %contribution : f32
+        view.store %next, %acc[%r, %d] : f32, view<16x[%V]xf32>
+      }
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    }
+  }
+  scf.for %i = [%id to %values step %w] {
+    %a = index.div %i, %V : index
+    %r = index.assume %a [range(%a, 0, 15)] : index
+    %d = index.rem %i, %V : index
+    %row_raw = index.add %begin, %r : index
+    %bounded = index.cmp ult, %row_raw, %C : index
+    scf.if %bounded {
+      %row = index.assume %row_raw [lt(%row_raw, %C)] : index
+      %raw = index.add %obase, %d : index
+      %channel = index.assume %raw [lt(%raw, %owidth)] : index
+      %nonzero = view.load %row_sum[%r] : view<16xf32> -> f32
+      %valid = scalar.cmpf ogt, %nonzero, %zero_f : f32
+      %value = scf.if %valid -> (f32) {
+        %asum = view.load %acc[%r, %d] : view<16x[%V]xf32> -> f32
+        %normalized = scalar.divf %asum, %nonzero : f32
+        %gated = scf.if %head_gate -> (f32) {
+          %gates = buffer.view %gate[%gate_origin] : buffer -> view<[%C]x[%QH]xf32>
+          %logit = view.load %gates[%row, %head] : view<[%C]x[%QH]xf32> -> f32
+          %negative = scalar.negf %logit : f32
+          %exp = scalar.expf<afn> %negative : f32
+          %norm = scalar.addf %one_f, %exp : f32
+          %result = scalar.divf %normalized, %norm : f32
+          scf.yield %result : f32
+        } else {
+          scf.yield %normalized : f32
+        }
+        %element = scf.if %element_gate -> (f32) {
+          %gates = buffer.view %gate[%gate_origin] : buffer -> view<[%C]x[%owidth]xf32>
+          %g = view.load %gates[%row, %channel] : view<[%C]x[%owidth]xf32> -> f32
+          %result = scalar.mulf %gated, %g : f32
+          scf.yield %result : f32
+        } else {
+          scf.yield %gated : f32
+        }
+        scf.yield %element : f32
+      } else {
+        scf.yield %zero_f : f32
+      }
+      view.store %value, %output[%row, %channel] : f32, view<[%C]x[%owidth]xf32>
+    }
+  }
+  kernel.return
+}
+
+template.decl @llm.portable.attention.evaluate_variant(%H: index, %C: index, %QH: index, %KH: index, %capacity: index, %window: index, %pool: index, %scale: f32, %cap: f32, %stride: offset, %ko: offset, %vo: offset, %mo: offset, %co: offset, %qo: offset, %oo: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %out: buffer, %strict_count: i1, %head_gate: i1, %gate_origin: offset, %gate: buffer, %with_sink: i1, %sinks: view<[%QH]xf32>, %element_gate: i1, %span_layout: i1)
+
+template.def<@llm.portable.attention.evaluate_variant> priority(20) @llm_portable_attention_mma_prefill(%H: index, %C: index, %QH: index, %KH: index, %capacity: index, %window: index, %pool: index, %scale: f32, %cap: f32, %stride: offset, %ko: offset, %vo: offset, %mo: offset, %co: offset, %qo: offset, %oo: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %out: buffer, %strict_count: i1, %head_gate: i1, %gate_origin: offset, %gate: buffer, %with_sink: i1, %sinks: view<[%QH]xf32>, %element_gate: i1, %span_layout: i1) where [range(%H, 16, 256), multiple_of(%H, 16), range(%C, 16, 512), range(%QH, 1, 128), range(%KH, 1, 64), multiple_of(%QH, %KH), range(%capacity, 16, 262144), range(%window, 0, 262144), range(%pool, 0, 8388608), multiple_of(%pool, 64)] {
+  kernel.launch @llm.portable.attention.mma_prefill[%C, %QH](%H, %H, %C, %QH, %KH, %capacity, %window, %pool, %scale, %cap, %stride, %ko, %vo, %mo, %co, %qo, %oo, %control, %map, %query, %cache, %out, %strict_count, %head_gate, %gate_origin, %gate, %with_sink, %sinks, %element_gate, %span_layout) : [index, index](index, index, index, index, index, index, index, index, f32, f32, offset, offset, offset, offset, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, i1, i1, offset, buffer, i1, view<[%QH]xf32>, i1, i1)
+  template.return
+}
+
+template.decl @llm.attention.evaluate_latent(%rows: index, %heads: index, %width: index, %prefix: index, %capacity: index, %pool: index, %cache_origin: offset, %control_origin: offset, %map_origin: offset, %scale: f32, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %output: buffer)
+
+template.def<@llm.attention.evaluate_latent> priority(20) @llm_portable_attention_mma_latent(%rows: index, %heads: index, %width: index, %prefix: index, %capacity: index, %pool: index, %cache_origin: offset, %control_origin: offset, %map_origin: offset, %scale: f32, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %output: buffer) where [range(%rows, 16, 512), range(%heads, 1, 128), range(%width, 64, 768), multiple_of(%width, 32), range(%prefix, 16, 512), multiple_of(%prefix, 16), lt(%prefix, %width), range(%capacity, 16, 262144), range(%pool, 0, 4194304), multiple_of(%pool, 64)] {
+  %one = index.constant 1 : index
+  %zero = index.constant 0 : index
+  %origin = index.constant 0 : offset
+  %half = index.constant 2 : offset
+  %cap = scalar.constant 0.0 : f32
+  %strict = scalar.constant true : i1
+  %plain = scalar.constant false : i1
+  %stride = index.scale %width, %half : index, offset -> offset
+  // The positional suffix contributes to QK, but never to the value product.
+  // Both operands read the one latent plane published by the caller.
+  %unused_sinks = buffer.view %output[%origin] : buffer -> view<[%heads]xf32>
+  kernel.launch @llm.portable.attention.mma_prefill[%rows, %heads](%width, %prefix, %rows, %heads, %one, %capacity, %zero, %pool, %scale, %cap, %stride, %cache_origin, %cache_origin, %map_origin, %control_origin, %origin, %origin, %control, %map, %query, %cache, %output, %strict, %plain, %origin, %output, %plain, %unused_sinks, %plain, %plain) : [index, index](index, index, index, index, index, index, index, index, f32, f32, offset, offset, offset, offset, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, i1, i1, offset, buffer, i1, view<[%heads]xf32>, i1, i1)
+  template.return
+}

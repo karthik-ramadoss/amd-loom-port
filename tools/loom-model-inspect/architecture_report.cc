@@ -62,6 +62,10 @@ bool AddChecked(uint64_t value, uint64_t *total) {
   *total += value;
   return true;
 }
+bool UsesSsm(LayerKind kind) {
+  return kind == LayerKind::kGatedDeltaNet ||
+         kind == LayerKind::kGatedDeltaProduct || kind == LayerKind::kMamba2;
+}
 struct BindingGroup {
   const char *title;
   std::vector<const model::TensorBinding *> bindings;
@@ -237,6 +241,10 @@ bool FormatArchitecture(const model::GgufCatalog &c,
     if (!index_roles(GroupBindings(layer->tensors, layer->kind),
                      "layer " + std::to_string(layer->index)))
       return false;
+  const auto *predictor =
+      m.mistral5 && m.mistral5->predictor ? &*m.mistral5->predictor : nullptr;
+  if (predictor && !index_roles(GroupBindings(predictor->tensors), "mtp"))
+    return false;
   size_t attention_count = 0, recurrent_count = 0, convolution_count = 0;
   std::set<uint64_t> ffn_widths;
   std::set<std::pair<uint64_t, uint64_t>> attention_heads;
@@ -245,8 +253,7 @@ bool FormatArchitecture(const model::GgufCatalog &c,
     if (layer.kind == LayerKind::kAttention) {
       ++attention_count;
       attention_heads.emplace(layer.query_heads, layer.kv_heads);
-    } else if (layer.kind == LayerKind::kGatedDeltaNet ||
-               layer.kind == LayerKind::kMamba2) {
+    } else if (UsesSsm(layer.kind)) {
       ++recurrent_count;
     } else if (layer.kind == LayerKind::kShortConvolution) {
       ++convolution_count;
@@ -267,6 +274,16 @@ bool FormatArchitecture(const model::GgufCatalog &c,
           (convolution_count ? " / " + std::to_string(convolution_count) +
                                    " short convolution"
                              : ""));
+  if (m.mistral5) {
+    Row(out, "Stored blocks", std::to_string(m.stored_layer_count));
+    Row(out, "Logical sublayers",
+        std::to_string(m.mistral5->sublayer_pattern.size()));
+    if (predictor)
+      Row(out, "MTP depth", std::to_string(predictor->depth));
+    if (!m.mistral5->vision_tensors.empty())
+      Row(out, "Vision attachment tensors",
+          std::to_string(m.mistral5->vision_tensors.size()));
+  }
   Row(out, "Embedding width", std::to_string(m.embedding_width));
   Row(out, "Feed-forward width", WidthSummary(ffn_widths));
   if (attention_heads.empty()) {
@@ -452,13 +469,20 @@ bool FormatArchitecture(const model::GgufCatalog &c,
       if (options.layer_index && d.index != *options.layer_index)
         continue;
       out << "\nLayer " << d.index << ' '
-          << (d.kind == LayerKind::kAttention          ? "attention"
-              : d.kind == LayerKind::kShortConvolution ? "short_convolution"
-              : d.kind == LayerKind::kMamba2           ? "mamba2"
-              : d.kind == LayerKind::kFeedForward      ? "feed_forward"
-                                                       : "gated_delta_net")
+          << (d.kind == LayerKind::kAttention           ? "attention"
+              : d.kind == LayerKind::kShortConvolution  ? "short_convolution"
+              : d.kind == LayerKind::kMamba2            ? "mamba2"
+              : d.kind == LayerKind::kFeedForward       ? "feed_forward"
+              : d.kind == LayerKind::kGatedDeltaProduct ? "gated_delta_product"
+                                                        : "gated_delta_net")
           << '\n';
       Row(out, "Model index", std::to_string(d.index));
+      if (m.mistral5 && d.index < m.mistral5->physical_blocks.size()) {
+        const auto &source = m.mistral5->physical_blocks[d.index];
+        Row(out, "Mixer block", std::to_string(source.mixer));
+        if (source.ffn)
+          Row(out, "FFN block", std::to_string(*source.ffn));
+      }
       const auto ordinal = d.kind == LayerKind::kAttention ? d.attention_ordinal
                            : d.kind == LayerKind::kShortConvolution
                                ? d.convolution_ordinal
@@ -493,9 +517,7 @@ bool FormatArchitecture(const model::GgufCatalog &c,
                       std::to_string(m.short_convolution->history_rows) +
                       " history rows"
                 : "not provided");
-      } else if ((d.kind == LayerKind::kGatedDeltaNet ||
-                  d.kind == LayerKind::kMamba2) &&
-                 m.ssm) {
+      } else if (UsesSsm(d.kind) && m.ssm) {
         Row(out, "Recurrent heads",
             std::to_string(m.ssm->key_heads) + " key / " +
                 std::to_string(m.ssm->value_heads) + " value");
@@ -508,6 +530,11 @@ bool FormatArchitecture(const model::GgufCatalog &c,
         return false;
     }
     if (!options.layer_index) {
+      if (predictor) {
+        out << "\nMTP predictor tensors\n";
+        if (!render_groups(GroupBindings(predictor->tensors), "mtp"))
+          return false;
+      }
       bool heading = false;
       for (const auto &tensor : c.tensors) {
         if (shown.count(tensor.name))

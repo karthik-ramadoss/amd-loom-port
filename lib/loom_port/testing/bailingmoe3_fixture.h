@@ -10,11 +10,13 @@
 #include <vector>
 
 namespace hrx::loom_port::testing {
-inline model::GgufCatalog BailingMoe3Catalog(bool wide = false) {
+inline model::GgufCatalog BailingMoe3Catalog(bool wide = false,
+                                             uint32_t value_tag = 8) {
   constexpr uint64_t vocabulary = 256, heads = 4;
   const uint64_t hidden = wide ? 2048 : 512, ffn = wide ? 512 : 256;
   constexpr uint64_t kda_width = 64, channels = heads * kda_width;
-  constexpr uint64_t taps = 3, rank = 64, rope = 32, original_qk = 96;
+  constexpr uint64_t taps = 3, rope = 32, original_qk = 96, value = 64;
+  const uint64_t rank = value_tag == 17 ? 256 : 64;
   const uint64_t experts = wide ? 512 : 64;
   model::GgufCatalog catalog;
   catalog.architecture = "bailingmoe3";
@@ -28,7 +30,7 @@ inline model::GgufCatalog BailingMoe3Catalog(bool wide = false) {
            {"attention.key_length", rank + rope},
            {"attention.value_length", rank},
            {"attention.key_length_mla", original_qk},
-           {"attention.value_length_mla", rank},
+           {"attention.value_length_mla", value},
            {"attention.kv_lora_rank", rank},
            {"rope.dimension_count", rope},
            {"ssm.conv_kernel", taps},
@@ -110,7 +112,7 @@ inline model::GgufCatalog BailingMoe3Catalog(bool wide = false) {
       tensor(layer + "attn_kv_a_norm.weight", 0, {rank});
       tensor(layer + "attn_k_b.weight", wide ? 20 : 6,
              {original_qk - rope, rank, heads});
-      tensor(layer + "attn_v_b.weight", 8, {rank, rank, heads});
+      tensor(layer + "attn_v_b.weight", value_tag, {rank, value, heads});
       tensor(layer + "attn_gate.weight", 12, {hidden, heads});
       tensor(layer + "ffn_gate_inp.weight", 0, {hidden, experts});
       tensor(layer + "exp_probs_b.bias", 0, {experts});

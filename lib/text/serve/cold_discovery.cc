@@ -144,6 +144,7 @@ struct EffortGuard {
   bool nullable = false;
   bool mode_switch = false;
   std::string numeric_default;
+  std::optional<std::string> history_default;
 };
 
 // A numeric-map effort macro still advertises only native STRING options.
@@ -579,6 +580,87 @@ std::optional<EffortGuard> FindEffortModeSwitch(const Template &source) {
   return result;
 }
 
+// A guarded effort alias can be emitted in a prompt setting without
+// controlling the response format. Admit the fixed native effort vocabulary
+// after the same compiled-render checks as a literal mode switch.
+std::optional<EffortGuard> FindEffortPromptSetting(const Template &source) {
+  const auto name = [](const Expr &expr, std::string_view value) {
+    return expr.kind == Expr::Kind::Name && expr.text == value;
+  };
+  for (size_t i = 0; i + 1 < source.body.size(); ++i) {
+    const auto &set = source.body[i];
+    const auto &value = set.expression;
+    if (set.kind != Node::Kind::Set || set.text == "reasoning_effort" ||
+        set.text.find('.') != std::string::npos ||
+        value.kind != Expr::Kind::Conditional || value.args.size() != 3 ||
+        !name(value.args[1], "reasoning_effort") ||
+        value.args[2].kind != Expr::Kind::String)
+      continue;
+    const auto &guard = value.args[0];
+    const auto all = [&](auto &&self, const Expr &e) -> unsigned {
+      if (e.kind == Expr::Kind::Binary && e.text == "and" && e.args.size() == 2)
+        return self(self, e.args[0]) | self(self, e.args[1]);
+      if (e.kind == Expr::Kind::Test && e.text == "defined" &&
+          e.args.size() == 1 && name(e.args[0], "reasoning_effort"))
+        return 1;
+      if (e.kind == Expr::Kind::Unary && e.text == "not" &&
+          e.args.size() == 1 && e.args[0].kind == Expr::Kind::Test &&
+          e.args[0].text == "none" && e.args[0].args.size() == 1 &&
+          name(e.args[0].args[0], "reasoning_effort"))
+        return 2;
+      if (e.kind == Expr::Kind::Binary && e.text == "!=" &&
+          e.args.size() == 2 && name(e.args[0], "reasoning_effort") &&
+          e.args[1].kind == Expr::Kind::String && e.args[1].text.empty())
+        return 4;
+      return 8;
+    };
+    if (all(all, guard) != 7)
+      continue;
+    const auto &output = source.body[i + 1];
+    size_t uses = 0;
+    const auto setting = [&](auto &&self, const Expr &expr) -> bool {
+      if (expr.kind == Expr::Kind::String)
+        return true;
+      if (name(expr, set.text)) {
+        ++uses;
+        return true;
+      }
+      return expr.kind == Expr::Kind::Binary && expr.text == "+" &&
+             expr.args.size() == 2 && self(self, expr.args[0]) &&
+             self(self, expr.args[1]);
+    };
+    if (output.kind != Node::Kind::Output ||
+        !setting(setting, output.expression) || uses != 1)
+      continue;
+    bool isolated = true;
+    for (size_t j = 0; j < source.body.size(); ++j) {
+      if (i == j || i + 1 == j)
+        continue;
+      VisitSyntax(
+          std::vector<Node>{source.body[j]},
+          [&](const Node &node) {
+            VisitBindingTargets(node, [&](std::string_view target) {
+              isolated &= target != "reasoning_effort" && target != set.text;
+            });
+          },
+          [&](const Expr &expr) {
+            isolated &=
+                !name(expr, "reasoning_effort") && !name(expr, set.text);
+          });
+    }
+    if (!isolated)
+      continue;
+
+    EffortGuard result;
+    result.offset = set.offset;
+    result.mode_switch = true;
+    result.domain.insert(EffortVocabulary().begin(), EffortVocabulary().end());
+    result.selector.push_back(EffortSelection(0));
+    return result;
+  }
+  return std::nullopt;
+}
+
 std::optional<std::string> NullableEffortDefault(const Template &source) {
   std::set<std::pair<std::string, std::string>> defaults;
   const auto gather = [&](auto &&self, const std::vector<Node> &nodes) -> void {
@@ -649,6 +731,146 @@ std::optional<size_t> HistoryEffortRewrite(const std::vector<Node> &nodes) {
   return std::nullopt;
 }
 
+// A history override can hide an invalid request value. Derive the native
+// request domain from the literal validation on the no-override path, and
+// leave the original history scan and effective effort in the renderer.
+std::optional<EffortGuard> FindHistoryEffortGuard(const Template &source,
+                                                  size_t rewrite) {
+  constexpr std::string_view effort = "reasoning_effort";
+  const auto name = [](const Expr &e, std::string_view text) {
+    return e.kind == Expr::Kind::Name && e.text == text;
+  };
+  const auto test = [&](const Expr &e, std::string_view kind) {
+    return e.kind == Expr::Kind::Test && e.text == kind && e.args.size() == 1 &&
+           name(e.args[0], "enable_thinking");
+  };
+  // Resolve only immutable top-level constants. In particular, the
+  // allowlist cannot be narrowed by the history scan or a macro.
+  const auto constant = [&](const Expr &e, size_t before) -> const Expr * {
+    if (e.kind != Expr::Kind::Name)
+      return &e;
+    const Node *assignment = nullptr;
+    for (const auto &node : source.body)
+      if (node.kind == Node::Kind::Set && node.text == e.text &&
+          node.offset < before)
+        assignment = &node;
+    size_t writes = 0;
+    VisitSyntax(
+        source.body,
+        [&](const Node &node) {
+          VisitBindingTargets(node, [&](std::string_view target) {
+            writes += target == e.text;
+          });
+        },
+        [](const Expr &) {});
+    return assignment && writes == 1 ? &assignment->expression : nullptr;
+  };
+
+  std::set<size_t> allowed_reads;
+  const auto arm = [&](const Node &mode) -> std::optional<EffortGuard> {
+    const auto meaningful = [](const Node &node) {
+      return node.kind != Node::Kind::Text ||
+             node.text.find_first_not_of(" \t\r\n") != std::string::npos;
+    };
+    const auto bind =
+        std::find_if(mode.body.begin(), mode.body.end(), meaningful);
+    if (bind == mode.body.end() || bind->kind != Node::Kind::Set)
+      return std::nullopt;
+    const auto guard =
+        std::find_if(std::next(bind), mode.body.end(), meaningful);
+    if (guard == mode.body.end() || guard->kind != Node::Kind::If)
+      return std::nullopt;
+    const auto &value = bind->expression;
+    const auto &check = *guard;
+    const auto &membership = check.expression;
+    if (value.kind != Expr::Kind::Filter ||
+        (value.text != "default" && value.text != "d") ||
+        value.args.size() != 2 || !name(value.args[0], effort) ||
+        !KeywordAt(value, 1).empty() || membership.kind != Expr::Kind::Binary ||
+        membership.text != "not in" || membership.args.size() != 2 ||
+        !name(membership.args[0], bind->text) || !Raises(check.body) ||
+        !check.otherwise.empty())
+      return std::nullopt;
+    const auto *fallback = constant(value.args[1], mode.offset);
+    const auto *domain = constant(membership.args[1], mode.offset);
+    if (!fallback || fallback->kind != Expr::Kind::String || !domain ||
+        (domain->kind != Expr::Kind::List &&
+         domain->kind != Expr::Kind::Tuple) ||
+        domain->args.size() > 128)
+      return std::nullopt;
+
+    EffortGuard result;
+    result.offset = check.offset;
+    result.history_default = fallback->text;
+    for (const auto &entry : domain->args) {
+      if (entry.kind != Expr::Kind::String)
+        return std::nullopt;
+      result.domain.insert(entry.text);
+    }
+    allowed_reads.insert(value.args[0].offset);
+    VisitSyntax(
+        check.body, [](const Node &) {},
+        [&](const Expr &e) {
+          if (name(e, effort))
+            allowed_reads.insert(e.offset);
+        });
+    Node branch;
+    branch.kind = Node::Kind::If;
+    branch.expression = membership;
+    Expr cold = value;
+    cold.args[1] = *fallback;
+    branch.expression.args[0] = std::move(cold);
+    branch.expression.args[1] = *domain;
+    branch.body = {EffortSelection(1)};
+    branch.otherwise = {EffortSelection(0)};
+    result.selector = {std::move(branch)};
+    return result;
+  };
+  std::optional<EffortGuard> active, inactive;
+  size_t last_guard = 0;
+  for (const auto &node : source.body) {
+    if (node.kind != Node::Kind::If || node.offset <= rewrite ||
+        !node.otherwise.empty())
+      continue;
+    const auto &e = node.expression;
+    const bool thinking = e.kind == Expr::Kind::Binary && e.text == "or" &&
+                          e.args.size() == 2 && test(e.args[0], "undefined") &&
+                          test(e.args[1], "true");
+    if (!thinking && !test(e, "false"))
+      continue;
+    if (auto guard = arm(node)) {
+      auto &selected = thinking ? active : inactive;
+      if (selected || (thinking && inactive) || (!thinking && !active))
+        return std::nullopt;
+      selected = std::move(guard);
+      last_guard = node.offset;
+    }
+  }
+  if (!active || !inactive || active->domain != inactive->domain)
+    return std::nullopt;
+
+  // No computation before the guards may depend on the incoming effort.
+  // History may replace the whole value, but must not transform the
+  // request value into a different admission domain.
+  bool independent = true;
+  for (const auto &node : source.body) {
+    if (node.offset > last_guard)
+      break;
+    const auto check_read = [&](const Expr &e) {
+      if (name(e, effort) && !allowed_reads.count(e.offset))
+        independent = false;
+    };
+    VisitSyntax(node.expression, check_read);
+    if (node.predicate)
+      VisitSyntax(*node.predicate, check_read);
+    for (const auto &value : node.defaults)
+      VisitSyntax(value, check_read);
+    VisitSyntax(node.body, [](const Node &) {}, check_read);
+    VisitSyntax(node.otherwise, [](const Node &) {}, check_read);
+  }
+  return independent ? std::move(active) : std::nullopt;
+}
+
 bool QualifyColdReasoning(const SourceTemplate &unit,
                           const GeneratedTemplate &input,
                           const TextFormatAnalysis &format,
@@ -669,14 +891,21 @@ bool QualifyColdReasoning(const SourceTemplate &unit,
   }
   const auto &original = unit.ast();
   auto guards = FindEffortGuards(original.body);
-  if (guards.empty())
+  const auto rewrite =
+      guards.empty() ? HistoryEffortRewrite(original.body) : std::nullopt;
+  if (rewrite)
+    if (auto history = FindHistoryEffortGuard(original, *rewrite))
+      guards.push_back(std::move(*history));
+  if (guards.empty() && !rewrite)
     if (const auto numeric = NumericEffortGuard(unit))
       guards.push_back(*numeric);
   if (guards.empty())
     if (const auto mode = FindEffortModeSwitch(original))
       guards.push_back(*mode);
+  if (guards.empty())
+    if (const auto setting = FindEffortPromptSetting(original))
+      guards.push_back(*setting);
   if (guards.size() != 1) {
-    const auto rewrite = HistoryEffortRewrite(original.body);
     const auto offset = rewrite.value_or(0);
     const auto message =
         rewrite
@@ -694,7 +923,9 @@ bool QualifyColdReasoning(const SourceTemplate &unit,
   }
   const auto &guard = guards.front();
   std::string fallback;
-  if (guard.numeric_profile)
+  if (guard.history_default)
+    fallback = *guard.history_default;
+  else if (guard.numeric_profile)
     fallback = guard.numeric_default;
   else if (guard.nullable) {
     const auto default_effort = NullableEffortDefault(original);
@@ -710,9 +941,10 @@ bool QualifyColdReasoning(const SourceTemplate &unit,
   const auto &vocabulary = EffortVocabulary();
   for (const auto &value : guard.domain) {
     const auto found = std::find(vocabulary.begin(), vocabulary.end(), value);
-    // The optional model-specific off sentinel is accepted by the source,
-    // while discovery has only a fixed vocabulary of native effort levels.
-    if (guard.nullable && value == "off")
+    // Template-specific modes remain in the renderer's literal allowlist.
+    // Discovery advertises only effort levels the native protocol can name.
+    if ((guard.nullable && value == "off") ||
+        (guard.history_default && found == vocabulary.end()))
       continue;
     if (found == vocabulary.end())
       return Fail(source, source_name, guard.offset,

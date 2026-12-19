@@ -7,6 +7,9 @@
 #include <cstring>
 #include <fstream>
 #include <charconv>
+#include <filesystem>
+#include <memory>
+#include "loomc/source.h"
 #include "iree/base/api.h"
 #include "loomc/module.h"
 #include "loomc/link.h"
@@ -30,7 +33,8 @@ static void Result(loomc_result_t *r) {
   if (!r || !loomc_result_succeeded(r)) {
     for (size_t i = 0; r && i < loomc_result_diagnostic_count(r); ++i) {
       auto *d = loomc_result_diagnostic_at(r, i);
-      std::fprintf(stderr, "%.*s\n", (int)d->message.size, d->message.data);
+      std::fprintf(stderr, "%.*s", (int)d->formatted_text.size,
+                   d->formatted_text.data);
     }
     std::exit(2);
   }
@@ -110,9 +114,26 @@ int main(int argc, char **argv) {
   }
   // Storage-backed launch counts publish helper requests while constructing
   // the command metadata. Reflection does not compile or execute those helpers.
-  o.request_sink.publish = [](void *, loomc_request_t *request) {
-    loomc_request_release(request);
-    return loomc_ok_status();
+  struct KernelRequests {
+    const char *directory;
+    size_t count = 0;
+  } requests{std::getenv("PARAMETER_KERNEL_REQUESTS")};
+  o.request_sink.user_data = &requests;
+  o.request_sink.publish = [](void *user_data, loomc_request_t *request) {
+    std::unique_ptr<loomc_request_t, decltype(&loomc_request_release)> owned(
+        request, loomc_request_release);
+    auto &requests = *static_cast<KernelRequests *>(user_data);
+    if (!requests.directory)
+      return loomc_ok_status();
+    const auto contents = loomc_source_contents(loomc_request_source(request));
+    const auto destination = std::filesystem::path(requests.directory) /
+                             (std::to_string(requests.count++) + ".loombc");
+    std::ofstream file(destination, std::ios::binary);
+    file.write(reinterpret_cast<const char *>(contents.data),
+               contents.data_length);
+    file.close();
+    return file ? loomc_ok_status()
+                : loomc_status_from_code(LOOMC_STATUS_INTERNAL);
   };
   loomc_product_t *product = nullptr;
   Check(loomc_cmd_program_product_build_module(w, linked, &o, a, &product, &r));
@@ -172,20 +193,15 @@ int main(int argc, char **argv) {
   // Explicit target reflection also reports native execution requirements.
   if (profile) {
     std::fprintf(
-        stderr,
-        "TRANSIENT length=%llu alignment=%llu fixed_buffers=%u "
-        "launch_count_binding=%u\n",
+        stderr, "TRANSIENT length=%llu alignment=%llu fixed_buffers=%u\n",
         (unsigned long long)native.requirements.transient.required_byte_length,
         (unsigned long long)native.requirements.transient.minimum_alignment,
-        native.requirements.fixed_buffer_count,
-        native.requirements.launch_counts.binding_index);
+        native.requirements.fixed_buffer_count);
     uint32_t dispatch_count = 0;
     for (uint32_t i = 0; i < native.commands.count; ++i) {
       const auto command = loom_cmd_program_command_at(&native, i);
-      const auto kind = loom_cmd_program_command_kind_base(command.kind);
-      if (kind == LOOM_CMD_PROGRAM_COMMAND_KIND_DISPATCH_DIRECT ||
-          kind == LOOM_CMD_PROGRAM_COMMAND_KIND_DISPATCH_INDIRECT_STATIC ||
-          kind == LOOM_CMD_PROGRAM_COMMAND_KIND_DISPATCH_INDIRECT_DYNAMIC)
+      if (command.kind == LOOM_CMD_PROGRAM_COMMAND_KIND_DISPATCH_DIRECT ||
+          command.kind == LOOM_CMD_PROGRAM_COMMAND_KIND_DISPATCH_INDIRECT)
         ++dispatch_count;
     }
     std::fprintf(stderr, "COMMANDS total=%u dispatches=%u\n",

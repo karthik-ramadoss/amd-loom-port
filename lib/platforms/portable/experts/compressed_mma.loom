@@ -1,0 +1,249 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+target.decl @llm.platform.target.wave32
+
+func.decl @llm.experts.compressed_f16_values16(%weight: buffer, %row_origin: offset, %column: index, %nvfp4: i1) -> (vector<16xf16>)
+
+template.decl @ggml.qk.f16_fma16(%tag: index, %weight: buffer, %origin: offset, %column: index) -> (vector<16xf16>)
+
+template.decl @llm.portable.projection.weights16(%tag: index, %weight: buffer, %origin: offset, %column: index) -> (vector<16xf32>)
+
+func.def inline @llm_portable_situ_weight(%tag: index, %weight: buffer, %origin: offset, %column: index, %nv: i1) -> (vector<16xf16>) {
+  %decoded = scf.switch %tag -> (vector<16xf16>) {
+    case 6 {
+      %codec = index.constant 6 : index
+      %v = template.apply<@ggml.qk.f16_fma16>(%codec, %weight, %origin, %column) : (index, buffer, offset, index) -> (vector<16xf16>)
+      scf.yield %v : vector<16xf16>
+    }
+    case 7 {
+      %codec = index.constant 7 : index
+      %v = template.apply<@ggml.qk.f16_fma16>(%codec, %weight, %origin, %column) : (index, buffer, offset, index) -> (vector<16xf16>)
+      scf.yield %v : vector<16xf16>
+    }
+    case 10 {
+      %codec = index.constant 10 : index
+      %v = template.apply<@ggml.qk.f16_fma16>(%codec, %weight, %origin, %column) : (index, buffer, offset, index) -> (vector<16xf16>)
+      scf.yield %v : vector<16xf16>
+    }
+    case 12 {
+      %codec = index.constant 12 : index
+      %decoded = template.apply<@llm.portable.projection.weights16>(%codec, %weight, %origin, %column) : (index, buffer, offset, index) -> (vector<16xf32>)
+      %v = vector.fptrunc %decoded : vector<16xf32> to vector<16xf16>
+      scf.yield %v : vector<16xf16>
+    }
+    case 13 {
+      %codec = index.constant 13 : index
+      %decoded = template.apply<@llm.portable.projection.weights16>(%codec, %weight, %origin, %column) : (index, buffer, offset, index) -> (vector<16xf32>)
+      %v = vector.fptrunc %decoded : vector<16xf32> to vector<16xf16>
+      scf.yield %v : vector<16xf16>
+    }
+    case 14 {
+      %codec = index.constant 14 : index
+      %decoded = template.apply<@llm.portable.projection.weights16>(%codec, %weight, %origin, %column) : (index, buffer, offset, index) -> (vector<16xf32>)
+      %v = vector.fptrunc %decoded : vector<16xf32> to vector<16xf16>
+      scf.yield %v : vector<16xf16>
+    }
+    case 16 {
+      %codec = index.constant 16 : index
+      %v = template.apply<@ggml.qk.f16_fma16>(%codec, %weight, %origin, %column) : (index, buffer, offset, index) -> (vector<16xf16>)
+      scf.yield %v : vector<16xf16>
+    }
+    case 17 {
+      %codec = index.constant 17 : index
+      %v = template.apply<@ggml.qk.f16_fma16>(%codec, %weight, %origin, %column) : (index, buffer, offset, index) -> (vector<16xf16>)
+      scf.yield %v : vector<16xf16>
+    }
+    case 18 {
+      %codec = index.constant 18 : index
+      %v = template.apply<@ggml.qk.f16_fma16>(%codec, %weight, %origin, %column) : (index, buffer, offset, index) -> (vector<16xf16>)
+      scf.yield %v : vector<16xf16>
+    }
+    case 19 {
+      %codec = index.constant 19 : index
+      %v = template.apply<@ggml.qk.f16_fma16>(%codec, %weight, %origin, %column) : (index, buffer, offset, index) -> (vector<16xf16>)
+      scf.yield %v : vector<16xf16>
+    }
+    case 20 {
+      %codec = index.constant 20 : index
+      %v = template.apply<@ggml.qk.f16_fma16>(%codec, %weight, %origin, %column) : (index, buffer, offset, index) -> (vector<16xf16>)
+      scf.yield %v : vector<16xf16>
+    }
+    case 21 {
+      %codec = index.constant 21 : index
+      %v = template.apply<@ggml.qk.f16_fma16>(%codec, %weight, %origin, %column) : (index, buffer, offset, index) -> (vector<16xf16>)
+      scf.yield %v : vector<16xf16>
+    }
+    case 22 {
+      %codec = index.constant 22 : index
+      %v = template.apply<@ggml.qk.f16_fma16>(%codec, %weight, %origin, %column) : (index, buffer, offset, index) -> (vector<16xf16>)
+      scf.yield %v : vector<16xf16>
+    }
+    case 29 {
+      %codec = index.constant 29 : index
+      %v = template.apply<@ggml.qk.f16_fma16>(%codec, %weight, %origin, %column) : (index, buffer, offset, index) -> (vector<16xf16>)
+      scf.yield %v : vector<16xf16>
+    }
+    case 42 {
+      %codec = index.constant 42 : index
+      %v = template.apply<@ggml.qk.f16_fma16>(%codec, %weight, %origin, %column) : (index, buffer, offset, index) -> (vector<16xf16>)
+      scf.yield %v : vector<16xf16>
+    }
+    default {
+      %v = func.call @llm.experts.compressed_f16_values16(%weight, %origin, %column, %nv) : (buffer, offset, index, i1) -> (vector<16xf16>)
+      scf.yield %v : vector<16xf16>
+    }
+  }
+  func.return %decoded : vector<16xf16>
+}
+
+template.decl @llm.portable.experts.compressed_tile(%R: index, %K: index, %N: index, %nv: i1, %tag: index, %stride: offset, %tiles: buffer, %map: buffer, %input: buffer, %factors: buffer, %outer: buffer, %weights: buffer, %output: buffer)
+
+kernel.def target(@llm.platform.target.wave32) @llm.platform.experts.compressed_mma(%R: index, %K: index, %N: index) {
+  %one = index.constant 1 : index
+  %tile = index.constant 16 : index
+  %m = index.div %R, %tile : index
+  %n = index.div %N, %tile : index
+  %wave = target.subgroup.size : index
+  kernel.launch.config workgroups(%n, %m, %one) workgroup_size(%wave, %one, %one) : index
+} launch(%R: index, %K: index, %N: index, %nv: i1, %tiles: buffer, %map: buffer, %input: buffer, %factors: buffer, %outer: buffer, %weights: buffer, %output: buffer) {
+  %block = index.constant 64 : index
+  %sizes = index.div %K, %block : index
+  %nv_bytes = index.constant 36 : offset
+  %q8_bytes = index.constant 68 : offset
+  %bytes = scf.select %nv, %nv_bytes, %q8_bytes : offset
+  %stride = index.scale %sizes, %bytes : index, offset -> offset
+  %tag = index.constant 8 : index
+  template.apply<@llm.portable.experts.compressed_tile>(%R, %K, %N, %nv, %tag, %stride, %tiles, %map, %input, %factors, %outer, %weights, %output) : (index, index, index, i1, index, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+kernel.def target(@llm.platform.target.wave32) @llm.platform.experts.compressed_mixed_mma(%R: index, %K: index, %N: index) {
+  %one = index.constant 1 : index
+  %tile = index.constant 16 : index
+  %m = index.div %R, %tile : index
+  %n = index.div %N, %tile : index
+  %wave = target.subgroup.size : index
+  kernel.launch.config workgroups(%n, %m, %one) workgroup_size(%wave, %one, %one) : index
+} launch(%R: index, %K: index, %N: index, %tag: index, %stride: offset, %tiles: buffer, %map: buffer, %input: buffer, %factors: buffer, %weights: buffer, %output: buffer) {
+  %nv = scalar.constant false : i1
+  template.apply<@llm.portable.experts.compressed_tile>(%R, %K, %N, %nv, %tag, %stride, %tiles, %map, %input, %factors, %input, %weights, %output) : (index, index, index, i1, index, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+template.def<@llm.portable.experts.compressed_tile> device @llm_portable_compressed_tile(%R: index, %K: index, %N: index, %nv: i1, %tag: index, %stride: offset, %tiles: buffer, %map: buffer, %input: buffer, %factors: buffer, %outer: buffer, %weights: buffer, %output: buffer) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %origin = index.constant 0 : offset
+  %tile = index.constant 16 : index
+  %cells = index.constant 256 : index
+  %nr = index.div %R, %tile : index
+  %nc = index.div %N, %tile : index
+  %gy0 = kernel.workgroup.id<y> : index
+  %gx0 = kernel.workgroup.id<x> : index
+  %gy = index.assume %gy0 [lt(%gy0, %nr)] : index
+  %gx = index.assume %gx0 [lt(%gx0, %nc)] : index
+  %lane0 = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 31)] : index
+  %wave = target.subgroup.size : index
+  %row = index.mul %gy, %tile : index
+  %col = index.mul %gx, %tile : index
+  %experts = buffer.view %tiles[%origin] : buffer -> view<[%nr]xi32>
+  %id = view.load %experts[%gy] : view<[%nr]xi32> -> i32
+  %zero_i32 = scalar.constant 0 : i32
+  %limit = scalar.constant 128 : i32
+  %nonnegative = scalar.cmpi sge, %id, %zero_i32 : i32
+  %bounded = scalar.cmpi slt, %id, %limit : i32
+  %live = scalar.andi %nonnegative, %bounded : i1
+  %out = buffer.view %output[%origin] : buffer -> view<[%R]x[%N]xf32>
+  %zf = scalar.constant 0.0 : f32
+  scf.if %live {
+    %expert = index.cast %id : i32 to index
+    %x = buffer.view %input[%origin] : buffer -> view<[%R]x[%K]xf16>
+    %inverse = buffer.view %factors[%origin] : buffer -> view<[%R]x2xf32>
+    %assignments = buffer.view %map[%origin] : buffer -> view<[%R]xi32>
+    %scale = scf.if %nv -> (f32) {
+      %scales = buffer.view %outer[%origin] : buffer -> view<128xf32>
+      %s = view.load %scales[%expert] : view<128xf32> -> f32
+      scf.yield %s : f32
+    } else {
+      %unit = scalar.constant 1.0 : f32
+      scf.yield %unit : f32
+    }
+    %half_bytes = index.constant 512 : offset
+    %result_bytes = index.constant 1024 : offset
+    %a_mem = buffer.alloca<workgroup> align(16) %half_bytes : buffer
+    %b_mem = buffer.alloca<workgroup> align(16) %half_bytes : buffer
+    %c_mem = buffer.alloca<workgroup> align(16) %result_bytes : buffer
+    %a = buffer.view %a_mem[%origin] : buffer -> view<16x16xf16>
+    %b = buffer.view %b_mem[%origin] : buffer -> view<16x16xf16>
+    %c = buffer.view %c_mem[%origin] : buffer -> view<16x16xf32>
+    %stage = index.cmp ult, %lane, %tile : index
+    scf.if %stage {
+      %stage_lane = index.assume %lane [range(%lane, 0, 15)] : index
+      %zeros = vector.splatf 0.0 : vector<16xf32>
+      vector.store %zeros, %c[%stage_lane, %zero] : vector<16xf32>, view<16x16xf32>
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %init = vector.fragment.load<init> %c[0, 0] shape [%tile, %tile] : view<16x16xf32> -> vector<8xf32>
+    %last = index.sub %K, %tile : index
+    %result = scf.for %k = [%zero to %K step %tile](%acc = %init : vector<8xf32>) -> (vector<8xf32>) {
+      %depth = index.assume %k [le(%k, %last), multiple_of(%k, 16)] : index
+      scf.if %stage {
+        %stage_lane = index.assume %lane [range(%lane, 0, 15)] : index
+        %xr0 = index.add %row, %stage_lane : index
+        %xr = index.assume %xr0 [lt(%xr0, %R)] : index
+        %packet = vector.load %x[%xr, %depth] : view<[%R]x[%K]xf16> -> vector<16xf16>
+        vector.store %packet, %a[%stage_lane, %zero] : vector<16xf16>, view<16x16xf16>
+        %channel = index.add %col, %stage_lane : index
+        %wr = index.madd %expert, %N, %channel : index
+        %at = index.scale %wr, %stride : index, offset -> offset
+        %decoded = func.call @llm_portable_situ_weight(%tag, %weights, %at, %depth, %nv) : (index, buffer, offset, index, i1) -> (vector<16xf16>)
+        scf.for %d = [%zero to %tile step %one] unroll {
+          %h = vector.extract %decoded[%d] : vector<16xf16> -> f16
+          view.store %h, %b[%d, %stage_lane] : f16, view<16x16xf16>
+        }
+      }
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      %lhs = vector.fragment.load<lhs> %a[0, 0] shape [%tile, %tile] : view<16x16xf16> -> vector<16xf16>
+      %rhs = vector.fragment.load<rhs> %b[0, 0] shape [%tile, %tile] : view<16x16xf16> -> vector<16xf16>
+      %next = vector.mma %lhs, %rhs, %acc : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      scf.yield %next : vector<8xf32>
+    }
+    vector.fragment.store<result> %result, %c[0, 0] shape [%tile, %tile] : vector<8xf32>, view<16x16xf32>
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    scf.for %i = [%lane to %cells step %wave] {
+      %r0 = index.div %i, %tile : index
+      %r = index.assume %r0 [range(%r0, 0, 15)] : index
+      %j0 = index.rem %i, %tile : index
+      %j = index.assume %j0 [range(%j0, 0, 15)] : index
+      %dst0 = index.add %row, %r : index
+      %column0 = index.add %col, %j : index
+      %dst = index.assume %dst0 [lt(%dst0, %R)] : index
+      %column = index.assume %column0 [lt(%column0, %N)] : index
+      %assignment = view.load %assignments[%dst] : view<[%R]xi32> -> i32
+      %assigned = scalar.cmpi sge, %assignment, %zero_i32 : i32
+      %restore = view.load %inverse[%dst, %one] : view<[%R]x2xf32> -> f32
+      %positive = scalar.cmpf ogt, %restore, %zf : f32
+      %active = scalar.andi %assigned, %positive : i1
+      %dot = view.load %c[%r, %j] : view<16x16xf32> -> f32
+      %restored = scalar.mulf %dot, %restore : f32
+      %scaled = scalar.mulf %restored, %scale : f32
+      %value = scf.select %active, %scaled, %zf : f32
+      view.store %value, %out[%dst, %column] : f32, view<[%R]x[%N]xf32>
+    }
+  } else {
+    scf.for %i = [%lane to %cells step %wave] {
+      %r0 = index.div %i, %tile : index
+      %r = index.assume %r0 [range(%r0, 0, 15)] : index
+      %j0 = index.rem %i, %tile : index
+      %j = index.assume %j0 [range(%j0, 0, 15)] : index
+      %dst0 = index.add %row, %r : index
+      %column0 = index.add %col, %j : index
+      %dst = index.assume %dst0 [lt(%dst0, %R)] : index
+      %column = index.assume %column0 [lt(%column0, %N)] : index
+      view.store %zf, %out[%dst, %column] : f32, view<[%R]x[%N]xf32>
+    }
+  }
+  template.return
+}

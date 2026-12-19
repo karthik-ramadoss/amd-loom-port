@@ -1,0 +1,254 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+template.decl @llm.projection.matrix(%rows: index, %K: index, %N: index, %tag: index, %B: index, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer)
+
+template.decl @llm.projection.project_packed(%policy: index, %tag: index, %launch_rows: index, %rows: index, %K: index, %N: index, %B: index, %row_origin: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %packed: buffer, %weight: view<[%B]xi8>, %output: buffer)
+
+kernel.decl @llm.decoder.residual(%rows: index, %width$24: index) launch(%width$25: index, %count: buffer, %source: buffer, %residual: buffer)
+
+kernel.decl @llm.projection.active_swiglu(%rows: index, %width: index) launch(%capacity: index, %columns: index, %count: buffer, %gate: buffer, %up: buffer, %output: buffer)
+
+template.decl @llm.projection.matrix_residual(%attention: i1, %capacity: index, %k: index, %n: index, %tag: index, %weight_bytes: index, %count: buffer, %input: buffer, %weight: view<[%weight_bytes]xi8>, %residual: buffer)
+
+template.def<@llm.projection.matrix_residual> priority(20) @llm_portable_matrix_residual(%attention: i1, %capacity: index, %k: index, %n: index, %tag: index, %weight_bytes: index, %count: buffer, %input: buffer, %weight: view<[%weight_bytes]xi8>, %residual: buffer) where [range(%capacity, 1, 512)] {
+  %word = index.constant 4 : offset
+  %entries = index.mul %capacity, %n : index
+  %bytes = index.scale %entries, %word : index, offset -> offset
+  %projected = buffer.alloca<global> align(16) %bytes : buffer
+  template.apply<@llm.projection.matrix>(%capacity, %k, %n, %tag, %weight_bytes, %count, %input, %weight, %projected) : (index, index, index, index, index, buffer, buffer, view<[%weight_bytes]xi8>, buffer)
+  kernel.launch @llm.decoder.residual[%capacity, %n](%n, %count, %projected, %residual) : [index, index](index, buffer, buffer, buffer)
+  template.return
+}
+
+// The portable provider handles all admitted dense arithmetic policies with the
+// same raw activation contract.
+template.decl @llm.projection.dense(%arithmetic: index, %capacity: index, %input_width: index, %output_width: index, %tag: index, %weight_bytes: index, %count: buffer, %input: buffer, %weight: view<[%weight_bytes]xi8>, %output: buffer)
+
+template.def<@llm.projection.dense> priority(20) @llm_portable_dense(%arithmetic: index, %capacity: index, %input_width: index, %output_width: index, %tag: index, %weight_bytes: index, %count: buffer, %input: buffer, %weight: view<[%weight_bytes]xi8>, %output: buffer) where [range(%arithmetic, 0, 2), range(%capacity, 1, 512)] {
+  template.apply<@llm.projection.matrix>(%capacity, %input_width, %output_width, %tag, %weight_bytes, %count, %input, %weight, %output) : (index, index, index, index, index, buffer, buffer, view<[%weight_bytes]xi8>, buffer)
+  template.return
+}
+
+template.decl @llm.projection.matrix_fallback(%capacity: index, %input_width: index, %output_width: index, %tag: index, %weight_bytes: index, %count: buffer, %input: buffer, %weight: view<[%weight_bytes]xi8>, %output: buffer)
+
+template.def<@llm.projection.matrix_fallback> priority(20) @llm_portable_matrix_fallback(%capacity: index, %input_width: index, %output_width: index, %tag: index, %weight_bytes: index, %count: buffer, %input: buffer, %weight: view<[%weight_bytes]xi8>, %output: buffer) where [range(%capacity, 1, 512)] {
+  template.apply<@llm.projection.matrix>(%capacity, %input_width, %output_width, %tag, %weight_bytes, %count, %input, %weight, %output) : (index, index, index, index, index, buffer, buffer, view<[%weight_bytes]xi8>, buffer)
+  template.return
+}
+
+template.decl @llm.platform.projection.try_gated_decode(%rows: index, %K: index, %N: index, %gt: index, %ut: index, %GB: index, %UB: index, %activation: index, %cap: f32, %strict: i1, %count: buffer, %input: buffer, %gate: view<[%GB]xi8>, %up: view<[%UB]xi8>, %output: buffer) -> (i1)
+
+template.decl @llm.projection.gated_dense_input(%prepared: i1, %arithmetic: index, %capacity: index, %input_width: index, %output_width: index, %gate_tag: index, %up_tag: index, %gate_bytes: index, %up_bytes: index, %count: buffer, %input: buffer, %gate_weight: view<[%gate_bytes]xi8>, %up_weight: view<[%up_bytes]xi8>, %output: buffer)
+
+template.decl @llm.portable.mma.gate_up.admit(%M: index, %K: index, %N: index, %gt: index, %ut: index, %GB: index, %UB: index) -> (i1, offset, offset)
+
+template.decl @llm.portable.mma.gate_up.launch(%M: index, %K: index, %N: index, %gt: index, %ut: index, %gs: offset, %us: offset, %GB: index, %UB: index, %gelu: i1, %packed: i1, %count: buffer, %input: buffer, %gate: view<[%GB]xi8>, %up: view<[%UB]xi8>, %output: buffer)
+
+template.def<@llm.projection.gated_dense_input> priority(20) @llm_portable_gate_up(%prepared: i1, %arithmetic: index, %capacity: index, %input_width: index, %output_width: index, %gate_tag: index, %up_tag: index, %gate_bytes: index, %up_bytes: index, %count: buffer, %input: buffer, %gate_weight: view<[%gate_bytes]xi8>, %up_weight: view<[%up_bytes]xi8>, %output: buffer) where [eq(%prepared, 0), range(%capacity, 1, 512)] {
+  %fused, %gate_stride, %up_stride = template.apply<@llm.portable.mma.gate_up.admit>(%capacity, %input_width, %output_width, %gate_tag, %up_tag, %gate_bytes, %up_bytes) : (index, index, index, index, index, index, index) -> (i1, offset, offset)
+  scf.if %fused {
+    %silu = scalar.constant false : i1
+    template.apply<@llm.portable.mma.gate_up.launch>(%capacity, %input_width, %output_width, %gate_tag, %up_tag, %gate_stride, %up_stride, %gate_bytes, %up_bytes, %silu, %silu, %count, %input, %gate_weight, %up_weight, %output) : (index, index, index, index, index, offset, offset, index, index, i1, i1, buffer, buffer, view<[%gate_bytes]xi8>, view<[%up_bytes]xi8>, buffer)
+  } else {
+    %activation = index.constant 0 : index
+    %cap = scalar.constant 0.0 : f32
+    %strict = scalar.constant false : i1
+    %fused_gate_up = template.apply<@llm.platform.projection.try_gated_decode>(%capacity, %input_width, %output_width, %gate_tag, %up_tag, %gate_bytes, %up_bytes, %activation, %cap, %strict, %count, %input, %gate_weight, %up_weight, %output) : (index, index, index, index, index, index, index, index, f32, i1, buffer, buffer, view<[%gate_bytes]xi8>, view<[%up_bytes]xi8>, buffer) -> (i1)
+    %no = scalar.constant false : i1
+    %fallback = scalar.cmpi eq, %fused_gate_up, %no : i1
+    scf.if %fallback {
+      %word = index.constant 4 : offset
+      %entries = index.mul %capacity, %output_width : index
+      %bytes = index.scale %entries, %word : index, offset -> offset
+      %up = buffer.alloca<global> align(16) %bytes : buffer
+      template.apply<@llm.projection.matrix>(%capacity, %input_width, %output_width, %gate_tag, %gate_bytes, %count, %input, %gate_weight, %output) : (index, index, index, index, index, buffer, buffer, view<[%gate_bytes]xi8>, buffer)
+      template.apply<@llm.projection.matrix>(%capacity, %input_width, %output_width, %up_tag, %up_bytes, %count, %input, %up_weight, %up) : (index, index, index, index, index, buffer, buffer, view<[%up_bytes]xi8>, buffer)
+      kernel.launch @llm.projection.active_swiglu[%capacity, %output_width](%capacity, %output_width, %count, %output, %up, %output) : [index, index](index, index, buffer, buffer, buffer, buffer)
+    }
+  }
+  template.return
+}
+
+func.decl pure @ggml.qk.storage_geometry(%tag: index) -> (index, index)
+
+func.decl pure @llm.portable.projection.lowbit_codec(%tag: index) -> (i1)
+
+func.decl pure @llm_portable_scalar_work_budget() -> (index)
+
+template.decl @llm.portable.projection.launch_mixed(%budget: index, %launch_rows: index, %rows: index, %K: index, %N: index, %tag: index, %B: index, %packed: i1, %row_origin: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer)
+
+config.decl @llm.platform.projection.opaque_mma : index
+
+template.decl @llm.portable.mma.launch(%m: index, %k: index, %n: index, %tag: index, %stride: offset, %B: index, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer)
+
+func.def pure inline @llm_portable_mma_codec(%tag: index) -> (i1) {
+  %yes = scalar.constant true : i1
+  %no = scalar.constant false : i1
+  %supported = scf.lookup %tag {
+    1 = (%yes),
+    2 = (%yes),
+    3 = (%yes),
+    6 = (%yes),
+    7 = (%yes),
+    8 = (%yes),
+    12 = (%yes),
+    13 = (%yes),
+    14 = (%yes)
+  } default(%no) : i1
+  %lowbit = func.call pure @llm.portable.projection.lowbit_codec(%tag) : (index) -> (i1)
+  %admitted = scalar.ori %supported, %lowbit : i1
+  func.return %admitted : i1
+}
+
+func.def pure inline @llm.portable.mma.admit(%rows: index, %K: index, %N: index, %tag: index, %B: index) -> (i1, offset) {
+  %enabled = config.get @llm.platform.projection.opaque_mma : index
+  %one = index.constant 1 : index
+  %use_mma = index.cmp eq, %enabled, %one : index
+  %zero = index.constant 0 : index
+  %tile = index.constant 17 : index
+  %large = index.cmp uge, %rows, %tile : index
+  %codec = func.call pure @llm_portable_mma_codec(%tag) : (index) -> (i1)
+  %wide = index.constant 64 : index
+  %columns = index.cmp uge, %N, %wide : index
+  %limit = index.constant 512 : index
+  %bounded = index.cmp ule, %rows, %limit : index
+  %row_ok = scalar.andi %bounded, %large : i1
+  %tile_ok = scalar.andi %row_ok, %columns : i1
+  %supported = scalar.andi %tile_ok, %codec : i1
+  %block, %stride = func.call pure @ggml.qk.storage_geometry(%tag) : (index) -> (index, index)
+  %known = index.cmp ne, %block, %zero : index
+  %safe = scf.select %known, %block, %one : index
+  %divisor = index.assume %safe [range(%safe, 1, 256)] : index
+  %remainder = index.rem %K, %divisor : index
+  %aligned = index.cmp eq, %remainder, %zero : index
+  %blocks = index.div %K, %divisor : index
+  %row_bytes = index.mul %blocks, %stride : index
+  %expected = index.mul %N, %row_bytes : index
+  %exact = index.cmp eq, %B, %expected : index
+  %extent_ok = scalar.andi %aligned, %exact : i1
+  %valid = scalar.andi %supported, %extent_ok : i1
+  %mma = scalar.andi %use_mma, %valid : i1
+  %row_stride = index.cast %row_bytes : index to offset
+  func.return %mma, %row_stride : i1, offset
+}
+
+template.def<@llm.projection.matrix> priority(40) @llm_portable_matrix_mixed(%rows: index, %K: index, %N: index, %tag: index, %B: index, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer) where [range(%rows, 1, 512), range(%K, 16, 65536), multiple_of(%K, 16), range(%N, 1, 262208)] {
+  %mma, %row_stride = func.call pure @llm.portable.mma.admit(%rows, %K, %N, %tag, %B) : (index, index, index, index, index) -> (i1, offset)
+  scf.if %mma {
+    template.apply<@llm.portable.mma.launch>(%rows, %K, %N, %tag, %row_stride, %B, %count, %input, %weight, %output) : (index, index, index, index, offset, index, buffer, buffer, view<[%B]xi8>, buffer)
+  } else {
+    %raw = scalar.constant false : i1
+    %row_origin = index.constant 0 : index
+    %count_origin = index.constant 0 : offset
+    %dynamic = scalar.constant -1 : i32
+    %budget = func.call pure @llm_portable_scalar_work_budget() : () -> (index)
+    template.apply<@llm.portable.projection.launch_mixed>(%budget, %rows, %rows, %K, %N, %tag, %B, %raw, %row_origin, %dynamic, %count_origin, %count, %input, %weight, %output) : (index, index, index, index, index, index, index, i1, index, i32, offset, buffer, buffer, view<[%B]xi8>, buffer)
+  }
+  template.return
+}
+
+func.decl pure @llm.portable.projection.use_packed_singleton(%tag: index, %launch_rows: index, %K: index, %N: index, %B: index) -> (i1)
+
+kernel.decl @llm.portable.packed_singleton_gemv(%columns: index, %codec: index) launch(%rows: index, %K: index, %N: index, %tag: index, %row_origin: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %input: buffer, %weight: buffer, %output: buffer)
+
+template.decl @llm.projection.bulk_prepared(%policy: index, %rows: index, %capacity: index, %input_width: index, %output_width: index, %tag: index, %weight_bytes: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %input: buffer, %packed: buffer, %weight: view<[%weight_bytes]xi8>, %output: buffer)
+
+template.decl @llm.portable.mma.macro_launch(%m: index, %k: index, %n: index, %tag: index, %stride: offset, %B: index, %packed: i1, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer)
+
+kernel.decl @llm.portable.projection.stage_q8_1_f16(%M: index, %K: index) launch(%M_arg: index, %K_arg: index, %count: buffer, %packed: buffer, %staged: buffer)
+
+kernel.decl @llm.portable.mma.macro32(%M: index, %N: index, %tag: index) launch(%m: index, %k: index, %n: index, %stride: offset, %tag_arg: index, %input_half: i1, %input_packed: i1, %count: buffer, %input: buffer, %weight: buffer, %output: buffer, %grid: buffer, %signs: buffer)
+
+kernel.decl @llm.portable.mma.macro64(%M: index, %N: index, %tag: index) launch(%m: index, %k: index, %n: index, %stride: offset, %tag_arg: index, %input_half: i1, %input_packed: i1, %count: buffer, %input: buffer, %weight: buffer, %output: buffer, %grid: buffer, %signs: buffer)
+
+func.decl pure @llm.portable.mma.use_macro64(%rows: index, %columns: index) -> (i1)
+
+template.decl @llm.portable.projection.codebooks(%tag: index, %weight: buffer) -> (buffer, buffer)
+
+// A packed-only projection with at least four N tiles can amortize the
+// staging pass. Raw activation and small packed grids keep their providers.
+template.def<@llm.portable.mma.macro_launch> priority(20) @llm_portable_mma_stage_packed(%m: index, %k: index, %n: index, %tag: index, %stride: offset, %B: index, %packed: i1, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer) where [eq(%packed, 1), range(%m, 32, 512), range(%k, 256, 65536), multiple_of(%k, 16), range(%n, 256, 262208)] {
+  %half_bytes = index.constant 2 : offset
+  %cells = index.mul %m, %k : index
+  %bytes = index.scale %cells, %half_bytes : index, offset -> offset
+  %staged = buffer.alloca<global> align(16) %bytes : buffer
+  kernel.launch @llm.portable.projection.stage_q8_1_f16[%m, %k](%m, %k, %count, %input, %staged) : [index, index](index, index, buffer, buffer, buffer)
+  %grid, %signs = template.apply<@llm.portable.projection.codebooks>(%tag, %count) : (index, buffer) -> (buffer, buffer)
+  %wide = func.call pure @llm.portable.mma.use_macro64(%m, %n) : (index, index) -> (i1)
+  %half = scalar.constant true : i1
+  %no_packed = scalar.constant false : i1
+  scf.if %wide {
+    kernel.launch @llm.portable.mma.macro64[%m, %n, %tag](%m, %k, %n, %stride, %tag, %half, %no_packed, %count, %staged, %weight, %output, %grid, %signs) : [index, index, index](index, index, index, offset, index, i1, i1, buffer, buffer, view<[%B]xi8>, buffer, buffer, buffer)
+  } else {
+    kernel.launch @llm.portable.mma.macro32[%m, %n, %tag](%m, %k, %n, %stride, %tag, %half, %no_packed, %count, %staged, %weight, %output, %grid, %signs) : [index, index, index](index, index, index, offset, index, i1, i1, buffer, buffer, view<[%B]xi8>, buffer, buffer, buffer)
+  }
+  template.return
+}
+
+template.def<@llm.projection.bulk_prepared> priority(40) @llm_portable_prepared_mixed(%policy: index, %rows: index, %capacity: index, %input_width: index, %output_width: index, %tag: index, %weight_bytes: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %input: buffer, %packed: buffer, %weight: view<[%weight_bytes]xi8>, %output: buffer) where [range(%capacity, 1, 2048), range(%input_width, 16, 65536), multiple_of(%input_width, 16), range(%output_width, 1, 262208)] {
+  %raw_policy = index.constant 2 : index
+  %packed_input = index.cmp ne, %policy, %raw_policy : index
+  %activation = scf.select %packed_input, %packed, %input : buffer
+  %zero = index.constant 0 : index
+  %mma, %stride = func.call pure @llm.portable.mma.admit(%rows, %input_width, %output_width, %tag, %weight_bytes) : (index, index, index, index, index) -> (i1, offset)
+  %same = index.cmp eq, %rows, %capacity : index
+  %dynamic = scalar.constant -1 : i32
+  %prefix = scalar.cmpi eq, %fixed_count, %dynamic : i32
+  %start = index.constant 0 : offset
+  %at_start = index.cmp eq, %count_origin, %start : offset
+  %begin = scalar.andi %prefix, %at_start : i1
+  %whole = scalar.andi %same, %begin : i1
+  %canonical = index.constant 1 : index
+  %source_ok = index.cmp uge, %policy, %canonical : index
+  %max = index.constant 512 : index
+  %bounded = index.cmp ule, %rows, %max : index
+  %span = scalar.andi %bounded, %whole : i1
+  %full = scalar.andi %span, %source_ok : i1
+  %eligible = scalar.andi %mma, %full : i1
+  scf.if %eligible {
+    // F16 cooperative tiles already narrow each complete K32 panel with
+    // vector loads. Reading the canonical activation avoids decoding the
+    // shared Q8_1 preparation again in every output-column workgroup.
+    %raw_input = scalar.constant false : i1
+    template.apply<@llm.portable.mma.macro_launch>(%rows, %input_width, %output_width, %tag, %stride, %weight_bytes, %raw_input, %count, %input, %weight, %output) : (index, index, index, index, offset, index, i1, buffer, buffer, view<[%weight_bytes]xi8>, buffer)
+  } else {
+    %singleton = func.call pure @llm.portable.projection.use_packed_singleton(%tag, %rows, %input_width, %output_width, %weight_bytes) : (index, index, index, index, index) -> (i1)
+    %use_gemv = scalar.andi %packed_input, %singleton : i1
+    scf.if %use_gemv {
+      kernel.launch @llm.portable.packed_singleton_gemv[%output_width, %tag](%capacity, %input_width, %output_width, %tag, %zero, %fixed_count, %count_origin, %count, %activation, %weight, %output) : [index, index](index, index, index, index, index, i32, offset, buffer, buffer, view<[%weight_bytes]xi8>, buffer)
+    } else {
+      %budget = func.call pure @llm_portable_scalar_work_budget() : () -> (index)
+      template.apply<@llm.portable.projection.launch_mixed>(%budget, %rows, %capacity, %input_width, %output_width, %tag, %weight_bytes, %packed_input, %zero, %fixed_count, %count_origin, %count, %activation, %weight, %output) : (index, index, index, index, index, index, index, i1, index, i32, offset, buffer, buffer, view<[%weight_bytes]xi8>, buffer)
+    }
+  }
+  template.return
+}
+
+template.decl @llm.portable.projection.packed_rows(%policy: index, %tag: index, %launch_rows: index, %rows: index, %K: index, %N: index, %B: index, %row_origin: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %packed: buffer, %weight: view<[%B]xi8>, %output: buffer)
+
+template.decl @llm.portable.projection.launch(%tag: index, %packed: i1, %launch_rows: index, %rows: index, %K: index, %N: index, %B: index, %row_origin: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer)
+
+// The existing tiled kernel consumes an unshifted, dynamic active prefix.
+// Static and sliced packets keep the portable row consumer.
+template.def<@llm.portable.projection.packed_rows> priority(10) @llm_portable_canonical_prefix(%policy: index, %tag: index, %launch_rows: index, %rows: index, %K: index, %N: index, %B: index, %row_origin: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %packed: buffer, %weight: view<[%B]xi8>, %output: buffer) where [eq(%policy, 1), range(%rows, 32, 512), eq(%launch_rows, %rows), eq(%row_origin, 0), eq(%fixed_count, -1), eq(%count_origin, 0)] {
+  %is_packed = scalar.constant true : i1
+  %mma, %stride = func.call pure @llm.portable.mma.admit(%rows, %K, %N, %tag, %B) : (index, index, index, index, index) -> (i1, offset)
+  scf.if %mma {
+    template.apply<@llm.portable.mma.macro_launch>(%rows, %K, %N, %tag, %stride, %B, %is_packed, %count, %packed, %weight, %output) : (index, index, index, index, offset, index, i1, buffer, buffer, view<[%B]xi8>, buffer)
+  } else {
+    template.apply<@llm.portable.projection.launch>(%tag, %is_packed, %launch_rows, %rows, %K, %N, %B, %row_origin, %fixed_count, %count_origin, %count, %packed, %weight, %output) : (index, i1, index, index, index, index, index, index, i32, offset, buffer, buffer, view<[%B]xi8>, buffer)
+  }
+  template.return
+}
+
+template.decl @llm.platform.projection.bulk_mma(%policy: index, %weight_tag: index, %launch_rows: index, %row_capacity: index, %input_width: index, %output_width: index, %weight_bytes: index, %row_origin: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %packed: buffer, %weight: view<[%weight_bytes]xi8>, %output: buffer) -> (i1)
+
+template.def<@llm.platform.projection.bulk_mma> priority(10) @llm_portable_bulk_mma(%policy: index, %weight_tag: index, %launch_rows: index, %row_capacity: index, %input_width: index, %output_width: index, %weight_bytes: index, %row_origin: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %packed: buffer, %weight: view<[%weight_bytes]xi8>, %output: buffer) -> (i1) where [eq(%policy, 1), range(%row_capacity, 32, 512), eq(%launch_rows, %row_capacity), eq(%row_origin, 0), eq(%fixed_count, -1), eq(%count_origin, 0), range(%input_width, 16, 65536), multiple_of(%input_width, 16), range(%output_width, 64, 262208)] {
+  %mma, %stride = func.call pure @llm.portable.mma.admit(%row_capacity, %input_width, %output_width, %weight_tag, %weight_bytes) : (index, index, index, index, index) -> (i1, offset)
+  scf.if %mma {
+    %packed_input = scalar.constant true : i1
+    template.apply<@llm.portable.mma.macro_launch>(%row_capacity, %input_width, %output_width, %weight_tag, %stride, %weight_bytes, %packed_input, %count, %packed, %weight, %output) : (index, index, index, index, offset, index, i1, buffer, buffer, view<[%weight_bytes]xi8>, buffer)
+  }
+  template.return %mma : i1
+}

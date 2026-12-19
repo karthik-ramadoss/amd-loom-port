@@ -11,25 +11,13 @@ config.decl @loom_port.dflash.verification_rows : index
 
 config.decl @qwen38.packet_capacity : index
 
-config.decl @qwen.model.gdn_qkv_row_bytes : index
-
-config.decl @qwen.model.gdn_gate_row_bytes : index
-
-config.decl @loom_port.model.layer_count : index
-
-config.decl @loom_port.model.attention_layer_count : index
-
 func.decl @qwen38_packet_selection_origin(%capacity: index) -> (offset)
-
-func.decl pure @loom_port.config.layer_route(%slot: index) -> (index, index, index)
 
 command.decl @loom_port.qwen.model_body(%tokens: index, %tap_enabled: index, %verification_width: index) launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %rows: buffer, %resident_arena: buffer, %input: buffer, %spec_epoch: buffer, %spec_rows: buffer, %transition_capture: buffer)
 
 command.decl @loom_port.qwen.head(%tokens: index, %outputs: index) launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %selected_ids: buffer)
 
 command.decl @loom_port.qwen.verify_head(%tokens: index) launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %selected_ids: buffer)
-
-command.decl @qwen38_gdn_commit_layer(%span_capacity: index, %token_capacity: index, %layer: index, %ordinal: index) launch(%parameters: buffer, %capture: buffer, %replay: buffer, %rows: buffer, %state: buffer)
 
 kernel.decl @qwen08_publish_selected_ids(%output_capacity: index) launch(%epoch: buffer, %private_ids: buffer, %output: buffer)
 
@@ -136,23 +124,23 @@ command.def public @loom_port.dflash.target() launch(%parameters: buffer, %resid
   command.return
 }
 
+template.decl @loom_port.dflash.verification_capture(%width: index, %residual: buffer) -> (buffer)
+
+template.def<@loom_port.dflash.verification_capture> @llm_dflash_no_capture(%width: index, %residual: buffer) -> (buffer) {
+  template.return %residual : buffer
+}
+
+template.decl @loom_port.dflash.commit_target(%width: index, %parameters: buffer, %capture: buffer, %replay: buffer, %rows: buffer, %state: buffer)
+
+template.def<@loom_port.dflash.commit_target> @llm_dflash_commit_attention(%width: index, %parameters: buffer, %capture: buffer, %replay: buffer, %rows: buffer, %state: buffer) {
+  template.return
+}
+
 command.def public @loom_port.dflash.verify() launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %rows: buffer, %state: buffer, %input: buffer, %accepted: buffer, %results: buffer) {
   %width = config.get @loom_port.dflash.verification_rows : index
   %packet = config.get @qwen38.packet_capacity : index
-  %layers = config.get @loom_port.model.layer_count : index
-  %attention = config.get @loom_port.model.attention_layer_count : index
-  %recurrent = index.sub %layers, %attention : index
   %zero = index.constant 0 : index
-  %one = index.constant 1 : index
-  %two = index.constant 2 : index
-  %qkv_bytes = config.get @qwen.model.gdn_qkv_row_bytes : index
-  %gate_bytes = config.get @qwen.model.gdn_gate_row_bytes : index
-  %gate_pair = index.mul %gate_bytes, %two : index
-  %row_bytes = index.add %qkv_bytes, %gate_pair : index
-  %stride = index.cast %row_bytes : index to offset
-  %captured_rows = index.mul %width, %recurrent : index
-  %capture_bytes = index.scale %captured_rows, %stride : index, offset -> offset
-  %capture = buffer.alloca<global> align(256) %capture_bytes : buffer
+  %capture = template.apply<@loom_port.dflash.verification_capture>(%width, %residual) : (index, buffer) -> (buffer)
   %word = index.constant 4 : offset
   %prediction_bytes = index.scale %width, %word : index, offset -> offset
   %predictions = buffer.alloca<global> align(256) %prediction_bytes : buffer
@@ -163,13 +151,7 @@ command.def public @loom_port.dflash.verify() launch(%parameters: buffer, %resid
   %replay = buffer.alloca<global> align(256) %replay_bytes : buffer
   command.launch @loom_port.dflash.target_body[%width, %width](%parameters, %residual, %epoch, %rows, %state, %input, %capture, %predictions) : [index, index](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   kernel.launch @qwen38_accept_spans(%zero, %width, %width, %packet, %epoch, %input, %predictions, %accepted, %replay, %results) : (index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer)
-  scf.for %slot = [%zero to %layers step %one] unroll {
-    %kind, %layer, %ordinal = func.call pure @loom_port.config.layer_route(%slot) : (index) -> (index, index, index)
-    %is_gdn = index.cmp ne, %kind, %zero : index
-    scf.if %is_gdn {
-      command.launch @qwen38_gdn_commit_layer[%one, %width, %layer, %ordinal](%parameters, %capture, %replay, %rows, %state) : [index, index, index, index](buffer, buffer, buffer, buffer, buffer)
-    }
-  }
+  template.apply<@loom_port.dflash.commit_target>(%width, %parameters, %capture, %replay, %rows, %state) : (index, buffer, buffer, buffer, buffer, buffer)
   command.return
 }
 

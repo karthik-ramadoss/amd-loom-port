@@ -1,5 +1,23 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
+
+config.def @llm.platform.experts.portable_math = 0 : index
+
+func.def public inline @llm.experts.accumulate_product(%lhs: f32, %rhs: f32, %accumulator: f32) -> (f32) {
+  %mode = config.get @llm.platform.experts.portable_math : index
+  %zero = index.constant 0 : index
+  %portable = index.cmp ne, %mode, %zero : index
+  %result = scf.if %portable -> (f32) {
+    %product = scalar.mulf %lhs, %rhs : f32
+    %sum = scalar.addf %product, %accumulator : f32
+    scf.yield %sum : f32
+  } else {
+    %fused = scalar.fmaf %lhs, %rhs, %accumulator : f32
+    scf.yield %fused : f32
+  }
+  func.return %result : f32
+}
+
 func.decl @ggml_iq2_row_values32(%tag: index, %weight: buffer, %row_origin: offset, %group: index) -> (vector<32xf32>)
 
 func.decl pure @ggml_ultralow_geometry(%tag: index) -> (index, offset)
@@ -101,9 +119,15 @@ func.def public pure inline @llm.experts.encoding_block(%tag: index) -> (index, 
   %mxfp4 = index.constant 39 : index
   %is_mxfp4 = index.cmp eq, %tag, %mxfp4 : index
   %mxfp4_bytes = index.constant 17 : index
+  %nvfp4 = index.constant 40 : index
+  %is_nvfp4 = index.cmp eq, %tag, %nvfp4 : index
+  %nvfp4_values = index.constant 64 : index
+  %nvfp4_bytes = index.constant 36 : index
   %width = scf.select %is_mxfp4, %v32, %block_width : index
   %stride = scf.select %is_mxfp4, %mxfp4_bytes, %block_bytes : index
-  func.return %width, %stride : index, index
+  %selected_width = scf.select %is_nvfp4, %nvfp4_values, %width : index
+  %selected_stride = scf.select %is_nvfp4, %nvfp4_bytes, %stride : index
+  func.return %selected_width, %selected_stride : index, index
 }
 
 func.def public pure inline @llm.experts.row_bytes(%tag: index, %width: index) -> (offset) {
@@ -211,6 +235,13 @@ template.def<@llm.experts.group_dot32> device @llm_experts_q5_group_dot32(%tag: 
   template.return %result : f32
 }
 
+template.decl @llm.experts.combine_q6_halves(%high: f32, %scale: f32, %low: f32) -> (f32)
+
+template.def<@llm.experts.combine_q6_halves> device @llm_experts_combine_q6_halves(%high: f32, %scale: f32, %low: f32) -> (f32) {
+  %combined = func.call @llm.experts.accumulate_product(%high, %scale, %low) : (f32, f32, f32) -> (f32)
+  template.return %combined : f32
+}
+
 template.def<@llm.experts.group_dot32> device @llm_experts_q6_group_dot32(%tag: index, %weight: buffer, %row_origin: offset, %group32: index, %activation_codes: vector<32xi8>, %activation_scale: f32, %raw_activation_sum: f32) -> (f32) where [eq(%tag, 14)] {
   %block_bytes = index.constant 210 : offset
   %eight = index.constant 8 : index
@@ -219,7 +250,7 @@ template.def<@llm.experts.group_dot32> device @llm_experts_q6_group_dot32(%tag: 
   %block_add = index.scale %block, %block_bytes : index, offset -> offset
   %origin = index.add %row_origin, %block_add : offset
   %codes, %scale, %other = func.call @llm.experts.q6_codes(%weight, %origin, %group) : (buffer, offset, index) -> (vector<32xi8>, f32, f32)
-  // Q6 has two independent16-value scales and the original explicit FMA.
+  // Q6 has two independent 16-value scales.
   %wlo = vector.slice %codes[0] : vector<32xi8> -> vector<16xi8>
   %whi = vector.slice %codes[16] : vector<32xi8> -> vector<16xi8>
   %xlo = vector.slice %activation_codes[0] : vector<32xi8> -> vector<16xi8>
@@ -229,7 +260,7 @@ template.def<@llm.experts.group_dot32> device @llm_experts_q6_group_dot32(%tag: 
   %flo = scalar.sitofp %ilo : i32 to f32
   %fhi = scalar.sitofp %ihi : i32 to f32
   %low = scalar.mulf %flo, %scale : f32
-  %combined = scalar.fmaf %fhi, %other, %low : f32
+  %combined = template.apply<@llm.experts.combine_q6_halves>(%fhi, %other, %low) : (f32, f32, f32) -> (f32)
   %result = scalar.mulf %combined, %activation_scale : f32
   template.return %result : f32
 }

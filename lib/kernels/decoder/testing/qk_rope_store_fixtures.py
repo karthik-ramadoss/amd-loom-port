@@ -22,6 +22,7 @@ class Case:
     tied_values: bool = False
     paged: bool = True
     paired: bool = False
+    frequency_factor: float = 32.0
 
 
 def f32(value):
@@ -33,7 +34,7 @@ def rms(row):
     return [f32(value * inverse) for value in row]
 
 
-def rotate(row, position, mode, step, query):
+def rotate(row, position, mode, step, query, factor):
     h = len(row)
     half = h // 2
     rotated_pairs = half // 2 if mode == 4 else half
@@ -52,6 +53,8 @@ def rotate(row, position, mode, step, query):
             frequency *= 1 - ramp * (1 - 1 / 32)
             amplitude = 1.125
         phase = position * frequency
+        if mode == 12:
+            phase /= factor
         result = value * math.cos(phase) + (1 if upper else -1) * other * math.sin(
             phase
         )
@@ -86,12 +89,17 @@ def normalized(raw, weights, mode, head, h):
     return [f32(value * weight) for value, weight in zip(rms(raw), weights)]
 
 
-def prepare(raw, weights, mode, head, position, step, query):
+def prepare(raw, weights, mode, head, position, step, query, factor):
     if mode == 9:
-        rotated = rotate(raw, position, mode, step, query)
+        rotated = rotate(raw, position, mode, step, query, factor)
         return normalized(rotated, weights, mode, head, len(raw))
     return rotate(
-        normalized(raw, weights, mode, head, len(raw)), position, mode, step, query
+        normalized(raw, weights, mode, head, len(raw)),
+        position,
+        mode,
+        step,
+        query,
+        factor,
     )
 
 
@@ -143,8 +151,10 @@ def emit_case(case):
     arena = value_origin + physical_capacity * stride + 16
     step = f32(-2 * math.log(10000.0) / h)
     active = (
-        min(case.epoch_count, capacity - case.base)
-        if 0 < case.epoch_count <= rows and 0 <= case.base < capacity
+        min(rows, case.epoch_count, capacity - case.base)
+        if 0 < case.epoch_count
+        and (mode == 12 or case.epoch_count <= rows)
+        and 0 <= case.base < capacity
         else 0
     )
     q = projection(rows * qw, qw, active, 1)
@@ -164,7 +174,7 @@ def emit_case(case):
         ("kp", kp, "f", 0),
         ("vp", vp, "f", 0),
     ]
-    q_expected = [0.0] * (rows * qw)
+    q_expected = [47.0 if mode == 12 else 0.0] * (rows * qw)
     stores = []
     for row in range(active):
         position = case.base + row
@@ -173,11 +183,27 @@ def emit_case(case):
         for head in range(qh):
             start = row * qw + head * h
             q_expected[start : start + h] = prepare(
-                q[start : start + h], qp, mode, head, position, step, True
+                q[start : start + h],
+                qp,
+                mode,
+                head,
+                position,
+                step,
+                True,
+                case.frequency_factor,
             )
         for head in range(kh):
             start = row * kw + head * h
-            key += prepare(k[start : start + h], kp, mode, head, position, step, False)
+            key += prepare(
+                k[start : start + h],
+                kp,
+                mode,
+                head,
+                position,
+                step,
+                False,
+                case.frequency_factor,
+            )
             values = v[start : start + h]
             if mode == 0 and 0 < case.count <= rows and row < case.count:
                 values = normalized(values, vp, mode, head, h)
@@ -225,7 +251,7 @@ def emit_case(case):
     for key, value in (
         ("step", step),
         ("epsilon", 1e-5),
-        ("factor", 32.0),
+        ("factor", case.frequency_factor),
         ("low", 8.0),
         ("high", 18.0),
         ("amplitude", 1.125),
@@ -342,6 +368,9 @@ def main():
         Case("neox_post_norm_h128", 128, 9, 3, 2, 2, 63),
         Case("yarn_h128", 128, 2, 3, 2, 2, 63),
         Case("adjacent_h128", 128, 3, 3, 2, 2, 63),
+        Case("factored_h256_global", 256, 12, 1, 1, 1, 65),
+        Case("factored_h256_local_clamped", 256, 12, 1, 3, 3, 63, frequency_factor=1.0),
+        Case("factored_h256_empty", 256, 12, 1, 0, 0, 65),
         Case("padded_h256_partial", 256, 4, 3, 2, 2, 63),
         Case("padded_h512_partial_tied", 512, 4, 3, 2, 2, 63, tied_values=True),
     ]

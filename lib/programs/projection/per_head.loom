@@ -42,6 +42,7 @@ template.def<@llm.projection.per_head_impl> @llm_per_head_impl(%rows: index, %he
     12 = (%one),
     13 = (%one),
     14 = (%one),
+    17 = (%one),
     20 = (%one),
     30 = (%one)
   } default(%zero) : index

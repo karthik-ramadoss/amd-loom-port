@@ -124,7 +124,7 @@ func.def public @loom_port.speculation.epoch_once(%control_state: buffer, %mixed
     %verify_stage = scalar.addi %warm_stage, %shape_count : i32
     %completion = func.call @execute_7(%verify_stage, %residual, %metadata, %origins, %state, %tokens, %committed, %results) : (i32, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i64)
     %count = scalar.extui %span_count : i32 to i64
-    %record_bytes = scalar.constant 40 : i64
+    %record_bytes = scalar.constant 72 : i64
     %record_length = scalar.muli %count, %record_bytes : i64
     %tagged = scalar.cmpi eq, %feedback_slot, %c2 : i32
     %length = scf.if %tagged -> (i64) {

@@ -62,6 +62,11 @@ ModelDescriptor Read(const GgufCatalog &catalog) {
     l.Fail("unsupported Qwen4Exp Hadamard expert rotation or symmetric Q2_0");
   if (catalog.architecture != "qwen4exp")
     l.Fail("expected qwen4exp architecture");
+  if (std::any_of(catalog.tensors.begin(), catalog.tensors.end(),
+                  [](const auto &t) {
+                    return t.storage_type >= 147 && t.storage_type <= 149;
+                  }))
+    l.Fail("unsupported Agention pair-trellis and Hadamard experts");
   ModelDescriptor m;
   m.family = catalog.architecture;
   m.name = catalog.name;
@@ -182,10 +187,18 @@ ModelDescriptor Read(const GgufCatalog &catalog) {
       l.Fail("PLE table extent overflow");
   }
   const auto *ple_table = FindTensor(catalog, "per_layer_token_embd.weight");
-  if (!ple_table || ple_table->rank != 2 ||
-      ple_table->normalized_extents[1] < int64_t(table_rows) ||
-      uint64_t(ple_table->normalized_extents[1]) > internal::kDimensionLimit)
-    l.Fail("PLE physical table does not contain every logical hash row");
+  const auto required_rows = std::to_string(table_rows);
+  if (!ple_table)
+    l.Fail("missing per_layer_token_embd.weight for PLE (" + required_rows +
+           " logical hash rows required in the checkpoint)");
+  if (ple_table->rank != 2)
+    l.Fail("per_layer_token_embd.weight must have rank 2 for PLE");
+  if (ple_table->normalized_extents[1] < int64_t(table_rows))
+    l.Fail("PLE per_layer_token_embd.weight has " +
+           std::to_string(ple_table->normalized_extents[1]) +
+           " physical rows, but the hash ranges require " + required_rows);
+  if (uint64_t(ple_table->normalized_extents[1]) > internal::kDimensionLimit)
+    l.Fail("PLE physical row count exceeds the catalog dimension limit");
   f.ple_logical_rows = table_rows;
   f.ple_table_rows = uint64_t(ple_table->normalized_extents[1]);
   if (f.ple_reset_id >= m.vocabulary_size ||
@@ -233,25 +246,42 @@ ModelDescriptor Read(const GgufCatalog &catalog) {
                     std::initializer_list<uint64_t> shape,
                     std::initializer_list<uint32_t> tags) {
       b.Bind(d.tensors, role, suffix, shape, tags, i);
+      const auto &weight = d.tensors.back().tensor;
+      if (weight.storage_type == 40) {
+        // The BF16 route uses block-local scales. W4A4 sidecars also
+        // require an outer weight scale and calibrated FP4 activations.
+        const auto stem = weight.name.substr(
+            0, weight.name.size() - std::string_view(".weight").size());
+        if (FindTensor(catalog, stem + ".scale") ||
+            FindTensor(catalog, stem + ".input_scale"))
+          l.Fail("unsupported NVFP4 expert scale sidecars: " + stem);
+      }
     };
     bind("expert_router", "ffn_gate_inp.weight", {E, experts.expert_count},
          {0});
     bind("expert_gate", "ffn_gate_exps.weight",
          {E, experts.feed_forward_width, experts.expert_count},
-         {2, 8, 10, 12, 13, 14, 16, 17, 18, 19, 21, 22, 23, 29, 39, 42});
+         {2, 8, 10, 12, 13, 14, 16, 17, 18, 19, 21, 22, 23, 29, 39, 40, 42});
     bind("expert_up", "ffn_up_exps.weight",
          {E, experts.feed_forward_width, experts.expert_count},
-         {2, 8, 10, 12, 13, 14, 16, 17, 18, 19, 21, 22, 23, 29, 39, 42});
+         {2, 8, 10, 12, 13, 14, 16, 17, 18, 19, 21, 22, 23, 29, 39, 40, 42});
     bind("expert_down", "ffn_down_exps.weight",
          {experts.feed_forward_width, E, experts.expert_count},
-         {2, 7, 8, 10, 12, 13, 14, 16, 17, 18, 19, 21, 22, 29, 39, 42});
+         {2, 7, 8, 10, 12, 13, 14, 16, 17, 18, 19, 21, 22, 29, 39, 40, 42});
     bind("shared_gate", "ffn_gate_shexp.weight",
          {E, experts.shared_feed_forward_width}, {2, 8, 12, 13, 14});
     bind("shared_up", "ffn_up_shexp.weight",
          {E, experts.shared_feed_forward_width}, {2, 8, 12, 13, 14});
     bind("shared_down", "ffn_down_shexp.weight",
          {experts.shared_feed_forward_width, E}, {2, 8, 12, 13, 14});
-    bind("shared_router", "ffn_gate_inp_shexp.weight", {E}, {0});
+    // The shared router emits one logit. A one-row F32 matrix has the
+    // same layout as the vector consumed by the router.
+    const auto *shared_router = FindTensor(
+        catalog, "blk." + std::to_string(i) + ".ffn_gate_inp_shexp.weight");
+    if (shared_router && shared_router->rank == 2)
+      bind("shared_router", "ffn_gate_inp_shexp.weight", {E, 1}, {0});
+    else
+      bind("shared_router", "ffn_gate_inp_shexp.weight", {E}, {0});
     for (const auto *branch : {"attn", "ffn"}) {
       const auto stem = std::string("hc_") + branch;
       bind((stem + "_norm").c_str(), (stem + "_norm.weight").c_str(), {R}, {0});

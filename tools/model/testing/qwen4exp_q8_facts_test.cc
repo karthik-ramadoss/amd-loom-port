@@ -73,6 +73,21 @@ TEST(Qwen4ExpQ8Facts, ActiveTrunkUsesExactShardedBindingsAndGeometry) {
   ASSERT_NE(ple, configuration.parameters.end());
   EXPECT_EQ(ple->source_asset, "ple");
   EXPECT_EQ(ple->tensor.storage_type, 8u);
+  // Missing or truncated PLE cannot provide every logical hash row.
+  auto incomplete = catalogs.merged;
+  const auto table = std::find_if(
+      incomplete.tensors.begin(), incomplete.tensors.end(),
+      [](const auto &t) { return t.name == "per_layer_token_embd.weight"; });
+  ASSERT_NE(table, incomplete.tensors.end());
+  table->normalized_extents[1] = model.qwen4exp->ple_logical_rows - 1;
+  ModelDescriptor rejected;
+  EXPECT_FALSE(ReadQwen4ExpDescriptor(incomplete, &rejected, &error));
+  EXPECT_NE(error.find("physical rows, but the hash ranges require"),
+            std::string::npos);
+  incomplete.tensors.erase(table);
+  EXPECT_FALSE(ReadQwen4ExpDescriptor(incomplete, &rejected, &error));
+  EXPECT_NE(error.find("missing per_layer_token_embd.weight for PLE"),
+            std::string::npos);
   EXPECT_EQ(std::count_if(configuration.parameters.begin(),
                           configuration.parameters.end(),
                           [](const auto &p) {
@@ -147,6 +162,27 @@ TEST(Qwen4ExpQ8Facts, ActiveTrunkUsesExactShardedBindingsAndGeometry) {
                 std::string::npos);
     }
   }
+  {
+    auto catalog = catalogs.merged;
+    auto router = std::find_if(
+        catalog.tensors.begin(), catalog.tensors.end(), [](const auto &entry) {
+          return entry.name == "blk.0.ffn_gate_inp_shexp.weight";
+        });
+    ASSERT_NE(router, catalog.tensors.end());
+    router->rank = 2;
+    ModelDescriptor variant;
+    ASSERT_TRUE(ReadQwen4ExpDescriptor(catalog, &variant, &error)) << error;
+    ASSERT_TRUE(
+        ResolveQwen4ExpVocabulary(first.get(), catalog, &variant, &error))
+        << error;
+    ConfigurationFacts facts;
+    ASSERT_TRUE(
+        EmitQwen4ExpConfiguration(variant, "primary", settings, &facts, &error))
+        << error;
+    router->normalized_extents[1] = 2;
+    EXPECT_FALSE(ReadQwen4ExpDescriptor(catalog, &variant, &error));
+    EXPECT_NE(error.find("tensor logical shape mismatch"), std::string::npos);
+  }
   struct LayerStorageCase {
     const char *tensor;
     const char *role;
@@ -154,9 +190,9 @@ TEST(Qwen4ExpQ8Facts, ActiveTrunkUsesExactShardedBindingsAndGeometry) {
     size_t layer = 0;
   };
   for (const auto &test : std::vector<LayerStorageCase>{
-           {"blk.0.ffn_gate_exps.weight", "expert_gate", {2, 14, 23}},
-           {"blk.0.ffn_up_exps.weight", "expert_up", {2, 14, 23}},
-           {"blk.0.ffn_down_exps.weight", "expert_down", {2, 12, 13, 14}},
+           {"blk.0.ffn_gate_exps.weight", "expert_gate", {2, 14, 23, 40}},
+           {"blk.0.ffn_up_exps.weight", "expert_up", {2, 14, 23, 40}},
+           {"blk.0.ffn_down_exps.weight", "expert_down", {2, 12, 13, 14, 40}},
            {"blk.0.ffn_gate_shexp.weight", "shared_gate", {12, 13}},
            {"blk.0.ffn_up_shexp.weight", "shared_up", {12, 13}},
            {"blk.0.ffn_down_shexp.weight", "shared_down", {12, 13, 14}},
@@ -200,6 +236,28 @@ TEST(Qwen4ExpQ8Facts, ActiveTrunkUsesExactShardedBindingsAndGeometry) {
           tag, extents[0], extents[1] * (tensor->rank == 3 ? extents[2] : 1),
           &tensor->byte_size));
       ModelDescriptor variant;
+      if (tag == 40) {
+        auto malformed = catalog;
+        auto &short_tensor =
+            malformed.tensors[tensor - catalog.tensors.begin()];
+        --short_tensor.byte_size;
+        EXPECT_FALSE(ReadQwen4ExpDescriptor(malformed, &variant, &error));
+        EXPECT_NE(error.find("tensor encoded extent mismatch"),
+                  std::string::npos);
+        const auto stem = tensor->name.substr(
+            0, tensor->name.size() - std::string_view(".weight").size());
+        for (const char *suffix : {".scale", ".input_scale"}) {
+          auto scaled = catalog;
+          TensorRecord sidecar;
+          sidecar.name = stem + suffix;
+          sidecar.rank = 1;
+          sidecar.normalized_extents = {extents[2], 1, 1, 1};
+          sidecar.byte_size = extents[2] * sizeof(float);
+          scaled.tensors.push_back(sidecar);
+          EXPECT_FALSE(ReadQwen4ExpDescriptor(scaled, &variant, &error));
+          EXPECT_EQ(error, "unsupported NVFP4 expert scale sidecars: " + stem);
+        }
+      }
       ASSERT_TRUE(ReadQwen4ExpDescriptor(catalog, &variant, &error)) << error;
       const auto &bindings =
           test.layer == variant.layers.size()

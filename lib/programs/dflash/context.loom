@@ -38,6 +38,24 @@ template.decl @llm.projection.dense(%arithmetic: index, %capacity: index, %input
 
 kernel.decl @qwen38_dflash_copy_features(%capacity: index) launch(%capacity_value: index, %epoch: buffer, %residual: buffer, %compact: buffer)
 
+template.decl @llm.projection.policy_rows(%policy: index, %rows: index, %features: index, %hidden: index, %tag: index, %bytes: index, %count: buffer, %input: buffer, %weight: view<[%bytes]xi8>, %output: buffer)
+
+template.decl @loom_port.dflash.project_features(%rows: index, %features: index, %hidden: index, %tag: index, %bytes: index, %count: buffer, %input: buffer, %weight: view<[%bytes]xi8>, %output: buffer)
+
+template.def<@loom_port.dflash.project_features> @llm_dflash_project_features(%rows: index, %features: index, %hidden: index, %tag: index, %bytes: index, %count: buffer, %input: buffer, %weight: view<[%bytes]xi8>, %output: buffer) where [range(%features, 1, 32768)] {
+  %matrix = index.constant 1 : index
+  template.apply<@llm.projection.dense>(%matrix, %rows, %features, %hidden, %tag, %bytes, %count, %input, %weight, %output) : (index, index, index, index, index, index, buffer, buffer, view<[%bytes]xi8>, buffer)
+  template.return
+}
+
+// Wider feature concatenations exceed the scaled-F16 matrix contract. The
+// canonical packed projection admits another range of complete K blocks.
+template.def<@loom_port.dflash.project_features> @llm_dflash_project_wide_features(%rows: index, %features: index, %hidden: index, %tag: index, %bytes: index, %count: buffer, %input: buffer, %weight: view<[%bytes]xi8>, %output: buffer) where [range(%features, 32769, 36864)] {
+  %canonical = index.constant 1 : index
+  template.apply<@llm.projection.policy_rows>(%canonical, %rows, %features, %hidden, %tag, %bytes, %count, %input, %weight, %output) : (index, index, index, index, index, index, buffer, buffer, view<[%bytes]xi8>, buffer)
+  template.return
+}
+
 kernel.decl @qwen38_dflash_norm(%rows: index) launch(%rows_value: index, %count: buffer, %input: buffer, %weight: buffer, %output: buffer)
 
 kernel.decl @qwen38_dflash_context_prepare(%tokens: index, %spans: index) launch(%capacity: index, %epoch: buffer, %rows: buffer, %layer_origin: offset, %key: buffer, %value: buffer, %weight: buffer, %cache: buffer)
@@ -77,7 +95,7 @@ command.def public @loom_port.dflash.warm() launch(%parameters: buffer, %residua
   %fc_bytes = config.get @loom_port.dflash.fc.weight.bytes : index
   %fc = command.parameter %parameters, "fc.weight" : view<[%fc_bytes]xi8>
   %norm = command.parameter %parameters, "enc.output_norm.weight" : view<[%hidden]xf32>
-  template.apply<@llm.projection.dense>(%one, %tokens, %feature_width, %hidden, %fc_tag, %fc_bytes, %epoch, %features, %fc, %projected) : (index, index, index, index, index, index, buffer, buffer, view<[%fc_bytes]xi8>, buffer)
+  template.apply<@loom_port.dflash.project_features>(%tokens, %feature_width, %hidden, %fc_tag, %fc_bytes, %epoch, %features, %fc, %projected) : (index, index, index, index, index, buffer, buffer, view<[%fc_bytes]xi8>, buffer)
   kernel.launch @qwen38_dflash_norm[%tokens](%tokens, %epoch, %projected, %norm, %normalized) : [index](index, buffer, buffer, view<[%hidden]xf32>, buffer)
   %layers = config.get @loom_port.dflash.layer_count : index
   scf.for %layer = [%zero to %layers step %one] unroll {

@@ -215,3 +215,50 @@ check.scenario @f32_rows_spark {
   }
   check.return
 }
+
+kernel.decl @llm.projection.raw_singleton(%columns: index) launch(%input_width: index, %output_width: index, %bf16: i1, %fixed_count: i32, %count_origin: offset, %count: buffer, %input: buffer, %weight: buffer, %output: buffer)
+
+func.def @f32.init_narrow(%input: buffer, %weight: buffer, %count: buffer) {
+  %rows = index.constant 1 : index
+  %width = index.constant 2048 : index
+  %columns = index.constant 33 : index
+  %active = scalar.constant 1 : i32
+  func.call @f32.init(%rows, %width, %columns, %active, %input, %weight, %count) : (index, index, index, i32, buffer, buffer, buffer)
+  func.return
+}
+
+command.def @f32.actual_narrow() launch(%input: buffer, %weight: buffer, %count: buffer, %output: buffer) {
+  %width = index.constant 2048 : index
+  %columns = index.constant 33 : index
+  %dynamic = scalar.constant -1 : i32
+  %bf16 = scalar.constant false : i1
+  %origin = index.constant 0 : offset
+  kernel.launch @llm.projection.raw_singleton[%columns](%width, %columns, %bf16, %dynamic, %origin, %count, %input, %weight, %output) : [index](index, index, i1, i32, offset, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+func.def @f32.expected_narrow(%input: buffer, %weight: buffer, %count: buffer, %output: buffer) {
+  %rows = index.constant 1 : index
+  %columns = index.constant 33 : index
+  %active = index.constant 1 : index
+  func.call @f32.expected(%rows, %columns, %active, %output) : (index, index, index, buffer)
+  func.return
+}
+
+check.scenario @f32_rows_narrow_singleton {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %input = check.generate.fill value(-77.0) : tensor<2048xf32>
+    %weight = check.generate.fill value(-33.0) : tensor<67584xf32>
+    %count = check.generate.fill value(-123) : tensor<3xi32>
+    %owner = check.generate.fill value(-555.0) : tensor<41xf32>
+    %output = check.tensor.view %owner offset(16) : tensor<41xf32> -> tensor<33xf32>
+    check.generate<@f32.init_narrow>(%input, %weight, %count) : (tensor<2048xf32>, tensor<67584xf32>, tensor<3xi32>) -> ()
+    check.compare<@f32.actual_narrow, @f32.expected_narrow>(%input, %weight, %count, %output) : (tensor<2048xf32>, tensor<67584xf32>, tensor<3xi32>, tensor<33xf32>) -> () {
+      check.expect.bitwise actual(%owner) expected(%owner) : tensor<41xf32>
+      check.expect.bitwise actual(%input) expected(%input) : tensor<2048xf32>
+      check.expect.bitwise actual(%weight) expected(%weight) : tensor<67584xf32>
+      check.expect.bitwise actual(%count) expected(%count) : tensor<3xi32>
+    }
+  }
+  check.return
+}

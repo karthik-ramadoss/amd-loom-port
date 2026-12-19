@@ -1,0 +1,117 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+target.decl @llm.platform.target.wave32
+
+func.decl @llm.convolution.shortconv3_control(%rows: index, %control_origin: offset, %count: buffer, %epoch: buffer) -> (i1, index, i1)
+
+template.decl @llm.platform.recurrent.shortconv3(%rows: index, %width: index, %weight_elements: index, %history_origin: offset, %control_origin: offset, %count: buffer, %epoch: buffer, %input: buffer, %weight: view<[%weight_elements]xf32>, %state: buffer, %output: buffer)
+
+func.def inline @llm.gfx11.shortconv3_sample(%rows: index, %width: index, %input: view<[%rows]x3x[%width]xf32>, %row: index, %channel: index) -> (f32) {
+  %b = view.load %input[%row, 0, %channel] : view<[%rows]x3x[%width]xf32> -> f32
+  %x = view.load %input[%row, 2, %channel] : view<[%rows]x3x[%width]xf32> -> f32
+  %sample = scalar.mulf %b, %x : f32
+  func.return %sample : f32
+}
+
+// A lane reuses its three taps and rolling samples for four adjacent rows.
+// Only row tile zero reads incoming history, so it can also publish the final
+// active samples without a second dispatch or inter-workgroup synchronization.
+kernel.def target(@llm.platform.target.wave32) @llm.gfx11.shortconv3_tiled(%rows: index, %width: index) {
+  %one = index.constant 1 : index
+  %three = index.constant 3 : index
+  %four = index.constant 4 : index
+  %threads = index.constant 64 : index
+  %rounded = index.add %rows, %three : index
+  %row_tiles = index.div %rounded, %four : index
+  %channel_tiles = index.div %width, %threads : index
+  kernel.launch.config workgroups(%channel_tiles, %row_tiles, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%rows: index, %width: index, %history_origin: offset, %control_origin: offset, %count: buffer, %epoch: buffer, %bcx: buffer, %weight: buffer, %state: buffer, %output: buffer) {
+  %zero = index.constant 0 : index
+  %origin = index.constant 0 : offset
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %four = index.constant 4 : index
+  %threads = index.constant 64 : index
+  %zero_f = scalar.constant 0.0 : f32
+  %tile = kernel.workgroup.id<y> : index
+  %block = kernel.workgroup.id<x> : index
+  %lane = kernel.workitem.id<x> : index
+  %ch0 = index.madd %block, %threads, %lane : index
+  %ch = index.assume %ch0 [lt(%ch0, %width)] : index
+  %start = index.mul %tile, %four : index
+  %end0 = index.add %start, %four : index
+  %end = index.min %end0, %rows : index
+  %valid, %length, %fresh = func.call @llm.convolution.shortconv3_control(%rows, %control_origin, %count, %epoch) : (index, offset, buffer, buffer) -> (i1, index, i1)
+  %input = buffer.view %bcx[%origin] : buffer -> view<[%rows]x3x[%width]xf32>
+  %weights = buffer.view %weight[%origin] : buffer -> view<[%width]x3xf32>
+  %history = buffer.view %state[%history_origin] : buffer -> view<2x[%width]xf32>
+  %out = buffer.view %output[%origin] : buffer -> view<[%rows]x[%width]xf32>
+  %first = index.cmp eq, %tile, %zero : index
+  %inside = index.cmp ult, %start, %length : index
+  %active = scalar.andi %valid, %inside : i1
+  %active_end = scf.if %active -> (index) {
+    %limit = index.min %end, %length : index
+    %prev2, %prev1 = scf.if %first -> (f32, f32) {
+      %old2, %old1 = scf.if %fresh -> (f32, f32) {
+        scf.yield %zero_f, %zero_f : f32, f32
+      } else {
+        %h0 = view.load %history[0, %ch] : view<2x[%width]xf32> -> f32
+        %h1 = view.load %history[1, %ch] : view<2x[%width]xf32> -> f32
+        scf.yield %h0, %h1 : f32, f32
+      }
+      scf.yield %old2, %old1 : f32, f32
+    } else {
+      %index2 = index.sub %start, %two : index
+      %index1 = index.sub %start, %one : index
+      %row2 = index.assume %index2 [lt(%index2, %rows)] : index
+      %row1 = index.assume %index1 [lt(%index1, %rows)] : index
+      %sample2 = func.call @llm.gfx11.shortconv3_sample(%rows, %width, %input, %row2, %ch) : (index, index, view<[%rows]x3x[%width]xf32>, index, index) -> (f32)
+      %sample1 = func.call @llm.gfx11.shortconv3_sample(%rows, %width, %input, %row1, %ch) : (index, index, view<[%rows]x3x[%width]xf32>, index, index) -> (f32)
+      scf.yield %sample2, %sample1 : f32, f32
+    }
+    %w0 = view.load %weights[%ch, 0] : view<[%width]x3xf32> -> f32
+    %w1 = view.load %weights[%ch, 1] : view<[%width]x3xf32> -> f32
+    %w2 = view.load %weights[%ch, 2] : view<[%width]x3xf32> -> f32
+    %tail2, %tail1 = scf.for %row0 = [%start to %limit step %one](%older = %prev2 : f32, %newer = %prev1 : f32) -> (f32, f32) {
+      %row = index.assume %row0 [lt(%row0, %rows)] : index
+      %sample = func.call @llm.gfx11.shortconv3_sample(%rows, %width, %input, %row, %ch) : (index, index, view<[%rows]x3x[%width]xf32>, index, index) -> (f32)
+      %c = view.load %input[%row, 1, %ch] : view<[%rows]x3x[%width]xf32> -> f32
+      %a0 = scalar.fmaf %w0, %older, %zero_f : f32
+      %a1 = scalar.fmaf %w1, %newer, %a0 : f32
+      %acc = scalar.fmaf %w2, %sample, %a1 : f32
+      %y = scalar.mulf %c, %acc : f32
+      view.store %y, %out[%row, %ch] : f32, view<[%rows]x[%width]xf32>
+      scf.yield %newer, %sample : f32, f32
+    }
+    scf.if %first {
+      %later = index.cmp ugt, %length, %limit : index
+      %last2, %last1 = scf.if %later -> (f32, f32) {
+        %index2 = index.sub %length, %two : index
+        %index1 = index.sub %length, %one : index
+        %row2 = index.assume %index2 [lt(%index2, %rows)] : index
+        %row1 = index.assume %index1 [lt(%index1, %rows)] : index
+        %sample2 = func.call @llm.gfx11.shortconv3_sample(%rows, %width, %input, %row2, %ch) : (index, index, view<[%rows]x3x[%width]xf32>, index, index) -> (f32)
+        %sample1 = func.call @llm.gfx11.shortconv3_sample(%rows, %width, %input, %row1, %ch) : (index, index, view<[%rows]x3x[%width]xf32>, index, index) -> (f32)
+        scf.yield %sample2, %sample1 : f32, f32
+      } else {
+        scf.yield %tail2, %tail1 : f32, f32
+      }
+      view.store %last2, %history[0, %ch] : f32, view<2x[%width]xf32>
+      view.store %last1, %history[1, %ch] : f32, view<2x[%width]xf32>
+    }
+    scf.yield %limit : index
+  } else {
+    scf.yield %start : index
+  }
+  scf.for %row0 = [%active_end to %end step %one] {
+    %row = index.assume %row0 [lt(%row0, %rows)] : index
+    view.store %zero_f, %out[%row, %ch] : f32, view<[%rows]x[%width]xf32>
+  }
+  kernel.return
+}
+
+template.def<@llm.platform.recurrent.shortconv3> priority(20) @llm.gfx11.shortconv3_launch(%rows: index, %width: index, %weight_elements: index, %history_origin: offset, %control_origin: offset, %count: buffer, %epoch: buffer, %input: buffer, %weight: view<[%weight_elements]xf32>, %state: buffer, %output: buffer) where [range(%rows, 1, 512), range(%width, 256, 8192), multiple_of(%width, 64)] {
+  kernel.launch @llm.gfx11.shortconv3_tiled[%rows, %width](%rows, %width, %history_origin, %control_origin, %count, %epoch, %input, %weight, %state, %output) : [index, index](index, index, offset, offset, buffer, buffer, buffer, view<[%weight_elements]xf32>, buffer, buffer)
+  template.return
+}

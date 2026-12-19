@@ -188,6 +188,11 @@ func.def @{name}.expected({arguments}) {{
 
 def emit(output, m256=False):
     shapes = (
+        # Wide rectangular prefill, including zero and partial counts.
+        (2, 2048, 2048, 128),
+        (8, 2048, 2048, 128),
+        (12, 2048, 2048, 128),
+        (12, 1024, 2048, 384),
         (8, 288, 288, 64),
         (8, 288, 768, 512),
         (8, 768, 288, 64),
@@ -195,7 +200,11 @@ def emit(output, m256=False):
         (6, 288, 272, 64),
         (2, 288, 300, 64),
         (8, 32, 17, 64),
+        (8, 64, 17, 64),
         (12, 4096, 2880, 64),
+        (14, 768, 129, 64),
+        (14, 2048, 129, 64),
+        (41, 384, 129, 64),
     )
     scaled_tail_shapes = (
         # Across the four promoted formats, cover the lower/upper row and
@@ -213,13 +222,29 @@ def emit(output, m256=False):
     short_counts = (2, 4, 7, 8, 15, 16)
     cases = (
         (
-            case(12, 4096, columns, 512, m256=True, residual=residual)
-            for columns in (2112, 2880)
+            case(
+                12,
+                4096,
+                columns,
+                512,
+                m256=True,
+                residual=residual,
+                small_batch_counts=(
+                    (511, 512) if columns == 2112 and not residual else ()
+                ),
+            )
+            for columns in (2112, 2880, 4096)
             for residual in (False, True)
         )
         if m256
         else itertools.chain(
             (case(*shape) for shape in shapes),
+            (case(14, 2048, 2048, 2, small_batch_counts=(1, 2)),),
+            (case(14, 8192, 2048, 512, small_batch_counts=(511, 512)),),
+            (
+                case(tag, 2048, 2048, 512, small_batch_counts=(0, 511, 512))
+                for tag in (1, 30)
+            ),
             (
                 case(
                     tag,

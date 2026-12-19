@@ -59,6 +59,10 @@ func.decl pure @llm.projection.rmsnorm_packet_eligible(%width: index) -> (i1)
 
 config.decl @llm.platform.normalization.post_add : index
 
+config.decl @llm.platform.normalization.portable_fusion : index
+
+func.decl pure @llm.rmsnorm.singleton_width_supported(%width: index) -> (i1)
+
 func.decl pure @loom_port.ffn.split_q8_input_eligible(%hidden: index, %ffn: index, %rows: index, %profile: index, %gate_tag: index, %up_tag: index, %down_tag: index, %gate_bytes: index, %up_bytes: index) -> (i1)
 
 func.def pure inline @loom_port.llama.post_add_enabled(%layer: index, %phase: index, %rows: index) -> (i1) {
@@ -82,7 +86,12 @@ func.def pure inline @loom_port.llama.post_add_enabled(%layer: index, %phase: in
   %supported = scalar.ori %decode_shape, %packet : i1
   %width_ok = func.call pure @llm.projection.rmsnorm_packet_eligible(%hidden) : (index) -> (i1)
   %shape = scalar.andi %supported, %width_ok : i1
-  %use = scalar.andi %feature, %shape : i1
+  %hardware_use = scalar.andi %feature, %shape : i1
+  %portable_mode = config.get @llm.platform.normalization.portable_fusion : index
+  %portable = index.cmp eq, %portable_mode, %one : index
+  %portable_width = func.call pure @llm.rmsnorm.singleton_width_supported(%hidden) : (index) -> (i1)
+  %portable_use = scalar.andi %portable, %portable_width : i1
+  %use = scalar.ori %hardware_use, %portable_use : i1
   func.return %use : i1
 }
 
@@ -136,15 +145,26 @@ command.def @loom_port.llama.ffn_post_add(%layer: index, %phase: index, %rows: i
     %elements = index.mul %rows, %hidden : index
     scf.if %promoted {
       %kind, %input, %input_scales = scf.if %use -> (index, buffer, buffer) {
+        %mode = config.get @llm.platform.normalization.portable_fusion : index
+        %scaled = index.cmp eq, %mode, %profile : index
         %half = index.constant 2 : offset
+        %word = index.constant 4 : offset
         %scale_pair = index.constant 8 : offset
-        %bytes = index.scale %elements, %half : index, offset -> offset
-        %scale_bytes = index.scale %rows, %scale_pair : index, offset -> offset
+        %element_bytes = scf.select %scaled, %half, %word : offset
+        %bytes = index.scale %elements, %element_bytes : index, offset -> offset
         %packet = buffer.alloca<global> align(256) %bytes : buffer
-        %scales = buffer.alloca<global> align(256) %scale_bytes : buffer
+        %scales = scf.if %scaled -> (buffer) {
+          %scale_bytes = index.scale %rows, %scale_pair : index, offset -> offset
+          %factors = buffer.alloca<global> align(256) %scale_bytes : buffer
+          scf.yield %factors : buffer
+        } else {
+          scf.yield %packet : buffer
+        }
         %packed_kind = index.constant 2 : index
-        kernel.launch @llm.rmsnorm.post_add_vector[%rows, %rows, %hidden, %epoch, %prefill](%rows, %rows, %hidden, %epoch, %prefill, %epsilon, %count, %phase, %control_origin, %control, %addend, %residual, %gamma, %packet, %scales) : [index, index, index, index, i1](index, index, index, index, i1, f32, buffer, index, offset, buffer, buffer, buffer, view<[%hidden]xf32>, buffer, buffer)
-        scf.yield %packed_kind, %packet, %scales : index, buffer, buffer
+        %normal_kind = index.constant 1 : index
+        %kind = scf.select %scaled, %packed_kind, %normal_kind : index
+        kernel.launch @llm.rmsnorm.post_add_vector[%rows, %rows, %hidden, %epoch, %scaled](%rows, %rows, %hidden, %epoch, %scaled, %epsilon, %count, %phase, %control_origin, %control, %addend, %residual, %gamma, %packet, %scales) : [index, index, index, index, i1](index, index, index, index, i1, f32, buffer, index, offset, buffer, buffer, buffer, view<[%hidden]xf32>, buffer, buffer)
+        scf.yield %kind, %packet, %scales : index, buffer, buffer
       } else {
         kernel.launch @llama32_attention_residual[%rows](%phase, %control_origin, %profile, %control, %addend, %residual) : [index](index, offset, index, buffer, buffer, buffer)
         scf.yield %profile, %residual, %residual : index, buffer, buffer

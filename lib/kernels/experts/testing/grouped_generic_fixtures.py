@@ -393,6 +393,11 @@ def main():
         (8, 1024, 512, 64, 8, (12, 12, 14), 5, "invalid"),
         (2, 512, 512, 32, 6, (12, 13, 14), 2, "dynamic"),
         (1, 3072, 512, 32, 4, (39, 14, 6), 1, "concentrated"),
+        # Two adjacent tiles share the final expert, with padding in the
+        # second tile and inactive tokens in the input packet.
+        (17, 1024, 512, 60, 8, (14, 12, 39), 13, "concentrated"),
+        # Seventy-two assignments give the second panel one live wave slice.
+        (17, 1024, 512, 64, 8, (39, 39, 39), 9, "concentrated"),
         (17, 2048, 1408, 60, 4, (12, 12, 6), 15, "invalid"),
         (17, 2048, 1408, 60, 4, (12, 12, 8), 15, "spread"),
         (17, 1024, 512, 64, 4, (13, 13, 13), 17, "spread"),

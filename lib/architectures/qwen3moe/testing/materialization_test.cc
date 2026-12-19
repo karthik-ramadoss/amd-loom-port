@@ -175,8 +175,9 @@ TEST(Qwen3MoeMaterialization, PublicEpochConsumesExpertsAndActualOutputPolicy) {
                                      : "llm.experts.indexed_down_w1_small";
         const char *swiglu = rows == 1 ? "llm.experts.indexed_swiglu_split_q8"
                                        : "llm.experts.indexed_swiglu_w2_small";
-        for (const char *kernel :
-             {"llm.experts.pack_split_q8_small", swiglu, down})
+        const char *pack = rows == 1 ? "llm.experts.pack_singleton_wave32"
+                                     : "llm.experts.pack_split_q8_small";
+        for (const char *kernel : {pack, swiglu, down})
           EXPECT_NE(text.find(std::string("kernel.launch @") + kernel + "["),
                     std::string::npos)
               << kernel;
@@ -208,10 +209,9 @@ TEST(Qwen3MoeMaterialization, PublicEpochConsumesExpertsAndActualOutputPolicy) {
         EXPECT_EQ(text.find("kernel.launch @llm.routing.softmax_topk[") !=
                       std::string::npos,
                   rows != 1 && rows != 512);
-        EXPECT_EQ(
-            text.find("kernel.launch @llm.routing.softmax_top8_pair_2048[") !=
-                std::string::npos,
-            rows == 512);
+        EXPECT_EQ(text.find("kernel.launch @llm.routing.softmax_top8_pair[") !=
+                      std::string::npos,
+                  rows == 512);
         EXPECT_EQ(
             text.find(
                 "kernel.launch @llm.routing.weighted_top8_grouped_2048[") !=

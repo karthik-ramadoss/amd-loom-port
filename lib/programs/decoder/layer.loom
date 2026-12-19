@@ -34,6 +34,17 @@ command.def @loom_port.decoder.layer(%layer: index, %phase: index, %rows: index,
   command.return
 }
 
+// The fused embedding publication has already produced layer zero's normalized
+// attention input. All later layer behavior remains in the ordinary path.
+template.decl @loom_port.decoder.first_prepared(%phase: index, %rows: index, %control_origin: offset, %parameters: buffer, %normalized: buffer, %residual: buffer, %epoch: buffer, %map: buffer, %cache: buffer, %count: buffer)
+
+template.def<@loom_port.decoder.first_prepared> priority(10) @loom_port_decoder_first_prepared(%phase: index, %rows: index, %control_origin: offset, %parameters: buffer, %normalized: buffer, %residual: buffer, %epoch: buffer, %map: buffer, %cache: buffer, %count: buffer) where [range(%rows, 1, 512), range(%phase, 0, 1)] {
+  %layer = index.constant 0 : index
+  %unpacked = scalar.constant false : i1
+  template.apply<@llm.decoder.attention_ffn_input>(%layer, %phase, %rows, %control_origin, %unpacked, %parameters, %normalized, %residual, %count, %epoch, %map, %cache) : (index, index, index, offset, i1, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  template.return
+}
+
 template.decl @llm.decoder.attention_ffn(%layer: index, %phase: index, %rows: index, %control_origin: offset, %parameters: buffer, %normalized: buffer, %residual: buffer, %count: buffer, %epoch: buffer, %map: buffer, %cache: buffer)
 
 template.decl @llm.decoder.attention_ffn_input(%layer: index, %phase: index, %rows: index, %control_origin: offset, %packed: i1, %parameters: buffer, %normalized: buffer, %residual: buffer, %count: buffer, %epoch: buffer, %map: buffer, %cache: buffer)

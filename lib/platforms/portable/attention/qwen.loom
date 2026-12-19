@@ -1,0 +1,163 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+target.decl @llm.platform.target.wave32
+
+config.decl @loom_port.model.head_size : index
+
+config.decl @loom_port.model.query_heads : index
+
+config.decl @loom_port.model.kv_heads : index
+
+config.decl @loom_port.model.query_size : index
+
+config.decl @loom_port.model.attention_scale : f32
+
+config.decl @loom_port.attention.cache_capacity : index
+
+config.decl @loom_port.attention.pool_capacity : index
+
+config.decl @qwen.model.kv_plane_token_bytes : index
+
+func.decl @qwen38_span_active(%epoch: buffer, %span: index) -> (i1)
+
+func.decl @qwen38_span_binding(%epoch: buffer, %span: index) -> (offset, index, index)
+
+func.decl @qwen38_row_kv_origin(%rows: buffer, %row: index, %layer_origin: offset) -> (offset)
+
+func.decl @qwen38_row_kv_map_origin(%capacity: index, %row: index) -> (offset)
+
+func.decl @llm.attention.descriptor_position(%row: index, %rows: index, %capacity: index, %origin: offset, %epoch: buffer) -> (i1, index)
+
+func.decl pure @llm.attention.descriptor_cache_plane_bytes(%capacity: index, %pool: index, %stride: offset) -> (offset)
+
+template.decl @llm.attention.row_padded_window_capped_f32(%query_heads: index, %key_heads: index, %head_size: index, %query_width: index, %cache_width: index, %row_stride: offset, %logical_capacity: index, %window: index, %pool_capacity: index, %map_origin: offset, %query_origin: offset, %output_origin: offset, %key_origin: offset, %value_origin: offset, %map: buffer, %scale: f32, %position_i32: i32, %head0: index, %lane0: index, %has_gate: i1, %query: buffer, %gate: buffer, %key_cache: buffer, %value_cache: buffer, %output: buffer, %initial_max: f32, %initial_sum: f32, %cap: f32)
+
+// Packed spans own disjoint compact activation intervals and may refer to
+// different resident rows. The prepared gate already contains sigmoid.
+kernel.def target(@llm.platform.target.wave32) @llm.portable.attention.qwen_spans(%tokens: index) {
+  %heads = config.get @loom_port.model.query_heads : index
+  %one = index.constant 1 : index
+  %threads = index.constant 512 : index
+  kernel.launch.config workgroups(%heads, %tokens, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%C: index, %spans: index, %layer_origin: offset, %epoch: buffer, %rows: buffer, %query: buffer, %gate: buffer, %cache: buffer, %output: buffer) {
+  %qid = kernel.workgroup.id<x> : index
+  %rid = kernel.workgroup.id<y> : index
+  %lane = kernel.workitem.id<x> : index
+  %head_limit = index.constant 128 : index
+  %token_limit = index.constant 512 : index
+  %head = index.rem %qid, %head_limit : index
+  %token = index.rem %rid, %token_limit : index
+  %width = config.get @loom_port.model.head_size : index
+  %qh = config.get @loom_port.model.query_heads : index
+  %kh = config.get @loom_port.model.kv_heads : index
+  %qw = config.get @loom_port.model.query_size : index
+  %capacity = config.get @loom_port.attention.cache_capacity : index
+  %pool = config.get @loom_port.attention.pool_capacity : index
+  %scale = config.get @loom_port.model.attention_scale : f32
+  %stride_arg = config.get @qwen.model.kv_plane_token_bytes : index
+  %stride = index.cast %stride_arg : index to offset
+  %zero_index = index.constant 0 : index
+  %one = index.constant 1 : index
+  %no = scalar.constant false : i1
+  %live, %position, %resident = scf.for %span = [%zero_index to %spans step %one](%found = %no : i1, %absolute = %zero_index : index, %owner = %zero_index : index) -> (i1, index, index) {
+    %active = func.call @qwen38_span_active(%epoch, %span) : (buffer, index) -> (i1)
+    %yes = scalar.constant true : i1
+    %unassigned = scalar.xori %found, %yes : i1
+    %search = scalar.andi %active, %unassigned : i1
+    %hit, %next_absolute, %next_owner = scf.if %search -> (i1, index, index) {
+      %co, %begin, %row = func.call @qwen38_span_binding(%epoch, %span) : (buffer, index) -> (offset, index, index)
+      %relative = index.sub %token, %begin : index
+      %inside = index.cmp uge, %token, %begin : index
+      %valid, %p = func.call @llm.attention.descriptor_position(%relative, %C, %capacity, %co, %epoch) : (index, index, index, offset, buffer) -> (i1, index)
+      %owns_token = scalar.andi %valid, %inside : i1
+      scf.yield %owns_token, %p, %row : i1, index, index
+    } else {
+      scf.yield %found, %absolute, %owner : i1, index, index
+    }
+    scf.yield %hit, %next_absolute, %next_owner : i1, index, index
+  }
+  %word = index.constant 4 : offset
+  %row_bytes = index.scale %qw, %word : index, offset -> offset
+  %qo = index.scale %token, %row_bytes : index, offset -> offset
+  scf.if %live {
+    %ko = func.call @qwen38_row_kv_origin(%rows, %resident, %layer_origin) : (buffer, index, offset) -> (offset)
+    %plane = func.call pure @llm.attention.descriptor_cache_plane_bytes(%capacity, %pool, %stride) : (index, index, offset) -> (offset)
+    %vo = index.add %ko, %plane : offset
+    %mo = func.call @qwen38_row_kv_map_origin(%capacity, %resident) : (index, index) -> (offset)
+    %p32 = index.cast %position : index to i32
+    %kv = index.mul %kh, %width : index
+    %window = index.constant 0 : index
+    %gated = scalar.constant true : i1
+    %negative = scalar.constant -3.4028234663852886e+38 : f32
+    %zero = scalar.constant 0.0 : f32
+    template.apply<@llm.attention.row_padded_window_capped_f32>(%qh, %kh, %width, %qw, %kv, %stride, %capacity, %window, %pool, %mo, %qo, %qo, %ko, %vo, %rows, %scale, %p32, %head, %lane, %gated, %query, %gate, %cache, %cache, %output, %negative, %zero, %zero) : (index, index, index, index, index, offset, index, index, index, offset, offset, offset, offset, offset, buffer, f32, i32, index, index, i1, buffer, buffer, buffer, buffer, buffer, f32, f32, f32)
+  } else {
+    %inside = index.cmp ult, %lane, %width : index
+    scf.if %inside {
+      %view = buffer.view %output[%qo] : buffer -> view<[%qw]xf32>
+      %element0 = index.madd %head, %width, %lane : index
+      %element = index.assume %element0 [lt(%element0, %qw)] : index
+      %zero = scalar.constant 0.0 : f32
+      view.store %zero, %view[%element] : f32, view<[%qw]xf32>
+    }
+  }
+  kernel.return
+}
+
+template.decl @llm.attention.qwen_evaluate(%verify: i1, %C: index, %spans: index, %layer_origin: offset, %epoch: buffer, %rows: buffer, %query: buffer, %gate: buffer, %cache: buffer, %output: buffer)
+
+template.def<@llm.attention.qwen_evaluate> priority(10) @llm_portable_attention_qwen_evaluate(%verify: i1, %C: index, %spans: index, %layer_origin: offset, %epoch: buffer, %rows: buffer, %query: buffer, %gate: buffer, %cache: buffer, %output: buffer) where [range(%C, 1, 512), range(%spans, 1, 64)] {
+  kernel.launch @llm.portable.attention.qwen_spans[%C](%C, %spans, %layer_origin, %epoch, %rows, %query, %gate, %cache, %output) : [index](index, index, offset, buffer, buffer, buffer, buffer, buffer, buffer)
+  template.return
+}
+
+template.decl @llm.portable.attention.bindings(%span_layout: i1, %capacity: index, %ko: offset, %vo: offset, %mo: offset, %co: offset, %control: buffer, %map: buffer) -> (i1, index, offset, offset, offset, offset)
+
+// Ordinary attention descriptors already supply all cache origins.
+template.def<@llm.portable.attention.bindings> @llm_portable_attention_bindings(%span_layout: i1, %capacity: index, %ko: offset, %vo: offset, %mo: offset, %co: offset, %control: buffer, %map: buffer) -> (i1, index, offset, offset, offset, offset) {
+  %yes = scalar.constant true : i1
+  %zero = index.constant 0 : index
+  template.return %yes, %zero, %ko, %vo, %mo, %co : i1, index, offset, offset, offset, offset
+}
+
+func.def public inline @llm.portable.attention.position(%row: index, %start: index, %active: i1, %admitted: index, %capacity: index, %co: offset, %control: buffer) -> (i1, index) {
+  %inside = index.cmp uge, %row, %start : index
+  %owned = scalar.andi %inside, %active : i1
+  %live, %position = scf.if %owned -> (i1, index) {
+    %relative = index.sub %row, %start : index
+    %valid, %p = func.call @llm.attention.descriptor_position(%relative, %admitted, %capacity, %co, %control) : (index, index, index, offset, buffer) -> (i1, index)
+    scf.yield %valid, %p : i1, index
+  } else {
+    %no = scalar.constant false : i1
+    %zero = index.constant 0 : index
+    scf.yield %no, %zero : i1, index
+  }
+  func.return %live, %position : i1, index
+}
+
+template.decl @llm.portable.attention.evaluate_variant(%H: index, %C: index, %QH: index, %KH: index, %capacity: index, %window: index, %pool: index, %scale: f32, %cap: f32, %stride: offset, %ko: offset, %vo: offset, %mo: offset, %co: offset, %qo: offset, %oo: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %out: buffer, %strict_count: i1, %head_gate: i1, %gate_origin: offset, %gate: buffer, %with_sink: i1, %sinks: view<[%QH]xf32>, %element_gate: i1, %span_layout: i1)
+
+template.def<@llm.attention.qwen_evaluate> priority(20) @llm_portable_attention_qwen_single(%verify: i1, %C: index, %spans: index, %layer_origin: offset, %epoch: buffer, %rows: buffer, %query: buffer, %gate: buffer, %cache: buffer, %output: buffer) where [range(%C, 1, 512), eq(%spans, 1)] {
+  %H = config.get @loom_port.model.head_size : index
+  %QH = config.get @loom_port.model.query_heads : index
+  %KH = config.get @loom_port.model.kv_heads : index
+  %capacity = config.get @loom_port.attention.cache_capacity : index
+  %pool = config.get @loom_port.attention.pool_capacity : index
+  %scale = config.get @loom_port.model.attention_scale : f32
+  %stride_index = config.get @qwen.model.kv_plane_token_bytes : index
+  %stride = index.cast %stride_index : index to offset
+  %plane = func.call pure @llm.attention.descriptor_cache_plane_bytes(%capacity, %pool, %stride) : (index, index, offset) -> (offset)
+  %origin = index.constant 0 : offset
+  %window = index.constant 0 : index
+  %cap = scalar.constant 0.0 : f32
+  %yes = scalar.constant true : i1
+  %no = scalar.constant false : i1
+  %unused_sinks = buffer.view %output[%origin] : buffer -> view<[%QH]xf32>
+  scf.if %verify {
+    kernel.launch @llm.portable.attention.qwen_spans[%C](%C, %spans, %layer_origin, %epoch, %rows, %query, %gate, %cache, %output) : [index](index, index, offset, buffer, buffer, buffer, buffer, buffer, buffer)
+  } else {
+    template.apply<@llm.portable.attention.evaluate_variant>(%H, %C, %QH, %KH, %capacity, %window, %pool, %scale, %cap, %stride, %layer_origin, %plane, %origin, %origin, %origin, %origin, %epoch, %rows, %query, %cache, %output, %yes, %no, %origin, %gate, %no, %unused_sinks, %yes, %yes) : (index, index, index, index, index, index, index, f32, f32, offset, offset, offset, offset, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, i1, i1, offset, buffer, i1, view<[%QH]xf32>, i1, i1)
+  }
+  template.return
+}

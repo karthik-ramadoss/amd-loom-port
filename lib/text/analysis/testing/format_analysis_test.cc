@@ -6948,6 +6948,46 @@ TEST(TextFormatAnalysisTest, ValidationScansRetainOrderedSourceErrors) {
   }
 }
 
+TEST(TextFormatAnalysisTest, HistoryEffortStartupUsesLatestUserOverride) {
+  std::ifstream stream(SourceRoot() /
+                       "lib/text/testing/fixtures/chat_templates/"
+                       "history_effort/request_override.jinja");
+  ASSERT_TRUE(stream);
+  const std::string source(std::istreambuf_iterator<char>(stream), {});
+  TextFormatAnalysis analysis;
+  Diagnostic diagnostic;
+  ASSERT_TRUE(AnalyzeTextFormat(source, "history-effort.jinja", {}, &analysis,
+                                &diagnostic))
+      << diagnostic.message;
+  for (bool bytecode : {false, true}) {
+    auto selector =
+        PrepareSelection(source, analysis.selector_template, bytecode);
+    ASSERT_NE(selector, nullptr);
+    for (
+        const auto &[history, startup] : {
+            std::pair{
+                R"([{"role":"user","content":"a {REASON:ilow}"},{"role":"assistant","content":"b"},{"role":"user","content":"c"}])",
+                TextStartupMode::Content},
+            std::pair{
+                R"([{"role":"user","content":"a {REASON:ilow}"},{"role":"assistant","content":"b"},{"role":"user","content":"c {REASON:medium}"}])",
+                TextStartupMode::ReasoningOpen},
+            std::pair{
+                R"([{"role":"user","content":"a"},{"role":"assistant","content":"b {REASON:ilow}"},{"role":"user","content":"c"}])",
+                TextStartupMode::ReasoningOpen},
+        }) {
+      SCOPED_TRACE(history);
+      int64_t id = -1, mode = -1;
+      std::string error;
+      ASSERT_TRUE(selector->SelectFormat(
+          "{\"messages\":" + std::string(history) +
+              ",\"add_generation_prompt\":true,\"reasoning_effort\":\"xhigh\"}",
+          &id, &mode, &error))
+          << error;
+      EXPECT_EQ(mode, static_cast<int64_t>(startup));
+    }
+  }
+}
+
 TEST(TextFormatAnalysisTest, ValidationScansRetainEnclosingControlProducers) {
   const auto source = std::string("{% set enabled=flag %}{% if enabled %}") +
                       AlternatingValidation() + "{% endif %}" +
@@ -7060,5 +7100,40 @@ TEST(TextFormatAnalysisTest, RecursiveArgumentSeparatorCannotEscapeAnIf) {
     EXPECT_FALSE(diagnostic.message.empty());
   }
 }
+TEST(TextFormatAnalysisTest, ClippedValuesRequireAnOmittedUnshadowedLimit) {
+  const std::string default_limit =
+      "{% set limit = limit if limit is defined else 0 %}";
+  const auto source = [](std::string_view limit_definition,
+                         std::string_view comparison) {
+    return std::string(limit_definition) +
+           Frame("{{ m.content }}" +
+                 TaggedCalls(true,
+                             "{% if limit > 0 and " + std::string(comparison) +
+                                 " %}{{ v[:limit] }}{{ ' shortened ' }}"
+                                 "{{ v|length }}{% else %}{{ v }}{% endif %}"));
+  };
+
+  TextFormatAnalysis analysis;
+  Diagnostic diagnostic;
+  ASSERT_TRUE(AnalyzeTextFormat(source(default_limit, "v|length > limit"),
+                                "omitted-limit.jinja", {}, &analysis,
+                                &diagnostic))
+      << FormatDiagnostic(diagnostic);
+  EXPECT_EQ(analysis.lossless_output_omissions, std::set<std::string>{"limit"});
+
+  for (const auto &invalid : {
+           source("{% set limit = limit if limit is defined else 1 %}",
+                  "v|length > limit"),
+           source(default_limit + "{% set limit = 2 %}", "v|length > limit"),
+           source(default_limit, "k|length > limit"),
+           source(default_limit, "v|length > 1"),
+       }) {
+    SCOPED_TRACE(invalid);
+    EXPECT_FALSE(AnalyzeTextFormat(invalid, "lossy-value.jinja", {}, &analysis,
+                                   &diagnostic));
+    EXPECT_FALSE(diagnostic.message.empty());
+  }
+}
+
 } // namespace
 } // namespace hrx::text::analysis

@@ -413,6 +413,55 @@ TEST(Qwen2Descriptor, DefaultsBiasRolesMixedFormatsAndTiedHead) {
     EXPECT_EQ(Role(m.layers[layer].tensors, "ffn_down")->storage_type, tag);
   }
 }
+TEST(Qwen2Configuration, FullWidthBiasedYarnUsesFusedPublication) {
+  auto catalog = testing::qwen2::Catalog(1536, 1, 3072);
+  catalog.metadata.push_back(
+      {"qwen2.rope.scaling.type", 8, std::string("yarn")});
+  catalog.metadata.push_back({"qwen2.rope.scaling.factor", 6, 2.0});
+  catalog.metadata.push_back(
+      {"qwen2.rope.scaling.original_context_length", 4, uint64_t{131072}});
+  model::ModelDescriptor descriptor;
+  std::string error;
+  ASSERT_TRUE(model::LoadModelDescriptor(catalog, &descriptor, &error))
+      << error;
+  ConfigurationFacts facts;
+  ASSERT_TRUE(
+      DeriveConfiguration(descriptor, "fixture", {512, 32768}, &facts, &error))
+      << error;
+  EXPECT_NE(facts.source.find("@loom_port.model.qk_prep_mode = 13 : index"),
+            std::string::npos);
+  EXPECT_NE(facts.source.find("@loom_port.model.rope_yarn = 1 : index"),
+            std::string::npos);
+  EXPECT_DOUBLE_EQ(descriptor.rope.scaling_factor, 2);
+  std::string ir;
+  testing::CheckPlatformMaterialization(descriptor, &ir, 512, "amdgpu:gfx1151");
+  EXPECT_NE(ir.find("kernel.launch @llm.attention.qk_rope_store_h128["),
+            std::string::npos);
+  EXPECT_EQ(ir.find("kernel.launch @llm.qwen2.prepare_full_bias"),
+            std::string::npos);
+}
+
+TEST(Qwen2Configuration, AdmitsLargeLayerStacksWithBoundedCacheRecords) {
+  for (const auto layers : {80u, 128u, 129u}) {
+    SCOPED_TRACE(layers);
+    const auto catalog = testing::qwen2::Catalog(8192, layers, 29696, 8);
+    model::ModelDescriptor descriptor;
+    ConfigurationFacts facts;
+    std::string error;
+    ASSERT_TRUE(model::LoadModelDescriptor(catalog, &descriptor, &error))
+        << error;
+    const bool admitted = DeriveConfiguration(descriptor, "fixture",
+                                              {512, 32768}, &facts, &error);
+    ASSERT_EQ(admitted, layers <= 128) << error;
+    if (admitted) {
+      EXPECT_TRUE(facts.pool_geometry_valid);
+      EXPECT_NE(facts.source.find("@loom_port.serving.layer_count = " +
+                                  std::to_string(layers) + " : index"),
+                std::string::npos);
+    }
+  }
+}
+
 TEST(Qwen2Descriptor, RejectsMissingOrWrongBiasAndUnknownGraphFeatures) {
   for (int mutation = 0; mutation < 8; ++mutation) {
     auto catalog = testing::qwen2::Catalog();
@@ -442,9 +491,11 @@ TEST(Qwen2Descriptor, RejectsMissingOrWrongBiasAndUnknownGraphFeatures) {
     if (mutation == 5)
       catalog.metadata.push_back(
           {"qwen2.attention.sliding_window", 4, uint64_t{128}});
-    if (mutation == 6)
+    if (mutation == 6) {
       catalog.metadata.push_back(
           {"qwen2.rope.scaling.type", 8, std::string("yarn")});
+      catalog.metadata.push_back({"qwen2.rope.scaling.factor", 6, 0.0});
+    }
     if (mutation == 7)
       catalog.metadata.push_back(
           {"qwen2.rope.dimension_count", 4, uint64_t{64}});
@@ -461,7 +512,7 @@ TEST(Qwen2Configuration, DataOnlyFactsAndAll339BindingsFollowInputs) {
     const auto m = testing::qwen2::ModelFacts(hidden);
     ConfigurationFacts out;
     std::string error;
-    ASSERT_TRUE(DeriveConfiguration(m, "fixture.gguf", {17, 513}, &out, &error))
+    ASSERT_TRUE(DeriveConfiguration(m, "fixture.gguf", {17, 576}, &out, &error))
         << error;
     EXPECT_EQ(out.parameters.size(), 339u);
     const std::vector<std::string> globals{"token_embedding", "output",
@@ -576,7 +627,7 @@ TEST(Qwen2Configuration, MixedLayerTablesAndNeutralPreparationFacts) {
   auto m = testing::qwen2::ModelFacts(1536, 6);
   ConfigurationFacts out;
   std::string error;
-  ASSERT_TRUE(DeriveConfiguration(m, "fixture", {17, 513}, &out, &error))
+  ASSERT_TRUE(DeriveConfiguration(m, "fixture", {17, 576}, &out, &error))
       << error;
   for (const auto &[name, value] :
        std::vector<std::pair<const char *, uint64_t>>{{"hidden_size", 1536},
@@ -584,7 +635,7 @@ TEST(Qwen2Configuration, MixedLayerTablesAndNeutralPreparationFacts) {
                                                       {"kv_size", 256},
                                                       {"history_capacity", 129},
                                                       {"token_capacity", 17},
-                                                      {"cache_capacity", 513},
+                                                      {"cache_capacity", 576},
                                                       {"pool_capacity", 576},
                                                       {"cache_base", 1284},
                                                       {"map_origin", 2048}}) {
@@ -641,7 +692,7 @@ TEST(Qwen2Configuration, MixedLayerTablesAndNeutralPreparationFacts) {
               {layer.feed_forward_width, g.storage_type, u.storage_type,
                d.storage_type, g.byte_size, u.byte_size, d.byte_size});
   }
-  ASSERT_TRUE(DeriveConfiguration(m, "fixture", {256, 513}, &out, &error))
+  ASSERT_TRUE(DeriveConfiguration(m, "fixture", {256, 576}, &out, &error))
       << error;
   EXPECT_NE(
       out.source.find("@loom_port.serving.history_capacity = 256 : index\n"),

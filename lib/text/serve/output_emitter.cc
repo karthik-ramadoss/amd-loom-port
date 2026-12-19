@@ -97,6 +97,11 @@ const char *ParserDifference(const TextToolFormat &a, const TextToolFormat &b) {
       return "JSON argument encodings";
     return nullptr;
   }
+  if (a.kind == TextToolKind::NamedArguments) {
+    if (a.open != b.open || a.name_boundary != b.name_boundary)
+      return "named argument markers";
+    return nullptr;
+  }
   if (a.kind == TextToolKind::FencedJson) {
     if (a.record_open != b.record_open || a.name_boundary != b.name_boundary ||
         a.close != b.close || a.record_trailer != b.record_trailer)
@@ -453,6 +458,11 @@ bool EmitOutputParser(std::string_view source_name,
     case TextToolKind::TaggedNamed:
     case TextToolKind::TaggedKeyValue:
       break;
+    case TextToolKind::NamedArguments:
+      if (format.tools.open.empty() || format.tools.name_boundary.empty())
+        return Fail(source_name, "output emission needs named argument markers",
+                    offset, diagnostic);
+      break;
     case TextToolKind::FencedJson:
       if (format.tools.open.empty() || format.tools.record_open.empty() ||
           format.tools.name_boundary.empty() || format.tools.close.empty())
@@ -620,6 +630,15 @@ bool EmitOutputParser(std::string_view source_name,
          {"buffer"},
          {"schemas", "response", "open", "close", "name", "arguments",
           "json_arguments"}});
+  }
+  if (tools.kind == TextToolKind::NamedArguments) {
+    module.Declare({"output_json.parse_named_arguments"},
+                   {{"buffer", "buffer", "buffer", "buffer"},
+                    {"buffer"},
+                    {"schemas", "response", "prefix", "boundary"}});
+    module.Literal("generated_output.parser.name_prefix", tools.open);
+    module.Literal("generated_output.parser.name_boundary",
+                   tools.name_boundary);
   }
   if (tools.kind == TextToolKind::FencedJson) {
     module.Declare({"output_json.parse_fenced_calls"},
@@ -1079,6 +1098,16 @@ func.def public )LOOM"} +
 )LOOM");
     }
 
+  } else if (tools.kind == TextToolKind::NamedArguments) {
+    source += LoomText{"  %prefix = global.load "} +
+              SymbolRef{"generated_output.parser.name_prefix"} + " : buffer\n" +
+              "  %boundary = global.load " +
+              SymbolRef{"generated_output.parser.name_boundary"} +
+              " : buffer\n" + "  %calls = func.call " +
+              SymbolRef{"output_json.parse_named_arguments"} +
+              "(%schemas, %response, %prefix, %boundary) : "
+              "(buffer, buffer, buffer, buffer) -> (buffer)\n"
+              "  func.return %calls : buffer\n";
   } else if (tools.kind == TextToolKind::FencedJson) {
     for (const auto *key : {"prefix", "boundary", "close"})
       source += "  %" + std::string(key) + " = global.load " +

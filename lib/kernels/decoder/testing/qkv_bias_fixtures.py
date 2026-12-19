@@ -56,7 +56,7 @@ def emit():
         ]
     ]
     lines.append(
-        "kernel.decl @llm.decoder.prepare_qk_bias_yarn_h64(%rows: index, %heads: index) launch(%capacity: index, %step: f32, %factor: f32, %low: f32, %high: f32, %amplitude: f32, %origin: offset, %epoch: buffer, %input: buffer, %bias: buffer, %output: buffer)"
+        "kernel.decl @llm.decoder.prepare_qk_bias_yarn_h64(%rows: index, %heads: index) launch(%rows_arg: index, %heads_arg: index, %capacity: index, %step: f32, %factor: f32, %low: f32, %high: f32, %amplitude: f32, %origin: offset, %epoch: buffer, %input: buffer, %bias: buffer, %output: buffer)"
     )
     for name, heads, head_size, base, active, yarn in cases:
         capacity = 8192 if yarn else 128
@@ -126,7 +126,7 @@ def emit():
             else ""
         )
         launch = (
-            f"kernel.launch @llm.decoder.prepare_qk_bias_yarn_h64[%rows, %heads](%capacity, %step, %factor, %low, %high, %amplitude, %origin, %epoch, %input, %bias, %output) : [index, index](index, f32, f32, f32, f32, f32, offset, buffer, buffer, buffer, buffer)"
+            f"kernel.launch @llm.decoder.prepare_qk_bias_yarn_h64[%rows, %heads](%rows, %heads, %capacity, %step, %factor, %low, %high, %amplitude, %origin, %epoch, %input, %bias, %output) : [index, index](index, index, index, f32, f32, f32, f32, f32, offset, buffer, buffer, buffer, buffer)"
             if yarn
             else f"kernel.launch @llm.decoder.prepare_qk_bias_h{head_size}[%rows, %heads](%capacity, %step, %origin, %epoch, %input, %bias, %output) : [index, index](index, f32, offset, buffer, buffer, buffer, buffer)"
         )

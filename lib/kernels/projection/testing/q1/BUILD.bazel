@@ -74,6 +74,28 @@ loom_provider_checks(
 )
 
 genrule(
+    name = "half_wave_checks",
+    testonly = True,
+    srcs = ["contraction_fixtures.py"],
+    outs = ["half_wave_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location contraction_fixtures.py) $@ half-wave",
+)
+
+loom_provider_checks(
+    name = "half_wave",
+    checks = [":half_wave_checks"],
+    execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    provider_name = "half_wave_provider",
+    provider_srcs = [
+        "//lib/kernels/projection:q1_0.loom",
+        "//lib/kernels/quantization:q8_1_x4.loom",
+        "//lib/kernels/quantization:q8_1_x4_canonical.loom",
+        "//lib/platforms/amdgpu/gfx11:targets.loom",
+        "//lib/platforms/amdgpu/gfx11/projection:q1_0_decode.loom",
+    ],
+)
+
+genrule(
     name = "wrapper_checks",
     testonly = True,
     srcs = [
@@ -110,6 +132,28 @@ genrule(
     cmd = "$(LOOM_PORT_PYTHON) $(location decode_fixtures.py) $@",
 )
 
+_DECODE_SOURCES = [
+    "//lib/programs/projection:packed_sources",
+    "//lib/programs/projection:prepared_rows_sources",
+    "//lib/kernels/attention:kv_position.loom",
+    "//lib/kernels/decoder:rows.loom",
+    "//lib/kernels/epoch:active_rows.loom",
+    "//lib/kernels/normalization:pack_q8.loom",
+    "//lib/kernels/normalization:post_add_f32_singleton.loom",
+    "//lib/kernels/normalization:rmsnorm_row.loom",
+    "//lib/serving:model_config.loom",
+]
+
+filegroup(
+    name = "decode_sources",
+    testonly = True,
+    srcs = [
+        ":decode_checks",
+        "//lib/programs/projection/testing:fixture_config",
+    ] + _DECODE_SOURCES,
+    visibility = ["//lib/platforms/portable/testing:__pkg__"],
+)
+
 loom_provider_checks(
     name = "decode",
     checks = [
@@ -118,16 +162,5 @@ loom_provider_checks(
     ],
     execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
     provider_name = "decode_provider",
-    provider_srcs = [
-        "//lib/programs/projection:packed_sources",
-        "//lib/programs/projection:prepared_rows_sources",
-        "//lib/kernels/attention:kv_position.loom",
-        "//lib/kernels/decoder:rows.loom",
-        "//lib/kernels/epoch:active_rows.loom",
-        "//lib/kernels/normalization:pack_q8.loom",
-        "//lib/kernels/normalization:post_add_f32_singleton.loom",
-        "//lib/kernels/normalization:rmsnorm_row.loom",
-        "//lib/platforms/amdgpu/gfx11:targets.loom",
-        "//lib/serving:model_config.loom",
-    ],
+    provider_srcs = _DECODE_SOURCES + ["//lib/platforms/amdgpu/gfx11:targets.loom"],
 )

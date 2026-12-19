@@ -338,6 +338,39 @@ kernel.def @llm.decoder.prepare_qk_yarn_h128(%rows0: index, %heads0: index) {
 // Callers bind strictness as a device-side constant; physical rows always stay C.
 template.decl @llm.decoder.publish_kv_source_rows(%h: index, %value_prefix: index, %value_columns: index, %padded_value: i1, %value_count: buffer, %rows0: index, %strict_count: i1, %heads0: index, %row0: index, %head0: index, %lane0: index, %layer0: index, %layers: index, %logical_capacity: index, %pool_capacity: index, %cache_base: offset, %control_origin: offset, %map_origin: offset, %epoch: buffer, %map: buffer, %key: buffer, %value: buffer, %cache: buffer)
 
+template.decl @llm.decoder.store_kv_values(%h: index, %heads: index, %head: index, %lane: index, %layer: index, %capacity: index, %pool: index, %position: index, %cache_base: offset, %map_origin: offset, %map: buffer, %key32: f32, %value32: f32, %cache: buffer)
+
+template.def<@llm.decoder.store_kv_values> device @llm_decoder_store_kv_values(%h: index, %heads: index, %head: index, %lane: index, %layer: index, %capacity: index, %pool: index, %position: index, %cache_base: offset, %map_origin: offset, %map: buffer, %key32: f32, %value32: f32, %cache: buffer) {
+  %zero = index.constant 0 : index
+  %two = index.constant 2 : index
+  %one = index.constant 1 : index
+  %half_bytes = index.constant 2 : offset
+  %pooled = index.cmp ne, %pool, %zero : index
+  %physical_capacity0 = scf.select %pooled, %pool, %capacity : index
+  %physical_capacity = index.assume %physical_capacity0 [range(%physical_capacity0, 1, 4194304)] : index
+  %kv = index.mul %heads, %h : index
+  %row_bytes = index.scale %kv, %half_bytes : index, offset -> offset
+  %stride = index.scale %physical_capacity, %row_bytes : index, offset -> offset
+  %key_plane = index.mul %layer, %two : index
+  %value_plane = index.add %key_plane, %one : index
+  %key_add = index.scale %key_plane, %stride : index, offset -> offset
+  %value_add = index.scale %value_plane, %stride : index, offset -> offset
+  %key_origin = index.add %cache_base, %key_add : offset
+  %value_origin = index.add %cache_base, %value_add : offset
+  %physical0 = func.call @qwen38_kv_position(%capacity, %map, %map_origin, %position, %pool) : (index, buffer, offset, index, index) -> (index)
+  %physical = index.assume %physical0 [range(%physical0, 0, 4194303), lt(%physical0, %physical_capacity)] : index
+  %head_base = index.mul %head, %h : index
+  %element0 = index.add %head_base, %lane : index
+  %element = index.assume %element0 [range(%element0, 0, 32767), lt(%element0, %kv)] : index
+  %kc = buffer.view %cache[%key_origin] : buffer -> view<[%physical_capacity]x[%kv]xf16>
+  %vc = buffer.view %cache[%value_origin] : buffer -> view<[%physical_capacity]x[%kv]xf16>
+  %key16 = scalar.fptrunc %key32 : f32 to f16
+  %value16 = scalar.fptrunc %value32 : f32 to f16
+  view.store %key16, %kc[%physical, %element] : f16, view<[%physical_capacity]x[%kv]xf16>
+  view.store %value16, %vc[%physical, %element] : f16, view<[%physical_capacity]x[%kv]xf16>
+  template.return
+}
+
 template.def<@llm.decoder.publish_kv_source_rows> device @llm.decoder.publish_kv_source_rows_body(%h: index, %value_prefix: index, %value_columns: index, %padded_value: i1, %value_count: buffer, %rows0: index, %strict_count: i1, %heads0: index, %row0: index, %head0: index, %lane0: index, %layer0: index, %layers: index, %logical_capacity: index, %pool_capacity: index, %cache_base: offset, %control_origin: offset, %map_origin: offset, %epoch: buffer, %map: buffer, %key: buffer, %value: buffer, %cache: buffer) {
   %layer = index.assume %layer0 [lt(%layer0, %layers)] : index
   %pool = index.assume %pool_capacity [range(%pool_capacity, 0, 4194304), multiple_of(%pool_capacity, 64)] : index
@@ -350,31 +383,12 @@ template.def<@llm.decoder.publish_kv_source_rows> device @llm.decoder.publish_kv
   %valid, %position0 = func.call @llm.decoder.position_policy(%strict_count, %row, %rows, %capacity, %control_origin, %epoch) : (i1, index, index, index, offset, buffer) -> (i1, index)
   scf.if %valid {
     %position = index.assume %position0 [range(%position0, 0, 262143), lt(%position0, %capacity)] : index
-    %zero = index.constant 0 : index
-    %two = index.constant 2 : index
-    %one = index.constant 1 : index
-    %half_bytes = index.constant 2 : offset
-    %pooled = index.cmp ne, %pool, %zero : index
-    %physical_capacity0 = scf.select %pooled, %pool, %capacity : index
-    %physical_capacity = index.assume %physical_capacity0 [range(%physical_capacity0, 1, 4194304)] : index
     %kv = index.mul %heads, %h : index
-    %row_bytes = index.scale %kv, %half_bytes : index, offset -> offset
-    %stride = index.scale %physical_capacity, %row_bytes : index, offset -> offset
-    %key_plane = index.mul %layer, %two : index
-    %value_plane = index.add %key_plane, %one : index
-    %key_add = index.scale %key_plane, %stride : index, offset -> offset
-    %value_add = index.scale %value_plane, %stride : index, offset -> offset
-    %key_origin = index.add %cache_base, %key_add : offset
-    %value_origin = index.add %cache_base, %value_add : offset
-    %physical0 = func.call @qwen38_kv_position(%capacity, %map, %map_origin, %position, %pool) : (index, buffer, offset, index, index) -> (index)
-    %physical = index.assume %physical0 [range(%physical0, 0, 4194303), lt(%physical0, %physical_capacity)] : index
     %head_base = index.mul %head, %h : index
     %element0 = index.add %head_base, %lane : index
     %element = index.assume %element0 [range(%element0, 0, 32767), lt(%element0, %kv)] : index
     %origin = index.constant 0 : offset
     %k = buffer.view %key[%origin] : buffer -> view<[%rows]x[%kv]xf32>
-    %kc = buffer.view %cache[%key_origin] : buffer -> view<[%physical_capacity]x[%kv]xf16>
-    %vc = buffer.view %cache[%value_origin] : buffer -> view<[%physical_capacity]x[%kv]xf16>
     %key32 = view.load %k[%row, %element] : view<[%rows]x[%kv]xf32> -> f32
     %value32 = scf.if %padded_value -> (f32) {
       %active = func.call @llm.decoder.active_row(%row, %rows, %value_count) : (index, index, buffer) -> (i1)
@@ -399,10 +413,7 @@ template.def<@llm.decoder.publish_kv_source_rows> device @llm.decoder.publish_kv
       %loaded = view.load %input[%row, %element] : view<[%rows]x[%kv]xf32> -> f32
       scf.yield %loaded : f32
     }
-    %key16 = scalar.fptrunc %key32 : f32 to f16
-    %value16 = scalar.fptrunc %value32 : f32 to f16
-    view.store %key16, %kc[%physical, %element] : f16, view<[%physical_capacity]x[%kv]xf16>
-    view.store %value16, %vc[%physical, %element] : f16, view<[%physical_capacity]x[%kv]xf16>
+    template.apply<@llm.decoder.store_kv_values>(%h, %heads, %head, %lane, %layer, %capacity, %pool, %position, %cache_base, %map_origin, %map, %key32, %value32, %cache) : (index, index, index, index, index, index, index, index, offset, offset, buffer, f32, f32, buffer)
   }
   template.return
 }

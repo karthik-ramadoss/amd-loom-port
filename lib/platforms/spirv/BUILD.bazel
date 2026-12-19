@@ -1,0 +1,10 @@
+# Copyright 2026 AMD ROCm™ Software
+# SPDX-License-Identifier: MIT
+
+package(default_visibility = ["//visibility:public"])
+
+# The chosen compiler environment reads these backend declarations at export.
+filegroup(
+    name = "targets",
+    srcs = ["targets.loom"],
+)

@@ -1,0 +1,250 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+target.decl @llm.platform.target.wave32
+
+config.def @llm.platform.projection.portable_gated_decode = 1 : %enabled: index where [range(%enabled, 0, 1)]
+
+func.decl pure @llm_portable_projection_grid(%columns: index, %subgroups: index) -> (index)
+
+func.decl pure @ggml.qk.storage_geometry(%tag: index) -> (index, index)
+
+func.decl pure @llm_portable_qkv_codec(%tag: index) -> (i1)
+
+func.decl pure @llm_portable_gemv_sum16(%products: vector<16xf32>) -> (f32)
+
+func.decl @llm.active_row(%row: index, %begin: index, %fixed: i32, %origin: offset, %count: buffer) -> (i1)
+
+func.decl @llm.decoder.active_row(%row: index, %rows: index, %count: buffer) -> (i1)
+
+template.decl @llm.portable.projection.gemv_weights16(%tag: index, %weight: buffer, %origin: offset, %column: index, %wide_load: i1) -> (vector<16xf32>)
+
+template.decl @llm.platform.projection.gated_decode_plan(%rows: index, %K: index, %N: index, %gt: index, %ut: index, %GB: index, %UB: index) -> (i1, index, index)
+
+template.decl @llm.platform.projection.try_gated_decode(%rows: index, %K: index, %N: index, %gt: index, %ut: index, %GB: index, %UB: index, %activation: index, %cap: f32, %strict: i1, %count: buffer, %input: buffer, %gate: view<[%GB]xi8>, %up: view<[%UB]xi8>, %output: buffer) -> (i1)
+
+// Keep each codec statically selected inside the decoder, including when gate
+// and up have different encodings. Both products consume the same F32 packet.
+func.def inline @llm_portable_gated_weights(%tag: index, %weight: buffer, %origin: offset, %depth: index) -> (vector<16xf32>) {
+  %narrow = scalar.constant false : i1
+  %decoded = scf.switch %tag -> (vector<16xf32>) {
+    case 1 {
+      %codec = index.constant 1 : index
+      %w = template.apply<@llm.portable.projection.gemv_weights16>(%codec, %weight, %origin, %depth, %narrow) : (index, buffer, offset, index, i1) -> (vector<16xf32>)
+      scf.yield %w : vector<16xf32>
+    }
+    case 6 {
+      %codec = index.constant 6 : index
+      %w = template.apply<@llm.portable.projection.gemv_weights16>(%codec, %weight, %origin, %depth, %narrow) : (index, buffer, offset, index, i1) -> (vector<16xf32>)
+      scf.yield %w : vector<16xf32>
+    }
+    case 8 {
+      %codec = index.constant 8 : index
+      %w = template.apply<@llm.portable.projection.gemv_weights16>(%codec, %weight, %origin, %depth, %narrow) : (index, buffer, offset, index, i1) -> (vector<16xf32>)
+      scf.yield %w : vector<16xf32>
+    }
+    case 12 {
+      %codec = index.constant 12 : index
+      %w = template.apply<@llm.portable.projection.gemv_weights16>(%codec, %weight, %origin, %depth, %narrow) : (index, buffer, offset, index, i1) -> (vector<16xf32>)
+      scf.yield %w : vector<16xf32>
+    }
+    case 13 {
+      %codec = index.constant 13 : index
+      %w = template.apply<@llm.portable.projection.gemv_weights16>(%codec, %weight, %origin, %depth, %narrow) : (index, buffer, offset, index, i1) -> (vector<16xf32>)
+      scf.yield %w : vector<16xf32>
+    }
+    case 14 {
+      %codec = index.constant 14 : index
+      %w = template.apply<@llm.portable.projection.gemv_weights16>(%codec, %weight, %origin, %depth, %narrow) : (index, buffer, offset, index, i1) -> (vector<16xf32>)
+      scf.yield %w : vector<16xf32>
+    }
+    case 30 {
+      %codec = index.constant 30 : index
+      %w = template.apply<@llm.portable.projection.gemv_weights16>(%codec, %weight, %origin, %depth, %narrow) : (index, buffer, offset, index, i1) -> (vector<16xf32>)
+      scf.yield %w : vector<16xf32>
+    }
+    default {
+      %zero = vector.splatf 0.0 : vector<16xf32>
+      scf.yield %zero : vector<16xf32>
+    }
+  }
+  func.return %decoded : vector<16xf32>
+}
+
+// Erf-form GELU uses an explicit F32 erf approximation. Keep each multiply
+// and add separate to avoid the backend's exact-FMA legalization requirement.
+func.def inline @llm_portable_gelu_erf(%x: f32) -> (f32) {
+  %one = scalar.constant 1.0 : f32
+  %half = scalar.constant 0.5 : f32
+  %zero = scalar.constant 0.0 : f32
+  %inv_sqrt_two = scalar.constant 0.70710678118654757 : f32
+  %a = scalar.absf %x : f32
+  %z = scalar.mulf %a, %inv_sqrt_two : f32
+  %p = scalar.constant 0.32759110000000002 : f32
+  %pz = scalar.mulf %p, %z : f32
+  %d = scalar.addf %one, %pz : f32
+  %t = scalar.divf %one, %d : f32
+  %b5 = scalar.constant 1.0614054289999999 : f32
+  %b4 = scalar.constant -1.453152027 : f32
+  %b3 = scalar.constant 1.4214137410000001 : f32
+  %b2 = scalar.constant -0.28449673599999997 : f32
+  %b1 = scalar.constant 0.25482959199999999 : f32
+  %p5 = scalar.mulf %b5, %t : f32
+  %s4 = scalar.addf %p5, %b4 : f32
+  %p4 = scalar.mulf %s4, %t : f32
+  %s3 = scalar.addf %p4, %b3 : f32
+  %p3 = scalar.mulf %s3, %t : f32
+  %s2 = scalar.addf %p3, %b2 : f32
+  %p2 = scalar.mulf %s2, %t : f32
+  %s1 = scalar.addf %p2, %b1 : f32
+  %poly = scalar.mulf %s1, %t : f32
+  %square = scalar.mulf %z, %z : f32
+  %negative_square = scalar.negf %square : f32
+  %e = scalar.expf<afn> %negative_square : f32
+  %tail = scalar.mulf %poly, %e : f32
+  %upper = scalar.subf %one, %tail : f32
+  %positive = scalar.cmpf oge, %x, %zero : f32
+  %erf_positive = scalar.addf %one, %upper : f32
+  %cdf2 = scf.select %positive, %erf_positive, %tail : f32
+  %scaled = scalar.mulf %x, %half : f32
+  %gelu = scalar.mulf %scaled, %cdf2 : f32
+  func.return %gelu : f32
+}
+
+// Activation 0 is SiLU, 1 is tanh GELU, and 2 is erf-form GELU.
+// A positive gate cap clips the pre-activation; zero disables clipping.
+kernel.def target(@llm.platform.target.wave32) @llm.portable.gated_gemv(%columns: index) {
+  %one = index.constant 1 : index
+  %subgroups = index.constant 4 : index
+  %wave = target.subgroup.size : index
+  %threads = index.mul %wave, %subgroups : index
+  %groups = func.call pure @llm_portable_projection_grid(%columns, %subgroups) : (index, index) -> (index)
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%width_arg: index, %N: index, %gt: index, %ut: index, %g_row_bytes: index, %u_row_bytes: index, %activation: index, %cap: f32, %strict: i1, %count: buffer, %input: buffer, %gate: buffer, %up: buffer, %output: buffer) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %base = index.constant 0 : offset
+  %dynamic = scalar.constant -1 : i32
+  %subgroups = index.constant 4 : index
+  %packet = index.constant 16 : index
+  %width = index.assume %width_arg [range(%width_arg, 16, 65536), multiple_of(%width_arg, 16)] : index
+  %group = kernel.workgroup.id<x> : index
+  %subgroup = kernel.subgroup.id : index
+  %column0 = index.madd %group, %subgroups, %subgroup : index
+  %inside = index.cmp ult, %column0, %N : index
+  scf.if %inside {
+    %column = index.assume %column0 [lt(%column0, %N)] : index
+    %active = scf.if %strict -> (i1) {
+      %valid = func.call @llm.decoder.active_row(%zero, %one, %count) : (index, index, buffer) -> (i1)
+      scf.yield %valid : i1
+    } else {
+      %valid = func.call @llm.active_row(%zero, %zero, %dynamic, %base, %count) : (index, index, i32, offset, buffer) -> (i1)
+      scf.yield %valid : i1
+    }
+    %silu = index.cmp eq, %activation, %zero : index
+    %lane = kernel.subgroup.lane.id : index
+    %first = index.cmp eq, %lane, %zero : index
+    %out = buffer.view %output[%base] : buffer -> view<[%N]xf32>
+    scf.if %active {
+      %g_stride = index.cast %g_row_bytes : index to offset
+      %u_stride = index.cast %u_row_bytes : index to offset
+      %go = index.scale %column, %g_stride : index, offset -> offset
+      %uo = index.scale %column, %u_stride : index, offset -> offset
+      %wave = target.subgroup.size : index
+      %initial = index.mul %lane, %packet : index
+      %stride = index.mul %wave, %packet : index
+      %x = buffer.view %input[%base] : buffer -> view<[%width]xf32>
+      %zeros = vector.splatf 0.0 : vector<16xf32>
+      %gd, %ud = scf.for %i = [%initial to %width step %stride](%ga = %zeros : vector<16xf32>, %ua = %zeros : vector<16xf32>) -> (vector<16xf32>, vector<16xf32>) {
+        %last = index.sub %width, %packet : index
+        %depth = index.assume %i [le(%i, %last), multiple_of(%i, 16)] : index
+        %a = vector.load %x[%depth] : view<[%width]xf32> -> vector<16xf32>
+        %gw = func.call @llm_portable_gated_weights(%gt, %gate, %go, %depth) : (index, buffer, offset, index) -> (vector<16xf32>)
+        %gp = vector.mulf %a, %gw : vector<16xf32>
+        %gn = vector.addf %ga, %gp : vector<16xf32>
+        %uw = func.call @llm_portable_gated_weights(%ut, %up, %uo, %depth) : (index, buffer, offset, index) -> (vector<16xf32>)
+        %uprod = vector.mulf %a, %uw : vector<16xf32>
+        %un = vector.addf %ua, %uprod : vector<16xf32>
+        scf.yield %gn, %un : vector<16xf32>, vector<16xf32>
+      }
+      %g_partial = func.call pure @llm_portable_gemv_sum16(%gd) : (vector<16xf32>) -> (f32)
+      %u_partial = func.call pure @llm_portable_gemv_sum16(%ud) : (vector<16xf32>) -> (f32)
+      %g = kernel.subgroup.reduce<addf> %g_partial : f32
+      %u = kernel.subgroup.reduce<addf> %u_partial : f32
+      scf.if %first {
+        %r = scf.if %silu -> (f32) {
+          %gated = scalar.siluf<afn> %g : f32
+          scf.yield %gated : f32
+        } else {
+          %zero_f = scalar.constant 0.0 : f32
+          %has_cap = scalar.cmpf ogt, %cap, %zero_f : f32
+          %below = scalar.negf %cap : f32
+          %too_low = scalar.cmpf olt, %g, %below : f32
+          %low = scf.select %too_low, %below, %g : f32
+          %too_high = scalar.cmpf ogt, %low, %cap : f32
+          %clipped = scf.select %too_high, %cap, %low : f32
+          %argument = scf.select %has_cap, %clipped, %g : f32
+          %tanh = index.cmp eq, %activation, %one : index
+          %gelu = scf.if %tanh -> (f32) {
+            %approx = scalar.geluf<tanh, afn> %argument : f32
+            scf.yield %approx : f32
+          } else {
+            %erf = func.call @llm_portable_gelu_erf(%argument) : (f32) -> (f32)
+            scf.yield %erf : f32
+          }
+          scf.yield %gelu : f32
+        }
+        %product = scalar.mulf %r, %u : f32
+        view.store %product, %out[%column] : f32, view<[%N]xf32>
+      }
+    } else {
+      // GeGLU downstream packing reads the full row, including inactive lanes.
+      %geglu = index.cmp ne, %activation, %zero : index
+      %clear = scalar.andi %geglu, %first : i1
+      scf.if %clear {
+        %empty = scalar.constant 0.0 : f32
+        view.store %empty, %out[%column] : f32, view<[%N]xf32>
+      }
+    }
+  }
+  kernel.return
+}
+
+func.def pure inline @llm_portable_gated_extent(%K: index, %N: index, %tag: index, %bytes: index) -> (i1, index) {
+  %one = index.constant 1 : index
+  %zero = index.constant 0 : index
+  %six = index.constant 6 : index
+  %q5 = index.cmp eq, %tag, %six : index
+  %standard = func.call pure @llm_portable_qkv_codec(%tag) : (index) -> (i1)
+  %known = scalar.ori %q5, %standard : i1
+  %block, %bytes_per_block = func.call pure @ggml.qk.storage_geometry(%tag) : (index) -> (index, index)
+  %divisor = scf.select %known, %block, %one : index
+  %remainder = index.rem %K, %divisor : index
+  %aligned = index.cmp eq, %remainder, %zero : index
+  %blocks = index.div %K, %divisor : index
+  %stride = index.mul %blocks, %bytes_per_block : index
+  %expected = index.mul %N, %stride : index
+  %exact = index.cmp eq, %expected, %bytes : index
+  %geometry = scalar.andi %aligned, %exact : i1
+  %valid = scalar.andi %geometry, %known : i1
+  func.return %valid, %stride : i1, index
+}
+
+template.def<@llm.platform.projection.gated_decode_plan> priority(10) @llm_portable_gated_decode_plan(%rows: index, %K: index, %N: index, %gt: index, %ut: index, %GB: index, %UB: index) -> (i1, index, index) where [eq(%rows, 1), range(%K, 16, 65536), multiple_of(%K, 16), range(%N, 1, 262208)] {
+  %setting = config.get @llm.platform.projection.portable_gated_decode : index
+  %zero = index.constant 0 : index
+  %enabled = index.cmp ne, %setting, %zero : index
+  %g_ok, %g_stride = func.call pure @llm_portable_gated_extent(%K, %N, %gt, %GB) : (index, index, index, index) -> (i1, index)
+  %u_ok, %u_stride = func.call pure @llm_portable_gated_extent(%K, %N, %ut, %UB) : (index, index, index, index) -> (i1, index)
+  %weights = scalar.andi %g_ok, %u_ok : i1
+  %valid = scalar.andi %enabled, %weights : i1
+  template.return %valid, %g_stride, %u_stride : i1, index, index
+}
+
+template.def<@llm.platform.projection.try_gated_decode> priority(10) @llm_portable_try_gated_decode(%rows: index, %K: index, %N: index, %gt: index, %ut: index, %GB: index, %UB: index, %activation: index, %cap: f32, %strict: i1, %count: buffer, %input: buffer, %gate: view<[%GB]xi8>, %up: view<[%UB]xi8>, %output: buffer) -> (i1) where [eq(%rows, 1), range(%activation, 0, 2)] {
+  %valid, %g_stride, %u_stride = template.apply<@llm.platform.projection.gated_decode_plan>(%rows, %K, %N, %gt, %ut, %GB, %UB) : (index, index, index, index, index, index, index) -> (i1, index, index)
+  scf.if %valid {
+    kernel.launch @llm.portable.gated_gemv[%N](%K, %N, %gt, %ut, %g_stride, %u_stride, %activation, %cap, %strict, %count, %input, %gate, %up, %output) : [index](index, index, index, index, index, index, index, f32, i1, buffer, buffer, view<[%GB]xi8>, view<[%UB]xi8>, buffer)
+  }
+  template.return %valid : i1
+}

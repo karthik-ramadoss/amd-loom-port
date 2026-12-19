@@ -20,3 +20,39 @@ load("//build_tools:loom_testing.bzl", "AMD_GPU_HARDWARE_PROFILE", "loom_provide
     ("gate", "gate_checks.loom"),
     ("convolution", "convolution_checks.loom"),
 ]]
+
+loom_provider_checks(
+    name = "benchmark",
+    checks = [
+        "benchmark_checks.loom",
+        "long_recurrent_checks.loom",
+        "packet_fixture.loom",
+    ],
+    execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    provider_name = "benchmark_provider",
+    provider_srcs = [
+        "benchmark_config.loom",
+        "//lib/architectures/qwen4exp:recurrent_sources",
+        "//lib/platforms/amdgpu/gfx11:targets.loom",
+    ],
+)
+
+genrule(
+    name = "tiled_convolution_fixture",
+    testonly = True,
+    srcs = ["tiled_convolution_fixtures.py"],
+    outs = ["tiled_convolution_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location tiled_convolution_fixtures.py) $@",
+)
+
+loom_provider_checks(
+    name = "tiled_convolution",
+    checks = [":tiled_convolution_fixture"],
+    execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    parity = True,
+    provider_name = "tiled_convolution_provider",
+    provider_srcs = [
+        "//lib/architectures/qwen4exp:recurrent_sources",
+        "//lib/platforms/amdgpu/gfx11:targets.loom",
+    ],
+)

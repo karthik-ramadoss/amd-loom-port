@@ -154,7 +154,8 @@ template.def<@llm.experts.group_offsets.body> device @llm_group_offsets_body(%X:
       %writer = index.cmp eq, %thread, %last : index
       scf.if %writer {
         %n32 = view.load %source[%thread] : view<[%X]xi32> -> i32
-        %n = index.cast %n32 : i32 to index
+        %n0 = index.cast %n32 : i32 to index
+        %n = index.assume %n0 [range(%n0, 0, 16384)] : index
         %rounded = index.add %n, %padding : index
         %groups = index.div %rounded, %B : index
         %padded = index.mul %groups, %B : index

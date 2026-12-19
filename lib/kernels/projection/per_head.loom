@@ -17,6 +17,8 @@ template.decl @ggml.q5k.chunk(%weight: buffer, %row_byte_base: offset, %block: i
 
 template.decl @ggml.q6k.f32_vector4(%weight: buffer, %row_byte_base: offset, %block: index, %group: index, %packet: index) -> (vector<4xf32>)
 
+func.decl @ggml_iq2_row_values32(%tag: index, %weight: buffer, %origin: offset, %group: index) -> (vector<32xf32>)
+
 func.decl @ggml.iq4_nl.codes32(%weight: buffer, %origin: offset) -> (vector<32xi8>, f32)
 
 template.decl @llm.projection.head_weight4(%tag: index, %weight: buffer, %base: offset, %column: index, %input: index) -> (vector<4xf32>)
@@ -128,6 +130,24 @@ template.def<@llm.projection.head_weight4> device @llm_head_weight_iq4_nl(%tag: 
   template.return %values : vector<4xf32>
 }
 
+template.def<@llm.projection.head_weight4> device @llm_head_weight_iq2_xs(%tag: index, %weight: buffer, %base: offset, %column: index, %input: index) -> (vector<4xf32>) where [eq(%tag, 17)] {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %four = index.constant 4 : index
+  %thirty_two = index.constant 32 : index
+  %group = index.div %column, %thirty_two : index
+  %within = index.rem %column, %thirty_two : index
+  %decoded = func.call @ggml_iq2_row_values32(%tag, %weight, %base, %group) : (index, buffer, offset, index) -> (vector<32xf32>)
+  %empty = vector.splatf 0.0 : vector<4xf32>
+  %values = scf.for %i = [%zero to %four step %one](%prior = %empty : vector<4xf32>) -> (vector<4xf32>) unroll {
+    %at = index.add %within, %i : index
+    %value = vector.extract %decoded[%at] : vector<32xf32> -> f32
+    %next = vector.insert %value into %prior[%i] : f32, vector<4xf32>
+    scf.yield %next : vector<4xf32>
+  }
+  template.return %values : vector<4xf32>
+}
+
 // Literal case tags keep device template selection local to each codec.
 func.def inline @llm_head_weight4_dispatch(%tag: index, %weight: buffer, %base: offset, %column: index, %input: index) -> (vector<4xf32>) {
   %values = scf.switch %tag -> (vector<4xf32>) {
@@ -178,6 +198,11 @@ func.def inline @llm_head_weight4_dispatch(%tag: index, %weight: buffer, %base: 
     }
     case 14 {
       %codec = index.constant 14 : index
+      %decoded = template.apply<@llm.projection.head_weight4>(%codec, %weight, %base, %column, %input) : (index, buffer, offset, index, index) -> (vector<4xf32>)
+      scf.yield %decoded : vector<4xf32>
+    }
+    case 17 {
+      %codec = index.constant 17 : index
       %decoded = template.apply<@llm.projection.head_weight4>(%codec, %weight, %base, %column, %input) : (index, buffer, offset, index, index) -> (vector<4xf32>)
       scf.yield %decoded : vector<4xf32>
     }

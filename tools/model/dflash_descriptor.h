@@ -27,12 +27,15 @@ struct DFlashDescriptor {
   uint64_t sliding_window;
   double rms_epsilon;
   double rope_base;
+  double logit_scale = 1.0;
+  double logit_softcap = 0.0;
   bool sample_from_anchor;
   // Nonzero convolution and selector facts identify DFlash2.
   uint64_t convolution_kernel;
   uint64_t convolution_group;
   uint64_t selector_rank;
   uint64_t selector_top_k;
+  uint64_t confidence_floor_milli;
   // GGUF layer-input indices in feature-fusion column order.
   std::vector<uint64_t> target_layers;
   std::vector<TensorBinding> globals;

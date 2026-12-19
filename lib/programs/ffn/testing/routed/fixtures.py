@@ -556,17 +556,26 @@ def emit_router(out, experts=128, subject=False):
                     )
 
 
-def emit_pack(out, hidden=768):
+def emit_pack(out, hidden=768, selected=False):
     model_width = out.model_width
-    out.add(
-        "kernel.decl @llm.experts.pack_split_q8(%R: index, %K: index, %M: index) launch(%R0: index, %K0: index, %M0: index, %count: buffer, %x: buffer, %packed: buffer)"
-    )
+    if selected:
+        out.add(
+            "template.decl @llm.experts.pack_small(%R:index,%K:index,%M:index,%minimum:index,%count:buffer,%x:buffer,%packed:buffer)"
+        )
+        geometry = ((1, model_width),)
+    else:
+        out.add(
+            "kernel.decl @llm.experts.pack_split_q8(%R: index, %K: index, %M: index) launch(%R0: index, %K0: index, %M0: index, %count: buffer, %x: buffer, %packed: buffer)"
+        )
+        geometry = ((1, model_width), (out.fanout, hidden))
     for c in CAPACITIES:
         for a in sorted(set((0, 1, c // 2, c, -1, c + 1))):
-            for mult, width in ((1, model_width), (out.fanout, hidden)):
+            for mult, width in geometry:
                 rows = c * mult
                 total = rows * width * 5 // 4
                 name = f'pack_c{c}_a{a if a >= 0 else "negative"}_m{mult}'
+                if selected:
+                    name += "_selected"
                 args = ["x", "count", "packed"]
                 out.func(name + ".init", args)
                 count_init(out, a)
@@ -587,14 +596,16 @@ def emit_pack(out, hidden=768):
                 out.end()
                 # Inactive poison must not be read. Use a finite poison since text
                 # literal NaN syntax is intentionally not assumed by the generator.
-                out.command(
-                    name + ".actual",
-                    args,
-                    f"""  %R = index.constant {rows} : index
+                launch = f"""  %R = index.constant {rows} : index
   %K = index.constant {width} : index
   %M = index.constant {mult} : index
-  kernel.launch @llm.experts.pack_split_q8[%R, %K, %M](%R, %K, %M, %count, %x, %packed) : [index, index, index](index, index, index, buffer, buffer, buffer)""",
-                )
+"""
+                if selected:
+                    launch += """  %minimum = index.constant 0 : index
+  template.apply<@llm.experts.pack_small>(%R, %K, %M, %minimum, %count, %x, %packed) : (index, index, index, index, buffer, buffer, buffer)"""
+                else:
+                    launch += "  kernel.launch @llm.experts.pack_split_q8[%R, %K, %M](%R, %K, %M, %count, %x, %packed) : [index, index, index](index, index, index, buffer, buffer, buffer)"
+                out.command(name + ".actual", args, launch)
                 out.func(name + ".expected", args)
                 out.zero("packed", total, "i8")
                 out.add(

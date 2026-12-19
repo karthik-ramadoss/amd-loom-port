@@ -1,0 +1,53 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+func.decl @llm.decoder.active_row(%row: index, %rows: index, %count: buffer) -> (i1)
+
+func.decl @llm.mistral5.gdp.silu(%x: f32) -> (f32)
+
+kernel.def @llm.mistral5.gdp.output(%tokens: index, %heads: index) {
+  %one = index.constant 1 : index
+  kernel.launch.config workgroups(%tokens, %heads, %one) workgroup_size(%one, %one, %one) : index
+} launch(%tokens: index, %heads: index, %vd: index, %epsilon: f32, %count: buffer, %input: buffer, %gate: buffer, %norm: buffer, %output: buffer) {
+  %row_id = kernel.workgroup.id<x> : index
+  %row = index.assume %row_id [lt(%row_id, %tokens)] : index
+  %head_id = kernel.workgroup.id<y> : index
+  %head = index.assume %head_id [lt(%head_id, %heads)] : index
+  %live = func.call @llm.decoder.active_row(%row, %tokens, %count) : (index, index, buffer) -> (i1)
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %origin = index.constant 0 : offset
+  %empty = scalar.constant 0.0 : f32
+  %dst = buffer.view %output[%origin] : buffer -> view<[%tokens]x[%heads]x[%vd]xf32>
+  scf.if %live {
+    %src = buffer.view %input[%origin] : buffer -> view<[%tokens]x[%heads]x[%vd]xf32>
+    %g = buffer.view %gate[%origin] : buffer -> view<[%tokens]x[%heads]x[%vd]xf32>
+    %w = buffer.view %norm[%origin] : buffer -> view<[%heads]x[%vd]xf32>
+    %sum = scf.for %i = [%zero to %vd step %one](%acc = %empty : f32) -> (f32) {
+      %x = view.load %src[%row, %head, %i] : view<[%tokens]x[%heads]x[%vd]xf32> -> f32
+      %square = scalar.mulf %x, %x : f32
+      %next = scalar.addf %acc, %square : f32
+      scf.yield %next : f32
+    }
+    %width_word = index.cast %vd : index to i32
+    %width = scalar.uitofp %width_word : i32 to f32
+    %mean = scalar.divf %sum, %width : f32
+    %biased = scalar.addf %mean, %epsilon : f32
+    %inverse = scalar.rsqrtf<afn> %biased : f32
+    scf.for %i = [%zero to %vd step %one] {
+      %x = view.load %src[%row, %head, %i] : view<[%tokens]x[%heads]x[%vd]xf32> -> f32
+      %weight = view.load %w[%head, %i] : view<[%heads]x[%vd]xf32> -> f32
+      %logit = view.load %g[%row, %head, %i] : view<[%tokens]x[%heads]x[%vd]xf32> -> f32
+      %silu = func.call @llm.mistral5.gdp.silu(%logit) : (f32) -> (f32)
+      %normalized = scalar.mulf %x, %inverse : f32
+      %weighted = scalar.mulf %normalized, %weight : f32
+      %result = scalar.mulf %weighted, %silu : f32
+      view.store %result, %dst[%row, %head, %i] : f32, view<[%tokens]x[%heads]x[%vd]xf32>
+    }
+  } else {
+    scf.for %i = [%zero to %vd step %one] {
+      view.store %empty, %dst[%row, %head, %i] : f32, view<[%tokens]x[%heads]x[%vd]xf32>
+    }
+  }
+  kernel.return
+}

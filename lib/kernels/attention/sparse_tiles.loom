@@ -1,0 +1,13 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+// Ordinary numerical closure adapted from Flash-Next donor279afe36.
+config.decl @loom_port.model.token_capacity : %value: index where [range(%value, 1, 32768)]
+
+// The intersection of the packed prefix with a score tile, in query rows.
+func.def public pure inline @llm.attention.score_tile_rows(%end: index, %begin: index, %capacity: index) -> (index) {
+  %live_begin = index.min %begin, %end : index
+  %remaining = index.sub %end, %live_begin : index
+  %clipped = index.min %remaining, %capacity : index
+  %rows = index.assume %clipped [range(%clipped, 0, %capacity)] : index
+  func.return %rows : index
+}

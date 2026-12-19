@@ -1,0 +1,42 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+template.decl @llm.platform.projection.qwen_ffn_down(%token_count: index, %lookup_ffn: index, %hidden_size: index, %down_tag: index, %shape_ffn_down_weight_bytes: index, %token_capacity: index, %control: buffer, %swiglu: buffer, %ffn_down_weight: view<[%shape_ffn_down_weight_bytes]xi8>, %residual: buffer)
+
+template.decl @llm.projection.qwen_ffn_down(%token_count: index, %lookup_ffn: index, %hidden_size: index, %down_tag: index, %shape_ffn_down_weight_bytes: index, %token_capacity: index, %control: buffer, %swiglu: buffer, %ffn_down_weight: view<[%shape_ffn_down_weight_bytes]xi8>, %residual: buffer)
+
+func.decl pure @ggml.q8_1_x4.groups_per_row(%width: index) -> (index)
+
+template.decl @llm.projection.prepare_canonical_prefix(%capacity: index, %input_width: index, %count: buffer, %input: buffer, %packed: buffer)
+
+template.decl @llm.platform.projection.q8_integer_m256_eligible(%rows: index, %k: index, %n: index, %tag: index) -> (i1)
+
+kernel.decl @llm.platform.q5_integer_m256_add_residual(%rows: index, %k: index, %n: index) launch(%rows_arg: index, %k_arg: index, %n_arg: index, %packed: buffer, %weight: buffer, %residual: buffer)
+
+kernel.decl @llm.platform.iq4_xs_integer_m256_add_residual(%rows: index, %k: index, %n: index) launch(%rows_arg: index, %k_arg: index, %n_arg: index, %packed: buffer, %weight: buffer, %residual: buffer)
+
+template.def<@llm.platform.projection.qwen_ffn_down> priority(20) @qwen_ffn_down_integer_m256(%token_count: index, %lookup_ffn: index, %hidden_size: index, %down_tag: index, %shape_ffn_down_weight_bytes: index, %token_capacity: index, %control: buffer, %swiglu: buffer, %ffn_down_weight: view<[%shape_ffn_down_weight_bytes]xi8>, %residual: buffer) {
+  %q5 = index.constant 13 : index
+  %iq4_xs = index.constant 23 : index
+  %is_q5 = index.cmp eq, %down_tag, %q5 : index
+  %is_iq4_xs = index.cmp eq, %down_tag, %iq4_xs : index
+  %integer_format = scalar.ori %is_q5, %is_iq4_xs : i1
+  %integer_shape = template.apply<@llm.platform.projection.q8_integer_m256_eligible>(%token_count, %lookup_ffn, %hidden_size, %down_tag) : (index, index, index, index) -> (i1)
+  %fused_residual = scalar.andi %integer_format, %integer_shape : i1
+  scf.if %fused_residual {
+    %per_row = func.call pure @ggml.q8_1_x4.groups_per_row(%lookup_ffn) : (index) -> (index)
+    %packet = index.constant 144 : offset
+    %groups = index.mul %token_count, %per_row : index
+    %packed_bytes = index.scale %groups, %packet : index, offset -> offset
+    %packed = buffer.alloca<global> align(256) %packed_bytes : buffer
+    template.apply<@llm.projection.prepare_canonical_prefix>(%token_count, %lookup_ffn, %control, %swiglu, %packed) : (index, index, buffer, buffer, buffer)
+    scf.if %is_iq4_xs {
+      kernel.launch @llm.platform.iq4_xs_integer_m256_add_residual[%token_count, %lookup_ffn, %hidden_size](%token_count, %lookup_ffn, %hidden_size, %packed, %ffn_down_weight, %residual) : [index, index, index](index, index, index, buffer, view<[%shape_ffn_down_weight_bytes]xi8>, buffer)
+    } else {
+      kernel.launch @llm.platform.q5_integer_m256_add_residual[%token_count, %lookup_ffn, %hidden_size](%token_count, %lookup_ffn, %hidden_size, %packed, %ffn_down_weight, %residual) : [index, index, index](index, index, index, buffer, view<[%shape_ffn_down_weight_bytes]xi8>, buffer)
+    }
+  } else {
+    template.apply<@llm.projection.qwen_ffn_down>(%token_count, %lookup_ffn, %hidden_size, %down_tag, %shape_ffn_down_weight_bytes, %token_capacity, %control, %swiglu, %ffn_down_weight, %residual) : (index, index, index, index, index, index, buffer, buffer, view<[%shape_ffn_down_weight_bytes]xi8>, buffer)
+  }
+  template.return
+}

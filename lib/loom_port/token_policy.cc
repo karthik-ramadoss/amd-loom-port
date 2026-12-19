@@ -291,8 +291,8 @@ bool FinalizeTokenPolicy(
     const std::optional<PublicationTokenFacts> &publication,
     const std::vector<std::string> &frame_suffixes,
     const std::vector<std::string> &required_atomic_markers,
-    BoundTokenPolicy *out, std::string *error,
-    bool allow_literal_frame_suffix) {
+    BoundTokenPolicy *out, std::string *error, bool allow_literal_frame_suffix,
+    bool prompt_only) {
   if (!out)
     return Fail(error, "bound token policy output is required");
   if (!prepared.impl_ || !prepared.impl_->tokenizer)
@@ -337,7 +337,7 @@ bool FinalizeTokenPolicy(
       !resolve_declared_eos())
     return false;
   std::vector<std::optional<TokenIdentity>> terminals(frame_suffixes.size());
-  std::vector<bool> framing_only(frame_suffixes.size(), false);
+  std::vector<size_t> framing_marker_size(frame_suffixes.size(), 0);
   std::map<std::string, TokenIdentity> markers;
   const std::set<std::string> requested(required_atomic_markers.begin(),
                                         required_atomic_markers.end());
@@ -375,24 +375,27 @@ bool FinalizeTokenPolicy(
                 (!(iree_tokenizer_vocab_token_attrs(vocab, native_id) &
                    IREE_TOKENIZER_TOKEN_ATTR_SPECIAL) &&
                  !prepared.impl_->visible_controls.count(native_id))) {
-              if (std::find(frame_suffixes.begin(), frame_suffixes.end(),
-                            piece) == frame_suffixes.end())
-                return true;
               const auto added =
                   prepared.impl_->ordinary_added_tokens.find(identity.piece);
               if (added == prepared.impl_->ordinary_added_tokens.end())
                 return true;
-              if (added->second != identity.id || native_id != identity.id ||
-                  !iree_string_view_equal(
-                      iree_tokenizer_vocab_token_text(vocab, identity.id),
-                      iree_make_string_view(piece.data(), piece.size())))
-                return Fail(issue, "framing-only tokenizer identity mismatch");
-              for (size_t i = 0; i < frame_suffixes.size(); ++i)
-                if (frame_suffixes[i] == piece) {
-                  if (framing_only[i])
-                    return Fail(issue, "ambiguous GGUF framing-only marker");
-                  framing_only[i] = true;
-                }
+              for (size_t i = 0; i < frame_suffixes.size(); ++i) {
+                const std::string_view suffix = frame_suffixes[i];
+                const auto at = TerminalTail(suffix, piece);
+                // Preserve the whole suffix as history framing. Surrounding
+                // whitespace does not turn an ordinary added token into a stop.
+                if (!at || !OnlyFrameWhitespace(suffix.substr(0, *at)))
+                  continue;
+                if (added->second != identity.id || native_id != identity.id ||
+                    !iree_string_view_equal(
+                        iree_tokenizer_vocab_token_text(vocab, identity.id),
+                        iree_make_string_view(piece.data(), piece.size())))
+                  return Fail(issue,
+                              "framing-only tokenizer identity mismatch");
+                if (framing_marker_size[i])
+                  return Fail(issue, "ambiguous GGUF framing-only marker");
+                framing_marker_size[i] = piece.size();
+              }
               return true;
             }
             if (!CheckNative(
@@ -427,15 +430,22 @@ bool FinalizeTokenPolicy(
   for (const auto &marker : requested)
     if (!markers.count(marker))
       return Fail(error, "GGUF missing required atomic marker: " + marker);
+  // An empty rendered assistant frame in a chat may imply its declared EOS.
+  // A prompt-only renderer has no such frame to match to publication.
   BoundTokenPolicy policy;
+  policy.common_frame_terminal = !prompt_only;
   policy.roles = prepared.impl_->roles;
   for (size_t i = 0; i < terminals.size(); ++i) {
     const auto &terminal = terminals[i];
     // A whitespace-only closure belongs to the rendered history. If it
     // contains no special token, keep its bytes and use the runtime stop.
-    if (framing_only[i] ||
+    const auto ordinary_marker_size = framing_marker_size[i];
+    const bool exact_ordinary_frame =
+        ordinary_marker_size &&
+        ordinary_marker_size == frame_suffixes[i].size();
+    if (exact_ordinary_frame ||
         (!terminal &&
-         (allow_literal_frame_suffix ||
+         (ordinary_marker_size || allow_literal_frame_suffix ||
           (frame_suffixes[i].find_first_of("\r\n") != std::string::npos &&
            OnlyFrameWhitespace(frame_suffixes[i]))))) {
       policy.common_frame_terminal = false;

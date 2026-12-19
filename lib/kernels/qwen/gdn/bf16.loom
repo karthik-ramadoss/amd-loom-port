@@ -20,8 +20,15 @@ func.decl readonly @qwen4exp_prefix_state(%epoch: buffer, %rows: buffer, %span: 
 
 func.decl @qwen4exp_span_state(%epoch: buffer, %rows: buffer, %span: index, %layer_origin: offset, %capacity: index) -> (index, index, i1, offset, offset)
 
+func.def pure inline @llm.gdn.bf16_convolve_tile_rows() -> (index) {
+  %rows = index.constant 64 : index
+  func.return %rows : index
+}
+
 // Each wave owns 128 channels and carries three packed-input histories over
-// the complete span. Only the final histories are published to global memory.
+// each time tile. Subsequent tiles read their halo from immutable QKV.
+// The first tile owns both the anchor read and final write so an in-place
+// continuation never races another workgroup that reads the old history.
 template.decl @llm.gdn.bf16_convolve_body(%capacity: index, %span_arg: buffer, %origins_arg: buffer, %layer_origin: offset, %qkv_arg: buffer, %weight_arg: buffer, %history_arg: buffer, %convolved_arg: buffer, %norm_arg: buffer)
 
 template.def<@llm.gdn.bf16_convolve_body> device @qwen4exp_gdn_convolve_body(%capacity: index, %span_arg: buffer, %origins_arg: buffer, %layer_origin: offset, %qkv_arg: buffer, %weight_arg: buffer, %history_arg: buffer, %convolved_arg: buffer, %norm_arg: buffer) {
@@ -30,91 +37,129 @@ template.def<@llm.gdn.bf16_convolve_body> device @qwen4exp_gdn_convolve_body(%ca
   %span_stride = kernel.workgroup.count<y> : index
   %span_count = func.call @llm.epoch.recurrent_span_count(%span) : (buffer) -> (index)
   scf.for %span_index = [%first_span to %span_count step %span_stride] {
-    %begin, %end, %fresh, %reader, %writer = func.call @qwen4exp_span_state(%span, %origins, %span_index, %layer_origin, %capacity) : (buffer, buffer, index, offset, index) -> (index, index, i1, offset, offset)
-    %capture, %prefix = func.call readonly @qwen4exp_prefix_state(%span, %origins, %span_index, %layer_origin) : (buffer, buffer, index, offset) -> (i1, offset)
-    %origin = index.constant 0 : offset
-    %c0_index = index.constant 0 : index
-    %c1 = index.constant 1 : index
-    %c2 = index.constant 2 : index
-    %c4 = index.constant 4 : index
-    %c32 = index.constant 32 : index
-    %width = index.constant 128 : index
-    %group = kernel.workgroup.id<x> : index
-    %wave = kernel.subgroup.id : index
-    %lane = kernel.subgroup.lane.id : index
-    %head = index.madd %group, %c4, %wave : index
-    %lane_channel = index.mul %lane, %c4 : index
-    %channel = index.madd %head, %width, %lane_channel : index
-    %value_heads = config.get @qwen4exp.model.ssm_value_heads : index
-    %all_heads = index.add %c32, %value_heads : index
-    %conv_width = index.mul %all_heads, %width : index
-    %input_view = buffer.view %qkv[%origin] : buffer -> view<[%capacity]x[%conv_width]xbf16>
-    %weight_view = buffer.view %weight[%origin] : buffer -> view<[%conv_width]x4xf32>
-    %history_view = buffer.view %history[%reader] : buffer -> view<3x[%conv_width]xbf16>
-    %write_history = buffer.view %history[%writer] : buffer -> view<3x[%conv_width]xbf16>
-    %output_view = buffer.view %convolved[%origin] : buffer -> view<[%capacity]x[%conv_width]xbf16>
-    %norm_view = buffer.view %norm[%origin] : buffer -> view<[%capacity]x32xf32>
-    %weights = vector.load %weight_view[%channel, %c0_index] : view<[%conv_width]x4xf32> -> vector<4x4xf32>
-    %taps = vector.transpose<[1, 0]> %weights : vector<4x4xf32> -> vector<4x4xf32>
-    %weight0 = vector.extract %taps[0] : vector<4x4xf32> -> vector<4xf32>
-    %weight1 = vector.extract %taps[1] : vector<4x4xf32> -> vector<4xf32>
-    %weight2 = vector.extract %taps[2] : vector<4x4xf32> -> vector<4xf32>
-    %weight3 = vector.extract %taps[3] : vector<4x4xf32> -> vector<4xf32>
-    %initial0, %initial1, %initial2 = scf.if %fresh -> (vector<4xf32>, vector<4xf32>, vector<4xf32>) {
-      %c0v = vector.splatf 0.0 : vector<4xf32>
-      scf.yield %c0v, %c0v, %c0v : vector<4xf32>, vector<4xf32>, vector<4xf32>
-    } else {
-      %stored0 = vector.load %history_view[%c0_index, %channel] : view<3x[%conv_width]xbf16> -> vector<4xbf16>
-      %stored1 = vector.load %history_view[%c1, %channel] : view<3x[%conv_width]xbf16> -> vector<4xbf16>
-      %stored2 = vector.load %history_view[%c2, %channel] : view<3x[%conv_width]xbf16> -> vector<4xbf16>
-      %extended0 = vector.extf %stored0 : vector<4xbf16> to vector<4xf32>
-      %extended1 = vector.extf %stored1 : vector<4xbf16> to vector<4xf32>
-      %extended2 = vector.extf %stored2 : vector<4xbf16> to vector<4xf32>
-      scf.yield %extended0, %extended1, %extended2 : vector<4xf32>, vector<4xf32>, vector<4xf32>
-    }
-    %c0 = scalar.constant 0.0 : f32
-    %epsilon = scalar.constant 9.9999999999999995e-07 : f32
-    %is_qk = index.cmp ult, %head, %c32 : index
-    %leader = index.cmp eq, %lane, %c0_index : index
-    %final0, %final1, %final2 = scf.for %token = [%begin to %end step %c1](%history0 = %initial0 : vector<4xf32>, %history1 = %initial1 : vector<4xf32>, %history2 = %initial2 : vector<4xf32>) -> (vector<4xf32>, vector<4xf32>, vector<4xf32>) {
-      %stored = vector.load %input_view[%token, %channel] : view<[%capacity]x[%conv_width]xbf16> -> vector<4xbf16>
-      %current = vector.extf %stored : vector<4xbf16> to vector<4xf32>
-      %product = vector.mulf %history0, %weight0 : vector<4xf32>
-      %sum1 = vector.fmaf %history1, %weight1, %product : vector<4xf32>
-      %sum2 = vector.fmaf %history2, %weight2, %sum1 : vector<4xf32>
-      %sum = vector.fmaf %current, %weight3, %sum2 : vector<4xf32>
-      %activated = vector.siluf<afn> %sum : vector<4xf32>
-      %packed = vector.fptrunc %activated : vector<4xf32> to vector<4xbf16>
-      vector.store %packed, %output_view[%token, %channel] : vector<4xbf16>, view<[%capacity]x[%conv_width]xbf16>
-      scf.if %is_qk {
-        %published = vector.extf %packed : vector<4xbf16> to vector<4xf32>
-        %squares = vector.mulf %published, %published : vector<4xf32>
-        %partial = vector.reduce<addf> %squares, %c0 : vector<4xf32>, f32
-        %length_squared = kernel.subgroup.reduce<addf> %partial : f32
-        scf.if %leader {
-          %biased = scalar.addf %length_squared, %epsilon : f32
-          %inverse = scalar.rsqrtf<afn> %biased : f32
-          view.store %inverse, %norm_view[%token, %head] : f32, view<[%capacity]x32xf32>
+    %span_begin, %span_end, %fresh, %reader, %writer = func.call @qwen4exp_span_state(%span, %origins, %span_index, %layer_origin, %capacity) : (buffer, buffer, index, offset, index) -> (index, index, i1, offset, offset)
+    %tile = kernel.workgroup.id<z> : index
+    %tile_rows = func.call pure @llm.gdn.bf16_convolve_tile_rows() : () -> (index)
+    %begin = index.madd %tile, %tile_rows, %span_begin : index
+    %limit = index.add %begin, %tile_rows : index
+    %end = index.min %limit, %span_end : index
+    %live = index.cmp ult, %begin, %end : index
+    scf.if %live {
+      %capture, %prefix = func.call readonly @qwen4exp_prefix_state(%span, %origins, %span_index, %layer_origin) : (buffer, buffer, index, offset) -> (i1, offset)
+      %origin = index.constant 0 : offset
+      %c0_index = index.constant 0 : index
+      %c1 = index.constant 1 : index
+      %c2 = index.constant 2 : index
+      %c4 = index.constant 4 : index
+      %c32 = index.constant 32 : index
+      %width = index.constant 128 : index
+      %group = kernel.workgroup.id<x> : index
+      %wave = kernel.subgroup.id : index
+      %lane = kernel.subgroup.lane.id : index
+      %head = index.madd %group, %c4, %wave : index
+      %lane_channel = index.mul %lane, %c4 : index
+      %channel = index.madd %head, %width, %lane_channel : index
+      %value_heads = config.get @qwen4exp.model.ssm_value_heads : index
+      %all_heads = index.add %c32, %value_heads : index
+      %conv_width = index.mul %all_heads, %width : index
+      %input_view = buffer.view %qkv[%origin] : buffer -> view<[%capacity]x[%conv_width]xbf16>
+      %weight_view = buffer.view %weight[%origin] : buffer -> view<[%conv_width]x4xf32>
+      %history_view = buffer.view %history[%reader] : buffer -> view<3x[%conv_width]xbf16>
+      %write_history = buffer.view %history[%writer] : buffer -> view<3x[%conv_width]xbf16>
+      %output_view = buffer.view %convolved[%origin] : buffer -> view<[%capacity]x[%conv_width]xbf16>
+      %norm_view = buffer.view %norm[%origin] : buffer -> view<[%capacity]x32xf32>
+      %weights = vector.load %weight_view[%channel, %c0_index] : view<[%conv_width]x4xf32> -> vector<4x4xf32>
+      %taps = vector.transpose<[1, 0]> %weights : vector<4x4xf32> -> vector<4x4xf32>
+      %weight0 = vector.extract %taps[0] : vector<4x4xf32> -> vector<4xf32>
+      %weight1 = vector.extract %taps[1] : vector<4x4xf32> -> vector<4xf32>
+      %weight2 = vector.extract %taps[2] : vector<4x4xf32> -> vector<4xf32>
+      %weight3 = vector.extract %taps[3] : vector<4x4xf32> -> vector<4xf32>
+      %first_tile = index.cmp eq, %tile, %c0_index : index
+      %initial0, %initial1, %initial2 = scf.if %first_tile -> (vector<4xf32>, vector<4xf32>, vector<4xf32>) {
+        %anchor0, %anchor1, %anchor2 = scf.if %fresh -> (vector<4xf32>, vector<4xf32>, vector<4xf32>) {
+          %c0v = vector.splatf 0.0 : vector<4xf32>
+          scf.yield %c0v, %c0v, %c0v : vector<4xf32>, vector<4xf32>, vector<4xf32>
+        } else {
+          %stored0 = vector.load %history_view[%c0_index, %channel] : view<3x[%conv_width]xbf16> -> vector<4xbf16>
+          %stored1 = vector.load %history_view[%c1, %channel] : view<3x[%conv_width]xbf16> -> vector<4xbf16>
+          %stored2 = vector.load %history_view[%c2, %channel] : view<3x[%conv_width]xbf16> -> vector<4xbf16>
+          %extended0 = vector.extf %stored0 : vector<4xbf16> to vector<4xf32>
+          %extended1 = vector.extf %stored1 : vector<4xbf16> to vector<4xf32>
+          %extended2 = vector.extf %stored2 : vector<4xbf16> to vector<4xf32>
+          scf.yield %extended0, %extended1, %extended2 : vector<4xf32>, vector<4xf32>, vector<4xf32>
         }
+        scf.yield %anchor0, %anchor1, %anchor2 : vector<4xf32>, vector<4xf32>, vector<4xf32>
+      } else {
+        %prior2 = index.sub %begin, %c1 : index
+        %prior1 = index.sub %prior2, %c1 : index
+        %prior0 = index.sub %prior1, %c1 : index
+        %stored0 = vector.load %input_view[%prior0, %channel] : view<[%capacity]x[%conv_width]xbf16> -> vector<4xbf16>
+        %stored1 = vector.load %input_view[%prior1, %channel] : view<[%capacity]x[%conv_width]xbf16> -> vector<4xbf16>
+        %stored2 = vector.load %input_view[%prior2, %channel] : view<[%capacity]x[%conv_width]xbf16> -> vector<4xbf16>
+        %extended0 = vector.extf %stored0 : vector<4xbf16> to vector<4xf32>
+        %extended1 = vector.extf %stored1 : vector<4xbf16> to vector<4xf32>
+        %extended2 = vector.extf %stored2 : vector<4xbf16> to vector<4xf32>
+        scf.yield %extended0, %extended1, %extended2 : vector<4xf32>, vector<4xf32>, vector<4xf32>
       }
-      %first_token = index.cmp eq, %token, %begin : index
-      %save = scalar.andi %capture, %first_token : i1
-      scf.if %save {
-        %saved = buffer.view %history[%prefix] : buffer -> view<3x[%conv_width]xbf16>
-        %row0 = vector.fptrunc %history1 : vector<4xf32> to vector<4xbf16>
-        %row1 = vector.fptrunc %history2 : vector<4xf32> to vector<4xbf16>
-        vector.store %row0, %saved[0, %channel] : vector<4xbf16>, view<3x[%conv_width]xbf16>
-        vector.store %row1, %saved[1, %channel] : vector<4xbf16>, view<3x[%conv_width]xbf16>
-        vector.store %stored, %saved[2, %channel] : vector<4xbf16>, view<3x[%conv_width]xbf16>
+      %c0 = scalar.constant 0.0 : f32
+      %epsilon = scalar.constant 9.9999999999999995e-07 : f32
+      %is_qk = index.cmp ult, %head, %c32 : index
+      %leader = index.cmp eq, %lane, %c0_index : index
+      %final0, %final1, %final2 = scf.for %token = [%begin to %end step %c1](%history0 = %initial0 : vector<4xf32>, %history1 = %initial1 : vector<4xf32>, %history2 = %initial2 : vector<4xf32>) -> (vector<4xf32>, vector<4xf32>, vector<4xf32>) {
+        %stored = vector.load %input_view[%token, %channel] : view<[%capacity]x[%conv_width]xbf16> -> vector<4xbf16>
+        %current = vector.extf %stored : vector<4xbf16> to vector<4xf32>
+        %product = vector.mulf %history0, %weight0 : vector<4xf32>
+        %sum1 = vector.fmaf %history1, %weight1, %product : vector<4xf32>
+        %sum2 = vector.fmaf %history2, %weight2, %sum1 : vector<4xf32>
+        %sum = vector.fmaf %current, %weight3, %sum2 : vector<4xf32>
+        %activated = vector.siluf<afn> %sum : vector<4xf32>
+        %packed = vector.fptrunc %activated : vector<4xf32> to vector<4xbf16>
+        vector.store %packed, %output_view[%token, %channel] : vector<4xbf16>, view<[%capacity]x[%conv_width]xbf16>
+        scf.if %is_qk {
+          %published = vector.extf %packed : vector<4xbf16> to vector<4xf32>
+          %squares = vector.mulf %published, %published : vector<4xf32>
+          %partial = vector.reduce<addf> %squares, %c0 : vector<4xf32>, f32
+          %length_squared = kernel.subgroup.reduce<addf> %partial : f32
+          scf.if %leader {
+            %biased = scalar.addf %length_squared, %epsilon : f32
+            %inverse = scalar.rsqrtf<afn> %biased : f32
+            view.store %inverse, %norm_view[%token, %head] : f32, view<[%capacity]x32xf32>
+          }
+        }
+        %first_token = index.cmp eq, %token, %span_begin : index
+        %save = scalar.andi %capture, %first_token : i1
+        scf.if %save {
+          %saved = buffer.view %history[%prefix] : buffer -> view<3x[%conv_width]xbf16>
+          %row0 = vector.fptrunc %history1 : vector<4xf32> to vector<4xbf16>
+          %row1 = vector.fptrunc %history2 : vector<4xf32> to vector<4xbf16>
+          vector.store %row0, %saved[0, %channel] : vector<4xbf16>, view<3x[%conv_width]xbf16>
+          vector.store %row1, %saved[1, %channel] : vector<4xbf16>, view<3x[%conv_width]xbf16>
+          vector.store %stored, %saved[2, %channel] : vector<4xbf16>, view<3x[%conv_width]xbf16>
+        }
+        scf.yield %history1, %history2, %current : vector<4xf32>, vector<4xf32>, vector<4xf32>
       }
-      scf.yield %history1, %history2, %current : vector<4xf32>, vector<4xf32>, vector<4xf32>
+      scf.if %first_tile {
+        %has_more_tiles = index.cmp ult, %end, %span_end : index
+        %packed0, %packed1, %packed2 = scf.if %has_more_tiles -> (vector<4xbf16>, vector<4xbf16>, vector<4xbf16>) {
+          %tail_end = index.assume %span_end [range(%span_end, 3, %capacity)] : index
+          %last2 = index.sub %tail_end, %c1 : index
+          %last1 = index.sub %last2, %c1 : index
+          %last0 = index.sub %last1, %c1 : index
+          %tail0 = vector.load %input_view[%last0, %channel] : view<[%capacity]x[%conv_width]xbf16> -> vector<4xbf16>
+          %tail1 = vector.load %input_view[%last1, %channel] : view<[%capacity]x[%conv_width]xbf16> -> vector<4xbf16>
+          %tail2 = vector.load %input_view[%last2, %channel] : view<[%capacity]x[%conv_width]xbf16> -> vector<4xbf16>
+          scf.yield %tail0, %tail1, %tail2 : vector<4xbf16>, vector<4xbf16>, vector<4xbf16>
+        } else {
+          %packed0 = vector.fptrunc %final0 : vector<4xf32> to vector<4xbf16>
+          %packed1 = vector.fptrunc %final1 : vector<4xf32> to vector<4xbf16>
+          %packed2 = vector.fptrunc %final2 : vector<4xf32> to vector<4xbf16>
+          scf.yield %packed0, %packed1, %packed2 : vector<4xbf16>, vector<4xbf16>, vector<4xbf16>
+        }
+        vector.store %packed0, %write_history[%c0_index, %channel] : vector<4xbf16>, view<3x[%conv_width]xbf16>
+        vector.store %packed1, %write_history[%c1, %channel] : vector<4xbf16>, view<3x[%conv_width]xbf16>
+        vector.store %packed2, %write_history[%c2, %channel] : vector<4xbf16>, view<3x[%conv_width]xbf16>
+      }
     }
-    %packed0 = vector.fptrunc %final0 : vector<4xf32> to vector<4xbf16>
-    %packed1 = vector.fptrunc %final1 : vector<4xf32> to vector<4xbf16>
-    %packed2 = vector.fptrunc %final2 : vector<4xf32> to vector<4xbf16>
-    vector.store %packed0, %write_history[%c0_index, %channel] : vector<4xbf16>, view<3x[%conv_width]xbf16>
-    vector.store %packed1, %write_history[%c1, %channel] : vector<4xbf16>, view<3x[%conv_width]xbf16>
-    vector.store %packed2, %write_history[%c2, %channel] : vector<4xbf16>, view<3x[%conv_width]xbf16>
   }
   template.return
 }
@@ -128,7 +173,12 @@ kernel.def target(@llm.platform.target.wave32) @llm.gdn.bf16_convolve(%active_sp
   %threads = index.constant 128 : index
   %c1 = index.constant 1 : index
   %spans = func.call pure @llm.epoch.recurrent_span_workers(%active_spans) : (index) -> (index)
-  kernel.launch.config workgroups(%groups, %spans, %c1) workgroup_size(%threads, %c1, %c1) : index
+  %capacity = config.get @loom_port.model.token_capacity : index
+  %tile_rows = func.call pure @llm.gdn.bf16_convolve_tile_rows() : () -> (index)
+  %padding = index.sub %tile_rows, %c1 : index
+  %rounded = index.add %capacity, %padding : index
+  %tiles = index.div %rounded, %tile_rows : index
+  kernel.launch.config workgroups(%groups, %spans, %tiles) workgroup_size(%threads, %c1, %c1) : index
 } launch(%row_capacity: index, %span_arg: buffer, %origins_arg: buffer, %layer_origin: offset, %qkv_arg: buffer, %weight_arg: buffer, %history_arg: buffer, %convolved_arg: buffer, %norm_arg: buffer) {
   %capacity = index.assume %row_capacity [range(%row_capacity, 1, 32768)] : index
   template.apply<@llm.gdn.bf16_convolve_body>(%capacity, %span_arg, %origins_arg, %layer_origin, %qkv_arg, %weight_arg, %history_arg, %convolved_arg, %norm_arg) : (index, buffer, buffer, offset, buffer, buffer, buffer, buffer, buffer)
@@ -160,8 +210,6 @@ func.def public inline @qwen4exp_gdn_decay(%log_decay: f32) -> (f32) {
   }
   func.return %decay : f32
 }
-
-template.decl @gated_delta.update_128(%prior: vector<32xf32>, %query: vector<32xf32>, %key: vector<32xf32>, %value: f32, %decay: f32, %update_gate: f32) -> (vector<32xf32>, f32)
 
 // GGUF tiles V heads over K heads. Each four-lane cluster carries one state
 // column across the complete span, with 32 consecutive keys per lane. The
@@ -227,18 +275,11 @@ template.def<@llm.gdn.bf16_recur_body> device @qwen4exp_gdn_recur_body(%capacity
     %query_factor = scalar.constant 0.088388347648318447 : f32
     %c1 = scalar.constant 1.0 : f32
     %leader = index.cmp eq, %lane, %c0_index : index
+    %zero_f = scalar.constant 0.0 : f32
     %final = scf.for %token = [%begin to %end step %c1_index](%old = %initial : vector<32xf32>) -> (vector<32xf32>) {
-      %packed_query = vector.load %qkv_view[%token, %query_channel] : view<[%capacity]x[%conv_width]xbf16> -> vector<32xbf16>
       %packed_key = vector.load %qkv_view[%token, %key_channel] : view<[%capacity]x[%conv_width]xbf16> -> vector<32xbf16>
-      %query_values = vector.extf %packed_query : vector<32xbf16> to vector<32xf32>
       %key_values = vector.extf %packed_key : vector<32xbf16> to vector<32xf32>
-      %query_inverse = view.load %norm_view[%token, %key_head] : view<[%capacity]x32xf32> -> f32
       %key_inverse = view.load %norm_view[%token, %key_norm_index] : view<[%capacity]x32xf32> -> f32
-      %query_scale = scalar.mulf %query_inverse, %query_factor : f32
-      %query_scales = vector.splat %query_scale : vector<32xf32>
-      %key_scales = vector.splat %key_inverse : vector<32xf32>
-      %query_rows = vector.mulf %query_values, %query_scales : vector<32xf32>
-      %key_rows = vector.mulf %key_values, %key_scales : vector<32xf32>
       %alpha_value = view.load %alpha_view[%token, %head] : view<[%capacity]x[%value_heads]xf32> -> f32
       %biased = scalar.addf %alpha_value, %stored_bias : f32
       %positive = scalar.softplusf<afn> %biased : f32
@@ -251,7 +292,30 @@ template.def<@llm.gdn.bf16_recur_body> device @qwen4exp_gdn_recur_body(%capacity
       %beta_exp = scalar.expf<afn> %negative_beta : f32
       %beta_denominator = scalar.addf %c1, %beta_exp : f32
       %beta_gate = scalar.divf %c1, %beta_denominator : f32
-      %next, %output_value = template.apply<@gated_delta.update_128>(%old, %query_rows, %key_rows, %value, %decay, %beta_gate) : (vector<32xf32>, vector<32xf32>, vector<32xf32>, f32, f32, f32) -> (vector<32xf32>, f32)
+      // Apply the key scale to the prediction and correction coefficient.
+      // This keeps the key vectors unscaled throughout the update.
+      %decays = vector.splat %decay : vector<32xf32>
+      %decayed = vector.mulf<nnan|ninf|nsz> %old, %decays : vector<32xf32>
+      %prediction_products = vector.mulf<reassoc|nnan|ninf|nsz|contract> %decayed, %key_values : vector<32xf32>
+      %prediction_partial = vector.reduce<addf, reassoc|nnan|ninf|nsz|contract> %prediction_products, %zero_f : vector<32xf32>, f32
+      %prediction_raw = kernel.subgroup.reduce<addf> %prediction_partial {cluster_size = 4} : f32
+      %prediction = scalar.mulf %prediction_raw, %key_inverse : f32
+      %residual = scalar.subf %value, %prediction : f32
+      %delta_unscaled = scalar.mulf %residual, %beta_gate : f32
+      %delta = scalar.mulf %delta_unscaled, %key_inverse : f32
+      %deltas = vector.splat %delta : vector<32xf32>
+      %correction = vector.mulf<reassoc|nnan|ninf|nsz|contract> %key_values, %deltas : vector<32xf32>
+      %next = vector.addf<reassoc|nnan|ninf|nsz|contract> %decayed, %correction : vector<32xf32>
+      // The state update only needs K. Load Q after its registers are free
+      // and apply the query scale to the reduced output before BF16 rounding.
+      %packed_query = vector.load %qkv_view[%token, %query_channel] : view<[%capacity]x[%conv_width]xbf16> -> vector<32xbf16>
+      %query_values = vector.extf %packed_query : vector<32xbf16> to vector<32xf32>
+      %query_inverse = view.load %norm_view[%token, %key_head] : view<[%capacity]x32xf32> -> f32
+      %query_scale = scalar.mulf %query_inverse, %query_factor : f32
+      %products = vector.mulf<reassoc|nnan|ninf|nsz|contract> %next, %query_values : vector<32xf32>
+      %partial = vector.reduce<addf, reassoc|nnan|ninf|nsz|contract> %products, %zero_f : vector<32xf32>, f32
+      %output_raw = kernel.subgroup.reduce<addf> %partial {cluster_size = 4} : f32
+      %output_value = scalar.mulf %output_raw, %query_scale : f32
       scf.if %leader {
         %packed_output = scalar.fptrunc %output_value : f32 to bf16
         view.store %packed_output, %output_view[%token, %value_column] : bf16, view<[%capacity]x[%inner]xbf16>

@@ -1,0 +1,83 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+func.decl @qwen38_span_active(%epoch: buffer, %span: index) -> (i1)
+
+func.decl @qwen38_span_binding(%epoch: buffer, %span: index) -> (offset, index, index)
+
+func.decl @qwen38_row_gdn_binding(%epoch: buffer, %control_origin: offset, %rows: buffer, %row: index, %layer_origin: offset) -> (offset, offset, i1)
+
+func.def inline @llm.mistral5.gdp.span(%epoch: buffer, %rows: buffer, %span: index, %layer: offset) -> (index, index, offset, offset, i1) {
+  %at, %begin, %row = func.call @qwen38_span_binding(%epoch, %span) : (buffer, index) -> (offset, index, index)
+  %anchor, %writer, %at_fork = func.call @qwen38_row_gdn_binding(%epoch, %at, %rows, %row, %layer) : (buffer, offset, buffer, index, offset) -> (offset, offset, i1)
+  %reader = scf.select %at_fork, %anchor, %writer : offset
+  %control = buffer.view %epoch[%at] : buffer -> view<5xi32>
+  %count_word = view.load %control[0] : view<5xi32> -> i32
+  %count = index.cast %count_word : i32 to index
+  %end = index.add %begin, %count : index
+  // At absolute token zero there is no prior recurrent state, even
+  // when the resident slot or the supplied fork anchor contains old bytes.
+  %position_word = view.load %control[1] : view<5xi32> -> i32
+  %zero = scalar.constant 0 : i32
+  %fresh = scalar.cmpi eq, %position_word, %zero : i32
+  func.return %begin, %end, %reader, %writer, %fresh : index, index, offset, offset, i1
+}
+
+func.def inline @llm.mistral5.gdp.silu(%x: f32) -> (f32) {
+  %gate = scalar.logisticf<afn> %x : f32
+  %value = scalar.mulf %x, %gate : f32
+  func.return %value : f32
+}
+
+func.decl @llm.decoder.active_row(%row: index, %rows: index, %count: buffer) -> (i1)
+
+kernel.def @llm.mistral5.gdp.decay(%tokens: index, %heads: index) {
+  %one = index.constant 1 : index
+  kernel.launch.config workgroups(%tokens, %heads, %one) workgroup_size(%one, %one, %one) : index
+} launch(%tokens: index, %heads: index, %baked_decay: i1, %count: buffer, %decays: buffer, %a: buffer, %bias: buffer, %output: buffer) {
+  %row_id = kernel.workgroup.id<x> : index
+  %row = index.assume %row_id [lt(%row_id, %tokens)] : index
+  %head_id = kernel.workgroup.id<y> : index
+  %head = index.assume %head_id [lt(%head_id, %heads)] : index
+  %live = func.call @llm.decoder.active_row(%row, %tokens, %count) : (index, index, buffer) -> (i1)
+  scf.if %live {
+    %origin = index.constant 0 : offset
+    %empty = scalar.constant 0.0 : f32
+    %src = buffer.view %decays[%origin] : buffer -> view<[%tokens]x[%heads]xf32>
+    %base = buffer.view %a[%origin] : buffer -> view<[%heads]xf32>
+    %biases = buffer.view %bias[%origin] : buffer -> view<[%heads]xf32>
+    %dst = buffer.view %output[%origin] : buffer -> view<[%tokens]x[%heads]xf32>
+    %stored = view.load %base[%head] : view<[%heads]xf32> -> f32
+    %negative_a = scf.if %baked_decay -> (f32) {
+      scf.yield %stored : f32
+    } else {
+      %a_exp = scalar.expf<afn> %stored : f32
+      %coefficient = scalar.negf %a_exp : f32
+      scf.yield %coefficient : f32
+    }
+    %dt_bias = view.load %biases[%head] : view<[%heads]xf32> -> f32
+    %dt = view.load %src[%row, %head] : view<[%tokens]x[%heads]xf32> -> f32
+    %biased = scalar.addf %dt, %dt_bias : f32
+    // Stable softplus with portable elementary operations.
+    %magnitude = scalar.absf %biased : f32
+    %negative = scalar.negf %magnitude : f32
+    %exponent = scalar.expf<afn> %negative : f32
+    %one_f = scalar.constant 1.0 : f32
+    %argument = scalar.addf %one_f, %exponent : f32
+    %rounded_log = scalar.logf<afn> %argument : f32
+    %tail_limit = scalar.constant 0.000244140625 : f32
+    %small = scalar.cmpf olt, %exponent, %tail_limit : f32
+    %square = scalar.mulf %exponent, %exponent : f32
+    %half = scalar.constant 0.5 : f32
+    %correction = scalar.mulf %square, %half : f32
+    %tail = scalar.subf %exponent, %correction : f32
+    %log = scf.select %small, %tail, %rounded_log : f32
+    %above = scalar.cmpf oge, %biased, %empty : f32
+    %linear = scf.select %above, %biased, %empty : f32
+    %positive = scalar.addf %linear, %log : f32
+    %log_decay = scalar.mulf %negative_a, %positive : f32
+    %retain = scalar.expf<afn> %log_decay : f32
+    view.store %retain, %dst[%row, %head] : f32, view<[%tokens]x[%heads]xf32>
+  }
+  kernel.return
+}

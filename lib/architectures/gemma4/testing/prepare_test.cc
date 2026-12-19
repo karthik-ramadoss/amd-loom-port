@@ -30,13 +30,13 @@ TEST(Gemma4Preparation, SingletonStagesSelectOneRowExecution) {
 }
 
 TEST(Gemma4Preparation, DenseGeometriesAndPooledKVPlanes) {
-  CheckPreparationRecords(kCase, {{1, 63}, {17, 512}, {512, 1089}});
+  CheckPreparationRecords(kCase, {{1, 64}, {17, 512}, {512, 1152}});
   auto large = kCase;
   large.model = +[]() { return Dense(true); };
   large.hidden = 5376;
   large.layers = 60;
   large.kv = 4096;
-  CheckPreparationRecords(large, {{1, 63}, {17, 512}, {512, 1089}});
+  CheckPreparationRecords(large, {{1, 64}, {17, 512}, {512, 1152}});
 }
 TEST(Gemma4Preparation, UnsupportedRequestsAndMissingConfiguration) {
   CheckRejectedPreparationRequests(kCase);

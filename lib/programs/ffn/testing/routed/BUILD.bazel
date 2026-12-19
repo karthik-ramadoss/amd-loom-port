@@ -1,10 +1,16 @@
 # Copyright 2026 AMD ROCm™ Software
 # SPDX-License-Identifier: MIT
 load("@hrx_system//build_tools/bazel:cc_test.bzl", "cc_test")
+load("@rules_python//python:defs.bzl", "py_test")
 load("//build_tools:loom_merge.bzl", "loom_merge")
 load("//build_tools:loom_testing.bzl", "AMD_GPU_HARDWARE_PROFILE", "loom_checks", "loom_provider_checks")
 
 package(default_visibility = ["//visibility:public"])
+
+py_test(
+    name = "latent_relu2_goldens_test",
+    srcs = ["latent_relu2_goldens_test.py"],
+)
 
 # Sparse independent anchors and repeat-safe public selected-expert replay.
 [genrule(
@@ -230,6 +236,8 @@ loom_provider_checks(
         "activation.loom",
         "formats.loom",
         "//lib/platforms/amdgpu/gfx11:targets.loom",
+        "//lib/platforms/amdgpu/gfx11:wmma_abi.loom",
+        "//lib/platforms/amdgpu/gfx11/projection/testing/raw_bulk:finite_fragment.loom",
         "//lib/programs/ffn:direct_routed_sources",
         "//lib/kernels/elementwise:decoder_residual.loom",
         "//lib/kernels/elementwise:residual_row.loom",
@@ -291,6 +299,49 @@ loom_provider_checks(
     ],
 )
 
+# Exercise three input waves and two down waves away from the original
+# R8 geometry. Active 65 uses R8; shorter and invalid counts use R2 or skip.
+genrule(
+    name = "indexed_r8_wide_fixtures",
+    testonly = True,
+    srcs = [
+        "fixtures.py",
+        "geometry_fixtures.py",
+    ],
+    outs = ["indexed_r8_wide_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location geometry_fixtures.py) $(location fixtures.py) $@ composition 65 12 12 14 --shape=3072,1280,96,8",
+)
+
+loom_checks(
+    name = "indexed_r8_wide",
+    args = ["--sanitizer=access"],
+    checks = [":indexed_r8_wide_fixtures"],
+    execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    parity = True,
+    provider_name = "indexed_r8_provider",
+)
+
+# Exercise an incomplete last indexed K wave on the wider workgroup.
+genrule(
+    name = "indexed_r8_multiwave_fixtures",
+    testonly = True,
+    srcs = [
+        "fixtures.py",
+        "geometry_fixtures.py",
+    ],
+    outs = ["indexed_r8_multiwave_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location geometry_fixtures.py) $(location fixtures.py) $@ composition 65 12 12 14 --shape=5376,512,8,8",
+)
+
+loom_checks(
+    name = "indexed_r8_multiwave",
+    args = ["--sanitizer=access"],
+    checks = [":indexed_r8_multiwave_fixtures"],
+    execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    parity = True,
+    provider_name = "indexed_r8_provider",
+)
+
 cc_test(
     name = "materialization_test",
     size = "small",
@@ -319,6 +370,7 @@ _G1_CASES = [
     ("router_c1", "router 1"),
     ("router_c17", "router 17"),
     ("pack_c1", "pack 1"),
+    ("pack_singleton_wave32", "pack_selected 1"),
     ("pack_c17", "pack 17"),
     ("pair_c1", "pair 1 12 12"),
     ("down_c1", "down 1 12"),

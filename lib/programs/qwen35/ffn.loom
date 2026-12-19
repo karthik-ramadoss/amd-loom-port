@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MIT
 func.decl pure @llm.projection.regular_eligible(%capacity: index, %width: index, %columns: index, %tag: index) -> (i1)
 
+template.decl @llm.platform.projection.try_gated_decode(%rows: index, %K: index, %N: index, %gt: index, %ut: index, %GB: index, %UB: index, %activation: index, %cap: f32, %strict: i1, %count: buffer, %input: buffer, %gate: view<[%GB]xi8>, %up: view<[%UB]xi8>, %output: buffer) -> (i1)
+
 template.decl @loom_port.ffn.admit(%hidden: index, %ffn: index, %profile: index)
 
 // Bulk-prefill adapters keep Qwen normalization and residual commands intact.
@@ -22,15 +24,25 @@ func.decl pure @llm.projection.gated_dense_eligible(%arithmetic: index, %capacit
 
 template.decl @llm.projection.matrix(%capacity: index, %input_width: index, %output_width: index, %tag: index, %weight_bytes: index, %count: buffer, %input: buffer, %weight: view<[%weight_bytes]xi8>, %output: buffer)
 
-template.decl @llm.platform.projection.q8_integer_m256_eligible(%rows: index, %k: index, %n: index, %tag: index) -> (i1)
+template.decl @llm.platform.projection.qwen_ffn_down(%token_count: index, %lookup_ffn: index, %hidden_size: index, %down_tag: index, %shape_ffn_down_weight_bytes: index, %token_capacity: index, %control: buffer, %swiglu: buffer, %ffn_down_weight: view<[%shape_ffn_down_weight_bytes]xi8>, %residual: buffer)
 
-func.decl pure @ggml.q8_1_x4.groups_per_row(%width: index) -> (index)
+template.decl @llm.projection.qwen_ffn_down(%token_count: index, %lookup_ffn: index, %hidden_size: index, %down_tag: index, %shape_ffn_down_weight_bytes: index, %token_capacity: index, %control: buffer, %swiglu: buffer, %ffn_down_weight: view<[%shape_ffn_down_weight_bytes]xi8>, %residual: buffer)
 
-template.decl @llm.projection.prepare_canonical_prefix(%capacity: index, %input_width: index, %count: buffer, %input: buffer, %packed: buffer)
+template.def<@llm.projection.qwen_ffn_down> @qwen_ffn_down_projection(%token_count: index, %lookup_ffn: index, %hidden_size: index, %down_tag: index, %shape_ffn_down_weight_bytes: index, %token_capacity: index, %control: buffer, %swiglu: buffer, %ffn_down_weight: view<[%shape_ffn_down_weight_bytes]xi8>, %residual: buffer) {
+  %physical_rows = func.call pure @llm.projection.matrix_output_rows(%token_count) : (index) -> (index)
+  %word = index.constant 4 : offset
+  %elements = index.mul %physical_rows, %hidden_size : index
+  %bytes = index.scale %elements, %word : index, offset -> offset
+  %projected = buffer.alloca<global> align(256) %bytes : buffer
+  template.apply<@llm.projection.matrix>(%token_count, %lookup_ffn, %hidden_size, %down_tag, %shape_ffn_down_weight_bytes, %control, %swiglu, %ffn_down_weight, %projected) : (index, index, index, index, index, buffer, buffer, view<[%shape_ffn_down_weight_bytes]xi8>, buffer)
+  kernel.launch @llm_ffn_residual_add_f32_prefill[%token_count, %hidden_size](%hidden_size, %token_capacity, %residual, %projected, %residual) : [index, index](index, index, buffer, buffer, buffer)
+  template.return
+}
 
-kernel.decl @llm.platform.q5_integer_m256_add_residual(%rows: index, %k: index, %n: index) launch(%rows_arg: index, %k_arg: index, %n_arg: index, %packed: buffer, %weight: buffer, %residual: buffer)
-
-kernel.decl @llm.platform.iq4_xs_integer_m256_add_residual(%rows: index, %k: index, %n: index) launch(%rows_arg: index, %k_arg: index, %n_arg: index, %packed: buffer, %weight: buffer, %residual: buffer)
+template.def<@llm.platform.projection.qwen_ffn_down> @qwen_ffn_down_default(%token_count: index, %lookup_ffn: index, %hidden_size: index, %down_tag: index, %shape_ffn_down_weight_bytes: index, %token_capacity: index, %control: buffer, %swiglu: buffer, %ffn_down_weight: view<[%shape_ffn_down_weight_bytes]xi8>, %residual: buffer) {
+  template.apply<@llm.projection.qwen_ffn_down>(%token_count, %lookup_ffn, %hidden_size, %down_tag, %shape_ffn_down_weight_bytes, %token_capacity, %control, %swiglu, %ffn_down_weight, %residual) : (index, index, index, index, index, index, buffer, buffer, view<[%shape_ffn_down_weight_bytes]xi8>, buffer)
+  template.return
+}
 
 func.def pure inline @loom_port.qwen.ffn_contiguous_input(%depth: index, %spans: index) -> (i1) {
   %zero = index.constant 0 : index
@@ -151,49 +163,64 @@ command.def @loom_port.qwen.ffn_gate_up_prefill(%token_count: index, %schedule_t
   %mmvq_compat = scalar.constant false : i1
   %projection_row_origin = index.constant 0 : index
   %projection_count_origin = index.constant 0 : offset
-  %retained = func.call pure @llm.projection.matched_qk_pair(%gate_tag, %up_tag, %shape_ffn_gate_weight_bytes, %up_bytes) : (index, index, index, index) -> (i1)
-  %matrix_path = func.call pure @loom_port.qwen.ffn_matrix_input(%verification_depth, %span_capacity, %flat_extent) : (index, index, i1) -> (i1)
-  %arithmetic = index.constant 1 : index
-  %format = func.call pure @llm.projection.gated_prefill_eligible(%arithmetic, %token_count, %hidden_size, %lookup_ffn, %gate_tag, %up_tag) : (index, index, index, index, index, index) -> (i1)
-  %permitted = scalar.andi %format, %use_generic_quantized_projections : i1
-  %matrix = scalar.andi %matrix_path, %permitted : i1
-  scf.if %matrix {
-    %physical_rows = func.call pure @llm.projection.matrix_output_rows(%token_count) : (index) -> (index)
-    // The complete layer admits a header extent in [0, token_count]. When
-    // the physical store fits those logical rows, it can publish directly.
-    %aligned = index.cmp eq, %physical_rows, %token_count : index
-    %direct = scalar.andi %flat_extent, %aligned : i1
-    %activated = scf.if %direct -> (buffer) {
-      scf.yield %swiglu : buffer
-    } else {
-      %word = index.constant 4 : offset
-      %elements = index.mul %physical_rows, %lookup_ffn : index
-      %bytes = index.scale %elements, %word : index, offset -> offset
-      %storage = buffer.alloca<global> align(256) %bytes : buffer
-      scf.yield %storage : buffer
-    }
-    template.apply<@llm.projection.gated_dense>(%arithmetic, %token_count, %hidden_size, %lookup_ffn, %gate_tag, %up_tag, %shape_ffn_gate_weight_bytes, %up_bytes, %control, %post_normalized, %ffn_gate_weight, %ffn_up_weight, %activated) : (index, index, index, index, index, index, index, index, buffer, buffer, view<[%shape_ffn_gate_weight_bytes]xi8>, view<[%up_bytes]xi8>, buffer)
-    %yes = scalar.constant true : i1
-    %copy = scalar.xori %direct, %yes : i1
-    scf.if %copy {
-      // Publish the logical prefix from the private matrix extent.
-      kernel.launch @llm.projection.prepare_f32_prefix[%token_count, %lookup_ffn](%token_count, %lookup_ffn, %control, %activated, %swiglu) : [index, index](index, index, buffer, buffer, buffer)
-    }
+  %ordinary = index.cmp eq, %verification_depth, %recipe_zero : index
+  %fused_gate_up = scf.if %ordinary -> (i1) {
+    %activation = index.constant 0 : index
+    %cap = scalar.constant 0.0 : f32
+    %strict = scalar.constant false : i1
+    %fused = template.apply<@llm.platform.projection.try_gated_decode>(%token_count, %hidden_size, %lookup_ffn, %gate_tag, %up_tag, %shape_ffn_gate_weight_bytes, %up_bytes, %activation, %cap, %strict, %control, %post_normalized, %ffn_gate_weight, %ffn_up_weight, %swiglu) : (index, index, index, index, index, index, index, index, f32, i1, buffer, buffer, view<[%shape_ffn_gate_weight_bytes]xi8>, view<[%up_bytes]xi8>, buffer) -> (i1)
+    scf.yield %fused : i1
   } else {
-    scf.if %retained {
-      template.apply<@llm.ffn.gate_up_prefill>(%hidden_size, %lookup_ffn, %use_generic_quantized_projections, %mmvq_compat, %ffn_gate_is_q4, %ffn_gate_is_q6, %token_count, %token_capacity, %schedule_token_count, %projection_row_origin, %projection_count_origin, %uses_m4, %verification_depth, %shape_ffn_capacity_bytes, %shape_ffn_gate_weight_bytes, %up_bytes, %shape_hidden_q8_capacity_bytes, %shape_hidden_q8_depth4_bytes, %ffn_gate_weight, %ffn_up_weight, %post_normalized, %control, %swiglu) : (index, index, i1, i1, i1, i1, index, index, index, index, offset, i1, index, index, index, index, index, index, view<[%shape_ffn_gate_weight_bytes]xi8>, view<[%up_bytes]xi8>, buffer, buffer, buffer)
+    %unfused = scalar.constant false : i1
+    scf.yield %unfused : i1
+  }
+  %no = scalar.constant false : i1
+  %fallback = scalar.cmpi eq, %fused_gate_up, %no : i1
+  scf.if %fallback {
+    %retained = func.call pure @llm.projection.matched_qk_pair(%gate_tag, %up_tag, %shape_ffn_gate_weight_bytes, %up_bytes) : (index, index, index, index) -> (i1)
+    %matrix_path = func.call pure @loom_port.qwen.ffn_matrix_input(%verification_depth, %span_capacity, %flat_extent) : (index, index, i1) -> (i1)
+    %arithmetic = index.constant 1 : index
+    %format = func.call pure @llm.projection.gated_prefill_eligible(%arithmetic, %token_count, %hidden_size, %lookup_ffn, %gate_tag, %up_tag) : (index, index, index, index, index, index) -> (i1)
+    %permitted = scalar.andi %format, %use_generic_quantized_projections : i1
+    %matrix = scalar.andi %matrix_path, %permitted : i1
+    scf.if %matrix {
+      %physical_rows = func.call pure @llm.projection.matrix_output_rows(%token_count) : (index) -> (index)
+      // The complete layer admits a header extent in [0, token_count]. When
+      // the physical store fits those logical rows, it can publish directly.
+      %aligned = index.cmp eq, %physical_rows, %token_count : index
+      %direct = scalar.andi %flat_extent, %aligned : i1
+      %activated = scf.if %direct -> (buffer) {
+        scf.yield %swiglu : buffer
+      } else {
+        %word = index.constant 4 : offset
+        %elements = index.mul %physical_rows, %lookup_ffn : index
+        %bytes = index.scale %elements, %word : index, offset -> offset
+        %storage = buffer.alloca<global> align(256) %bytes : buffer
+        scf.yield %storage : buffer
+      }
+      template.apply<@llm.projection.gated_dense>(%arithmetic, %token_count, %hidden_size, %lookup_ffn, %gate_tag, %up_tag, %shape_ffn_gate_weight_bytes, %up_bytes, %control, %post_normalized, %ffn_gate_weight, %ffn_up_weight, %activated) : (index, index, index, index, index, index, index, index, buffer, buffer, view<[%shape_ffn_gate_weight_bytes]xi8>, view<[%up_bytes]xi8>, buffer)
+      %yes = scalar.constant true : i1
+      %copy = scalar.xori %direct, %yes : i1
+      scf.if %copy {
+        // Publish the logical prefix from the private matrix extent.
+        kernel.launch @llm.projection.prepare_f32_prefix[%token_count, %lookup_ffn](%token_count, %lookup_ffn, %control, %activated, %swiglu) : [index, index](index, index, buffer, buffer, buffer)
+      }
     } else {
-      template.apply<@loom_port.qwen.ffn_route>(%use_generic_quantized_projections, %uses_m4) : (i1, i1)
-      %word = index.constant 4 : offset
-      %elements = index.mul %token_count, %hidden_size : index
-      %defined_bytes = index.scale %elements, %word : index, offset -> offset
-      %defined = buffer.alloca<global> align(256) %defined_bytes : buffer
-      kernel.launch @llm.projection.prepare_f32_prefix[%token_count, %hidden_size](%token_count, %hidden_size, %control, %post_normalized, %defined) : [index, index](index, index, buffer, buffer, buffer)
-      %packed_bytes = index.cast %shape_hidden_q8_capacity_bytes : index to offset
-      %packed = buffer.alloca<global> align(256) %packed_bytes : buffer
-      %dynamic = scalar.constant -1 : i32
-      template.apply<@llm.projection.pack_input>(%canonical, %token_count, %token_count, %hidden_size, %projection_row_origin, %dynamic, %projection_count_origin, %control, %defined, %packed) : (index, index, index, index, index, i32, offset, buffer, buffer, buffer)
-      template.apply<@llm.ffn.swiglu_packed>(%canonical, %token_count, %token_count, %hidden_size, %lookup_ffn, %gate_tag, %up_tag, %shape_ffn_gate_weight_bytes, %up_bytes, %projection_row_origin, %dynamic, %projection_count_origin, %control, %packed, %ffn_gate_weight, %ffn_up_weight, %swiglu) : (index, index, index, index, index, index, index, index, index, index, i32, offset, buffer, buffer, view<[%shape_ffn_gate_weight_bytes]xi8>, view<[%up_bytes]xi8>, buffer)
+      scf.if %retained {
+        template.apply<@llm.ffn.gate_up_prefill>(%hidden_size, %lookup_ffn, %use_generic_quantized_projections, %mmvq_compat, %ffn_gate_is_q4, %ffn_gate_is_q6, %token_count, %token_capacity, %schedule_token_count, %projection_row_origin, %projection_count_origin, %uses_m4, %verification_depth, %shape_ffn_capacity_bytes, %shape_ffn_gate_weight_bytes, %up_bytes, %shape_hidden_q8_capacity_bytes, %shape_hidden_q8_depth4_bytes, %ffn_gate_weight, %ffn_up_weight, %post_normalized, %control, %swiglu) : (index, index, i1, i1, i1, i1, index, index, index, index, offset, i1, index, index, index, index, index, index, view<[%shape_ffn_gate_weight_bytes]xi8>, view<[%up_bytes]xi8>, buffer, buffer, buffer)
+      } else {
+        template.apply<@loom_port.qwen.ffn_route>(%use_generic_quantized_projections, %uses_m4) : (i1, i1)
+        %word = index.constant 4 : offset
+        %elements = index.mul %token_count, %hidden_size : index
+        %defined_bytes = index.scale %elements, %word : index, offset -> offset
+        %defined = buffer.alloca<global> align(256) %defined_bytes : buffer
+        kernel.launch @llm.projection.prepare_f32_prefix[%token_count, %hidden_size](%token_count, %hidden_size, %control, %post_normalized, %defined) : [index, index](index, index, buffer, buffer, buffer)
+        %packed_bytes = index.cast %shape_hidden_q8_capacity_bytes : index to offset
+        %packed = buffer.alloca<global> align(256) %packed_bytes : buffer
+        %dynamic = scalar.constant -1 : i32
+        template.apply<@llm.projection.pack_input>(%canonical, %token_count, %token_count, %hidden_size, %projection_row_origin, %dynamic, %projection_count_origin, %control, %defined, %packed) : (index, index, index, index, index, i32, offset, buffer, buffer, buffer)
+        template.apply<@llm.ffn.swiglu_packed>(%canonical, %token_count, %token_count, %hidden_size, %lookup_ffn, %gate_tag, %up_tag, %shape_ffn_gate_weight_bytes, %up_bytes, %projection_row_origin, %dynamic, %projection_count_origin, %control, %packed, %ffn_gate_weight, %ffn_up_weight, %swiglu) : (index, index, index, index, index, index, index, index, index, index, i32, offset, buffer, buffer, view<[%shape_ffn_gate_weight_bytes]xi8>, view<[%up_bytes]xi8>, buffer)
+      }
     }
   }
   command.return
@@ -280,34 +307,7 @@ command.def @loom_port.qwen.ffn_down_prefill(%token_count: index, %schedule_toke
   %permitted = scalar.andi %format, %use_generic_quantized_projections : i1
   %matrix = scalar.andi %matrix_path, %permitted : i1
   scf.if %matrix {
-    %q5 = index.constant 13 : index
-    %iq4_xs = index.constant 23 : index
-    %is_q5 = index.cmp eq, %down_tag, %q5 : index
-    %is_iq4_xs = index.cmp eq, %down_tag, %iq4_xs : index
-    %integer_format = scalar.ori %is_q5, %is_iq4_xs : i1
-    %integer_shape = template.apply<@llm.platform.projection.q8_integer_m256_eligible>(%token_count, %lookup_ffn, %hidden_size, %down_tag) : (index, index, index, index) -> (i1)
-    %fused_residual = scalar.andi %integer_format, %integer_shape : i1
-    scf.if %fused_residual {
-      %per_row = func.call pure @ggml.q8_1_x4.groups_per_row(%lookup_ffn) : (index) -> (index)
-      %packet = index.constant 144 : offset
-      %groups = index.mul %token_count, %per_row : index
-      %packed_bytes = index.scale %groups, %packet : index, offset -> offset
-      %packed = buffer.alloca<global> align(256) %packed_bytes : buffer
-      template.apply<@llm.projection.prepare_canonical_prefix>(%token_count, %lookup_ffn, %control, %swiglu, %packed) : (index, index, buffer, buffer, buffer)
-      scf.if %is_iq4_xs {
-        kernel.launch @llm.platform.iq4_xs_integer_m256_add_residual[%token_count, %lookup_ffn, %hidden_size](%token_count, %lookup_ffn, %hidden_size, %packed, %ffn_down_weight, %residual) : [index, index, index](index, index, index, buffer, view<[%shape_ffn_down_weight_bytes]xi8>, buffer)
-      } else {
-        kernel.launch @llm.platform.q5_integer_m256_add_residual[%token_count, %lookup_ffn, %hidden_size](%token_count, %lookup_ffn, %hidden_size, %packed, %ffn_down_weight, %residual) : [index, index, index](index, index, index, buffer, view<[%shape_ffn_down_weight_bytes]xi8>, buffer)
-      }
-    } else {
-      %physical_rows = func.call pure @llm.projection.matrix_output_rows(%token_count) : (index) -> (index)
-      %word = index.constant 4 : offset
-      %elements = index.mul %physical_rows, %hidden_size : index
-      %bytes = index.scale %elements, %word : index, offset -> offset
-      %projected = buffer.alloca<global> align(256) %bytes : buffer
-      template.apply<@llm.projection.matrix>(%token_count, %lookup_ffn, %hidden_size, %down_tag, %shape_ffn_down_weight_bytes, %control, %swiglu, %ffn_down_weight, %projected) : (index, index, index, index, index, buffer, buffer, view<[%shape_ffn_down_weight_bytes]xi8>, buffer)
-      kernel.launch @llm_ffn_residual_add_f32_prefill[%token_count, %hidden_size](%hidden_size, %token_capacity, %residual, %projected, %residual) : [index, index](index, index, buffer, buffer, buffer)
-    }
+    template.apply<@llm.platform.projection.qwen_ffn_down>(%token_count, %lookup_ffn, %hidden_size, %down_tag, %shape_ffn_down_weight_bytes, %token_capacity, %control, %swiglu, %ffn_down_weight, %residual) : (index, index, index, index, index, index, buffer, buffer, view<[%shape_ffn_down_weight_bytes]xi8>, buffer)
   } else {
     scf.if %retained {
       template.apply<@llm.ffn.down_prefill>(%hidden_size, %lookup_ffn, %use_generic_quantized_projections, %mmvq_compat, %ffn_down_is_q4, %ffn_down_is_q6, %token_count, %token_capacity, %projection_row_origin, %projection_count_origin, %uses_m4, %shape_ffn_capacity_bytes, %shape_ffn_down_weight_bytes, %shape_hidden_capacity_bytes, %ffn_down_weight, %control, %swiglu, %residual) : (index, index, i1, i1, i1, i1, index, index, index, offset, i1, index, index, index, view<[%shape_ffn_down_weight_bytes]xi8>, buffer, buffer, buffer)

@@ -1,7 +1,20 @@
 # Copyright 2026 AMD ROCm™ Software
 # SPDX-License-Identifier: MIT
 
+load("@hrx_system//build_tools/bazel:cc_test.bzl", "cc_test")
+
 exports_files([
     "hrx-exact-unicode-ranges.patch",
     "hrx-gguf-tokenizer-profiles.patch",
 ])
+
+cc_test(
+    name = "ranked_bpe_test",
+    srcs = ["ranked_bpe_test.cc"],
+    copts = ["-std=c++17"],
+    deps = [
+        "@googletest//:gtest_main",
+        "@hrx_system//runtime/src/iree/tokenizer",
+        "@hrx_system//runtime/src/iree/tokenizer/format/huggingface:tokenizer_json",
+    ],
+)

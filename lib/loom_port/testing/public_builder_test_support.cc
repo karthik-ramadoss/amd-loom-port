@@ -124,7 +124,7 @@ void RunRealModuleLifecycle(const char *asset_environment,
       loomc_workspace_create(nullptr, loomc_allocator_system(), &workspace)));
   GgufBuildOptions options;
   options.library_root = directory.string();
-  options.context_capacity = 513;
+  options.context_capacity = 576;
   // Configuration/selector admission is product-independent and preserves
   // out.
   std::unique_ptr<GgufConfiguration> selected;

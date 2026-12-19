@@ -1,0 +1,25 @@
+# Copyright 2026 AMD ROCm™ Software
+# SPDX-License-Identifier: MIT
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "gate_up.loom",
+    "macro_tile.loom",
+    "tile.loom",
+])
+
+genrule(
+    name = "macro_fixture",
+    testonly = True,
+    srcs = [
+        "golden.py",
+        "//lib/platforms/portable/projection:codec_fixtures.py",
+        "//lib/programs/projection/testing/matrix:lowbit_fixture_helpers",
+    ],
+    outs = [
+        "macro_amd_checks.loom",
+        "macro_vulkan_checks.loom",
+    ],
+    cmd = "PYTHONDONTWRITEBYTECODE=1 $(LOOM_PORT_PYTHON) $(location golden.py) $(location macro_amd_checks.loom) $(location macro_vulkan_checks.loom)",
+)

@@ -15,6 +15,13 @@ bool EmitQwen4ExpConfiguration(const model::ModelDescriptor &m,
   if (!out || !error || asset.empty() || m.family != "qwen4exp" ||
       !m.qwen4exp || !m.ssm || !m.routed_experts || m.layers.empty())
     return Fail(error, "Qwen4Exp requires admitted source facts");
+  // QSA selection admits at most 65536 candidates compressed by four.
+  constexpr uint64_t qsa_context_limit = 4 * 65536;
+  if (!m.training_context)
+    return Fail(error, "Qwen4Exp requires a positive training context");
+  if (!ValidateContextCapacity(m, settings, kQwen4ExpMaxPrefillCapacity,
+                               qsa_context_limit, kCachePageSize, error))
+    return false;
   const auto &f = *m.qwen4exp;
   const auto &s = *m.ssm;
   const auto &e = *m.routed_experts;
@@ -37,20 +44,15 @@ bool EmitQwen4ExpConfiguration(const model::ModelDescriptor &m,
       f.ple_layers != std::vector<uint64_t>{1} || f.ple_ngram != 3 ||
       f.ple_heads_per_ngram != 8 || f.ple_width != width / 16 ||
       f.ple_convolution != 4 || f.logical_vocabulary_size < 256 ||
-      f.logical_vocabulary_size > 248320 || settings.context_capacity < 64 ||
-      settings.context_capacity > 262144 || settings.context_capacity % 64)
+      f.logical_vocabulary_size > 248320)
     return Fail(error, "unsupported ordinary Qwen4Exp numerical geometry");
   if (!f.logical_vocabulary_size ||
       f.logical_vocabulary_size > m.vocabulary_size ||
-      !settings.token_capacity ||
-      settings.token_capacity > kQwen4ExpMaxPrefillCapacity ||
-      settings.context_capacity < settings.token_capacity ||
-      settings.context_capacity > m.training_context ||
       m.layers.size() > m.stored_layer_count ||
       m.stored_layer_count - m.layers.size() > 1 ||
       f.compression_ratios.size() != m.layers.size() || !f.residual_streams ||
       !f.hyperconnection_rank || !PositiveF32(m.rms_epsilon))
-    return Fail(error, "invalid Qwen4Exp vocabulary/geometry/capacities");
+    return Fail(error, "invalid Qwen4Exp vocabulary or geometry");
   if (!settings.weight_members.empty()) {
     std::set<std::string> aliases;
     for (const auto &a : settings.weight_members)
@@ -195,7 +197,10 @@ bool EmitQwen4ExpConfiguration(const model::ModelDescriptor &m,
       !Sum(tokens_origin, 2048, &progress_origin) ||
       !Sum(progress_origin, 256, &qsa_origin) ||
       !Sum(qsa_origin, qsa_bytes, &row_stride))
-    return Fail(error, "Qwen4Exp state byte extent overflow");
+    return Fail(error, "Qwen4Exp requested context=" +
+                           std::to_string(settings.context_capacity) +
+                           " overflows state layout; allowed byte extent is " +
+                           std::to_string(INT64_MAX));
   for (const auto &[key, value] : std::vector<std::pair<std::string, uint64_t>>{
            {"gdn_layer_state_bytes", gdn_layer_bytes},
            {"ple_token_origin", ple_token_origin},
@@ -228,12 +233,14 @@ bool EmitQwen4ExpConfiguration(const model::ModelDescriptor &m,
   // selects whether the speculative stages are registered and dispatched.
   const auto *draft = settings.dflash;
   const auto verification_width =
-      draft ? std::min<uint64_t>(draft->proposal_rows, 4)
+      draft ? DFlashVerificationRows(draft->proposal_rows)
             : (f.next_token_predictor ? 2u : 1u);
   p.Index(prefix + "verification_width", verification_width);
   p.Index(prefix + "shadow_origin", 0, "i64");
   p.Index(prefix + "draft_depth", verification_width - 1);
   p.Index(prefix + "dflash_depth", draft ? verification_width - 1 : 0);
+  p.Index("llm.platform.weights.q8_panel16",
+          settings.prepare_q8_panel16 ? 1 : 0);
   uint64_t feature_bytes = 0, draft_cache_bytes = 0;
   if (draft) {
     if (!Product(settings.token_capacity,

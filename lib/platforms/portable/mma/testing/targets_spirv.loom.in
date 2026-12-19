@@ -1,0 +1,6 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// Fixed offline contract with cooperative FP16/F32 matrices, explicit
+// 16-bit workgroup memory layout, BDA, Int64, and subgroup built-ins.
+spirv.target<vulkan1_3> @llm.platform.target.wave32 {abi = hal_kernel, subgroup_size = 32, contract_feature_bits = -2304009021671044625}

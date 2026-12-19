@@ -32,9 +32,12 @@ void ReadDecoderGeometry(const Loader &l, ModelDescriptor &m,
   const auto auxiliary = l.Int("nextn_predict_layers", 0, false);
   if (auxiliary && !allow_auxiliary_tail)
     l.Fail("unsupported MoE/MTP feature: " + l.prefix + "nextn_predict_layers");
-  for (const char *key :
-       {"attention.logit_softcap", "embedding_length_out", "pooling_type"})
+  for (const char *key : {"attention.logit_softcap", "embedding_length_out"})
     l.Unsupported(key);
+  const auto pooling = l.Int("pooling_type", 0, false);
+  if (pooling)
+    l.Fail("unsupported architecture feature: " + l.prefix + "pooling_type=" +
+           std::to_string(pooling) + " requires a pooled output");
   if (!allow_attention_scale)
     l.Unsupported("attention.scale");
   if (const auto *f = l.Field("attention.causal")) {
@@ -437,6 +440,17 @@ bool ExpectedTensorName(const ModelDescriptor &m, std::string_view role,
   const auto *base = FindArchitectureSpec(m.family);
   if (!name || !base)
     return false;
+  if (m.family == "mistral5") {
+    if (!m.mistral5 || (layer && *layer >= m.layers.size()))
+      return false;
+    const auto &bindings = layer ? m.layers[*layer].tensors : m.globals;
+    for (const auto &binding : bindings)
+      if (binding.role == role) {
+        *name = binding.tensor.name;
+        return true;
+      }
+    return false;
+  }
   const auto resolved =
       DecoderSpecForExperts(*base, m.routed_experts.has_value());
   const auto *spec = &resolved;
@@ -520,12 +534,19 @@ bool LoadModelDescriptor(const GgufCatalog &catalog, ModelDescriptor *output,
     ModelDescriptor m;
     m.family = catalog.architecture;
     m.name = catalog.name;
+    const auto *spec = FindArchitectureSpec(m.family);
+    if (spec && std::string_view(spec->family) == "mistral5") {
+      m.family = spec->family;
+      internal::ReadMistral5(l, m, *spec);
+      *output = std::move(m);
+      return true;
+    }
     if (m.family == "inkling2") {
       m.family = "inkling2_loop";
       internal::ReadLegacyInklingLoop(l, m);
     } else if (m.family == "gemma3n")
       internal::ReadGemma3nDescriptor(l, m);
-    else if (const auto *spec = FindArchitectureSpec(m.family))
+    else if (spec)
       internal::ReadArchitecture(l, m, *spec);
     else
       l.Fail("unsupported architecture: " + m.family);

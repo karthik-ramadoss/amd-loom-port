@@ -1,0 +1,46 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// The BF16-history paths widen before the dot and accumulate taps in order.
+func.def public pure inline @llm.portable.recurrent.conv4(%x0: f32, %x1: f32, %x2: f32, %x3: f32, %w0: f32, %w1: f32, %w2: f32, %w3: f32) -> (f32) {
+  %p0 = scalar.mulf %x0, %w0 : f32
+  %p1 = scalar.mulf %x1, %w1 : f32
+  %p2 = scalar.mulf %x2, %w2 : f32
+  %p3 = scalar.mulf %x3, %w3 : f32
+  %s1 = scalar.addf %p0, %p1 : f32
+  %s2 = scalar.addf %s1, %p2 : f32
+  %sum = scalar.addf %s2, %p3 : f32
+  func.return %sum : f32
+}
+
+func.decl @llm.portable.recurrent.encode_bf16(%value: f32) -> (i16)
+
+func.def public pure inline @llm.portable.recurrent.decode_bf16x4(%stored: vector<4xi16>) -> (vector<4xf32>) {
+  %wide = vector.extui %stored : vector<4xi16> to vector<4xi32>
+  %shift = vector.splati 16 : vector<4xi32>
+  %bits = vector.shli %wide, %shift : vector<4xi32>
+  %value = vector.bitcast %bits : vector<4xi32> to vector<4xf32>
+  func.return %value : vector<4xf32>
+}
+
+func.def public inline @llm.portable.recurrent.conv4_silu_bf16x4(%x0: vector<4xf32>, %x1: vector<4xf32>, %x2: vector<4xf32>, %x3: vector<4xf32>, %w0: vector<4xf32>, %w1: vector<4xf32>, %w2: vector<4xf32>, %w3: vector<4xf32>) -> (vector<4xi16>) {
+  %p0 = vector.mulf %x0, %w0 : vector<4xf32>
+  %p1 = vector.mulf %x1, %w1 : vector<4xf32>
+  %p2 = vector.mulf %x2, %w2 : vector<4xf32>
+  %p3 = vector.mulf %x3, %w3 : vector<4xf32>
+  %s1 = vector.addf %p0, %p1 : vector<4xf32>
+  %s2 = vector.addf %s1, %p2 : vector<4xf32>
+  %sum = vector.addf %s2, %p3 : vector<4xf32>
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %four = index.constant 4 : index
+  %empty = vector.splati 0 : vector<4xi16>
+  %packed = scf.for %i = [%zero to %four step %one](%words = %empty : vector<4xi16>) -> (vector<4xi16>) unroll {
+    %x = vector.extract %sum[%i] : vector<4xf32> -> f32
+    %y = scalar.siluf<afn> %x : f32
+    %bits = func.call @llm.portable.recurrent.encode_bf16(%y) : (f32) -> (i16)
+    %next = vector.insert %bits into %words[%i] : i16, vector<4xi16>
+    scf.yield %next : vector<4xi16>
+  }
+  func.return %packed : vector<4xi16>
+}

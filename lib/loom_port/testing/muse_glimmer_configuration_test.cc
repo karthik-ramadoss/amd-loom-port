@@ -3,6 +3,7 @@
 #include "lib/loom_port/testing/platform_fixture.h"
 #include "lib/loom_port/configuration.h"
 #include "gtest/gtest.h"
+#include "tools/model/dflash_descriptor.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -178,6 +179,22 @@ TEST(MuseGlimmerConfiguration, BothCompleteProfilesAndEquivalentSchedules) {
                 std::string::npos);
     }
   }
+}
+TEST(MuseGlimmerConfiguration, DFlashReservesHistoryAndProgressBeforeKv) {
+  model::ModelDescriptor target;
+  std::string error;
+  ASSERT_TRUE(model::LoadModelDescriptor(Catalog(false), &target, &error))
+      << error;
+  model::DFlashDescriptor draft{};
+  ConfigurationSettings settings{32, 1024};
+  settings.dflash = &draft;
+  ConfigurationFacts facts;
+  ASSERT_TRUE(
+      DeriveConfiguration(target, "fixture.gguf", settings, &facts, &error))
+      << error;
+  EXPECT_NE(facts.source.find(
+                "config.def @loom_port.attention.cache_base = 2560 : offset"),
+            std::string::npos);
 }
 TEST(MuseGlimmerConfiguration, NewSizeAndMixedFormatsNeedNoFamilyAlgorithm) {
   auto c = Catalog(false, 2048, 4096, 16, 2, 4, 512);

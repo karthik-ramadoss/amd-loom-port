@@ -69,6 +69,13 @@ iree_cc_library(
     srcs = [
         "compiler.cc",
         "expr_lowering.cc",
+        "expr_lowering_internal.h",
+        "expr_lookup_lowering.cc",
+        "expr_operator_lowering.cc",
+        "expr_iterable_lowering.cc",
+        "expr_filter_lowering.cc",
+        "expr_call_lowering.cc",
+        "expr_collection_lowering.cc",
         "lowering_context.cc",
         "lowering_context.h",
         "loom_builder.cc",

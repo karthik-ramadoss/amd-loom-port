@@ -16,9 +16,9 @@ kernel.decl @qwen38_accept_spans() launch(%mixed_inputs: index, %width: index, %
 // known span, and verifiers. Trials move mismatch/EOS positions
 // and vary output credit, including truncation before a matching proposal.
 func.def @accept_fixture(%mixed_inputs: index, %token_capacity: index, %width_value: index, %span_count_value: index, %trial_value: index, %packet_capacity: index, %epoch: buffer, %predictions: buffer) {
-  %width = index.assume %width_value [range(%width_value, 1, 8)] : index
+  %width = index.assume %width_value [range(%width_value, 1, 16)] : index
   %span_count = index.assume %span_count_value [range(%span_count_value, 0, %packet_capacity)] : index
-  %trial = index.assume %trial_value [range(%trial_value, 0, 7), lt(%trial_value, %width)] : index
+  %trial = index.assume %trial_value [range(%trial_value, 0, 15), lt(%trial_value, %width)] : index
   %input_words = func.call @sequence_input_words(%mixed_inputs, %token_capacity) : (index, index) -> (index)
   %stride = index.div %input_words, %token_capacity : index
   %origin = index.constant 0 : offset
@@ -136,7 +136,7 @@ func.def @accept_fixture(%mixed_inputs: index, %token_capacity: index, %width_va
 // Independent oracle takes the minimum frontier of all mismatches, EOS and
 // credit before copying any outputs. The kernel instead walks a live prefix.
 func.def @accept_oracle(%mixed_inputs: index, %width_value: index, %token_capacity: index, %packet_capacity: index, %epoch: buffer, %inputs: buffer, %predictions: buffer, %committed: buffer, %replay: buffer, %results: buffer) {
-  %width = index.assume %width_value [range(%width_value, 1, 8)] : index
+  %width = index.assume %width_value [range(%width_value, 1, 16)] : index
   %origin = index.constant 0 : offset
   %descriptor_origin = index.constant 12 : offset
   %options_origin = func.call @qwen38_packet_options_origin(%packet_capacity) : (index) -> (offset)
@@ -155,13 +155,13 @@ func.def @accept_oracle(%mixed_inputs: index, %width_value: index, %token_capaci
   %accepted = buffer.view %committed[%descriptor_origin] : buffer -> view<[%packet_capacity]x6xi32>
   %replay_header = buffer.view %replay[%origin] : buffer -> view<3xi32>
   %replayed = buffer.view %replay[%descriptor_origin] : buffer -> view<[%packet_capacity]x6xi32>
-  %records = buffer.view %results[%origin] : buffer -> view<[%packet_capacity]x10xi32>
+  %records = buffer.view %results[%origin] : buffer -> view<[%packet_capacity]x18xi32>
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index
   %c3 = index.constant 3 : index
   %c4 = index.constant 4 : index
-  %capacity = index.constant 8 : index
+  %capacity = index.constant 16 : index
   %draft_count = index.sub %width, %c1 : index
   %c0_2 = scalar.constant 0 : i32
   %c1_2 = scalar.constant 1 : i32
@@ -230,8 +230,8 @@ func.def @accept_oracle(%mixed_inputs: index, %width_value: index, %token_capaci
       %emitted = scf.select %has_output, %c1_2, %c0_2 : i32
       scf.yield %count_word, %emitted : i32, i32
     }
-    view.store %consumed, %records[%span, 0] : i32, view<[%packet_capacity]x10xi32>
-    view.store %emitted, %records[%span, 1] : i32, view<[%packet_capacity]x10xi32>
+    view.store %consumed, %records[%span, 0] : i32, view<[%packet_capacity]x18xi32>
+    view.store %emitted, %records[%span, 1] : i32, view<[%packet_capacity]x18xi32>
     %output_count = index.cast %emitted : i32 to index
     scf.for %token = [%c0 to %capacity step %c1] {
       %valid = index.cmp ult, %token, %output_count : index
@@ -244,7 +244,7 @@ func.def @accept_oracle(%mixed_inputs: index, %width_value: index, %token_capaci
         scf.yield %c0_2 : i32
       }
       %field = index.add %token, %c2 : index
-      view.store %value, %records[%span, %field] : i32, view<[%packet_capacity]x10xi32>
+      view.store %value, %records[%span, %field] : i32, view<[%packet_capacity]x18xi32>
     }
     scf.for %field = [%c0 to %c4 step %c1] {
       %input_word = view.load %descriptors[%span, %field] : view<[%packet_capacity]x6xi32> -> i32
@@ -286,7 +286,7 @@ func.def @accept_parameters(%trial: index) -> (index, index, index, index, index
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index
-  %width_count = index.constant 8 : index
+  %width_count = index.constant 16 : index
   %full_span_count = index.constant 16 : index
   %single_span = index.cmp eq, %trial, %c0 : index
   %span_count = scf.select %single_span, %c1, %full_span_count : index
@@ -307,18 +307,18 @@ func.def @accept_parameters(%trial: index) -> (index, index, index, index, index
 }
 
 check.scenario public @accept_frontiers {
-  check.trial[16](%trial: index, %entropy: check.entropy) {
+  check.trial[32](%trial: index, %entropy: check.entropy) {
     %mixed_inputs, %width, %span_count, %position, %token_capacity, %input_words = check.generate<@accept_parameters>(%trial) : (index) -> (index, index, index, index, index, index)
-    %packet_capacity = check.literal value(128) : index
+    %packet_capacity = check.literal value(256) : index
     %epoch = check.generate.fill value(-99) : tensor<[%packet_capacity]x35xi32>
     %inputs = check.generate.iota offset(1000) step(1) : tensor<[%input_words]xi32>
     %predictions = check.generate.fill value(-99) : tensor<[%packet_capacity]xi32>
     %committed = check.generate.fill value(-99) : tensor<[%packet_capacity]x7xi32>
     %replay = check.generate.fill value(-99) : tensor<[%packet_capacity]x7xi32>
-    %results = check.generate.fill value(-99) : tensor<[%packet_capacity]x10xi32>
+    %results = check.generate.fill value(-99) : tensor<[%packet_capacity]x18xi32>
     check.generate<@accept_fixture>(%mixed_inputs, %token_capacity, %width, %span_count, %position, %packet_capacity, %epoch, %predictions) : (index, index, index, index, index, index, tensor<[%packet_capacity]x35xi32>, tensor<[%packet_capacity]xi32>) -> ()
-    check.compare<@qwen38_accept_spans, @accept_oracle>(%mixed_inputs, %width, %token_capacity, %packet_capacity, %epoch, %inputs, %predictions, %committed, %replay, %results) : (index, index, index, index, tensor<[%packet_capacity]x35xi32>, tensor<[%input_words]xi32>, tensor<[%packet_capacity]xi32>, tensor<[%packet_capacity]x7xi32>, tensor<[%packet_capacity]x7xi32>, tensor<[%packet_capacity]x10xi32>) -> () {
-      check.expect.bitwise actual(%results) expected(%results) : tensor<[%packet_capacity]x10xi32>
+    check.compare<@qwen38_accept_spans, @accept_oracle>(%mixed_inputs, %width, %token_capacity, %packet_capacity, %epoch, %inputs, %predictions, %committed, %replay, %results) : (index, index, index, index, tensor<[%packet_capacity]x35xi32>, tensor<[%input_words]xi32>, tensor<[%packet_capacity]xi32>, tensor<[%packet_capacity]x7xi32>, tensor<[%packet_capacity]x7xi32>, tensor<[%packet_capacity]x18xi32>) -> () {
+      check.expect.bitwise actual(%results) expected(%results) : tensor<[%packet_capacity]x18xi32>
       check.expect.bitwise actual(%committed) expected(%committed) : tensor<[%packet_capacity]x7xi32>
       check.expect.bitwise actual(%replay) expected(%replay) : tensor<[%packet_capacity]x7xi32>
       check.expect.bitwise actual(%epoch) expected(%epoch) : tensor<[%packet_capacity]x35xi32>
@@ -344,10 +344,10 @@ check.scenario public @accept_empty_epoch {
     %predictions = check.generate.fill value(-99) : tensor<[%packet_capacity]xi32>
     %committed = check.generate.fill value(-99) : tensor<[%packet_capacity]x7xi32>
     %replay = check.generate.fill value(-99) : tensor<[%packet_capacity]x7xi32>
-    %results = check.generate.fill value(-99) : tensor<[%packet_capacity]x10xi32>
+    %results = check.generate.fill value(-99) : tensor<[%packet_capacity]x18xi32>
     check.generate<@accept_fixture>(%trial, %token_capacity, %width, %span_count, %position, %packet_capacity, %epoch, %predictions) : (index, index, index, index, index, index, tensor<[%packet_capacity]x35xi32>, tensor<[%packet_capacity]xi32>) -> ()
-    check.compare<@qwen38_accept_spans, @accept_oracle>(%trial, %width, %token_capacity, %packet_capacity, %epoch, %inputs, %predictions, %committed, %replay, %results) : (index, index, index, index, tensor<[%packet_capacity]x35xi32>, tensor<[%input_words]xi32>, tensor<[%packet_capacity]xi32>, tensor<[%packet_capacity]x7xi32>, tensor<[%packet_capacity]x7xi32>, tensor<[%packet_capacity]x10xi32>) -> () {
-      check.expect.bitwise actual(%results) expected(%results) : tensor<[%packet_capacity]x10xi32>
+    check.compare<@qwen38_accept_spans, @accept_oracle>(%trial, %width, %token_capacity, %packet_capacity, %epoch, %inputs, %predictions, %committed, %replay, %results) : (index, index, index, index, tensor<[%packet_capacity]x35xi32>, tensor<[%input_words]xi32>, tensor<[%packet_capacity]xi32>, tensor<[%packet_capacity]x7xi32>, tensor<[%packet_capacity]x7xi32>, tensor<[%packet_capacity]x18xi32>) -> () {
+      check.expect.bitwise actual(%results) expected(%results) : tensor<[%packet_capacity]x18xi32>
       check.expect.bitwise actual(%committed) expected(%committed) : tensor<[%packet_capacity]x7xi32>
       check.expect.bitwise actual(%replay) expected(%replay) : tensor<[%packet_capacity]x7xi32>
       check.expect.bitwise actual(%epoch) expected(%epoch) : tensor<[%packet_capacity]x35xi32>
@@ -392,10 +392,10 @@ check.scenario public @accept_wide_epoch {
     %predictions = check.generate.fill value(-99) : tensor<[%packet_capacity]xi32>
     %committed = check.generate.fill value(-99) : tensor<[%packet_capacity]x7xi32>
     %replay = check.generate.fill value(-99) : tensor<[%packet_capacity]x7xi32>
-    %results = check.generate.fill value(-99) : tensor<[%packet_capacity]x10xi32>
+    %results = check.generate.fill value(-99) : tensor<[%packet_capacity]x18xi32>
     check.generate<@accept_fixture>(%trial, %token_capacity, %width, %span_count, %position, %packet_capacity, %epoch, %predictions) : (index, index, index, index, index, index, tensor<[%packet_capacity]x35xi32>, tensor<[%packet_capacity]xi32>) -> ()
-    check.compare<@qwen38_accept_spans, @accept_oracle>(%trial, %width, %token_capacity, %packet_capacity, %epoch, %inputs, %predictions, %committed, %replay, %results) : (index, index, index, index, tensor<[%packet_capacity]x35xi32>, tensor<[%input_words]xi32>, tensor<[%packet_capacity]xi32>, tensor<[%packet_capacity]x7xi32>, tensor<[%packet_capacity]x7xi32>, tensor<[%packet_capacity]x10xi32>) -> () {
-      check.expect.bitwise actual(%results) expected(%results) : tensor<[%packet_capacity]x10xi32>
+    check.compare<@qwen38_accept_spans, @accept_oracle>(%trial, %width, %token_capacity, %packet_capacity, %epoch, %inputs, %predictions, %committed, %replay, %results) : (index, index, index, index, tensor<[%packet_capacity]x35xi32>, tensor<[%input_words]xi32>, tensor<[%packet_capacity]xi32>, tensor<[%packet_capacity]x7xi32>, tensor<[%packet_capacity]x7xi32>, tensor<[%packet_capacity]x18xi32>) -> () {
+      check.expect.bitwise actual(%results) expected(%results) : tensor<[%packet_capacity]x18xi32>
       check.expect.bitwise actual(%committed) expected(%committed) : tensor<[%packet_capacity]x7xi32>
       check.expect.bitwise actual(%replay) expected(%replay) : tensor<[%packet_capacity]x7xi32>
       check.expect.bitwise actual(%epoch) expected(%epoch) : tensor<[%packet_capacity]x35xi32>
@@ -413,7 +413,7 @@ kernel.decl @qwen38_continue_dispatch() launch(%mixed: index, %context: index, %
 func.def @continuation_stop_fixture(%epoch: buffer, %results: buffer) {
   %origin = index.constant 0 : offset
   %metadata = buffer.view %epoch[%origin] : buffer -> view<146xi32>
-  %results_view = buffer.view %results[%origin] : buffer -> view<84xi32>
+  %results_view = buffer.view %results[%origin] : buffer -> view<148xi32>
   %one = scalar.constant 1 : i32
   %two = scalar.constant 2 : i32
   %three = scalar.constant 3 : i32
@@ -441,12 +441,12 @@ func.def @continuation_stop_fixture(%epoch: buffer, %results: buffer) {
   view.store %four, %metadata[74] : i32, view<146xi32>
   view.store %one, %metadata[81] : i32, view<146xi32>
   // Both first spans consumed the anchor and emitted one pending token.
-  view.store %one, %results_view[0] : i32, view<84xi32>
-  view.store %one, %results_view[1] : i32, view<84xi32>
-  view.store %stop, %results_view[2] : i32, view<84xi32>
-  view.store %one, %results_view[10] : i32, view<84xi32>
-  view.store %one, %results_view[11] : i32, view<84xi32>
-  view.store %anchor, %results_view[12] : i32, view<84xi32>
+  view.store %one, %results_view[0] : i32, view<148xi32>
+  view.store %one, %results_view[1] : i32, view<148xi32>
+  view.store %stop, %results_view[2] : i32, view<148xi32>
+  view.store %one, %results_view[18] : i32, view<148xi32>
+  view.store %one, %results_view[19] : i32, view<148xi32>
+  view.store %anchor, %results_view[20] : i32, view<148xi32>
   // Owner zero stops. Owner one survives and compacts into active slot zero.
   view.store %one, %metadata[123] : i32, view<146xi32>
   view.store %stop, %metadata[124] : i32, view<146xi32>
@@ -460,7 +460,7 @@ func.def @continuation_stop_expected(%mixed: index, %context: index, %capacity: 
   %origin = index.constant 0 : offset
   %metadata = buffer.view %epoch[%origin] : buffer -> view<146xi32>
   %input = buffer.view %tokens[%origin] : buffer -> view<8xi32>
-  %feedback = buffer.view %results[%origin] : buffer -> view<84xi32>
+  %feedback = buffer.view %results[%origin] : buffer -> view<148xi32>
   %one = scalar.constant 1 : i32
   %two = scalar.constant 2 : i32
   %three = scalar.constant 3 : i32
@@ -486,10 +486,10 @@ func.def @continuation_stop_expected(%mixed: index, %context: index, %capacity: 
   view.store %second_target, %metadata[111] : i32, view<146xi32>
   view.store %one, %metadata[122] : i32, view<146xi32>
   view.store %anchor, %input[0] : i32, view<8xi32>
-  view.store %one, %feedback[80] : i32, view<84xi32>
-  view.store %absent, %feedback[81] : i32, view<84xi32>
-  view.store %absent, %feedback[82] : i32, view<84xi32>
-  view.store %absent, %feedback[83] : i32, view<84xi32>
+  view.store %one, %feedback[144] : i32, view<148xi32>
+  view.store %absent, %feedback[145] : i32, view<148xi32>
+  view.store %absent, %feedback[146] : i32, view<148xi32>
+  view.store %absent, %feedback[147] : i32, view<148xi32>
   func.return
 }
 
@@ -500,12 +500,12 @@ check.scenario public @continuation_stop_compaction {
     %capacity = check.literal value(4) : index
     %epoch = check.generate.fill value(0) : tensor<146xi32>
     %tokens = check.generate.fill value(0) : tensor<8xi32>
-    %results = check.generate.fill value(0) : tensor<84xi32>
-    check.generate<@continuation_stop_fixture>(%epoch, %results) : (tensor<146xi32>, tensor<84xi32>) -> ()
-    check.compare<@qwen38_continue_dispatch, @continuation_stop_expected>(%mixed, %context, %capacity, %epoch, %tokens, %results) : (index, index, index, tensor<146xi32>, tensor<8xi32>, tensor<84xi32>) -> () {
+    %results = check.generate.fill value(0) : tensor<148xi32>
+    check.generate<@continuation_stop_fixture>(%epoch, %results) : (tensor<146xi32>, tensor<148xi32>) -> ()
+    check.compare<@qwen38_continue_dispatch, @continuation_stop_expected>(%mixed, %context, %capacity, %epoch, %tokens, %results) : (index, index, index, tensor<146xi32>, tensor<8xi32>, tensor<148xi32>) -> () {
       check.expect.bitwise actual(%epoch) expected(%epoch) : tensor<146xi32>
       check.expect.bitwise actual(%tokens) expected(%tokens) : tensor<8xi32>
-      check.expect.bitwise actual(%results) expected(%results) : tensor<84xi32>
+      check.expect.bitwise actual(%results) expected(%results) : tensor<148xi32>
     }
   }
   check.return

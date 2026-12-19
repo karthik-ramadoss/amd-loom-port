@@ -1,0 +1,142 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// The Vulkan profile lacks fused multiply-add. Preserve the existing fused
+// instructions on native targets and select separate arithmetic at export.
+config.def @llm.platform.separate_multiply_add = 0 : index
+
+func.def public pure inline @llm.arithmetic.mul_add(%a: f32, %b: f32, %c: f32) -> (f32) {
+  %policy = config.get @llm.platform.separate_multiply_add : index
+  %zero_policy = index.constant 0 : index
+  %portable = index.cmp ne, %policy, %zero_policy : index
+  %result = scf.if %portable -> (f32) {
+    %product = scalar.mulf %a, %b : f32
+    %sum = scalar.addf %product, %c : f32
+    scf.yield %sum : f32
+  } else {
+    %sum = scalar.fmaf %a, %b, %c : f32
+    scf.yield %sum : f32
+  }
+  func.return %result : f32
+}
+
+func.def public pure inline @llm.arithmetic.vector_mul_add_4(%a: vector<4xf32>, %b: vector<4xf32>, %c: vector<4xf32>) -> (vector<4xf32>) {
+  %policy = config.get @llm.platform.separate_multiply_add : index
+  %zero_policy = index.constant 0 : index
+  %portable = index.cmp ne, %policy, %zero_policy : index
+  %result = scf.if %portable -> (vector<4xf32>) {
+    %product = vector.mulf %a, %b : vector<4xf32>
+    %sum = vector.addf %product, %c : vector<4xf32>
+    scf.yield %sum : vector<4xf32>
+  } else {
+    %sum = vector.fmaf %a, %b, %c : vector<4xf32>
+    scf.yield %sum : vector<4xf32>
+  }
+  func.return %result : vector<4xf32>
+}
+
+func.def public pure inline @llm.arithmetic.vector_mul_add_8(%a: vector<8xf32>, %b: vector<8xf32>, %c: vector<8xf32>) -> (vector<8xf32>) {
+  %policy = config.get @llm.platform.separate_multiply_add : index
+  %zero_policy = index.constant 0 : index
+  %portable = index.cmp ne, %policy, %zero_policy : index
+  %result = scf.if %portable -> (vector<8xf32>) {
+    %product = vector.mulf %a, %b : vector<8xf32>
+    %sum = vector.addf %product, %c : vector<8xf32>
+    scf.yield %sum : vector<8xf32>
+  } else {
+    %sum = vector.fmaf %a, %b, %c : vector<8xf32>
+    scf.yield %sum : vector<8xf32>
+  }
+  func.return %result : vector<8xf32>
+}
+
+func.def public pure inline @llm.arithmetic.vector_mul_add_32(%a: vector<32xf32>, %b: vector<32xf32>, %c: vector<32xf32>) -> (vector<32xf32>) {
+  %policy = config.get @llm.platform.separate_multiply_add : index
+  %zero_policy = index.constant 0 : index
+  %portable = index.cmp ne, %policy, %zero_policy : index
+  %result = scf.if %portable -> (vector<32xf32>) {
+    %product = vector.mulf %a, %b : vector<32xf32>
+    %sum = vector.addf %product, %c : vector<32xf32>
+    scf.yield %sum : vector<32xf32>
+  } else {
+    %sum = vector.fmaf %a, %b, %c : vector<32xf32>
+    scf.yield %sum : vector<32xf32>
+  }
+  func.return %result : vector<32xf32>
+}
+
+func.def public pure inline @llm.arithmetic.bf16_dot_pairs_4(%a: vector<4xbf16>, %b: vector<4xbf16>, %c: vector<2xf32>) -> (vector<2xf32>) {
+  %policy = config.get @llm.platform.separate_multiply_add : index
+  %zero_policy = index.constant 0 : index
+  %portable = index.cmp ne, %policy, %zero_policy : index
+  %result = scf.if %portable -> (vector<2xf32>) {
+    %af = vector.extf %a : vector<4xbf16> to vector<4xf32>
+    %bf = vector.extf %b : vector<4xbf16> to vector<4xf32>
+    %products = vector.mulf %af, %bf : vector<4xf32>
+    %even, %odd = vector.deinterleave<0> %products : vector<4xf32> -> vector<2xf32>, vector<2xf32>
+    %dot = vector.addf %even, %odd : vector<2xf32>
+    %sum = vector.addf %dot, %c : vector<2xf32>
+    scf.yield %sum : vector<2xf32>
+  } else {
+    %sum = vector.dot2f %a, %b, %c : vector<4xbf16>, vector<4xbf16>, vector<2xf32>
+    scf.yield %sum : vector<2xf32>
+  }
+  func.return %result : vector<2xf32>
+}
+
+func.def public pure inline @llm.arithmetic.bf16_dot_pairs_8(%a: vector<8xbf16>, %b: vector<8xbf16>, %c: vector<4xf32>) -> (vector<4xf32>) {
+  %policy = config.get @llm.platform.separate_multiply_add : index
+  %zero_policy = index.constant 0 : index
+  %portable = index.cmp ne, %policy, %zero_policy : index
+  %result = scf.if %portable -> (vector<4xf32>) {
+    %af = vector.extf %a : vector<8xbf16> to vector<8xf32>
+    %bf = vector.extf %b : vector<8xbf16> to vector<8xf32>
+    %products = vector.mulf %af, %bf : vector<8xf32>
+    %even, %odd = vector.deinterleave<0> %products : vector<8xf32> -> vector<4xf32>, vector<4xf32>
+    %dot = vector.addf %even, %odd : vector<4xf32>
+    %sum = vector.addf %dot, %c : vector<4xf32>
+    scf.yield %sum : vector<4xf32>
+  } else {
+    %sum = vector.dot2f %a, %b, %c : vector<8xbf16>, vector<8xbf16>, vector<4xf32>
+    scf.yield %sum : vector<4xf32>
+  }
+  func.return %result : vector<4xf32>
+}
+
+func.def public pure inline @llm.arithmetic.bf16_dot_pairs_16(%a: vector<16xbf16>, %b: vector<16xbf16>, %c: vector<8xf32>) -> (vector<8xf32>) {
+  %policy = config.get @llm.platform.separate_multiply_add : index
+  %zero_policy = index.constant 0 : index
+  %portable = index.cmp ne, %policy, %zero_policy : index
+  %result = scf.if %portable -> (vector<8xf32>) {
+    %af = vector.extf %a : vector<16xbf16> to vector<16xf32>
+    %bf = vector.extf %b : vector<16xbf16> to vector<16xf32>
+    %products = vector.mulf %af, %bf : vector<16xf32>
+    %even, %odd = vector.deinterleave<0> %products : vector<16xf32> -> vector<8xf32>, vector<8xf32>
+    %dot = vector.addf %even, %odd : vector<8xf32>
+    %sum = vector.addf %dot, %c : vector<8xf32>
+    scf.yield %sum : vector<8xf32>
+  } else {
+    %sum = vector.dot2f %a, %b, %c : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+    scf.yield %sum : vector<8xf32>
+  }
+  func.return %result : vector<8xf32>
+}
+
+func.def public pure inline @llm.arithmetic.bf16_dot_pairs_32(%a: vector<32xbf16>, %b: vector<32xbf16>, %c: vector<16xf32>) -> (vector<16xf32>) {
+  %policy = config.get @llm.platform.separate_multiply_add : index
+  %zero_policy = index.constant 0 : index
+  %portable = index.cmp ne, %policy, %zero_policy : index
+  %result = scf.if %portable -> (vector<16xf32>) {
+    %af = vector.extf %a : vector<32xbf16> to vector<32xf32>
+    %bf = vector.extf %b : vector<32xbf16> to vector<32xf32>
+    %products = vector.mulf %af, %bf : vector<32xf32>
+    %even, %odd = vector.deinterleave<0> %products : vector<32xf32> -> vector<16xf32>, vector<16xf32>
+    %dot = vector.addf %even, %odd : vector<16xf32>
+    %sum = vector.addf %dot, %c : vector<16xf32>
+    scf.yield %sum : vector<16xf32>
+  } else {
+    %sum = vector.dot2f %a, %b, %c : vector<32xbf16>, vector<32xbf16>, vector<16xf32>
+    scf.yield %sum : vector<16xf32>
+  }
+  func.return %result : vector<16xf32>
+}

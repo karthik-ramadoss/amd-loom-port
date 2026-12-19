@@ -35,6 +35,7 @@ filegroup(
         "//lib/programs/tables:file_backed_rows_device.loom",
         "//lib/kernels/qwen/speculation:core_sources",
         "//lib/kernels/qwen/speculation:mtp_proposal.loom",
+        "//lib/kernels/projection:q8_panels.loom",
     ],
 )
 

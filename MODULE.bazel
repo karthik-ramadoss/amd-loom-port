@@ -14,7 +14,7 @@ bazel_dep(name = "zstd", version = "1.5.7.bcr.1")
 # Drop these backports once the pinned HRX revision includes the fixes.
 git_override(
     module_name = "hrx",
-    commit = "4804a0259e18e7c0073be27064deeda40c380855",
+    commit = "cffb8e5e85d1312ed8ed4dfe3115d647d72ccfb1",
     patch_strip = 1,
     patches = [
         "//build_tools:patches/hrx-unreachable-low-calls.patch",
@@ -32,5 +32,6 @@ git_override(
 # HRX's test dependencies are not inherited by downstream modules. Keep this
 # development-only dependency aligned with the pinned HRX GoogleTest version.
 bazel_dep(name = "googletest", version = "1.18.0.bcr.1", dev_dependency = True)
+bazel_dep(name = "platforms", version = "1.1.0", dev_dependency = True)
 bazel_dep(name = "rules_python", version = "2.4.3", dev_dependency = True)
 bazel_dep(name = "rules_shell", version = "0.6.1", dev_dependency = True)

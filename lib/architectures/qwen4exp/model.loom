@@ -146,9 +146,21 @@ kernel.decl @llm.gdn.bf16_convolve(%active_spans: index) launch(%row_capacity: i
 
 kernel.decl @llm.gdn.bf16_recur(%span_count: index) launch(%span_arg: buffer, %origins_arg: buffer, %layer_origin: offset, %qkv_arg: buffer, %norm_arg: buffer, %alpha_arg: buffer, %beta_arg: buffer, %a_arg: buffer, %bias_arg: buffer, %state_arg: buffer, %output_arg: buffer)
 
+template.decl @llm.platform.recurrent.gdn_bf16(%capacity: index, %spans: index, %epoch: buffer, %rows: buffer, %convolution_origin: offset, %state_origin: offset, %qkv: buffer, %conv_weight: buffer, %state: buffer, %convolved: buffer, %norm: buffer, %alpha: buffer, %beta: buffer, %decay: buffer, %bias: buffer, %raw: buffer)
+
+template.def<@llm.platform.recurrent.gdn_bf16> @llm_recurrent_gdn_bf16_stock(%capacity: index, %spans: index, %epoch: buffer, %rows: buffer, %convolution_origin: offset, %state_origin: offset, %qkv: buffer, %conv_weight: buffer, %state: buffer, %convolved: buffer, %norm: buffer, %alpha: buffer, %beta: buffer, %decay: buffer, %bias: buffer, %raw: buffer) {
+  kernel.launch @llm.gdn.bf16_convolve[%spans](%capacity, %epoch, %rows, %convolution_origin, %qkv, %conv_weight, %state, %convolved, %norm) : [index](index, buffer, buffer, offset, buffer, buffer, buffer, buffer, buffer)
+  kernel.launch @llm.gdn.bf16_recur[%spans](%epoch, %rows, %state_origin, %convolved, %norm, %alpha, %beta, %decay, %bias, %state, %raw) : [index](buffer, buffer, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  template.return
+}
+
 kernel.decl @llm.gdn.bf16_gate(%live_rows: index) launch(%span_arg: buffer, %raw_arg: buffer, %z_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
 
 kernel.decl @qwen4exp_gdn_coefficients(%active_rows: index, %tag$242: index) launch(%tag$243: index, %packed_weights: i1, %span_arg: buffer, %input_arg: buffer, %alpha_weight_arg: buffer, %beta_weight_arg: buffer, %alpha_arg: buffer, %beta_arg: buffer)
+
+config.decl @llm.platform.weights.q8_panel16 : %enabled: index where [range(%enabled, 0, 1)]
+
+command.decl @llm.projection.counted_bf16_q8_layout(%panel16: i1, %rows: index, %K: index, %N: index, %weight_base: offset) launch(%count: buffer, %input: buffer, %weight: buffer, %output: buffer)
 
 command.decl @qwen4exp_project(%rows: index, %K: index, %N: index, %weight_base: offset, %tag: index) launch(%count: buffer, %input: buffer, %weight: buffer, %output: buffer)
 
@@ -238,12 +250,30 @@ command.def @qwen4exp_gdn(%layer: index, %origin: offset) launch(%parameters: bu
   %norm_weight = command.parameter %parameters, "blk.{}.ssm_norm.weight"[%layer] : view<[%norm_weight_bytes]xi8>
   %norm_weight_base = command.parameter.base %norm_weight : view<[%norm_weight_bytes]xi8> -> buffer
   %out_weight_tag, %out_weight_bytes = func.call pure @qwen4exp.config.recurrent_output(%layer) : (index) -> (index, index)
-  %out_weight = command.parameter %parameters, "blk.{}.ssm_out.weight"[%layer] : view<[%out_weight_bytes]xi8>
-  %out_weight_base = command.parameter.base %out_weight : view<[%out_weight_bytes]xi8> -> buffer
-  kernel.launch @llm.gdn.bf16_convolve[%one](%T, %epoch, %rows, %convolution_origin, %qkv, %conv_base, %state, %convolved, %norm) : [index](index, buffer, buffer, offset, buffer, buffer, buffer, buffer, buffer)
-  kernel.launch @llm.gdn.bf16_recur[%one](%epoch, %rows, %origin, %convolved, %norm, %alpha, %beta, %decay_base, %dt_base, %state, %raw) : [index](buffer, buffer, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  template.apply<@llm.platform.recurrent.gdn_bf16>(%T, %one, %epoch, %rows, %convolution_origin, %origin, %qkv, %conv_base, %state, %convolved, %norm, %alpha, %beta, %decay_base, %dt_base, %raw) : (index, index, buffer, buffer, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   kernel.launch @llm.gdn.bf16_gate[%T](%epoch, %raw, %z, %norm_weight_base, %gated) : [index](buffer, buffer, buffer, buffer, buffer)
-  command.launch @qwen4exp_project[%T, %inner, %E, %zero, %out_weight_tag](%epoch, %gated, %out_weight_base, %output) : [index, index, index, offset, index](buffer, buffer, buffer, buffer)
+  // A prepared alias is private to this projection. The raw parameter key
+  // and launch remain available for half blocks and other storage encodings.
+  %policy = config.get @llm.platform.weights.q8_panel16 : index
+  %codec = index.constant 8 : index
+  %panel_width = index.constant 512 : index
+  %panel_count = index.div %inner, %panel_width : index
+  %complete_width = index.mul %panel_count, %panel_width : index
+  %complete = index.cmp eq, %inner, %complete_width : index
+  %enabled = index.cmp eq, %policy, %one : index
+  %q8_out = index.cmp eq, %out_weight_tag, %codec : index
+  %shape = scalar.andi %q8_out, %complete : i1
+  %use_panel = scalar.andi %enabled, %shape : i1
+  scf.if %use_panel {
+    %panel = command.parameter %parameters, "q8_panel16/blk.{}.ssm_out.weight"[%layer] : view<[%out_weight_bytes]xi8>
+    %weight = command.parameter.base %panel : view<[%out_weight_bytes]xi8> -> buffer
+    %panel16 = scalar.constant true : i1
+    command.launch @llm.projection.counted_bf16_q8_layout[%panel16, %T, %inner, %E, %zero](%epoch, %gated, %weight, %output) : [i1, index, index, index, offset](buffer, buffer, buffer, buffer)
+  } else {
+    %out_weight = command.parameter %parameters, "blk.{}.ssm_out.weight"[%layer] : view<[%out_weight_bytes]xi8>
+    %out_weight_base = command.parameter.base %out_weight : view<[%out_weight_bytes]xi8> -> buffer
+    command.launch @qwen4exp_project[%T, %inner, %E, %zero, %out_weight_tag](%epoch, %gated, %out_weight_base, %output) : [index, index, index, offset, index](buffer, buffer, buffer, buffer)
+  }
   command.return
 }
 

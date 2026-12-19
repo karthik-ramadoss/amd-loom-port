@@ -72,10 +72,10 @@ def main():
         assert not tags and not g2b
         h.CAPACITIES = (c,)
         h.emit_router(out, experts=experts)
-    elif stage == "pack":
+    elif stage in ("pack", "pack_selected"):
         assert not tags
         h.CAPACITIES = (c,)
-        h.emit_pack(out, hidden=hidden)
+        h.emit_pack(out, hidden=hidden, selected=stage == "pack_selected")
     elif stage == "combine":
         assert not tags
         h.CAPACITIES = (c,)

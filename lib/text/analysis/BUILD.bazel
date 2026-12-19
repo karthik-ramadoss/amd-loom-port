@@ -7,13 +7,25 @@ load("//build_tools:cc_options.bzl", "CXX17_OPTS")
 package(default_visibility = ["//visibility:public"])
 
 iree_cc_library(
+    name = "syntax_queries",
+    hdrs = ["syntax_queries.h"],
+    cxxopts = CXX17_OPTS,
+    visibility = ["//lib/text/serve:__pkg__"],
+    deps = ["//lib/jinja:ast"],
+)
+
+iree_cc_library(
     name = "format_analysis",
     srcs = [
         "format_analysis.cc",
         "format_analysis_ast.cc",
+        "format_analysis_dependencies.cc",
         "format_analysis_framing.cc",
         "format_analysis_history.cc",
+        "format_analysis_history_fields.cc",
+        "format_analysis_history_search.cc",
         "format_analysis_macros.cc",
+        "format_analysis_projection.cc",
         "format_analysis_routes.cc",
         "format_analysis_tools.cc",
         "format_analysis_values.cc",
@@ -23,6 +35,7 @@ iree_cc_library(
     hdrs = ["format_analysis.h"],
     cxxopts = CXX17_OPTS,
     deps = [
+        ":syntax_queries",
         "//lib/jinja:compiler",
         "//lib/jinja:ast_tools",
         "@hrx_system//runtime/src/iree/base/internal:json",

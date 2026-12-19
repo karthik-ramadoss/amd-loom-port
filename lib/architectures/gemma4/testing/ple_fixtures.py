@@ -4,7 +4,7 @@
 """Independent scalar anchors for PLE slice normalization and tanh-GELU.
 
 The new reductions use the existing normalization check's 1e-5 absolute and
-1e-4 relative component tolerance. Slice/canary/input checks remain bitwise.
+1e-4 relative component tolerance. Input checks remain bitwise.
 """
 
 import importlib.util
@@ -32,7 +32,7 @@ out.add(
     "kernel.decl @gemma4_ple_combine(%C:index,%L:index) launch(%C0:index,%L0:index,%eps:f32,%ps:f32,%es:f32,%cs:f32,%count:buffer,%projected:buffer,%embedded:buffer,%gamma:buffer,%output:buffer)"
 )
 out.add(
-    "kernel.decl @gemma4_ple_slice(%C:index,%L:index) launch(%C0:index,%L0:index,%layer:index,%count:buffer,%ple:buffer,%output:buffer)"
+    "kernel.decl @gemma4_ple_geglu(%C:index,%L:index,%P:index) launch(%C0:index,%L0:index,%P0:index,%layer0:index,%count:buffer,%gate:buffer,%ple:buffer,%output:buffer)"
 )
 out.add(
     "kernel.decl @gemma4_geglu(%C:index,%P:index) launch(%C0:index,%P0:index,%count:buffer,%gate:buffer,%up:buffer,%output:buffer)"
@@ -46,8 +46,7 @@ for C in (1, 17):
             ("embedded", (C * 512), "f32", 0.0),
             ("gamma", 256, "f32", 0.0),
             ("combined", (C * 512), "f32", 123.5),
-            ("slice", (C * 256), "f32", 123.5),
-            ("activated", (C * 256), "f32", 123.5),
+            ("activated", C * 256, "f32", 123.5),
         ]
         args = [t[0] for t in tensors]
         p = [h.F(((i * 7) % 43 - 21) / 64) for i in range(C * 512)]
@@ -86,12 +85,11 @@ for C in (1, 17):
         activated[valid_rows * 256 :] = [0.0] * ((C - valid_rows) * 256)
         for key, values in (
             ("combined", combined),
-            ("slice", sliced),
             ("activated", activated),
         ):
             bank(n + ".oracle_" + key, values)
         out.func(n + ".expected", args)
-        for key in ("combined", "slice", "activated"):
+        for key in ("combined", "activated"):
             out.add(f"  func.call @{n}.oracle_{key}(%{key}) : (buffer)")
         out.end()
         out.command(
@@ -106,57 +104,67 @@ for C in (1, 17):
   %es = scalar.constant 2.0 : f32
   %cs = scalar.constant 0.7071067811865476 : f32
   kernel.launch @gemma4_ple_combine[%C,%L](%C,%L,%eps,%ps,%es,%cs,%count,%projected,%embedded,%gamma,%combined) : [index,index](index,index,f32,f32,f32,f32,buffer,buffer,buffer,buffer,buffer)
-  kernel.launch @gemma4_ple_slice[%C,%L](%C,%L,%layer,%count,%combined,%slice) : [index,index](index,index,index,buffer,buffer,buffer)
-  kernel.launch @gemma4_geglu[%C,%P](%C,%P,%count,%projected,%slice,%activated) : [index,index](index,index,buffer,buffer,buffer,buffer)""",
+  kernel.launch @gemma4_ple_geglu[%C,%L,%P](%C,%L,%P,%layer,%count,%projected,%combined,%activated) : [index,index,index](index,index,index,index,buffer,buffer,buffer,buffer)""",
         )
         out.scenario(
             n,
             tensors,
-            {"combined", "slice", "activated"},
-            approx={k: (1e-5, 1e-4) for k in ("combined", "slice", "activated")},
+            {"combined", "activated"},
+            approx={k: (1e-5, 1e-4) for k in ("combined", "activated")},
         )
 # The dense FFN's 2112-wide tail is outside the shared row wrapper's multiple256
-# domain. Exercise its value policy without changing Gemma4's zero-row contract.
-for active in (-1, 0, 1, 3, 4):
-    C, F = 3, 2112
-    name = f"geglu_f{F}_c{C}_a{'negative' if active < 0 else active}"
-    tensors = [
-        ("count", 3, "i32", 0),
-        ("gate", C * F, "f32", 0.0),
-        ("up", C * F, "f32", 0.0),
-        ("output", C * F, "f32", 123.5),
-    ]
-    args = [t[0] for t in tensors]
-    gate = [h.F(((i * 13) % 127 - 63) / 8) for i in range(C * F)]
-    up = [h.F(((i * 17) % 71 - 35) / 16) for i in range(C * F)]
-    expected = [0.0] * (C * F)
-    if 0 <= active <= C:
-        for i in range(active * F):
-            x = gate[i]
-            expected[i] = h.F(
-                0.5
-                * x
-                * (1 + math.tanh(math.sqrt(2 / math.pi) * (x + 0.044715 * x**3)))
-                * up[i]
-            )
-    for key, values in (("gate", gate), ("up", up), ("output", expected)):
-        bank(name + ".bank_" + key, values)
-    out.func(name + ".init", args)
-    h.count_init(out, active)
-    for key in ("gate", "up"):
-        out.add(f"  func.call @{name}.bank_{key}(%{key}) : (buffer)")
-    out.end()
-    out.func(name + ".expected", args)
-    out.add(f"  func.call @{name}.bank_output(%output) : (buffer)")
-    out.end()
-    out.command(
-        name + ".actual",
-        args,
-        f"""  %C = index.constant {C} : index
+# domain. The PLE variant also exercises a partial column tile and strided bank.
+for F, layers, layer in ((2112, 1, 0), (320, 3, 2)):
+    C = 3
+    for active in (-1, 0, 1, C, C + 1):
+        name = f"geglu_f{F}_c{C}_a{'negative' if active < 0 else active}"
+        tensors = [
+            ("count", 3, "i32", 0),
+            ("gate", C * F, "f32", 0.0),
+            ("up", C * layers * F, "f32", 0.0),
+            ("output", C * F, "f32", 123.5),
+        ]
+        args = [t[0] for t in tensors]
+        gate = [h.F(((i * 13) % 127 - 63) / 8) for i in range(C * F)]
+        up = [h.F(((i * 17) % 71 - 35) / 16) for i in range(C * layers * F)]
+        expected = [0.0] * (C * F)
+        if 0 <= active <= C:
+            for i in range(active * F):
+                x = gate[i]
+                row, column = divmod(i, F)
+                u = up[(row * layers + layer) * F + column]
+                expected[i] = h.F(
+                    0.5
+                    * x
+                    * (1 + math.tanh(math.sqrt(2 / math.pi) * (x + 0.044715 * x**3)))
+                    * u
+                )
+        for key, values in (("gate", gate), ("up", up), ("output", expected)):
+            bank(name + ".bank_" + key, values)
+        out.func(name + ".init", args)
+        h.count_init(out, active)
+        for key in ("gate", "up"):
+            out.add(f"  func.call @{name}.bank_{key}(%{key}) : (buffer)")
+        out.end()
+        out.func(name + ".expected", args)
+        out.add(f"  func.call @{name}.bank_output(%output) : (buffer)")
+        out.end()
+        launch = (
+            "  kernel.launch @gemma4_geglu[%C,%F](%C,%F,%count,%gate,%up,%output) : [index,index](index,index,buffer,buffer,buffer,buffer)"
+            if layers == 1
+            else f"""  %L = index.constant {layers} : index
+  %layer = index.constant {layer} : index
+  kernel.launch @gemma4_ple_geglu[%C,%L,%F](%C,%L,%F,%layer,%count,%gate,%up,%output) : [index,index,index](index,index,index,index,buffer,buffer,buffer,buffer)"""
+        )
+        out.command(
+            name + ".actual",
+            args,
+            f"""  %C = index.constant {C} : index
   %F = index.constant {F} : index
-  kernel.launch @gemma4_geglu[%C,%F](%C,%F,%count,%gate,%up,%output) : [index,index](index,index,buffer,buffer,buffer,buffer)""",
-    )
-    out.scenario(name, tensors, {"output"}, approx={"output": (1e-5, 1e-4)})
+{launch}""",
+        )
+        out.scenario(name, tensors, {"output"}, approx={"output": (1e-5, 1e-4)})
+
 
 # Query-only shared-cache consumers must leave the complete producer bank,
 # including padded lanes and reserved rows, bitwise unchanged.

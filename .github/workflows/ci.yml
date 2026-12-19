@@ -51,8 +51,14 @@ jobs:
           PYTHONDONTWRITEBYTECODE: "1"
         run: |
           bash build_tools/pre-commit.sh
-          bazel test -c opt --features=-thin_lto \
-            --build_tests_only --test_tag_filters=-gpu,-amdgpu,-manual //...
+          python3 -m venv --without-pip "$RUNNER_TEMP/source-tests"
+          export LOOM_PORT_TEST_PYTHON="$RUNNER_TEMP/source-tests/bin/python"
+          export LOOM_SERVE_DIR="$RUNNER_TEMP/source-test-state"
+          export BAZEL="$RUNNER_TEMP/tools/bin/bazel"
+          # The offline tests use the pinned HRX spirv-val Bazel target.
+          bash build_tools/test-loom-port.sh --config=spirv-opt \
+            --target_pattern_file=build_tools/loom-port-linux-cpu-tests.txt \
+            --test_tag_filters=-gpu,-amdgpu,-manual
       - name: Build and check host wheel
         env:
           LOOM_PORT_BAZEL: bazel
@@ -124,8 +130,18 @@ jobs:
           set -euo pipefail
           bazel="$RUNNER_TEMP/windows-bin/bazel"
           sdk="$RUNNER_TEMP/windows-toolchain"
-          "$bazel" --output_base="$RUNNER_TEMP/wb" build             --config=windows-x86_64 --lockfile_mode=error -c opt --features=-thin_lto             --repo_env="LLVM_ROOT=$LLVM_ROOT" --repo_env="WINSDK_ROOT=$sdk/sdk"             --repo_env="WINDOWS_COMPILER_RT_ROOT=$sdk/compiler-rt"             --symlink_prefix="$RUNNER_TEMP/windows-bazel-" //:native
+          "$bazel" --output_base="$RUNNER_TEMP/wb" build \
+            --config=windows-x86_64 --lockfile_mode=error -c opt --features=-thin_lto \
+            --repo_env="LLVM_ROOT=$LLVM_ROOT" --repo_env="WINSDK_ROOT=$sdk/sdk" \
+            --repo_env="WINDOWS_COMPILER_RT_ROOT=$sdk/compiler-rt" \
+            --symlink_prefix="$RUNNER_TEMP/windows-bazel-" \
+            --@hrx_system//loom/config/arch:enable=amdgpu,spirv,vm,x86 \
+            --@hrx_system//loom/config/emit:enable=elf,spirv,vm \
+            //:native
           bin="$RUNNER_TEMP/windows-bazel-bin"
           file "$bin/tools/loom-port/loom-port.exe"             "$bin/tools/loom-model-inspect/loom-model-inspect.exe"
           cd "$RUNNER_TEMP"
-          xvfb-run -a python3 -B "$GITHUB_WORKSPACE/tools/loom-port/testing/windows_wine_smoke_test.py"             "$bin/tools/loom-port/loom-port.exe"             "$bin/tools/loom-model-inspect/loom-model-inspect.exe"             "$bin/tools/loom-port/loom-port.assets"
+          xvfb-run -a python3 -B "$GITHUB_WORKSPACE/tools/loom-port/testing/windows_wine_smoke_test.py" \
+            "$bin/tools/loom-port/loom-port.exe" \
+            "$bin/tools/loom-model-inspect/loom-model-inspect.exe" \
+            "$bin/tools/loom-port/loom-port.assets" --spirv

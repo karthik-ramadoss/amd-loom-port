@@ -40,17 +40,15 @@ def write_gguf(path, context):
     path.write_bytes(build_gguf_header(context))
 
 
-def build_gguf_header(context, tensors=()):
+def build_gguf_header(context, tensors=(), arch="qwen3"):
     entries = [
-        gguf_string("general.architecture")
-        + struct.pack("<I", 8)
-        + gguf_string("qwen3"),
+        gguf_string("general.architecture") + struct.pack("<I", 8) + gguf_string(arch),
         gguf_string("tokenizer.ggml.tokens")
         + struct.pack("<IIQ", 9, 8, 2)
         + gguf_string("a")
         + gguf_string("b"),
         gguf_string("tokenizer.ggml.scores") + struct.pack("<IIQ", 9, 6, 2) + bytes(8),
-        gguf_string("qwen3.context_length") + struct.pack("<II", 4, context),
+        gguf_string(f"{arch}.context_length") + struct.pack("<II", 4, context),
     ]
     tensor_bytes = []
     for name, dims, storage_type, offset in tensors:
@@ -216,6 +214,31 @@ class LoomDraftTest(unittest.TestCase):
         self.assertEqual(loom_draft.context_capacity(None, 2050), 2048)
         self.assertEqual(loom_draft.context_capacity(None, None), 4096)
         self.assertEqual(loom_draft.context_capacity(8192, 40960), 8192)
+
+    def test_inkling2_header_uses_publication_default_and_explicit_context(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            gguf = Path(temporary) / "inkling.gguf"
+            out = Path(temporary) / "package"
+            for arch in ("inkling2_loop", "inkling2"):
+                for native, requested, expected in (
+                    (32768, None, 32768),
+                    (1048576, None, 40960),
+                    (1048576, 65536, 65536),
+                    (1048576, 0, 0),
+                ):
+                    with self.subTest(arch=arch, native=native, requested=requested):
+                        gguf.write_bytes(build_gguf_header(native, arch=arch))
+                        capacity = loom_draft.context_capacity(
+                            requested, loom_draft.native_context(gguf)
+                        )
+                        source = {"gguf": str(gguf), "context_capacity": capacity}
+                        with mock.patch("loom_draft.subprocess.run") as run:
+                            loom_draft.export_package(
+                                "/bin/loom-port", source, out, capture_output=True
+                            )
+                        self.assertIn(
+                            f"--context-capacity={expected}", run.call_args.args[0]
+                        )
 
     def test_service_adapter_forwards_public_roles(self):
         adapter = loom_draft.service_adapter([PREPARE, CONTROL])

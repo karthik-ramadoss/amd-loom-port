@@ -4,6 +4,8 @@
 // g_post_add_norm at 1504485a07eaf6a85ac8fc5f9603026ae287ccc9.
 config.def @llm.platform.normalization.post_add = 0 : %enabled: index where [range(%enabled, 0, 1)]
 
+config.decl @llm.platform.normalization.portable_fusion : index
+
 func.decl @llm.decoder.active_row(%row: index, %rows: index, %count: buffer) -> (i1)
 
 func.def inline @llm.rmsnorm.post_add_inverse(%values: vector<32xf32>, %divisor: f32, %epsilon: f32, %zero: f32) -> (f32) {
@@ -12,7 +14,16 @@ func.def inline @llm.rmsnorm.post_add_inverse(%values: vector<32xf32>, %divisor:
   %sum = kernel.workgroup.reduce<addf> %local : f32
   %mean = scalar.divf %sum, %divisor : f32
   %biased = scalar.addf %mean, %epsilon : f32
-  %inverse = scalar.rsqrtf %biased : f32
+  %mode = config.get @llm.platform.normalization.portable_fusion : index
+  %one = index.constant 1 : index
+  %portable = index.cmp eq, %mode, %one : index
+  %inverse = scf.if %portable -> (f32) {
+    %value = scalar.rsqrtf<afn> %biased : f32
+    scf.yield %value : f32
+  } else {
+    %value = scalar.rsqrtf %biased : f32
+    scf.yield %value : f32
+  }
   func.return %inverse : f32
 }
 
@@ -80,7 +91,7 @@ kernel.def @llm.rmsnorm.post_add_vector(%rows: index, %physical: index, %width: 
 } launch(%rows_arg: index, %physical_arg: index, %width_arg: index, %policy_arg: index, %scaled_arg: i1, %epsilon: f32, %count: buffer, %phase: index, %control_origin: offset, %control: buffer, %delta: buffer, %residual: buffer, %gamma: buffer, %output: buffer, %scales: buffer) {
   %rows = index.assume %rows_arg [range(%rows_arg, 1, 512)] : index
   %physical = index.assume %physical_arg [range(%physical_arg, 1, 512), le(%rows, %physical_arg)] : index
-  %width = index.assume %width_arg [range(%width_arg, 256, 8192), multiple_of(%width_arg, 256)] : index
+  %width = index.assume %width_arg [range(%width_arg, 32, 8192), multiple_of(%width_arg, 32)] : index
   %row_id = kernel.workgroup.id<x> : index
   %row = index.assume %row_id [lt(%row_id, %physical)] : index
   %lane = kernel.workitem.id<x> : index

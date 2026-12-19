@@ -1,0 +1,140 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+target.decl @llm.platform.target.tuned_wave32
+
+config.decl @llm.platform.projection.q6k_wide_singleton : index
+
+template.decl @ggml.q6k.row_lane(%unroll: index, %input_size: index, %weight: buffer, %weight_row_byte_base: offset, %q8_input: buffer, %q8_row_byte_base: offset, %lane: index) -> (f32)
+
+template.decl @llm.platform.output.packed_top1(%policy: index, %K: index, %N: index, %tag: index, %B: index, %packed: buffer, %weight: view<[%B]xi8>, %output: buffer) -> (i1)
+
+func.def pure inline @llm.gfx11.top1.tiles(%columns: index) -> (index) {
+  %last = index.constant 15 : index
+  %tile = index.constant 16 : index
+  %rounded = index.add %columns, %last : index
+  %count = index.div %rounded, %tile : index
+  func.return %count : index
+}
+
+// Four wave32s each stream four vocabulary rows. Only the best pair is
+// published to global memory, and a separate small reduction selects the token.
+kernel.def target(@llm.platform.target.tuned_wave32) @llm.gfx11.q6k_top1_tiles(%columns: index, %unroll: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 128 : index
+  %groups = func.call pure @llm.gfx11.top1.tiles(%columns) : (index) -> (index)
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%K: index, %N: index, %unroll: index, %packed: buffer, %weight: buffer, %scores: buffer, %ids: buffer) {
+  %zero = index.constant 0 : index
+  %four = index.constant 4 : index
+  %tile = index.constant 16 : index
+  %block = index.constant 256 : index
+  %wire = index.constant 210 : offset
+  %origin = index.constant 0 : offset
+  %minimum = scalar.constant -3.4028234663852886e+38 : f32
+  %none = scalar.constant 2147483647 : i32
+  %blocks = index.div %K, %block : index
+  %stride = index.scale %blocks, %wire : index, offset -> offset
+  %group = kernel.workgroup.id<x> : index
+  %wave = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %base = index.mul %group, %tile : index
+  %begin = index.add %base, %wave : index
+  %limit = index.add %base, %tile : index
+  %end = index.min %limit, %N : index
+  %score, %id = scf.for %column = [%begin to %end step %four](%best = %minimum : f32, %best_id = %none : i32) -> (f32, i32) {
+    %row = index.scale %column, %stride : index, offset -> offset
+    %lane_score = template.apply<@ggml.q6k.row_lane>(%unroll, %K, %weight, %row, %packed, %origin, %lane) : (index, index, buffer, offset, buffer, offset, index) -> (f32)
+    %value = kernel.subgroup.reduce<addf> %lane_score : f32
+    // Each wave visits its token IDs in increasing order.
+    %greater = scalar.cmpf ogt, %value, %best : f32
+    %equal = scalar.cmpf oeq, %value, %best : f32
+    %empty = scalar.cmpi eq, %best_id, %none : i32
+    %first_tie = scalar.andi %equal, %empty : i1
+    %better = scalar.ori %greater, %first_tie : i1
+    %candidate = index.cast %column : index to i32
+    %next = scf.select %better, %value, %best : f32
+    %next_id = scf.select %better, %candidate, %best_id : i32
+    scf.yield %next, %next_id : f32, i32
+  }
+  %best = kernel.workgroup.reduce<maxnumf> %score : f32
+  %equals = scalar.cmpf oeq, %score, %best : f32
+  %matching_id = scf.select %equals, %id, %none : i32
+  %winner = kernel.workgroup.reduce<minsi> %matching_id : i32
+  %thread = kernel.workitem.id<x> : index
+  %leader = index.cmp eq, %thread, %zero : index
+  scf.if %leader {
+    %parts = func.call pure @llm.gfx11.top1.tiles(%N) : (index) -> (index)
+    %part = index.assume %group [lt(%group, %parts)] : index
+    %scores_view = buffer.view %scores[%origin] : buffer -> view<[%parts]xf32>
+    %ids_view = buffer.view %ids[%origin] : buffer -> view<[%parts]xi32>
+    view.store %best, %scores_view[%part] : f32, view<[%parts]xf32>
+    view.store %winner, %ids_view[%part] : i32, view<[%parts]xi32>
+  }
+  kernel.return
+}
+
+kernel.def target(@llm.platform.target.tuned_wave32) @llm.gfx11.top1_reduce() {
+  %one = index.constant 1 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%parts: index, %scores: buffer, %ids: buffer, %output: buffer) {
+  %zero = index.constant 0 : index
+  %origin = index.constant 0 : offset
+  %threads = index.constant 256 : index
+  %none = scalar.constant 2147483647 : i32
+  %minimum = scalar.constant -3.4028234663852886e+38 : f32
+  %scores_view = buffer.view %scores[%origin] : buffer -> view<[%parts]xf32>
+  %ids_view = buffer.view %ids[%origin] : buffer -> view<[%parts]xi32>
+  %thread = kernel.workitem.id<x> : index
+  %score, %id = scf.for %i = [%thread to %parts step %threads](%best = %minimum : f32, %best_id = %none : i32) -> (f32, i32) {
+    %part = index.assume %i [lt(%i, %parts)] : index
+    %value = view.load %scores_view[%part] : view<[%parts]xf32> -> f32
+    %candidate = view.load %ids_view[%part] : view<[%parts]xi32> -> i32
+    %greater = scalar.cmpf ogt, %value, %best : f32
+    %equal = scalar.cmpf oeq, %value, %best : f32
+    %lower = scalar.cmpi slt, %candidate, %best_id : i32
+    %earlier = scalar.andi %equal, %lower : i1
+    %better = scalar.ori %greater, %earlier : i1
+    %next = scf.select %better, %value, %best : f32
+    %next_id = scf.select %better, %candidate, %best_id : i32
+    scf.yield %next, %next_id : f32, i32
+  }
+  %best = kernel.workgroup.reduce<maxnumf> %score : f32
+  %equals = scalar.cmpf oeq, %score, %best : f32
+  %matching_id = scf.select %equals, %id, %none : i32
+  %winner = kernel.workgroup.reduce<minsi> %matching_id : i32
+  %leader = index.cmp eq, %thread, %zero : index
+  scf.if %leader {
+    %view = buffer.view %output[%origin] : buffer -> view<1xi32>
+    view.store %winner, %view[0] : i32, view<1xi32>
+  }
+  kernel.return
+}
+
+template.def<@llm.platform.output.packed_top1> priority(10) @llm_gfx11_q6k_top1(%policy: index, %K: index, %N: index, %tag: index, %B: index, %packed: buffer, %weight: view<[%B]xi8>, %output: buffer) -> (i1) where [eq(%policy, 1), eq(%tag, 14), range(%K, 256, 8192), multiple_of(%K, 256), range(%N, 65536, 262208)] {
+  %one = index.constant 1 : index
+  %zero = index.constant 0 : index
+  %four = index.constant 4 : index
+  %block = index.constant 256 : index
+  %wire = index.constant 210 : index
+  %word = index.constant 4 : offset
+  %blocks = index.div %K, %block : index
+  %row_bytes = index.mul %blocks, %wire : index
+  %required = index.mul %N, %row_bytes : index
+  %exact = index.cmp eq, %B, %required : index
+  %mode = config.get @llm.platform.projection.q6k_wide_singleton : index
+  %enabled = index.cmp eq, %mode, %one : index
+  %selected = scalar.andi %enabled, %exact : i1
+  scf.if %selected {
+    %tail = index.rem %blocks, %four : index
+    %aligned = index.cmp eq, %tail, %zero : index
+    %unroll = scf.select %aligned, %four, %one : index
+    %parts = func.call pure @llm.gfx11.top1.tiles(%N) : (index) -> (index)
+    %bytes = index.scale %parts, %word : index, offset -> offset
+    %scores = buffer.alloca<global> align(256) %bytes : buffer
+    %ids = buffer.alloca<global> align(256) %bytes : buffer
+    kernel.launch @llm.gfx11.q6k_top1_tiles[%N, %unroll](%K, %N, %unroll, %packed, %weight, %scores, %ids) : [index, index](index, index, index, buffer, view<[%B]xi8>, buffer, buffer)
+    kernel.launch @llm.gfx11.top1_reduce(%parts, %scores, %ids, %output) : (index, buffer, buffer, buffer)
+  }
+  template.return %selected : i1
+}

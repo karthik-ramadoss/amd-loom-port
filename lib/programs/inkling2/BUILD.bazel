@@ -23,6 +23,7 @@ filegroup(
         "//lib/kernels/inkling2:controller_sources",
         "//lib/kernels/inkling2:convolution_sources",
         "//lib/kernels/inkling2:depth_mix.loom",
+        "//lib/kernels/elementwise:portable_arithmetic.loom",
         "//lib/kernels/inkling2:rows.loom",
         "//lib/kernels/routing:inkling2.loom",
         "//lib/kernels/routing:project_f32.loom",

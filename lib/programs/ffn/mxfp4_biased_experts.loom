@@ -38,9 +38,29 @@ template.def<@llm.ffn.mxfp4_biased_experts_paired> @llm_ffn_mxfp4_biased_experts
   template.return
 }
 
+template.decl @llm.ffn.mxfp4_integer_gate_up() -> (i1)
+
+template.def<@llm.ffn.mxfp4_integer_gate_up> @llm_mxfp4_raw_gate_up() -> (i1) {
+  %enabled = scalar.constant false : i1
+  template.return %enabled : i1
+}
+
+template.decl @llm.ffn.mxfp4_integer_down() -> (i1)
+
+template.def<@llm.ffn.mxfp4_integer_down> @llm_mxfp4_raw_down() -> (i1) {
+  %enabled = scalar.constant false : i1
+  template.return %enabled : i1
+}
+
+kernel.decl @llm.experts.pack_split_q8(%rows: index, %width: index, %active_rows$114: index) launch(%rows_arg: index, %width_arg: index, %active_rows$117: index, %count: buffer, %x: buffer, %xq: buffer)
+
 kernel.decl @llm.experts.mxfp4_gate_up_decode(%F: index, %assignments: index, %control: view<3xi32>) launch(%D_arg: index, %F_arg: index, %X_arg: index, %assignments_arg: index, %count: buffer, %ids: buffer, %input: buffer, %gate: buffer, %up: buffer, %bg: buffer, %bu: buffer, %activated: buffer)
 
+kernel.decl @llm.experts.mxfp4_gate_up_decode_packed(%F: index, %assignments: index, %control: view<3xi32>) launch(%D_arg: index, %F_arg: index, %X_arg: index, %assignments_arg: index, %count: buffer, %ids: buffer, %input: buffer, %packed: buffer, %gate: buffer, %up: buffer, %bg: buffer, %bu: buffer, %activated: buffer)
+
 kernel.decl @llm.experts.mxfp4_down_residual(%C: index, %D: index, %control: view<3xi32>) launch(%C_arg: index, %D_arg: index, %F_arg: index, %X_arg: index, %count: buffer, %ids: buffer, %activated: buffer, %down: buffer, %bias: buffer, %weights: buffer, %residual: buffer)
+
+kernel.decl @llm.experts.mxfp4_down_residual_packed(%C: index, %D: index, %control: view<3xi32>) launch(%C_arg: index, %D_arg: index, %F_arg: index, %X_arg: index, %count: buffer, %ids: buffer, %activated: buffer, %down: buffer, %bias: buffer, %weights: buffer, %residual: buffer)
 
 template.decl @llm.ffn.mxfp4_extent(%actual: index, %expected: index)
 
@@ -69,7 +89,27 @@ template.def<@llm.ffn.mxfp4_decode_residual> @llm_ffn_mxfp4_decode_residual(%C: 
   %word = index.constant 4 : offset
   %bytes = index.scale %elements, %word : index, offset -> offset
   %activated = buffer.alloca<global> align(256) %bytes : buffer
-  kernel.launch @llm.experts.mxfp4_gate_up_decode[%F, %assignments, %count](%D, %F, %X, %assignments, %count, %ids, %input, %gate, %up, %bg, %bu, %activated) : [index, index, view<3xi32>](index, index, index, index, view<3xi32>, view<[%C]x4xi32>, view<[%C]x[%D]xf32>, view<[%GU]xi8>, view<[%GU]xi8>, view<[%X]x[%F]xf32>, view<[%X]x[%F]xf32>, buffer)
-  kernel.launch @llm.experts.mxfp4_down_residual[%C, %D, %count](%C, %D, %F, %X, %count, %ids, %activated, %down, %bd, %weights, %residual) : [index, index, view<3xi32>](index, index, index, index, view<3xi32>, view<[%C]x4xi32>, buffer, view<[%DB]xi8>, view<[%X]x[%D]xf32>, view<[%C]x4xf32>, view<[%C]x[%D]xf32>)
+  %integer = template.apply<@llm.ffn.mxfp4_integer_gate_up>() : () -> (i1)
+  scf.if %integer {
+    %group_bytes = index.constant 40 : offset
+    %packed_bytes = index.scale %d_blocks, %group_bytes : index, offset -> offset
+    %activation_pack = buffer.alloca<global> align(256) %packed_bytes : buffer
+    %one = index.constant 1 : index
+    kernel.launch @llm.experts.pack_split_q8[%C, %D, %one](%C, %D, %one, %count, %input, %activation_pack) : [index, index, index](index, index, index, view<3xi32>, view<[%C]x[%D]xf32>, buffer)
+    kernel.launch @llm.experts.mxfp4_gate_up_decode_packed[%F, %assignments, %count](%D, %F, %X, %assignments, %count, %ids, %input, %activation_pack, %gate, %up, %bg, %bu, %activated) : [index, index, view<3xi32>](index, index, index, index, view<3xi32>, view<[%C]x4xi32>, view<[%C]x[%D]xf32>, buffer, view<[%GU]xi8>, view<[%GU]xi8>, view<[%X]x[%F]xf32>, view<[%X]x[%F]xf32>, buffer)
+  } else {
+    kernel.launch @llm.experts.mxfp4_gate_up_decode[%F, %assignments, %count](%D, %F, %X, %assignments, %count, %ids, %input, %gate, %up, %bg, %bu, %activated) : [index, index, view<3xi32>](index, index, index, index, view<3xi32>, view<[%C]x4xi32>, view<[%C]x[%D]xf32>, view<[%GU]xi8>, view<[%GU]xi8>, view<[%X]x[%F]xf32>, view<[%X]x[%F]xf32>, buffer)
+  }
+  %integer_down = template.apply<@llm.ffn.mxfp4_integer_down>() : () -> (i1)
+  scf.if %integer_down {
+    %group_bytes = index.constant 40 : offset
+    %hidden_groups = index.mul %assignments, %f_blocks : index
+    %hidden_bytes = index.scale %hidden_groups, %group_bytes : index, offset -> offset
+    %hidden_pack = buffer.alloca<global> align(256) %hidden_bytes : buffer
+    kernel.launch @llm.experts.pack_split_q8[%assignments, %F, %slots](%assignments, %F, %slots, %count, %activated, %hidden_pack) : [index, index, index](index, index, index, view<3xi32>, buffer, buffer)
+    kernel.launch @llm.experts.mxfp4_down_residual_packed[%C, %D, %count](%C, %D, %F, %X, %count, %ids, %hidden_pack, %down, %bd, %weights, %residual) : [index, index, view<3xi32>](index, index, index, index, view<3xi32>, view<[%C]x4xi32>, buffer, view<[%DB]xi8>, view<[%X]x[%D]xf32>, view<[%C]x4xf32>, view<[%C]x[%D]xf32>)
+  } else {
+    kernel.launch @llm.experts.mxfp4_down_residual[%C, %D, %count](%C, %D, %F, %X, %count, %ids, %activated, %down, %bd, %weights, %residual) : [index, index, view<3xi32>](index, index, index, index, view<3xi32>, view<[%C]x4xi32>, buffer, view<[%DB]xi8>, view<[%X]x[%D]xf32>, view<[%C]x4xf32>, view<[%C]x[%D]xf32>)
+  }
   template.return
 }

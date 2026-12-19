@@ -8,14 +8,18 @@ template.decl @llm.platform.mma.i8_i32x8.vv2(%lhs_rows: index, %lhs_columns: ind
 
 template.decl @llm.platform.mma.i8_i32x8.vv2x4(%lhs_rows: index, %lhs_columns: index, %lhs_layout: encoding<layout>, %lhs_row: index, %lhs_column0: index, %lhs_column1: index, %lhs: view<[%lhs_rows]x[%lhs_columns]xi8, %lhs_layout>, %rhs_rows: index, %rhs_columns: index, %rhs_layout: encoding<layout>, %rhs_row0: index, %rhs_row1: index, %rhs_column0: index, %rhs_column1: index, %rhs_column2: index, %rhs_column3: index, %rhs: view<[%rhs_rows]x[%rhs_columns]xi8, %rhs_layout>, %signed_rhs: i1, %zero: vector<8xi32>) -> (vector<8xi32>, vector<8xi32>, vector<8xi32>, vector<8xi32>)
 
-template.decl @ggml.mul_mat_q8_1_x4.entry(%weight_format: index, %token_count: index, %paired_weights: i1, %accumulate: i1, %q8_input: buffer, %weight: buffer, %peer_weight: buffer, %output: buffer, %input_size: index, %output_size: index)
+template.decl @ggml.mul_mat_q8_1_x4.entry(%banded: i1, %panel16: i1, %weight_format: index, %token_count: index, %paired_weights: i1, %accumulate: i1, %q8_input: buffer, %weight: buffer, %peer_weight: buffer, %output: buffer, %input_size: index, %output_size: index)
 
 // Generic Q5_K projection consuming the Q8_1 plane published by the fused
 // gate/up path. Weights use the backend-resident symmetric-I5/K32 carrier;
 // input, output, and token dimensions are all JIT configuration values.
-template.decl @ggml.mul_mat_q5_k_q8_plane.wmmai8.body(%weight_format: index, %token256: i1, %q8_plane: i1, %paired_weights: i1, %accumulate: i1, %peer_weight: buffer, %src0_na: buffer, %dst_na: buffer, %q8_na: buffer, %base: offset, %lds_bytes: offset, %w_off: offset, %as_off: offset, %ws_off: offset, %asum_off: offset, %wc_off: offset, %c0: index, %c1: index, %c2: index, %c4: index, %c8: index, %c16: index, %c32: index, %c17: index, %c34: index, %k_kc: index, %k_astride: index, %k_wstride: index, %k_m: index, %k_n: index, %k_blocks: index, %k_wave: index, %k_wm: index, %fzero: vector<8xf32>, %izero: vector<8xi32>, %k_b: index, %rows_b: index, %cols_b: index, %nchunks: index, %kblocks: index, %col_tile: index, %row_tile: index, %tid: index, %wave: index, %is_symi5: i1)
+template.decl @ggml.mul_mat_q5_k_q8_plane.wmmai8.body(%panel16: i1, %weight_format: index, %token256: i1, %q8_plane: i1, %paired_weights: i1, %accumulate: i1, %peer_weight: buffer, %src0_na: buffer, %dst_na: buffer, %q8_na: buffer, %base: offset, %lds_bytes: offset, %w_off: offset, %as_off: offset, %ws_off: offset, %asum_off: offset, %wc_off: offset, %c0: index, %c1: index, %c2: index, %c4: index, %c8: index, %c16: index, %c32: index, %c17: index, %c34: index, %k_kc: index, %k_astride: index, %k_wstride: index, %k_m: index, %k_n: index, %k_blocks: index, %k_wave: index, %k_wm: index, %fzero: vector<8xf32>, %izero: vector<8xi32>, %k_b: index, %rows_b: index, %cols_b: index, %nchunks: index, %kblocks: index, %col_tile: index, %row_tile: index, %tid: index, %wave: index, %is_symi5: i1)
 
 target.decl @llm.platform.target.wave32
+
+func.decl @llm.experts.mxfp4_codes(%weight: buffer, %origin: offset) -> (vector<32xi8>, f32)
+
+func.decl @ggml.q8_0.panel16_codes32(%weight: buffer, %row: offset, %block: index) -> (vector<32xi8>, f16)
 
 func.decl pure @llm.projection.q8_integer_m256_shape(%rows: index, %k: index, %n: index, %tag: index) -> (i1)
 
@@ -324,9 +328,11 @@ func.def inline @ggml_q8_1_x4_affine_rhs_tile(%signed_rhs: i1, %token256: i1, %s
   func.return %result : vector<8xf32>
 }
 
-template.def<@ggml.mul_mat_q5_k_q8_plane.wmmai8.body> device @ggml_mul_mat_q5_k_q8_plane_wmmai8_body(%weight_format: index, %token256: i1, %q8_plane: i1, %paired_weights: i1, %accumulate: i1, %peer_weight: buffer, %src0_na: buffer, %dst_na: buffer, %q8_na: buffer, %base: offset, %lds_bytes: offset, %w_off: offset, %as_off: offset, %ws_off: offset, %asum_off: offset, %wc_off: offset, %c0: index, %c1: index, %c2: index, %c4: index, %c8: index, %c16: index, %c32: index, %c17: index, %c34: index, %k_kc: index, %k_astride: index, %k_wstride: index, %k_m: index, %k_n: index, %k_blocks: index, %k_wave: index, %k_wm: index, %fzero: vector<8xf32>, %izero: vector<8xi32>, %k_b: index, %rows_b: index, %cols_b: index, %nchunks: index, %kblocks: index, %col_tile: index, %row_tile: index, %tid: index, %wave: index, %is_symi5: i1) {
+template.def<@ggml.mul_mat_q5_k_q8_plane.wmmai8.body> device @ggml_mul_mat_q5_k_q8_plane_wmmai8_body(%panel16: i1, %weight_format: index, %token256: i1, %q8_plane: i1, %paired_weights: i1, %accumulate: i1, %peer_weight: buffer, %src0_na: buffer, %dst_na: buffer, %q8_na: buffer, %base: offset, %lds_bytes: offset, %w_off: offset, %as_off: offset, %ws_off: offset, %asum_off: offset, %wc_off: offset, %c0: index, %c1: index, %c2: index, %c4: index, %c8: index, %c16: index, %c32: index, %c17: index, %c34: index, %k_kc: index, %k_astride: index, %k_wstride: index, %k_m: index, %k_n: index, %k_blocks: index, %k_wave: index, %k_wm: index, %fzero: vector<8xf32>, %izero: vector<8xi32>, %k_b: index, %rows_b: index, %cols_b: index, %nchunks: index, %kblocks: index, %col_tile: index, %row_tile: index, %tid: index, %wave: index, %is_symi5: i1) {
   %iq4xs_format = index.constant 23 : index
   %q8_format = index.constant 80 : index
+  %mxfp4_format = index.constant 39 : index
+  %is_mxfp4 = index.cmp eq, %weight_format, %mxfp4_format : index
   %q4_packed_format = index.constant 44 : index
   %is_iq4xs = index.cmp eq, %weight_format, %iq4xs_format : index
   %is_q8 = index.cmp eq, %weight_format, %q8_format : index
@@ -370,7 +376,8 @@ template.def<@ggml.mul_mat_q5_k_q8_plane.wmmai8.body> device @ggml_mul_mat_q5_k_
   %scratch = buffer.alloca<workgroup> align(16) %lds_bytes : buffer
   // Compile-time formats select unsigned Q5_K or signed IQ4_XS/I5 operands.
   %is_signed_other = scalar.ori %is_iq4xs, %is_symi5 : i1
-  %is_signed_rhs = scalar.ori %is_signed_other, %is_q8 : i1
+  %signed_block32 = scalar.ori %is_mxfp4, %is_q8 : i1
+  %is_signed_rhs = scalar.ori %is_signed_other, %signed_block32 : i1
   %lhs_layout = encoding.layout.strided [80, 1] : encoding<layout>
   %rhs_layout = encoding.layout.strided [1, 80] : encoding<layout>
   %wl_view = buffer.view %scratch[%w_off] : buffer -> view<64x[%k_n]xi8, %rhs_layout>
@@ -502,7 +509,8 @@ template.def<@ggml.mul_mat_q5_k_q8_plane.wmmai8.body> device @ggml_mul_mat_q5_k_
     %q5_weight_lane_count = index.add %k_n, %c0 : index
     %q5_weight_lane_active = index.cmp ult, %tid, %q5_weight_lane_count : index
     scf.if %q5_weight_lane_active {
-      scf.switch %weight_format {
+      %staging_format = scf.select %is_mxfp4, %q8_format, %weight_format : index
+      scf.switch %staging_format {
         case 23 {
           %iq4_block_bytes = index.constant 136 : offset
           %iq4_code_offset = index.constant 8 : offset
@@ -609,7 +617,9 @@ template.def<@ggml.mul_mat_q5_k_q8_plane.wmmai8.body> device @ggml_mul_mat_q5_k_
         case 80 {
           %q8_weight_tid = index.assume %tid [range(%tid, 0, 63)] : index
           %q8_weight_row = index.add %row_base, %q8_weight_tid : index
-          %q8_block_bytes = index.constant 34 : offset
+          %q8_stride = index.constant 34 : offset
+          %mxfp4_stride = index.constant 17 : offset
+          %q8_block_bytes = scf.select %is_mxfp4, %mxfp4_stride, %q8_stride : offset
           %q8_scale_bytes = index.constant 2 : offset
           %q8_weight_blocks = index.div %k_b, %c32 : index
           %q8_weight_row_bytes = index.scale %q8_weight_blocks, %q8_block_bytes : index, offset -> offset
@@ -618,14 +628,28 @@ template.def<@ggml.mul_mat_q5_k_q8_plane.wmmai8.body> device @ggml_mul_mat_q5_k_
           %q8_zero = scalar.constant 0.0 : f32
           scf.for %q8_half = [%c0 to %c2 step %c1] unroll {
             %q8_weight_block = index.add %q8_first_block, %q8_half : index
-            %q8_weight_block_add = index.scale %q8_weight_block, %q8_block_bytes : index, offset -> offset
-            %q8_weight_block_base = index.add %q8_weight_row_base, %q8_weight_block_add : offset
-            %q8_weight_payload = index.add %q8_weight_block_base, %q8_scale_bytes : offset
-            %q8_weight_scale_view = buffer.view %src0_na[%q8_weight_block_base] : buffer -> view<1xf16>
-            %q8_weight_data_view = buffer.view %src0_na[%q8_weight_payload] : buffer -> view<32xi8>
-            %q8_weight_scale_half = view.load %q8_weight_scale_view[%c0] : view<1xf16> -> f16
-            %q8_weight_scale = scalar.extf %q8_weight_scale_half : f16 to f32
-            %q8_weight_values = vector.load %q8_weight_data_view[%c0] : view<32xi8> -> vector<32xi8>
+            %q8_weight_values, %q8_weight_scale = scf.if %is_mxfp4 -> (vector<32xi8>, f32) {
+              %delta = index.scale %q8_weight_block, %q8_block_bytes : index, offset -> offset
+              %base = index.add %q8_weight_row_base, %delta : offset
+              %codes, %scale = func.call @llm.experts.mxfp4_codes(%src0_na, %base) : (buffer, offset) -> (vector<32xi8>, f32)
+              scf.yield %codes, %scale : vector<32xi8>, f32
+            } else {
+              %values, %q8_weight_scale_half = scf.if %panel16 -> (vector<32xi8>, f16) {
+                %codes, %scale = func.call @ggml.q8_0.panel16_codes32(%src0_na, %q8_weight_row_base, %q8_weight_block) : (buffer, offset, index) -> (vector<32xi8>, f16)
+                scf.yield %codes, %scale : vector<32xi8>, f16
+              } else {
+                %delta = index.scale %q8_weight_block, %q8_block_bytes : index, offset -> offset
+                %base = index.add %q8_weight_row_base, %delta : offset
+                %payload = index.add %base, %q8_scale_bytes : offset
+                %scales = buffer.view %src0_na[%base] : buffer -> view<1xf16>
+                %data = buffer.view %src0_na[%payload] : buffer -> view<32xi8>
+                %scale = view.load %scales[%c0] : view<1xf16> -> f16
+                %codes = vector.load %data[%c0] : view<32xi8> -> vector<32xi8>
+                scf.yield %codes, %scale : vector<32xi8>, f16
+              }
+              %wide = scalar.extf %q8_weight_scale_half : f16 to f32
+              scf.yield %values, %wide : vector<32xi8>, f32
+            }
             %q8_lds_row = index.mul %q8_weight_tid, %k_wstride : index
             %q8_lds_column = index.mul %q8_half, %c32 : index
             %q8_lds_index0 = index.add %q8_lds_row, %q8_lds_column : index
@@ -938,7 +962,16 @@ template.def<@ggml.mul_mat_q5_k_q8_plane.wmmai8.body> device @ggml_mul_mat_q5_k_
             %dot = vector.extract %dot_bank[%channel] : vector<4x8xi32> -> vector<8xi32>
             %wsv = vector.extract %scales[%channel] : vector<4x8xf32> -> vector<8xf32>
             %wcv = vector.extract %corrections[%channel] : vector<4x8xf32> -> vector<8xf32>
-            %next = template.apply<@ggml.matmul.integer_k32.finish_f32>(%is_signed_rhs, %dot, %asv, %wsv, %auv, %wcv, %acc) : (i1, vector<8xi32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>)
+            %next = scf.if %is_mxfp4 -> (vector<8xf32>) {
+              // Apply E8M0 after restoring the integer activation dot.
+              %dot_f32 = vector.sitofp %dot : vector<8xi32> to vector<8xf32>
+              %activation_dot = vector.mulf %dot_f32, %asv : vector<8xf32>
+              %scaled = vector.fmaf %activation_dot, %wsv, %acc : vector<8xf32>
+              scf.yield %scaled : vector<8xf32>
+            } else {
+              %ordinary = template.apply<@ggml.matmul.integer_k32.finish_f32>(%is_signed_rhs, %dot, %asv, %wsv, %auv, %wcv, %acc) : (i1, vector<8xi32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>)
+              scf.yield %ordinary : vector<8xf32>
+            }
             // Preserve the fences between updates, excluding the final one.
             %block_base = index.mul %block, %c8 : index
             %update = index.add %block_base, %tile : index
@@ -1098,13 +1131,14 @@ kernel.def target(@llm.platform.target.wave32) @ggml_mul_mat_q5_k_q8_plane_wmmai
     %weight_noalias, %output_noalias, %q8_noalias = buffer.assume.noalias %weight_g, %output_g, %q8_g : buffer, buffer, buffer
 
     %accumulate = scalar.constant false : i1
-    template.apply<@ggml.mul_mat_q5_k_q8_plane.wmmai8.body>(%weight_format, %token256, %q8_plane, %paired_weights, %accumulate, %weight_noalias, %weight_noalias, %output_noalias, %q8_noalias, %base, %lds_bytes, %w_off, %as_off, %ws_off, %asum_off, %wc_off, %c0, %c1, %c2, %c4, %c8, %c16, %c32, %c17, %c34, %k_kc, %k_astride, %k_wstride, %k_m, %k_n, %k_blocks, %k_wave, %k_wm, %fzero, %izero, %input_size, %output_size, %bounded_token_count, %nchunks, %kblocks, %col_tile, %row_tile, %tid, %wave, %is_symi5) : (index, i1, i1, i1, i1, buffer, buffer, buffer, buffer, offset, offset, offset, offset, offset, offset, offset, index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, vector<8xf32>, vector<8xi32>, index, index, index, index, index, index, index, index, index, i1)
+    %panel16 = scalar.constant false : i1
+    template.apply<@ggml.mul_mat_q5_k_q8_plane.wmmai8.body>(%panel16, %weight_format, %token256, %q8_plane, %paired_weights, %accumulate, %weight_noalias, %weight_noalias, %output_noalias, %q8_noalias, %base, %lds_bytes, %w_off, %as_off, %ws_off, %asum_off, %wc_off, %c0, %c1, %c2, %c4, %c8, %c16, %c32, %c17, %c34, %k_kc, %k_astride, %k_wstride, %k_m, %k_n, %k_blocks, %k_wave, %k_wm, %fzero, %izero, %input_size, %output_size, %bounded_token_count, %nchunks, %kblocks, %col_tile, %row_tile, %tid, %wave, %is_symi5) : (i1, index, i1, i1, i1, i1, buffer, buffer, buffer, buffer, offset, offset, offset, offset, offset, offset, offset, index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, vector<8xf32>, vector<8xi32>, index, index, index, index, index, index, index, index, index, i1)
   }
   kernel.return
 }
 
 // The JIT format and paired-projection constants remove inactive paths.
-template.def<@ggml.mul_mat_q8_1_x4.entry> device @ggml_mul_mat_q8_1_x4_entry(%weight_format: index, %token_count: index, %paired_weights: i1, %accumulate: i1, %q8_input: buffer, %weight: buffer, %peer_weight: buffer, %output: buffer, %input_size0: index, %output_size0: index) {
+template.def<@ggml.mul_mat_q8_1_x4.entry> device @ggml_mul_mat_q8_1_x4_entry(%banded: i1, %panel16: i1, %weight_format: index, %token_count: index, %paired_weights: i1, %accumulate: i1, %q8_input: buffer, %weight: buffer, %peer_weight: buffer, %output: buffer, %input_size0: index, %output_size0: index) {
   %base = index.constant 0 : offset
   %lds_bytes_ordinary = index.constant 30720 : offset
   %lds_bytes_paired = index.constant 24576 : offset
@@ -1160,11 +1194,36 @@ template.def<@ggml.mul_mat_q8_1_x4.entry> device @ggml_mul_mat_q8_1_x4_entry(%we
   %nchunks = index.div %input_size, %k_kc : index
   %kblocks = index.div %input_size, %c32 : index
 
-  %col_tile0 = kernel.workgroup.id<x> : index
-  %row_tile0 = kernel.workgroup.id<y> : index
+  %workgroup_x = kernel.workgroup.id<x> : index
+  %workgroup_y = kernel.workgroup.id<y> : index
   %tid0 = kernel.workitem.id<x> : index
   %output_tile_rows = scf.select %paired_weights, %c64, %k_n : index
   %row_tiles = index.div %output_size, %output_tile_rows : index
+  %col_tile0, %row_tile0 = scf.if %banded -> (index, index) {
+    // Keep the traversal of two adjacent token tiles, as at P512, before
+    // moving on to the next band. The dispatch extent can be smaller than
+    // the baked capacity on counted calls.
+    %token_tiles = kernel.workgroup.count<x> : index
+    %long = index.cmp uge, %token_tiles, %c4 : index
+    %tail = index.rem %token_tiles, %c2 : index
+    %even = index.cmp eq, %tail, %c0 : index
+    %use_bands = scalar.andi %long, %even : i1
+    %token_tile, %row_tile = scf.if %use_bands -> (index, index) {
+      %linear = index.madd %workgroup_y, %token_tiles, %workgroup_x : index
+      %band_size = index.mul %row_tiles, %c2 : index
+      %band = index.div %linear, %band_size : index
+      %in_band = index.rem %linear, %band_size : index
+      %token_in_band = index.rem %in_band, %c2 : index
+      %token = index.madd %band, %c2, %token_in_band : index
+      %row = index.div %in_band, %c2 : index
+      scf.yield %token, %row : index, index
+    } else {
+      scf.yield %workgroup_x, %workgroup_y : index, index
+    }
+    scf.yield %token_tile, %row_tile : index, index
+  } else {
+    scf.yield %workgroup_x, %workgroup_y : index, index
+  }
   %row_active = index.cmp ult, %row_tile0, %row_tiles : index
   scf.if %row_active {
     %col_tile = scf.if %paired_weights -> (index) {
@@ -1190,7 +1249,7 @@ template.def<@ggml.mul_mat_q8_1_x4.entry> device @ggml_mul_mat_q8_1_x4_entry(%we
     %q8_g = buffer.assume.memory_space<global> %q8_input : buffer
     %weight_noalias, %output_noalias, %q8_noalias = buffer.assume.noalias %weight_g, %output_g, %q8_g : buffer, buffer, buffer
 
-    template.apply<@ggml.mul_mat_q5_k_q8_plane.wmmai8.body>(%weight_format, %token256, %q8_plane, %paired_weights, %accumulate, %peer_global, %weight_noalias, %output_noalias, %q8_noalias, %base, %lds_bytes, %w_off, %as_off, %ws_off, %asum_off, %wc_off, %c0, %c1, %c2, %c4, %c8, %c16, %c32, %c17, %c34, %k_kc, %k_astride, %k_wstride, %k_m, %k_n, %k_blocks, %k_wave, %k_wm, %fzero, %izero, %input_size, %output_size, %bounded_token_count, %nchunks, %kblocks, %col_tile, %row_tile, %tid, %wave, %is_symi5) : (index, i1, i1, i1, i1, buffer, buffer, buffer, buffer, offset, offset, offset, offset, offset, offset, offset, index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, vector<8xf32>, vector<8xi32>, index, index, index, index, index, index, index, index, index, i1)
+    template.apply<@ggml.mul_mat_q5_k_q8_plane.wmmai8.body>(%panel16, %weight_format, %token256, %q8_plane, %paired_weights, %accumulate, %peer_global, %weight_noalias, %output_noalias, %q8_noalias, %base, %lds_bytes, %w_off, %as_off, %ws_off, %asum_off, %wc_off, %c0, %c1, %c2, %c4, %c8, %c16, %c32, %c17, %c34, %k_kc, %k_astride, %k_wstride, %k_m, %k_n, %k_blocks, %k_wave, %k_wm, %fzero, %izero, %input_size, %output_size, %bounded_token_count, %nchunks, %kblocks, %col_tile, %row_tile, %tid, %wave, %is_symi5) : (i1, index, i1, i1, i1, i1, buffer, buffer, buffer, buffer, offset, offset, offset, offset, offset, offset, offset, index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, vector<8xf32>, vector<8xi32>, index, index, index, index, index, index, index, index, index, i1)
   }
   template.return
 }
@@ -1208,7 +1267,66 @@ kernel.def target(@llm.platform.target.wave32) @llm.platform.q8_integer_m256(%to
   %weight_format = index.constant 80 : index
   %paired_weights = scalar.constant false : i1
   %accumulate = scalar.constant false : i1
-  template.apply<@ggml.mul_mat_q8_1_x4.entry>(%weight_format, %token_count, %paired_weights, %accumulate, %q8_input, %weight, %weight, %output, %input_size, %output_size) : (index, index, i1, i1, buffer, buffer, buffer, buffer, index, index)
+  %panel16 = scalar.constant false : i1
+  %banded = scalar.constant false : i1
+  template.apply<@ggml.mul_mat_q8_1_x4.entry>(%banded, %panel16, %weight_format, %token_count, %paired_weights, %accumulate, %q8_input, %weight, %weight, %output, %input_size, %output_size) : (i1, i1, index, index, i1, i1, buffer, buffer, buffer, buffer, index, index)
+  kernel.return
+}
+
+kernel.def target(@llm.platform.target.wave32) @llm.platform.q8_integer_m256_banded(%token_count: index, %input_size: index, %output_size: index) {
+  %unit = index.constant 1 : index
+  %tile_rows = index.constant 64 : index
+  %tile_tokens = index.constant 256 : index
+  %workgroup_size = index.constant 256 : index
+  %row_tiles = index.div %output_size, %tile_rows : index
+  %token_tiles = index.div %token_count, %tile_tokens : index
+  %parts = index.constant 1 : index
+  kernel.launch.config workgroups(%token_tiles, %row_tiles, %parts) workgroup_size(%workgroup_size, %unit, %unit) : index
+} launch(%token_count: index, %input_size: index, %output_size: index, %q8_input: buffer, %weight: buffer, %output: buffer) {
+  %weight_format = index.constant 80 : index
+  %paired_weights = scalar.constant false : i1
+  %accumulate = scalar.constant false : i1
+  %panel16 = scalar.constant false : i1
+  %banded = scalar.constant true : i1
+  template.apply<@ggml.mul_mat_q8_1_x4.entry>(%banded, %panel16, %weight_format, %token_count, %paired_weights, %accumulate, %q8_input, %weight, %weight, %output, %input_size, %output_size) : (i1, i1, index, index, i1, i1, buffer, buffer, buffer, buffer, index, index)
+  kernel.return
+}
+
+kernel.def target(@llm.platform.target.wave32) @llm.platform.mxfp4_integer_m256(%token_count: index, %input_size: index, %output_size: index) {
+  %unit = index.constant 1 : index
+  %tile_rows = index.constant 64 : index
+  %tile_tokens = index.constant 256 : index
+  %workgroup_size = index.constant 256 : index
+  %row_tiles = index.div %output_size, %tile_rows : index
+  %token_tiles = index.div %token_count, %tile_tokens : index
+  %parts = index.constant 1 : index
+  kernel.launch.config workgroups(%token_tiles, %row_tiles, %parts) workgroup_size(%workgroup_size, %unit, %unit) : index
+} launch(%token_count: index, %input_size: index, %output_size: index, %q8_input: buffer, %weight: buffer, %output: buffer) {
+  %weight_format = index.constant 39 : index
+  %paired_weights = scalar.constant false : i1
+  %accumulate = scalar.constant false : i1
+  %panel16 = scalar.constant false : i1
+  %banded = scalar.constant false : i1
+  template.apply<@ggml.mul_mat_q8_1_x4.entry>(%banded, %panel16, %weight_format, %token_count, %paired_weights, %accumulate, %q8_input, %weight, %weight, %output, %input_size, %output_size) : (i1, i1, index, index, i1, i1, buffer, buffer, buffer, buffer, index, index)
+  kernel.return
+}
+
+kernel.def target(@llm.platform.target.wave32) @llm.platform.q8_panel16_integer_m256(%token_count: index, %input_size: index, %output_size: index) {
+  %unit = index.constant 1 : index
+  %tile_rows = index.constant 64 : index
+  %tile_tokens = index.constant 256 : index
+  %workgroup_size = index.constant 256 : index
+  %row_tiles = index.div %output_size, %tile_rows : index
+  %token_tiles = index.div %token_count, %tile_tokens : index
+  %parts = index.constant 1 : index
+  kernel.launch.config workgroups(%token_tiles, %row_tiles, %parts) workgroup_size(%workgroup_size, %unit, %unit) : index
+} launch(%token_count: index, %input_size: index, %output_size: index, %q8_input: buffer, %weight: buffer, %output: buffer) {
+  %weight_format = index.constant 80 : index
+  %paired_weights = scalar.constant false : i1
+  %accumulate = scalar.constant false : i1
+  %panel16 = scalar.constant true : i1
+  %banded = scalar.constant false : i1
+  template.apply<@ggml.mul_mat_q8_1_x4.entry>(%banded, %panel16, %weight_format, %token_count, %paired_weights, %accumulate, %q8_input, %weight, %weight, %output, %input_size, %output_size) : (i1, i1, index, index, i1, i1, buffer, buffer, buffer, buffer, index, index)
   kernel.return
 }
 
@@ -1225,7 +1343,9 @@ kernel.def target(@llm.platform.target.wave32) @llm.platform.q5_integer_m256(%to
   %weight_format = index.constant 5 : index
   %paired_weights = scalar.constant false : i1
   %accumulate = scalar.constant false : i1
-  template.apply<@ggml.mul_mat_q8_1_x4.entry>(%weight_format, %token_count, %paired_weights, %accumulate, %q8_input, %weight, %weight, %output, %input_size, %output_size) : (index, index, i1, i1, buffer, buffer, buffer, buffer, index, index)
+  %panel16 = scalar.constant false : i1
+  %banded = scalar.constant false : i1
+  template.apply<@ggml.mul_mat_q8_1_x4.entry>(%banded, %panel16, %weight_format, %token_count, %paired_weights, %accumulate, %q8_input, %weight, %weight, %output, %input_size, %output_size) : (i1, i1, index, index, i1, i1, buffer, buffer, buffer, buffer, index, index)
   kernel.return
 }
 
@@ -1242,7 +1362,9 @@ kernel.def target(@llm.platform.target.wave32) @llm.platform.iq4_xs_integer_m256
   %weight_format = index.constant 23 : index
   %paired_weights = scalar.constant false : i1
   %accumulate = scalar.constant false : i1
-  template.apply<@ggml.mul_mat_q8_1_x4.entry>(%weight_format, %token_count, %paired_weights, %accumulate, %q8_input, %weight, %weight, %output, %input_size, %output_size) : (index, index, i1, i1, buffer, buffer, buffer, buffer, index, index)
+  %panel16 = scalar.constant false : i1
+  %banded = scalar.constant false : i1
+  template.apply<@ggml.mul_mat_q8_1_x4.entry>(%banded, %panel16, %weight_format, %token_count, %paired_weights, %accumulate, %q8_input, %weight, %weight, %output, %input_size, %output_size) : (i1, i1, index, index, i1, i1, buffer, buffer, buffer, buffer, index, index)
   kernel.return
 }
 
@@ -1258,7 +1380,9 @@ kernel.def target(@llm.platform.target.wave32) @llm.platform.q5_integer_m256_add
   %weight_format = index.constant 5 : index
   %paired_weights = scalar.constant false : i1
   %accumulate = scalar.constant true : i1
-  template.apply<@ggml.mul_mat_q8_1_x4.entry>(%weight_format, %token_count, %paired_weights, %accumulate, %q8_input, %weight, %weight, %residual, %input_size, %output_size) : (index, index, i1, i1, buffer, buffer, buffer, buffer, index, index)
+  %panel16 = scalar.constant false : i1
+  %banded = scalar.constant false : i1
+  template.apply<@ggml.mul_mat_q8_1_x4.entry>(%banded, %panel16, %weight_format, %token_count, %paired_weights, %accumulate, %q8_input, %weight, %weight, %residual, %input_size, %output_size) : (i1, i1, index, index, i1, i1, buffer, buffer, buffer, buffer, index, index)
   kernel.return
 }
 
@@ -1274,7 +1398,9 @@ kernel.def target(@llm.platform.target.wave32) @llm.platform.iq4_xs_integer_m256
   %weight_format = index.constant 23 : index
   %paired_weights = scalar.constant false : i1
   %accumulate = scalar.constant true : i1
-  template.apply<@ggml.mul_mat_q8_1_x4.entry>(%weight_format, %token_count, %paired_weights, %accumulate, %q8_input, %weight, %weight, %residual, %input_size, %output_size) : (index, index, i1, i1, buffer, buffer, buffer, buffer, index, index)
+  %panel16 = scalar.constant false : i1
+  %banded = scalar.constant false : i1
+  template.apply<@ggml.mul_mat_q8_1_x4.entry>(%banded, %panel16, %weight_format, %token_count, %paired_weights, %accumulate, %q8_input, %weight, %weight, %residual, %input_size, %output_size) : (i1, i1, index, index, i1, i1, buffer, buffer, buffer, buffer, index, index)
   kernel.return
 }
 
@@ -1290,7 +1416,9 @@ kernel.def target(@llm.platform.target.wave32) @llm.platform.q5_integer_m256_swi
   %weight_format = index.constant 5 : index
   %paired_weights = scalar.constant true : i1
   %accumulate = scalar.constant false : i1
-  template.apply<@ggml.mul_mat_q8_1_x4.entry>(%weight_format, %token_count, %paired_weights, %accumulate, %q8_input, %gate, %up, %output, %input_size, %output_size) : (index, index, i1, i1, buffer, buffer, buffer, buffer, index, index)
+  %panel16 = scalar.constant false : i1
+  %banded = scalar.constant false : i1
+  template.apply<@ggml.mul_mat_q8_1_x4.entry>(%banded, %panel16, %weight_format, %token_count, %paired_weights, %accumulate, %q8_input, %gate, %up, %output, %input_size, %output_size) : (i1, i1, index, index, i1, i1, buffer, buffer, buffer, buffer, index, index)
   kernel.return
 }
 
@@ -1306,6 +1434,21 @@ kernel.def target(@llm.platform.target.wave32) @llm.platform.iq4_xs_integer_m256
   %weight_format = index.constant 23 : index
   %paired_weights = scalar.constant true : i1
   %accumulate = scalar.constant false : i1
-  template.apply<@ggml.mul_mat_q8_1_x4.entry>(%weight_format, %token_count, %paired_weights, %accumulate, %q8_input, %gate, %up, %output, %input_size, %output_size) : (index, index, i1, i1, buffer, buffer, buffer, buffer, index, index)
+  %panel16 = scalar.constant false : i1
+  %banded = scalar.constant false : i1
+  template.apply<@ggml.mul_mat_q8_1_x4.entry>(%banded, %panel16, %weight_format, %token_count, %paired_weights, %accumulate, %q8_input, %gate, %up, %output, %input_size, %output_size) : (i1, i1, index, index, i1, i1, buffer, buffer, buffer, buffer, index, index)
   kernel.return
+}
+
+template.decl @llm.platform.projection.launch_counted_q8_m256(%layout: index, %active: index, %rows: index, %K: index, %N: index, %bytes: index, %packed: buffer, %weight: view<[%bytes]xi8>, %output: buffer)
+
+// Banded traversal is useful once the dispatch can cover four M256 tiles.
+template.def<@llm.platform.projection.launch_counted_q8_m256> priority(10) @llm_gfx11_launch_banded_counted_q8_m256(%layout: index, %active: index, %rows: index, %K: index, %N: index, %bytes: index, %packed: buffer, %weight: view<[%bytes]xi8>, %output: buffer) where [eq(%layout, 0), ge(%rows, 1024), le(%rows, 2048), multiple_of(%rows, 256)] {
+  kernel.launch @llm.platform.q8_integer_m256_banded[%active, %K, %N](%rows, %K, %N, %packed, %weight, %output) : [index, index, index](index, index, index, buffer, view<[%bytes]xi8>, buffer)
+  template.return
+}
+
+template.def<@llm.platform.projection.launch_counted_q8_m256> @llm_gfx11_launch_panel16_counted_q8_m256(%layout: index, %active: index, %rows: index, %K: index, %N: index, %bytes: index, %packed: buffer, %weight: view<[%bytes]xi8>, %output: buffer) where [eq(%layout, 1)] {
+  kernel.launch @llm.platform.q8_panel16_integer_m256[%active, %K, %N](%rows, %K, %N, %packed, %weight, %output) : [index, index, index](index, index, index, buffer, view<[%bytes]xi8>, buffer)
+  template.return
 }

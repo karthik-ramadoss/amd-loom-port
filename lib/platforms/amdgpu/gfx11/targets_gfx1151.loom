@@ -4,5 +4,7 @@ amdgpu.target<gfx11-generic> @llm.platform.target.wave32 {subgroup_size = 32}
 
 amdgpu.target<gfx11-generic> @llm.platform.target.wave64 {subgroup_size = 64}
 
+amdgpu.target<gfx11-generic> @llm.platform.target.greedy {subgroup_size = 64}
+
 // Tuned schedules may rely on exact gfx1151 processor properties.
 amdgpu.target<gfx1151> @llm.platform.target.tuned_wave32 {subgroup_size = 32}

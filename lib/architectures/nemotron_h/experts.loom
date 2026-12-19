@@ -17,6 +17,8 @@ func.decl pure @nemotron.config.experts(%ordinal: index) -> (index, index, index
 
 func.decl pure @nemotron.config.shared(%ordinal: index) -> (index, index, index, index)
 
+func.decl @llm.experts.accumulate_product(%lhs: f32, %rhs: f32, %accumulator: f32) -> (f32)
+
 func.decl @llm.experts.active(%rows: index, %multiplier: index, %row: index, %count: buffer) -> (i1)
 
 kernel.decl @llm.routing.sigmoid_topk(%tokens: index, %experts: index, %width: index, %topk: index) launch(%tokens_arg: index, %experts_arg: index, %width_arg: index, %topk_arg: index, %scale: f32, %biased: i1, %x: buffer, %w: buffer, %count: buffer, %bias: buffer, %ids: buffer, %wts: buffer)
@@ -81,7 +83,7 @@ kernel.def @nemotron.combine_experts(%rows: index, %hidden: index, %top: index) 
       %sum = scf.for %slot = [%zero to %top step %one](%acc = %seed : f32) -> (f32) {
         %weight = view.load %w[%row, %slot] : view<[%rows]x[%top]xf32> -> f32
         %value = view.load %products[%row, %slot, %column] : view<[%rows]x[%top]x[%hidden]xf32> -> f32
-        %next = scalar.fmaf %weight, %value, %acc : f32
+        %next = func.call @llm.experts.accumulate_product(%weight, %value, %acc) : (f32, f32, f32) -> (f32)
         scf.yield %next : f32
       }
       %prior = view.load %output[%row, %column] : view<[%rows]x[%hidden]xf32> -> f32

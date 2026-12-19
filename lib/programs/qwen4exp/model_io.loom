@@ -6,7 +6,7 @@ config.decl @loom_port.model.hidden_size : index
 
 config.decl @qwen4exp.model.hyperconnection_rank : index
 
-config.decl @qwen4exp.model.verification_width : %v: index where [range(%v, 0, 8)]
+config.decl @qwen4exp.model.verification_width : %v: index where [range(%v, 0, 16)]
 
 config.decl @qwen4exp.model.output_norm_tag : index
 
@@ -61,8 +61,12 @@ command.def public @qwen4exp_verify_head() launch(%epoch: buffer, %residual: buf
   %output_tag = config.get @qwen4exp.model.output_tag : index
   %q8 = index.constant 8 : index
   %is_q8 = index.cmp eq, %output_tag, %q8 : index
-  %two_rows = index.cmp eq, %width, %two : index
-  %paired = scalar.andi %is_q8, %two_rows : i1
+  %zero = index.constant 0 : index
+  %tail = index.rem %width, %two : index
+  %even = index.cmp eq, %tail, %zero : index
+  %has_pair = index.cmp uge, %width, %two : index
+  %pair_width = scalar.andi %even, %has_pair : i1
+  %paired = scalar.andi %is_q8, %pair_width : i1
   scf.if %paired {
     command.launch @qwen4exp_verify_head_pair(%epoch, %residual, %gamma, %down, %up, %weight, %predictions) : (buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   } else {
@@ -91,15 +95,22 @@ command.def @qwen4exp_verify_head_pair() launch(%epoch: buffer, %residual: buffe
   %id = buffer.alloca<global> align(256) %word_bytes : buffer
   %zero = index.constant 0 : index
   %one = index.constant 1 : index
-  kernel.launch @qwen4exp_select_verify_head_row(%zero, %epoch, %residual, %count0, %selected) : (index, buffer, buffer, buffer, buffer)
-  command.launch @qwen4exp_head_mix(%count0, %selected, %gamma, %down, %up, %mixed0) : (buffer, buffer, buffer, buffer, buffer, buffer)
-  kernel.launch @qwen4exp_select_verify_head_row(%one, %epoch, %residual, %count1, %selected) : (index, buffer, buffer, buffer, buffer)
-  command.launch @qwen4exp_head_mix(%count1, %selected, %gamma, %down, %up, %mixed1) : (buffer, buffer, buffer, buffer, buffer, buffer)
-  kernel.launch @qwen4exp_verify_vocabulary_pair(%count0, %count1, %mixed0, %mixed1, %weight, %logits0, %logits1) : (buffer, buffer, buffer, buffer, buffer, buffer, buffer)
-  kernel.launch @qwen4exp_greedy(%count0, %logits0, %id) : (buffer, buffer, buffer)
-  kernel.launch @qwen4exp_publish_verify_head(%zero, %count0, %id, %predictions) : (index, buffer, buffer, buffer)
-  kernel.launch @qwen4exp_greedy(%count1, %logits1, %id) : (buffer, buffer, buffer)
-  kernel.launch @qwen4exp_publish_verify_head(%one, %count1, %id, %predictions) : (index, buffer, buffer, buffer)
+  %width = config.get @qwen4exp.model.verification_width : index
+  %two = index.constant 2 : index
+  // Both rows use the same output table. Reuse one Q8 scan per pair,
+  // including the existing single-live-row path for a truncated packet.
+  scf.for %first = [%zero to %width step %two] unroll {
+    %second = index.add %first, %one : index
+    kernel.launch @qwen4exp_select_verify_head_row(%first, %epoch, %residual, %count0, %selected) : (index, buffer, buffer, buffer, buffer)
+    command.launch @qwen4exp_head_mix(%count0, %selected, %gamma, %down, %up, %mixed0) : (buffer, buffer, buffer, buffer, buffer, buffer)
+    kernel.launch @qwen4exp_select_verify_head_row(%second, %epoch, %residual, %count1, %selected) : (index, buffer, buffer, buffer, buffer)
+    command.launch @qwen4exp_head_mix(%count1, %selected, %gamma, %down, %up, %mixed1) : (buffer, buffer, buffer, buffer, buffer, buffer)
+    kernel.launch @qwen4exp_verify_vocabulary_pair(%count0, %count1, %mixed0, %mixed1, %weight, %logits0, %logits1) : (buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+    kernel.launch @qwen4exp_greedy(%count0, %logits0, %id) : (buffer, buffer, buffer)
+    kernel.launch @qwen4exp_publish_verify_head(%first, %count0, %id, %predictions) : (index, buffer, buffer, buffer)
+    kernel.launch @qwen4exp_greedy(%count1, %logits1, %id) : (buffer, buffer, buffer)
+    kernel.launch @qwen4exp_publish_verify_head(%second, %count1, %id, %predictions) : (index, buffer, buffer, buffer)
+  }
   command.return
 }
 

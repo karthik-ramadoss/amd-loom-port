@@ -1,7 +1,8 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
-// Curated from the legacy pipeline work on layer_decode.loom; independently maintained by Loom Port.
+config.def @llm.platform.normalization.portable_fusion = 0 : %enabled: index where [range(%enabled, 0, 1)]
 
+// Curated from the legacy pipeline work on layer_decode.loom; independently maintained by Loom Port.
 template.decl @llm.rmsnorm.row_inverse(%hidden_size: index, %element_count_f32: f32, %input_row_count: index, %input_row: index, %epsilon: f32, %input_view: view<[%input_row_count]x[%hidden_size]xf32>) -> (f32)
 
 template.def<@llm.rmsnorm.row_inverse> device @llm_rmsnorm_row_inverse(%hidden_size: index, %element_count_f32: f32, %input_row_count: index, %input_row: index, %epsilon: f32, %input_view: view<[%input_row_count]x[%hidden_size]xf32>) -> (f32) {

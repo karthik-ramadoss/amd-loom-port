@@ -1,0 +1,54 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+// Non-gated clamped-ReLU-squared experts. The projection provider owns the
+// stored codec; this composition owns routing-slot order and weighted combine.
+
+func.decl pure @llm.experts.relu2_bf16(%value: f32) -> (f32)
+
+func.decl @llm.experts.active(%rows: index, %multiplier: index, %row: index, %count: buffer) -> (i1)
+
+template.decl @llm.ffn.grouped_generic.relu2_products(%C: index, %D: index, %F: index, %X: index, %T: index, %up_tag: index, %down_tag: index, %UB: index, %DB: index, %minimum: index, %count: view<3xi32>, %ids: view<[%C]x[%T]xi32>, %input: view<[%C]x[%D]xf32>, %up: view<[%UB]xi8>, %down: view<[%DB]xi8>) -> (index, buffer, buffer)
+
+kernel.decl @llm.experts.group64_scatter_large(%M: index, %G: index, %N: index, %T: index, %minimum: index, %selection_count: view<3xi32>) launch(%M_arg: index, %G_arg: index, %N_arg: index, %T_arg: index, %count: buffer, %forward: buffer, %grouped: buffer, %output: buffer)
+
+kernel.decl @llm.routing.weighted_topk(%tokens: index, %width: index, %top: index) launch(%tokens_arg: index, %width_arg: index, %top_arg: index, %count: buffer, %ys: buffer, %wts: buffer, %y: buffer)
+
+kernel.def @llm.ffn.relu2_bf16_rows(%rows: index, %width: index, %repeat: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%rows, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%rows_arg: index, %width_arg: index, %repeat_arg: index, %count: buffer, %values: buffer) {
+  %origin = index.constant 0 : offset
+  %rows = index.assume %rows_arg [range(%rows_arg, 1, 5120)] : index
+  %width = index.assume %width_arg [range(%width_arg, 32, 32768), multiple_of(%width_arg, 32)] : index
+  %repeat = index.assume %repeat_arg [range(%repeat_arg, 1, 10)] : index
+  %row0 = kernel.workgroup.id<x> : index
+  %row = index.assume %row0 [lt(%row0, %rows)] : index
+  %lane = kernel.workitem.id<x> : index
+  %step = index.constant 256 : index
+  %data = buffer.view %values[%origin] : buffer -> view<[%rows]x[%width]xf32>
+  %active = func.call @llm.experts.active(%rows, %repeat, %row, %count) : (index, index, index, buffer) -> (i1)
+  scf.for %column = [%lane to %width step %step] {
+    %value = view.load %data[%row, %column] : view<[%rows]x[%width]xf32> -> f32
+    %activated = func.call pure @llm.experts.relu2_bf16(%value) : (f32) -> (f32)
+    %zero = scalar.constant 0.0 : f32
+    %result = scf.select %active, %activated, %zero : f32
+    view.store %result, %data[%row, %column] : f32, view<[%rows]x[%width]xf32>
+  }
+  kernel.return
+}
+
+template.decl @llm.ffn.latent_relu2_selected(%C: index, %D: index, %F: index, %X: index, %T: index, %up_tag: index, %down_tag: index, %UB: index, %DB: index, %count: view<3xi32>, %input: view<[%C]x[%D]xf32>, %ids: view<[%C]x[%T]xi32>, %weights: view<[%C]x[%T]xf32>, %up: view<[%UB]xi8>, %down: view<[%DB]xi8>, %output: view<[%C]x[%D]xf32>)
+
+template.def<@llm.ffn.latent_relu2_selected> @llm_ffn_latent_relu2_selected(%C: index, %D: index, %F: index, %X: index, %T: index, %up_tag: index, %down_tag: index, %UB: index, %DB: index, %count: view<3xi32>, %input: view<[%C]x[%D]xf32>, %ids: view<[%C]x[%T]xi32>, %weights: view<[%C]x[%T]xf32>, %up: view<[%UB]xi8>, %down: view<[%DB]xi8>, %output: view<[%C]x[%D]xf32>) where [range(%C, 1, 512), range(%D, 256, 8192), multiple_of(%D, 64), range(%F, 256, 8192), multiple_of(%F, 64), eq(%X, 512), eq(%T, 10)] {
+  %minimum = index.constant 0 : index
+  %G, %forward, %grouped = template.apply<@llm.ffn.grouped_generic.relu2_products>(%C, %D, %F, %X, %T, %up_tag, %down_tag, %UB, %DB, %minimum, %count, %ids, %input, %up, %down) : (index, index, index, index, index, index, index, index, index, index, view<3xi32>, view<[%C]x[%T]xi32>, view<[%C]x[%D]xf32>, view<[%UB]xi8>, view<[%DB]xi8>) -> (index, buffer, buffer)
+  %word = index.constant 4 : offset
+  %slot_elements0 = index.mul %C, %T : index
+  %slot_elements = index.mul %slot_elements0, %D : index
+  %slot_bytes = index.scale %slot_elements, %word : index, offset -> offset
+  %slots = buffer.alloca<global> align(256) %slot_bytes : buffer
+  kernel.launch @llm.experts.group64_scatter_large[%C, %G, %D, %T, %minimum, %count](%C, %G, %D, %T, %count, %forward, %grouped, %slots) : [index, index, index, index, index, view<3xi32>](index, index, index, index, view<3xi32>, buffer, buffer, buffer)
+  kernel.launch @llm.routing.weighted_topk[%C, %D, %T](%C, %D, %T, %count, %slots, %weights, %output) : [index, index, index](index, index, index, view<3xi32>, buffer, view<[%C]x[%T]xf32>, view<[%C]x[%D]xf32>)
+  template.return
+}

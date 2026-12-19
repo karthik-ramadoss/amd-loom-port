@@ -28,8 +28,6 @@ kernel.decl @llm.decoder.rmsnorm_active(%C: index, %E: index) launch(%C0: index,
 
 kernel.decl @llm.decoder.residual(%C: index, %E: index) launch(%E0: index, %count: buffer, %source: buffer, %residual: buffer)
 
-kernel.decl @gemma4_geglu(%C: index, %F: index) launch(%C0: index, %F0: index, %count: buffer, %gate: buffer, %up: buffer, %output: buffer)
-
 config.decl @loom_port.model.hidden_size : index
 
 config.decl @loom_port.model.vocabulary_size : index
@@ -58,7 +56,7 @@ func.decl pure @loom_port.config.layer_ple(%layer: index) -> (index, index, inde
 
 kernel.decl @gemma4_ple_combine(%C: index, %L: index) launch(%C0: index, %L0: index, %eps: f32, %ps: f32, %es: f32, %cs: f32, %count: buffer, %projected: buffer, %embedded: buffer, %gamma: buffer, %output: buffer)
 
-kernel.decl @gemma4_ple_slice(%C: index, %L: index) launch(%C0: index, %L0: index, %layer: index, %count: buffer, %ple: buffer, %output: buffer)
+kernel.decl @gemma4_ple_geglu(%C: index, %L: index, %P: index) launch(%C0: index, %L0: index, %P0: index, %layer0: index, %count: buffer, %gate: buffer, %ple: buffer, %output: buffer)
 
 template.decl @gemma4.ple_project(%C: index, %K: index, %N: index, %tag: index, %bytes: index, %count: buffer, %input: buffer, %weight: view<[%bytes]xi8>, %output: buffer)
 
@@ -182,7 +180,6 @@ command.def @loom_port.gemma4.ple_project_layer(%layer: index, %C: index) launch
   %ae = index.mul %C, %P : index
   %ab = index.scale %ae, %word : index, offset -> offset
   %gate = buffer.alloca<global> align(256) %pbytes : buffer
-  %slice = buffer.alloca<global> align(256) %ab : buffer
   %active = buffer.alloca<global> align(256) %ab : buffer
   %gw = command.parameter %parameters, "blk.{}.inp_gate.weight"[%layer] : view<[%gb]xi8>
   %pw = command.parameter %parameters, "blk.{}.proj.weight"[%layer] : view<[%pb]xi8>
@@ -215,8 +212,7 @@ command.def @loom_port.gemma4.ple_project_layer(%layer: index, %C: index) launch
     kernel.launch @llm.projection.singleton_f32_ple_gate[%E, %P, %one, %L](%E, %P, %one, %L, %overwrite, %residual, %gw, %active, %layer, %ple, %count) : [index, index, index, index](index, index, index, index, i32, buffer, view<[%gb]xi8>, buffer, index, buffer, buffer)
   } else {
     template.apply<@gemma4.ple_project>(%C, %E, %P, %gt, %gb, %count, %residual, %gw, %gate) : (index, index, index, index, index, buffer, buffer, view<[%gb]xi8>, buffer)
-    kernel.launch @gemma4_ple_slice[%C, %L](%C, %L, %layer, %count, %ple, %slice) : [index, index](index, index, index, buffer, buffer, buffer)
-    kernel.launch @gemma4_geglu[%C, %P](%C, %P, %count, %gate, %slice, %active) : [index, index](index, index, buffer, buffer, buffer, buffer)
+    kernel.launch @gemma4_ple_geglu[%C, %L, %P](%C, %L, %P, %layer, %count, %gate, %ple, %active) : [index, index, index](index, index, index, index, buffer, buffer, buffer, buffer)
   }
 
   %out_format = index.cmp eq, %pt, %f32 : index

@@ -1,0 +1,11 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// The K, V, and index K caches share one page map and one physical row
+// stride. Index K occupies the first half of its own 256-element row.
+template.decl @ordinary.kv_planes_per_layer() -> (i64)
+
+template.def<@ordinary.kv_planes_per_layer> priority(10) @mistral5.cache_planes() -> (i64) {
+  %planes = scalar.constant 3 : i64
+  template.return %planes : i64
+}

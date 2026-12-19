@@ -1,0 +1,139 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+target.decl @llm.platform.target.wave32
+
+func.decl @llm.experts.decode_selected(%count: buffer, %ids: buffer, %slot: index) -> (i1, index)
+
+func.decl @llm.experts.compressed_f32_values32(%weight: buffer, %origin: offset, %group: index, %nv: i1) -> (vector<32xf32>)
+
+func.decl @llm.experts.situ(%gate: f32, %up: f32) -> (f32)
+
+func.def inline @llm_portable_situ_dot(%nv: i1, %groups: index, %x: view<[%groups]x32xf32>, %weight: buffer, %row: offset) -> (f32) {
+  %lane = kernel.subgroup.lane.id : index
+  %wave = target.subgroup.size : index
+  %zero = index.constant 0 : index
+  %zf = scalar.constant 0.0 : f32
+  %local = scf.for %g = [%lane to %groups step %wave](%sum = %zf : f32) -> (f32) {
+    %a = vector.load %x[%g, %zero] : view<[%groups]x32xf32> -> vector<32xf32>
+    %w = func.call @llm.experts.compressed_f32_values32(%weight, %row, %g, %nv) : (buffer, offset, index, i1) -> (vector<32xf32>)
+    %products = vector.mulf %a, %w : vector<32xf32>
+    %next = vector.reduce<addf> %products, %sum : vector<32xf32>, f32
+    scf.yield %next : f32
+  }
+  %total = kernel.subgroup.reduce<addf> %local : f32
+  func.return %total : f32
+}
+
+// Four independent output rows per workgroup. Every subgroup owns one row
+// and visits the same codec packets for a selected expert.
+template.decl @llm.portable.experts.situ_rows(%K: index, %N: index, %paired: i1, %nv: i1, %raw: i1, %count: buffer, %ids: buffer, %input: buffer, %outer: buffer, %weight: buffer, %output: buffer)
+
+template.def<@llm.portable.experts.situ_rows> device @llm_portable_situ_rows(%K: index, %N: index, %paired: i1, %nv: i1, %raw: i1, %count: buffer, %ids: buffer, %input: buffer, %outer: buffer, %weight: buffer, %output: buffer) {
+  %zero = index.constant 0 : index
+  %origin = index.constant 0 : offset
+  %zf = scalar.constant 0.0 : f32
+  %unit = scalar.constant 1.0 : f32
+  %four = index.constant 4 : index
+  %two = index.constant 2 : index
+  %packet = index.constant 32 : index
+  %bytes_nv = index.constant 18 : offset
+  %bytes_q8 = index.constant 34 : offset
+  %tile = kernel.workgroup.id<x> : index
+  %slot0 = kernel.workgroup.id<y> : index
+  %slot = index.assume %slot0 [range(%slot0, 0, 7)] : index
+  %wave_id = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %row0 = index.madd %tile, %four, %wave_id : index
+  %row = index.assume %row0 [lt(%row0, %N)] : index
+  %groups = index.div %K, %packet : index
+  %both = index.mul %N, %two : index
+  %rows_per_expert = scf.select %paired, %both, %N : index
+  %input_row = scf.select %paired, %zero, %slot : index
+  %row_bytes0 = scf.select %nv, %bytes_nv, %bytes_q8 : offset
+  %row_bytes = index.scale %groups, %row_bytes0 : index, offset -> offset
+  %dest_width = scf.select %raw, %both, %N : index
+  %dest = buffer.view %output[%origin] : buffer -> view<8x[%dest_width]xf32>
+  %live, %expert = func.call @llm.experts.decode_selected(%count, %ids, %slot) : (buffer, buffer, index) -> (i1, index)
+  %first = index.cmp eq, %lane, %zero : index
+  scf.if %live {
+    %first_row = index.madd %expert, %rows_per_expert, %row : index
+    %weight_at = index.scale %first_row, %row_bytes : index, offset -> offset
+    %row_floats = index.mul %K, %four : index
+    %bytes = index.cast %row_floats : index to offset
+    %input_at = index.scale %input_row, %bytes : index, offset -> offset
+    %x = buffer.view %input[%input_at] : buffer -> view<[%groups]x32xf32>
+    %scale = scf.if %nv -> (f32) {
+      %scales = buffer.view %outer[%origin] : buffer -> view<128xf32>
+      %s = view.load %scales[%expert] : view<128xf32> -> f32
+      scf.yield %s : f32
+    } else {
+      scf.yield %unit : f32
+    }
+    %g = func.call @llm_portable_situ_dot(%nv, %groups, %x, %weight, %weight_at) : (i1, index, view<[%groups]x32xf32>, buffer, offset) -> (f32)
+    %gate_scaled = scalar.mulf %g, %scale : f32
+    %up_scaled = scf.if %paired -> (f32) {
+      %up_row = index.add %first_row, %N : index
+      %up_at = index.scale %up_row, %row_bytes : index, offset -> offset
+      %u = func.call @llm_portable_situ_dot(%nv, %groups, %x, %weight, %up_at) : (i1, index, view<[%groups]x32xf32>, buffer, offset) -> (f32)
+      %scaled = scalar.mulf %u, %scale : f32
+      scf.yield %scaled : f32
+    } else {
+      scf.yield %zf : f32
+    }
+    scf.if %first {
+      %activate = scalar.xori %raw, %paired : i1
+      %value = scf.if %activate -> (f32) {
+        %s = func.call @llm.experts.situ(%gate_scaled, %up_scaled) : (f32, f32) -> (f32)
+        scf.yield %s : f32
+      } else {
+        scf.yield %gate_scaled : f32
+      }
+      view.store %value, %dest[%slot, %row] : f32, view<8x[%dest_width]xf32>
+      scf.if %raw {
+        %up_row = index.add %row, %N : index
+        view.store %up_scaled, %dest[%slot, %up_row] : f32, view<8x[%dest_width]xf32>
+      }
+    }
+  } else {
+    scf.if %first {
+      view.store %zf, %dest[%slot, %row] : f32, view<8x[%dest_width]xf32>
+      scf.if %raw {
+        %up_row = index.add %row, %N : index
+        view.store %zf, %dest[%slot, %up_row] : f32, view<8x[%dest_width]xf32>
+      }
+    }
+  }
+  template.return
+}
+
+kernel.def target(@llm.platform.target.wave32) @llm.platform.experts.situ_gate_up_decode() {
+  %tiles = index.constant 288 : index
+  %slots = index.constant 8 : index
+  %one = index.constant 1 : index
+  %four = index.constant 4 : index
+  %wave = target.subgroup.size : index
+  %threads = index.mul %wave, %four : index
+  kernel.launch.config workgroups(%tiles, %slots, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%nv: i1, %raw: i1, %count: buffer, %ids: buffer, %input: buffer, %outer: buffer, %weight: buffer, %output: buffer) {
+  %K = index.constant 2304 : index
+  %N = index.constant 1152 : index
+  %paired = scalar.constant true : i1
+  template.apply<@llm.portable.experts.situ_rows>(%K, %N, %paired, %nv, %raw, %count, %ids, %input, %outer, %weight, %output) : (index, index, i1, i1, i1, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+kernel.def target(@llm.platform.target.wave32) @llm.platform.experts.situ_down_decode() {
+  %tiles = index.constant 576 : index
+  %slots = index.constant 8 : index
+  %one = index.constant 1 : index
+  %four = index.constant 4 : index
+  %wave = target.subgroup.size : index
+  %threads = index.mul %wave, %four : index
+  kernel.launch.config workgroups(%tiles, %slots, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%nv: i1, %count: buffer, %ids: buffer, %input: buffer, %outer: buffer, %weight: buffer, %output: buffer) {
+  %K = index.constant 1152 : index
+  %N = index.constant 2304 : index
+  %no = scalar.constant false : i1
+  template.apply<@llm.portable.experts.situ_rows>(%K, %N, %no, %nv, %no, %count, %ids, %input, %outer, %weight, %output) : (index, index, i1, i1, i1, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}

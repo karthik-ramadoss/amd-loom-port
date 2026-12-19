@@ -1,0 +1,136 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+// NemoChonk dense and latent routed FFN compositions. Wide-residual reads and
+// writes remain with the architecture layer; this file returns the FFN update.
+
+template.decl @llm.projection.matrix(%rows: index, %input_width: index, %output_width: index, %tag: index, %weight_bytes: index, %count: buffer, %input: buffer, %weight: view<[%weight_bytes]xi8>, %output: buffer)
+
+template.decl @llm.routing.wide_topk(%tokens: index, %experts: index, %width: index, %top: index, %scale: f32, %biased: i1, %softmax: i1, %normalization: index, %groups: index, %selected: index, %input: view<[%tokens]x[%width]xf32>, %router: view<[%experts]x[%width]xf32>, %count: view<3xi32>, %bias: view<[%experts]xf32>, %ids: view<[%tokens]x[%top]xi32>, %weights: view<[%tokens]x[%top]xf32>)
+
+template.decl @llm.ffn.latent_relu2_selected(%C: index, %D: index, %F: index, %X: index, %T: index, %up_tag: index, %down_tag: index, %UB: index, %DB: index, %count: view<3xi32>, %input: view<[%C]x[%D]xf32>, %ids: view<[%C]x[%T]xi32>, %weights: view<[%C]x[%T]xf32>, %up: view<[%UB]xi8>, %down: view<[%DB]xi8>, %output: view<[%C]x[%D]xf32>)
+
+template.decl @llm.rmsnorm.row(%hidden_size: index, %element_count_f32: f32, %input_row_count: index, %input_row: index, %output_origin: offset, %output_is_f16: i1, %epsilon: f32, %input: buffer, %weight: buffer, %output: buffer)
+
+func.decl @llm.experts.active(%rows: index, %multiplier: index, %row: index, %count: buffer) -> (i1)
+
+kernel.decl @llm.ffn.relu2_bf16_rows(%rows: index, %width: index, %repeat: index) launch(%rows_arg: index, %width_arg: index, %repeat_arg: index, %count: buffer, %values: buffer)
+
+kernel.def @llm.mistral5.rms_rows(%rows: index, %width: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%rows, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%rows_arg: index, %width_arg: index, %epsilon: f32, %count: buffer, %input: buffer, %gamma: buffer, %output: buffer) {
+  %one = index.constant 1 : index
+  %rows = index.assume %rows_arg [range(%rows_arg, 1, 512)] : index
+  %width = index.assume %width_arg [range(%width_arg, 256, 8192), multiple_of(%width_arg, 64)] : index
+  %row0 = kernel.workgroup.id<x> : index
+  %row = index.assume %row0 [lt(%row0, %rows)] : index
+  %active = func.call @llm.experts.active(%rows, %one, %row, %count) : (index, index, index, buffer) -> (i1)
+  %word = index.constant 4 : offset
+  %row_elements = index.mul %row, %width : index
+  %row_origin = index.scale %row_elements, %word : index, offset -> offset
+  %as_f16 = scalar.constant false : i1
+  %width_i32 = index.cast %width : index to i32
+  %width_f32 = scalar.sitofp %width_i32 : i32 to f32
+  scf.if %active {
+    template.apply<@llm.rmsnorm.row>(%width, %width_f32, %rows, %row, %row_origin, %as_f16, %epsilon, %input, %gamma, %output) : (index, f32, index, index, offset, i1, f32, buffer, buffer, buffer)
+  } else {
+    %lane = kernel.workitem.id<x> : index
+    %step = index.constant 256 : index
+    %origin = index.constant 0 : offset
+    %view = buffer.view %output[%origin] : buffer -> view<[%rows]x[%width]xf32>
+    %zero = scalar.constant 0.0 : f32
+    scf.for %column = [%lane to %width step %step] {
+      view.store %zero, %view[%row, %column] : f32, view<[%rows]x[%width]xf32>
+    }
+  }
+  kernel.return
+}
+
+kernel.def @llm.mistral5.add_rows(%rows: index, %width: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%rows, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%rows_arg: index, %width_arg: index, %count: buffer, %lhs: buffer, %rhs: buffer, %output: buffer) {
+  %one = index.constant 1 : index
+  %origin = index.constant 0 : offset
+  %rows = index.assume %rows_arg [range(%rows_arg, 1, 512)] : index
+  %width = index.assume %width_arg [range(%width_arg, 256, 8192), multiple_of(%width_arg, 64)] : index
+  %row0 = kernel.workgroup.id<x> : index
+  %row = index.assume %row0 [lt(%row0, %rows)] : index
+  %lane = kernel.workitem.id<x> : index
+  %step = index.constant 256 : index
+  %active = func.call @llm.experts.active(%rows, %one, %row, %count) : (index, index, index, buffer) -> (i1)
+  %left = buffer.view %lhs[%origin] : buffer -> view<[%rows]x[%width]xf32>
+  %right = buffer.view %rhs[%origin] : buffer -> view<[%rows]x[%width]xf32>
+  %out = buffer.view %output[%origin] : buffer -> view<[%rows]x[%width]xf32>
+  scf.for %column = [%lane to %width step %step] {
+    %a = view.load %left[%row, %column] : view<[%rows]x[%width]xf32> -> f32
+    %b = view.load %right[%row, %column] : view<[%rows]x[%width]xf32> -> f32
+    %sum = scalar.addf %a, %b : f32
+    %zero = scalar.constant 0.0 : f32
+    %value = scf.select %active, %sum, %zero : f32
+    view.store %value, %out[%row, %column] : f32, view<[%rows]x[%width]xf32>
+  }
+  kernel.return
+}
+
+template.decl @llm.mistral5.dense_relu2(%C: index, %D: index, %F: index, %up_tag: index, %down_tag: index, %UB: index, %DB: index, %count: buffer, %input: buffer, %up: view<[%UB]xi8>, %down: view<[%DB]xi8>, %output: buffer)
+
+template.def<@llm.mistral5.dense_relu2> @llm_mistral5_dense_relu2(%C: index, %D: index, %F: index, %up_tag: index, %down_tag: index, %UB: index, %DB: index, %count: buffer, %input: buffer, %up: view<[%UB]xi8>, %down: view<[%DB]xi8>, %output: buffer) where [range(%C, 1, 512), eq(%D, 3072), eq(%F, 12288)] {
+  %word = index.constant 4 : offset
+  %one = index.constant 1 : index
+  %elements = index.mul %C, %F : index
+  %bytes = index.scale %elements, %word : index, offset -> offset
+  %hidden = buffer.alloca<global> align(256) %bytes : buffer
+  template.apply<@llm.projection.matrix>(%C, %D, %F, %up_tag, %UB, %count, %input, %up, %hidden) : (index, index, index, index, index, buffer, buffer, view<[%UB]xi8>, buffer)
+  kernel.launch @llm.ffn.relu2_bf16_rows[%C, %F, %one](%C, %F, %one, %count, %hidden) : [index, index, index](index, index, index, buffer, buffer)
+  template.apply<@llm.projection.matrix>(%C, %F, %D, %down_tag, %DB, %count, %hidden, %down, %output) : (index, index, index, index, index, buffer, buffer, view<[%DB]xi8>, buffer)
+  template.return
+}
+
+template.decl @llm.mistral5.latent_relu2_moe(%C: index, %H: index, %L: index, %F: index, %X: index, %T: index, %h2l_tag: index, %l2h_tag: index, %expert_up_tag: index, %expert_down_tag: index, %shared_up_tag: index, %shared_down_tag: index, %H2LB: index, %L2HB: index, %EUB: index, %EDB: index, %SUB: index, %SDB: index, %count: buffer, %input: buffer, %shortcut: buffer, %router: view<[%X]x[%H]xf32>, %bias: view<[%X]xf32>, %h2l: view<[%H2LB]xi8>, %latent_gamma: buffer, %l2h: view<[%L2HB]xi8>, %expert_up: view<[%EUB]xi8>, %expert_down: view<[%EDB]xi8>, %shared_up: view<[%SUB]xi8>, %shared_down: view<[%SDB]xi8>, %output: buffer)
+
+template.def<@llm.mistral5.latent_relu2_moe> @llm_mistral5_latent_relu2_moe(%C: index, %H: index, %L: index, %F: index, %X: index, %T: index, %h2l_tag: index, %l2h_tag: index, %expert_up_tag: index, %expert_down_tag: index, %shared_up_tag: index, %shared_down_tag: index, %H2LB: index, %L2HB: index, %EUB: index, %EDB: index, %SUB: index, %SDB: index, %count: buffer, %input: buffer, %shortcut: buffer, %router: view<[%X]x[%H]xf32>, %bias: view<[%X]xf32>, %h2l: view<[%H2LB]xi8>, %latent_gamma: buffer, %l2h: view<[%L2HB]xi8>, %expert_up: view<[%EUB]xi8>, %expert_down: view<[%EDB]xi8>, %shared_up: view<[%SUB]xi8>, %shared_down: view<[%SDB]xi8>, %output: buffer) where [range(%C, 1, 512), eq(%H, 3072), eq(%L, 768), eq(%F, 4096), eq(%X, 512), eq(%T, 10)] {
+  %origin = index.constant 0 : offset
+  %word = index.constant 4 : offset
+  %selection_elements = index.mul %C, %T : index
+  %selection_bytes = index.scale %selection_elements, %word : index, offset -> offset
+  %ids_buffer = buffer.alloca<global> align(256) %selection_bytes : buffer
+  %weights_buffer = buffer.alloca<global> align(256) %selection_bytes : buffer
+  %ids = buffer.view %ids_buffer[%origin] : buffer -> view<[%C]x[%T]xi32>
+  %weights = buffer.view %weights_buffer[%origin] : buffer -> view<[%C]x[%T]xf32>
+  %count_view = buffer.view %count[%origin] : buffer -> view<3xi32>
+  %input_view = buffer.view %shortcut[%origin] : buffer -> view<[%C]x[%H]xf32>
+  %scale = scalar.constant 3.1600000000000001 : f32
+  %biased = scalar.constant true : i1
+  %softmax = scalar.constant false : i1
+  %ungrouped = index.constant 0 : index
+  template.apply<@llm.routing.wide_topk>(%C, %X, %H, %T, %scale, %biased, %softmax, %ungrouped, %ungrouped, %ungrouped, %input_view, %router, %count_view, %bias, %ids, %weights) : (index, index, index, index, f32, i1, i1, index, index, index, view<[%C]x[%H]xf32>, view<[%X]x[%H]xf32>, view<3xi32>, view<[%X]xf32>, view<[%C]x[%T]xi32>, view<[%C]x[%T]xf32>)
+  %latent_elements = index.mul %C, %L : index
+  %latent_bytes = index.scale %latent_elements, %word : index, offset -> offset
+  %latent_buffer = buffer.alloca<global> align(256) %latent_bytes : buffer
+  %routed_buffer = buffer.alloca<global> align(256) %latent_bytes : buffer
+  %normalized_buffer = buffer.alloca<global> align(256) %latent_bytes : buffer
+  %latent = buffer.view %latent_buffer[%origin] : buffer -> view<[%C]x[%L]xf32>
+  %routed = buffer.view %routed_buffer[%origin] : buffer -> view<[%C]x[%L]xf32>
+  template.apply<@llm.projection.matrix>(%C, %H, %L, %h2l_tag, %H2LB, %count, %shortcut, %h2l, %latent_buffer) : (index, index, index, index, index, buffer, buffer, view<[%H2LB]xi8>, buffer)
+  template.apply<@llm.ffn.latent_relu2_selected>(%C, %L, %F, %X, %T, %expert_up_tag, %expert_down_tag, %EUB, %EDB, %count_view, %latent, %ids, %weights, %expert_up, %expert_down, %routed) : (index, index, index, index, index, index, index, index, index, view<3xi32>, view<[%C]x[%L]xf32>, view<[%C]x[%T]xi32>, view<[%C]x[%T]xf32>, view<[%EUB]xi8>, view<[%EDB]xi8>, view<[%C]x[%L]xf32>)
+  %epsilon = scalar.constant 9.9999997473787516e-06 : f32
+  kernel.launch @llm.mistral5.rms_rows[%C, %L](%C, %L, %epsilon, %count, %routed_buffer, %latent_gamma, %normalized_buffer) : [index, index](index, index, f32, buffer, buffer, buffer, buffer)
+  %hidden_elements = index.mul %C, %H : index
+  %hidden_bytes = index.scale %hidden_elements, %word : index, offset -> offset
+  %routed_hidden = buffer.alloca<global> align(256) %hidden_bytes : buffer
+  template.apply<@llm.projection.matrix>(%C, %L, %H, %l2h_tag, %L2HB, %count, %normalized_buffer, %l2h, %routed_hidden) : (index, index, index, index, index, buffer, buffer, view<[%L2HB]xi8>, buffer)
+  // Shared width is 4096, so allocate its exact separate staging extent.
+  %shared_elements = index.mul %C, %F : index
+  %shared_bytes = index.scale %shared_elements, %word : index, offset -> offset
+  %shared_up_buffer = buffer.alloca<global> align(256) %shared_bytes : buffer
+  %shared_hidden = buffer.alloca<global> align(256) %hidden_bytes : buffer
+  %one = index.constant 1 : index
+  template.apply<@llm.projection.matrix>(%C, %H, %F, %shared_up_tag, %SUB, %count, %input, %shared_up, %shared_up_buffer) : (index, index, index, index, index, buffer, buffer, view<[%SUB]xi8>, buffer)
+  kernel.launch @llm.ffn.relu2_bf16_rows[%C, %F, %one](%C, %F, %one, %count, %shared_up_buffer) : [index, index, index](index, index, index, buffer, buffer)
+  template.apply<@llm.projection.matrix>(%C, %F, %H, %shared_down_tag, %SDB, %count, %shared_up_buffer, %shared_down, %shared_hidden) : (index, index, index, index, index, buffer, buffer, view<[%SDB]xi8>, buffer)
+  kernel.launch @llm.mistral5.add_rows[%C, %H](%C, %H, %count, %routed_hidden, %shared_hidden, %output) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  template.return
+}

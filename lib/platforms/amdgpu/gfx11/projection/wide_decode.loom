@@ -1,0 +1,108 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+template.decl @ggml.linear_q6k_q8_1_x4.store(%unroll: index, %tile: index, %token_count: index, %input_size: index, %output_size: index, %packed: buffer, %weight: buffer, %output: buffer)
+
+// Four wave32 groups are enough to fill a workgroup. Keep the subgroup
+// ownership fixed across the scalar and unrolled wire readers.
+func.def pure inline @llm.platform.projection.wide_singleton_groups(%columns: index) -> (index) {
+  %four = index.constant 4 : index
+  %three = index.constant 3 : index
+  %rounded = index.add %columns, %three : index
+  %groups = index.div %rounded, %four : index
+  func.return %groups : index
+}
+
+target.decl @llm.platform.target.tuned_wave32
+
+kernel.def target(@llm.platform.target.tuned_wave32) @llm.projection.q6k_wide_singleton(%output_size: index) {
+  %columns = index.assume %output_size [range(%output_size, 65536, 262208)] : index
+  %one = index.constant 1 : index
+  %threads = index.constant 128 : index
+  %groups = func.call pure @llm.platform.projection.wide_singleton_groups(%columns) : (index) -> (index)
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%input_size: index, %output_size: index, %q8_input: buffer, %weight: buffer, %output: buffer) {
+  %one = index.constant 1 : index
+  %four = index.constant 4 : index
+  template.apply<@ggml.linear_q6k_q8_1_x4.store>(%one, %four, %one, %input_size, %output_size, %q8_input, %weight, %output) : (index, index, index, index, index, buffer, buffer, buffer)
+  kernel.return
+}
+
+// Schedule reads from four complete Q6_K blocks ahead of their dots.
+kernel.def target(@llm.platform.target.tuned_wave32) @llm.projection.q6k_wide_singleton_unrolled(%output_size: index) {
+  %columns = index.assume %output_size [range(%output_size, 65536, 262208)] : index
+  %one = index.constant 1 : index
+  %threads = index.constant 128 : index
+  %groups = func.call pure @llm.platform.projection.wide_singleton_groups(%columns) : (index) -> (index)
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%input_size: index, %output_size: index, %q8_input: buffer, %weight: buffer, %output: buffer) {
+  %one = index.constant 1 : index
+  %four = index.constant 4 : index
+  template.apply<@ggml.linear_q6k_q8_1_x4.store>(%four, %four, %one, %input_size, %output_size, %q8_input, %weight, %output) : (index, index, index, index, index, buffer, buffer, buffer)
+  kernel.return
+}
+
+kernel.def target(@llm.platform.target.tuned_wave32) @llm.platform.projection.f16_wide_singleton(%columns: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 128 : index
+  %groups = func.call pure @llm.platform.projection.wide_singleton_groups(%columns) : (index) -> (index)
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%width: index, %columns: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %K = index.assume %width [range(%width, 1024, 4096), multiple_of(%width, 8)] : index
+  %N = index.assume %columns [range(%columns, 65536, 262208)] : index
+  %origin = index.constant 0 : offset
+  %zero = index.constant 0 : index
+  %four = index.constant 4 : index
+  %packet = index.constant 8 : index
+  %stride = index.constant 256 : index
+  %zero_i = scalar.constant 0 : i32
+  %one_i = scalar.constant 1 : i32
+  %zero_f = scalar.constant 0.0 : f32
+  %zero_v = vector.splatf 0.0 : vector<8xf32>
+  %group = kernel.workgroup.id<x> : index
+  %wave0 = kernel.subgroup.id : index
+  %wave = index.assume %wave0 [range(%wave0, 0, 3)] : index
+  %lane0 = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 31)] : index
+  %base = index.mul %group, %four : index
+  %column0 = index.add %base, %wave : index
+  %valid = index.cmp ult, %column0, %N : index
+  scf.if %valid {
+    %column = index.assume %column0 [lt(%column0, %N)] : index
+    %fixed = scalar.cmpi sge, %fixed_count, %zero_i : i32
+    %rows = scf.if %fixed -> (i32) {
+      scf.yield %fixed_count : i32
+    } else {
+      %count_view = buffer.view %count[%count_origin] : buffer -> view<1xi32>
+      %active = view.load %count_view[0] : view<1xi32> -> i32
+      scf.yield %active : i32
+    }
+    %live = scalar.cmpi eq, %rows, %one_i : i32
+    %x0, %w0, %y0 = buffer.assume.noalias %input, %weight, %output : buffer, buffer, buffer
+    %x = buffer.view %x0[%origin] : buffer -> view<[%K]xf32>
+    %w = buffer.view %w0[%origin] : buffer -> view<[%N]x[%K]xf16>
+    %y = buffer.view %y0[%origin] : buffer -> view<[%N]xf32>
+    %value = scf.if %live -> (f32) {
+      %start = index.mul %lane, %packet : index
+      %last = index.sub %K, %packet : index
+      %sums = scf.for %k0 = [%start to %K step %stride](%acc = %zero_v : vector<8xf32>) -> (vector<8xf32>) {
+        %k = index.assume %k0 [le(%k0, %last), multiple_of(%k0, 8)] : index
+        %a = vector.load %x[%k] : view<[%K]xf32> -> vector<8xf32>
+        %b = vector.load %w[%column, %k] : view<[%N]x[%K]xf16> -> vector<8xf16>
+        %wide = vector.extf %b : vector<8xf16> to vector<8xf32>
+        %product = vector.mulf %a, %wide : vector<8xf32>
+        %next = vector.addf %acc, %product : vector<8xf32>
+        scf.yield %next : vector<8xf32>
+      }
+      %local = vector.reduce<addf> %sums, %zero_f : vector<8xf32>, f32
+      %total = kernel.subgroup.reduce<addf> %local : f32
+      scf.yield %total : f32
+    } else {
+      scf.yield %zero_f : f32
+    }
+    %first = index.cmp eq, %lane, %zero : index
+    scf.if %first {
+      view.store %value, %y[%column] : f32, view<[%N]xf32>
+    }
+  }
+  kernel.return
+}

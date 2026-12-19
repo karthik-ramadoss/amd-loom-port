@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MIT
 // One complete head per workgroup. The first QH groups publish query rows.
 // The next KH groups write K/V directly to the mapped cache row.
+func.decl @llm.decoder.position_policy(%strict: i1, %row: index, %rows: index, %capacity: index, %origin: offset, %epoch: buffer) -> (i1, index)
+
 func.decl @llm.decoder.position(%row: index, %rows: index, %capacity: index, %origin: offset, %epoch: buffer) -> (i1, index)
 
 func.decl @llm.decoder.active_row(%row: index, %rows: index, %count: buffer) -> (i1)
@@ -13,6 +15,8 @@ func.decl @llm.attention.unweighted_head_rms(%raw: f32, %divisor: f32, %epsilon:
 template.decl @llm.attention.head_rms_value(%raw: f32, %divisor: f32, %epsilon: f32, %lane: index, %h: index, %gamma: buffer) -> (f32)
 
 template.decl @llm.attention.rope_neox_value(%h: index, %half: index, %rotary: index, %step: f32, %position: i32, %lane: index, %scratch: buffer) -> (f32)
+
+template.decl @llm.attention.rope_neox_factor_value(%h: index, %half: index, %rotary: index, %step: f32, %position: i32, %lane: index, %factor: f32, %scratch: buffer) -> (f32)
 
 template.decl @llm.attention.rope_neox_yarn_value(%h: index, %half: index, %rotary: index, %step: f32, %position: i32, %lane: index, %factor: f32, %low: f32, %high: f32, %amplitude: f32, %scratch: buffer) -> (f32)
 
@@ -36,7 +40,10 @@ template.decl @llm.decoder.prepare_qk_head(%rows: index, %heads: index, %h: inde
 // 3 adjacent YaRN with query temperature, 4 RMS/proportional,
 // 5 bias/adjacent on the first half, 6 bias/NeoX on the first half,
 // 7 adjacent rotation then unweighted RMS, 8 NoPE with Q-only temperature,
-// 10 RMS then partial NeoX, and 11 bias-free full NeoX.
+// 10 RMS then partial NeoX, 11 bias-free full NeoX, and
+// 12 RMS then full NeoX with a scalar frequency factor, and
+// 13 scaled Q and unscaled K with the same factored NeoX,
+// 14 bias then full NeoX YaRN.
 func.def inline @llm_attention_qk_store_regular_value(%mode: index, %h: index, %lane: index, %position: index, %pairs: index, %step: f32, %epsilon: f32, %factor: f32, %low: f32, %high: f32, %amplitude: f32, %original: index, %scale: f32, %is_query: i1, %raw: f32, %element: index, %width: index, %parameter: buffer) -> (f32) {
   %zero = index.constant 0 : index
   %one = index.constant 1 : index
@@ -49,12 +56,21 @@ func.def inline @llm_attention_qk_store_regular_value(%mode: index, %h: index, %
   %partial_norm = index.cmp eq, %mode, %partial_norm_mode : index
   %raw_mode = index.constant 11 : index
   %raw_neox = index.cmp eq, %mode, %raw_mode : index
+  %factor_mode = index.constant 12 : index
+  %plain_factor_mode = index.constant 13 : index
+  %plain_factor = index.cmp eq, %mode, %plain_factor_mode : index
+  %normalized_factor = index.cmp eq, %mode, %factor_mode : index
+  %factor_neox = scalar.ori %normalized_factor, %plain_factor : i1
+  %bias_yarn_mode = index.constant 14 : index
+  %bias_yarn = index.cmp eq, %mode, %bias_yarn_mode : index
   %past_full = index.cmp uge, %mode, %five : index
-  %partial = scalar.xori %past_full, %raw_neox : i1
+  %before_raw = index.cmp ult, %mode, %raw_mode : index
+  %partial = scalar.andi %past_full, %before_raw : i1
   %full_bias = index.cmp eq, %mode, %zero : index
   %partial_bias = scalar.xori %partial, %partial_norm : i1
-  %biased = scalar.ori %full_bias, %partial_bias : i1
-  %partial_or_biased = scalar.ori %biased, %partial_norm : i1
+  %plain_bias = scalar.ori %full_bias, %partial_bias : i1
+  %biased = scalar.ori %plain_bias, %bias_yarn : i1
+  %partial_or_biased = scalar.ori %plain_bias, %partial_norm : i1
   %plain_rotation = scalar.ori %partial_or_biased, %raw_neox : i1
   %plain_rms = index.cmp eq, %mode, %one : index
   %adjacent = index.cmp eq, %mode, %three : index
@@ -69,7 +85,8 @@ func.def inline @llm_attention_qk_store_regular_value(%mode: index, %h: index, %
     %v = scalar.addf %raw, %bias_value : f32
     scf.yield %v : f32
   } else {
-    %no_norm = scalar.ori %adjacent, %raw_neox : i1
+    %unweighted = scalar.ori %adjacent, %raw_neox : i1
+    %no_norm = scalar.ori %unweighted, %plain_factor : i1
     %v = scf.if %no_norm -> (f32) {
       scf.yield %raw : f32
     } else {
@@ -100,40 +117,53 @@ func.def inline @llm_attention_qk_store_regular_value(%mode: index, %h: index, %
   view.store %value, %head[%rope_lane] : f32, view<[%h]xf32>
   kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
   %p32 = index.cast %position : index to i32
-  %result = scf.if %plain_rotation -> (f32) {
-    %rotated = template.apply<@llm.attention.rope_neox_value>(%h, %half, %rotary, %step, %p32, %rope_lane, %scratch) : (index, index, index, f32, i32, index, buffer) -> (f32)
-    scf.yield %rotated : f32
-  } else {
-    %rotated = scf.if %plain_rms -> (f32) {
-      %sine, %cosine = template.apply<@llm.decoder.qk_coefficients>(%h, %lane, %position, %step) : (index, index, index, f32) -> (f32, f32)
-      %lower = index.cmp ult, %lane, %half : index
-      %pair = index.rem %lane, %half : index
-      %upper_lane = index.add %pair, %half : index
-      %partner0 = scf.select %lower, %upper_lane, %pair : index
-      %partner = index.assume %partner0 [range(%partner0, 0, 511), lt(%partner0, %h)] : index
-      %own = view.load %head[%lane] : view<[%h]xf32> -> f32
-      %other = view.load %head[%partner] : view<[%h]xf32> -> f32
-      %r = template.apply<@llm.attention.rope_neox_rotate>(%own, %other, %sine, %cosine, %lower) : (f32, f32, f32, f32, i1) -> (f32)
-      scf.yield %r : f32
+  %result = scf.if %factor_neox -> (f32) {
+    %rotated = template.apply<@llm.attention.rope_neox_factor_value>(%h, %half, %h, %step, %p32, %rope_lane, %factor, %scratch) : (index, index, index, f32, i32, index, f32, buffer) -> (f32)
+    %scale_query = scalar.andi %plain_factor, %is_query : i1
+    %value = scf.if %scale_query -> (f32) {
+      %scaled = scalar.mulf %rotated, %scale : f32
+      scf.yield %scaled : f32
     } else {
-      %r = scf.if %proportional -> (f32) {
-        %scaled = template.apply<@llm.attention.rope_proportional_value>(%h, %pairs, %step, %p32, %rope_lane, %scratch) : (index, index, f32, i32, index, buffer) -> (f32)
-        scf.yield %scaled : f32
+      scf.yield %rotated : f32
+    }
+    scf.yield %value : f32
+  } else {
+    %other_rotation = scf.if %plain_rotation -> (f32) {
+      %rotated = template.apply<@llm.attention.rope_neox_value>(%h, %half, %rotary, %step, %p32, %rope_lane, %scratch) : (index, index, index, f32, i32, index, buffer) -> (f32)
+      scf.yield %rotated : f32
+    } else {
+      %rotated = scf.if %plain_rms -> (f32) {
+        %sine, %cosine = template.apply<@llm.decoder.qk_coefficients>(%h, %lane, %position, %step) : (index, index, index, f32) -> (f32, f32)
+        %lower = index.cmp ult, %lane, %half : index
+        %pair = index.rem %lane, %half : index
+        %upper_lane = index.add %pair, %half : index
+        %partner0 = scf.select %lower, %upper_lane, %pair : index
+        %partner = index.assume %partner0 [range(%partner0, 0, 511), lt(%partner0, %h)] : index
+        %own = view.load %head[%lane] : view<[%h]xf32> -> f32
+        %other = view.load %head[%partner] : view<[%h]xf32> -> f32
+        %r = template.apply<@llm.attention.rope_neox_rotate>(%own, %other, %sine, %cosine, %lower) : (f32, f32, f32, f32, i1) -> (f32)
+        scf.yield %r : f32
       } else {
-        %yarn = template.apply<@llm.attention.rope_neox_yarn_value>(%h, %half, %h, %step, %p32, %rope_lane, %factor, %low, %high, %amplitude, %scratch) : (index, index, index, f32, i32, index, f32, f32, f32, f32, buffer) -> (f32)
-        %needs_temperature = scalar.andi %adjacent, %is_query : i1
-        %adjusted = scf.if %needs_temperature -> (f32) {
-          %temperature = template.apply<@llm.attention.rope_temperature>(%p32, %original, %scale) : (i32, index, f32) -> (f32)
-          %scaled = scalar.mulf %yarn, %temperature : f32
+        %r = scf.if %proportional -> (f32) {
+          %scaled = template.apply<@llm.attention.rope_proportional_value>(%h, %pairs, %step, %p32, %rope_lane, %scratch) : (index, index, f32, i32, index, buffer) -> (f32)
           scf.yield %scaled : f32
         } else {
-          scf.yield %yarn : f32
+          %yarn = template.apply<@llm.attention.rope_neox_yarn_value>(%h, %half, %h, %step, %p32, %rope_lane, %factor, %low, %high, %amplitude, %scratch) : (index, index, index, f32, i32, index, f32, f32, f32, f32, buffer) -> (f32)
+          %needs_temperature = scalar.andi %adjacent, %is_query : i1
+          %adjusted = scf.if %needs_temperature -> (f32) {
+            %temperature = template.apply<@llm.attention.rope_temperature>(%p32, %original, %scale) : (i32, index, f32) -> (f32)
+            %scaled = scalar.mulf %yarn, %temperature : f32
+            scf.yield %scaled : f32
+          } else {
+            scf.yield %yarn : f32
+          }
+          scf.yield %adjusted : f32
         }
-        scf.yield %adjusted : f32
+        scf.yield %r : f32
       }
-      scf.yield %r : f32
+      scf.yield %rotated : f32
     }
-    scf.yield %rotated : f32
+    scf.yield %other_rotation : f32
   }
   func.return %result : f32
 }
@@ -237,7 +267,12 @@ func.def inline @llm_attention_qk_rope_store(%h: index, %mode: index, %qh0: inde
   %capacity = index.assume %capacity0 [range(%capacity0, 1, 262144)] : index
   %pool = index.assume %pool0 [range(%pool0, 0, 4194304), multiple_of(%pool0, 64)] : index
   %origin = index.constant 0 : offset
-  %valid, %position0 = func.call @llm.decoder.position(%row, %rows, %capacity, %control_origin, %epoch) : (index, index, index, offset, buffer) -> (i1, index)
+  %factor_mode = index.constant 12 : index
+  %plain_factor_mode = index.constant 13 : index
+  %before_factor = index.cmp ult, %mode, %factor_mode : index
+  %after_factor = index.cmp ugt, %mode, %plain_factor_mode : index
+  %strict_count = scalar.ori %before_factor, %after_factor : i1
+  %valid, %position0 = func.call @llm.decoder.position_policy(%strict_count, %row, %rows, %capacity, %control_origin, %epoch) : (i1, index, index, index, offset, buffer) -> (i1, index)
   %is_query = index.cmp ult, %role, %qh : index
   %half_h256 = index.constant 128 : index
   %pair_owner = index.cmp ult, %lane, %half_h256 : index
@@ -268,7 +303,9 @@ func.def inline @llm_attention_qk_rope_store(%h: index, %mode: index, %qh0: inde
       scf.yield %zero, %zero : f32, f32
     }
     %out = buffer.view %query[%origin] : buffer -> view<[%rows]x[%qh]x[%h]xf32>
-    scf.if %publish {
+    %defined = scalar.ori %valid, %strict_count : i1
+    %write = scalar.andi %publish, %defined : i1
+    scf.if %write {
       view.store %query_lo, %out[%row, %head, %lane] : f32, view<[%rows]x[%qh]x[%h]xf32>
       scf.if %paired {
         %other0 = index.add %lane, %half_h256 : index
@@ -305,7 +342,10 @@ func.def inline @llm_attention_qk_rope_store(%h: index, %mode: index, %qh0: inde
       %seven = index.constant 7 : index
       %before_seven = index.cmp ult, %mode, %seven : index
       %partial_bias = scalar.andi %after_four, %before_seven : i1
-      %biased = scalar.ori %full_bias, %partial_bias : i1
+      %bias_yarn_mode = index.constant 14 : index
+      %bias_yarn = index.cmp eq, %mode, %bias_yarn_mode : index
+      %plain_bias = scalar.ori %full_bias, %partial_bias : i1
+      %biased = scalar.ori %plain_bias, %bias_yarn : i1
       %normalized = index.cmp eq, %mode, %four : index
       %value = scf.if %biased -> (f32) {
         %active = func.call @llm.decoder.active_row(%row, %rows, %count) : (index, index, buffer) -> (i1)

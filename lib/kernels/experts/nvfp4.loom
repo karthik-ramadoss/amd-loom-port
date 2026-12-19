@@ -89,3 +89,14 @@ func.def public inline @llm.experts.nvfp4_values(%weight: buffer, %block_origin:
   %result = vector.concat<0> %values0, %values1 : vector<16xf32>, vector<16xf32> -> vector<32xf32>
   func.return %result : vector<32xf32>
 }
+
+func.def public inline @llm.experts.nvfp4_row_values32(%weight: buffer, %origin: offset, %group: index) -> (vector<32xf32>) {
+  %two = index.constant 2 : index
+  %stride = index.constant 36 : offset
+  %block = index.div %group, %two : index
+  %half = index.rem %group, %two : index
+  %delta = index.scale %block, %stride : index, offset -> offset
+  %at = index.add %origin, %delta : offset
+  %v = func.call @llm.experts.nvfp4_values(%weight, %at, %half) : (buffer, offset, index) -> (vector<32xf32>)
+  func.return %v : vector<32xf32>
+}

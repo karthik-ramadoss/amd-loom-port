@@ -138,29 +138,44 @@ kernel.def @gemma4_ple_combine(%C: index, %L: index) {
   kernel.return
 }
 
-kernel.def @gemma4_ple_slice(%C: index, %L: index) {
+// Read the selected layer from the row-major PLE bank and publish the gated
+// values directly in the input layout of the output projection.
+kernel.def @gemma4_ple_geglu(%C: index, %L: index, %P: index) {
   %one = index.constant 1 : index
   %threads = index.constant 256 : index
-  kernel.launch.config workgroups(%C, %one, %one) workgroup_size(%threads, %one, %one) : index
-} launch(%C0: index, %L0: index, %layer0: index, %count: buffer, %ple: buffer, %output: buffer) {
+  %extra = index.constant 255 : index
+  %rounded = index.add %P, %extra : index
+  %groups = index.div %rounded, %threads : index
+  kernel.launch.config workgroups(%groups, %C, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%C0: index, %L0: index, %P0: index, %layer0: index, %count: buffer, %gate: buffer, %ple: buffer, %output: buffer) {
   %C = index.assume %C0 [range(%C0, 1, 512)] : index
   %L = index.assume %L0 [range(%L0, 1, 256)] : index
+  %P = index.assume %P0 [range(%P0, 256, 32768), multiple_of(%P0, 64)] : index
   %layer = index.assume %layer0 [range(%layer0, 0, 255), lt(%layer0, %L)] : index
-  %r0 = kernel.workgroup.id<x> : index
+  %r0 = kernel.workgroup.id<y> : index
   %r = index.assume %r0 [lt(%r0, %C)] : index
-  %j0 = kernel.workitem.id<x> : index
-  %j = index.assume %j0 [range(%j0, 0, 255)] : index
-  %zero = index.constant 0 : offset
-  %out = buffer.view %output[%zero] : buffer -> view<[%C]x256xf32>
-  %active = func.call @llm.decoder.active_row(%r, %C, %count) : (index, index, buffer) -> (i1)
-  %value = scf.if %active -> (f32) {
-    %pv = buffer.view %ple[%zero] : buffer -> view<[%C]x[%L]x256xf32>
-    %v = view.load %pv[%r, %layer, %j] : view<[%C]x[%L]x256xf32> -> f32
-    scf.yield %v : f32
-  } else {
-    %z = scalar.constant 0.0 : f32
-    scf.yield %z : f32
+  %wg = kernel.workgroup.id<x> : index
+  %lane = kernel.workitem.id<x> : index
+  %step = index.constant 256 : index
+  %j0 = index.madd %wg, %step, %lane : index
+  %inside = index.cmp ult, %j0, %P : index
+  scf.if %inside {
+    %j = index.assume %j0 [lt(%j0, %P)] : index
+    %zero = index.constant 0 : offset
+    %out = buffer.view %output[%zero] : buffer -> view<[%C]x[%P]xf32>
+    %active = func.call @llm.decoder.active_row(%r, %C, %count) : (index, index, buffer) -> (i1)
+    %value = scf.if %active -> (f32) {
+      %gv = buffer.view %gate[%zero] : buffer -> view<[%C]x[%P]xf32>
+      %pv = buffer.view %ple[%zero] : buffer -> view<[%C]x[%L]x[%P]xf32>
+      %g = view.load %gv[%r, %j] : view<[%C]x[%P]xf32> -> f32
+      %u = view.load %pv[%r, %layer, %j] : view<[%C]x[%L]x[%P]xf32> -> f32
+      %v = func.call @llm.geglu_tanh_f32.value(%g, %u) : (f32, f32) -> (f32)
+      scf.yield %v : f32
+    } else {
+      %z = scalar.constant 0.0 : f32
+      scf.yield %z : f32
+    }
+    view.store %value, %out[%r, %j] : f32, view<[%C]x[%P]xf32>
   }
-  view.store %value, %out[%r, %j] : f32, view<[%C]x256xf32>
   kernel.return
 }

@@ -1,8 +1,7 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
-template.decl @llm.projection.bulk_packed(%policy: index, %weight_tag: index, %launch_rows: index, %row_capacity: index, %input_width: index, %output_width: index, %weight_bytes: index, %row_origin: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %packed: buffer, %weight: view<[%weight_bytes]xi8>, %output: buffer)
 
-kernel.decl @llm.projection.bf16_rows_kernel(%rows: index) launch(%input_width: index, %output_width: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %input: buffer, %weight: buffer, %output: buffer)
+template.decl @llm.projection.bulk_packed(%policy: index, %weight_tag: index, %launch_rows: index, %row_capacity: index, %input_width: index, %output_width: index, %weight_bytes: index, %row_origin: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %packed: buffer, %weight: view<[%weight_bytes]xi8>, %output: buffer)
 
 func.decl pure @ggml.q8_1_x4.groups_per_row(%width: index) -> (index)
 
@@ -30,20 +29,32 @@ template.def<@llm.projection.canonical_rows> @llm_projection_canonical_rows(%row
   template.return
 }
 
+func.decl pure @llm.projection.raw_decode_eligible(%rows: index, %K: index, %N: index) -> (i1)
+
+kernel.decl @llm.projection.raw_decode_rows(%rows: index, %N: index) launch(%tag: index, %rows_arg: index, %K: index, %columns: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %input: buffer, %weight: buffer, %output: buffer)
+
 kernel.decl @llm.projection.f32_rows_kernel(%rows: index) launch(%input_width: index, %output_width: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %input: buffer, %weight: buffer, %output: buffer)
 
 kernel.decl @llm.projection.f16_rows_kernel(%rows: index) launch(%input_width: index, %output_width: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %input: buffer, %weight: buffer, %output: buffer)
+
+kernel.decl @llm.projection.bf16_rows_kernel(%rows: index) launch(%input_width: index, %output_width: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %input: buffer, %weight: buffer, %output: buffer)
 
 template.decl @llm.projection.f32_rows(%rows: index, %input_width: index, %output_width: index, %count: buffer, %input: buffer, %weight: view<[%output_width]x[%input_width]xf32>, %output: buffer)
 
 template.def<@llm.projection.f32_rows> @llm_projection_f32_rows(%rows: index, %input_width: index, %output_width: index, %count: buffer, %input: buffer, %weight: view<[%output_width]x[%input_width]xf32>, %output: buffer) where [range(%rows, 1, 512), range(%input_width, 1, 32768), range(%output_width, 1, 32768)] {
   %dynamic = scalar.constant -1 : i32
   %origin = index.constant 0 : offset
-  kernel.launch @llm.projection.f32_rows_kernel[%rows](%input_width, %output_width, %dynamic, %origin, %count, %input, %weight, %output) : [index](index, index, i32, offset, buffer, buffer, view<[%output_width]x[%input_width]xf32>, buffer)
+  %tag = index.constant 0 : index
+  %parallel = func.call pure @llm.projection.raw_decode_eligible(%rows, %input_width, %output_width) : (index, index, index) -> (i1)
+  scf.if %parallel {
+    kernel.launch @llm.projection.raw_decode_rows[%rows, %output_width](%tag, %rows, %input_width, %output_width, %dynamic, %origin, %count, %input, %weight, %output) : [index, index](index, index, index, index, i32, offset, buffer, buffer, view<[%output_width]x[%input_width]xf32>, buffer)
+  } else {
+    kernel.launch @llm.projection.f32_rows_kernel[%rows](%input_width, %output_width, %dynamic, %origin, %count, %input, %weight, %output) : [index](index, index, i32, offset, buffer, buffer, view<[%output_width]x[%input_width]xf32>, buffer)
+  }
   template.return
 }
 
-config.def @llm.platform.projection.cooperative_raw_singleton = 0 : %mode: index where [range(%mode, 0, 1)]
+config.decl @llm.platform.projection.cooperative_raw_singleton : index
 
 kernel.decl @llm.projection.raw_singleton(%columns: index) launch(%input_width: index, %output_width: index, %bf16: i1, %fixed_count: i32, %count_origin: offset, %count: buffer, %input: buffer, %weight: buffer, %output: buffer)
 
@@ -56,20 +67,24 @@ func.def pure inline @llm.projection.raw_singleton_eligible(%rows: index, %capac
   %minimum_default = index.constant 256 : index
   %minimum_f16 = index.constant 64 : index
   %f16 = index.cmp eq, %tag, %one : index
+  %f32 = index.cmp eq, %tag, %zero : index
+  %narrow = index.cmp ult, %N, %minimum_default : index
+  %narrow_f32 = scalar.andi %narrow, %f32 : i1
+  %raw_narrow = scalar.ori %f16, %narrow_f32 : i1
   %minimum = scf.select %f16, %minimum_f16, %minimum_default : index
   %max_k = index.constant 2560 : index
   %max_n = index.constant 10752 : index
   %on = index.cmp eq, %mode, %one : index
   %single_row = index.cmp eq, %rows, %one : index
   %single_capacity = index.cmp eq, %capacity, %one : index
-  // The F16 kernel uses only row zero, even in a larger backing allocation.
-  %compact = scalar.ori %single_capacity, %f16 : i1
+  // Narrow raw kernels use only row zero in a larger backing allocation.
+  %compact = scalar.ori %single_capacity, %raw_narrow : i1
   %row_shape = scalar.andi %single_row, %compact : i1
   %km = index.cmp uge, %K, %minimum : index
   %kx = index.cmp ule, %K, %max_k : index
   %rem = index.rem %K, %minimum : index
   %aligned = index.cmp eq, %rem, %zero : index
-  %min_n = scf.select %f16, %one, %minimum_default : index
+  %min_n = scf.select %raw_narrow, %one, %minimum_default : index
   %nm = index.cmp uge, %N, %min_n : index
   %nx = index.cmp ule, %N, %max_n : index
   %bf16_tag = index.constant 30 : index
@@ -113,10 +128,17 @@ template.def<@llm.projection.project_prepared> @llm_projection_rows_f32(%policy:
     %bf16 = scalar.constant false : i1
     kernel.launch @llm.projection.raw_singleton[%output_width](%input_width, %output_width, %bf16, %fixed_count, %count_origin, %count, %input, %weight, %output) : [index](index, index, i1, i32, offset, buffer, buffer, view<[%weight_bytes]xi8>, buffer)
   } else {
-    kernel.launch @llm.projection.f32_rows_kernel[%rows](%input_width, %output_width, %fixed_count, %count_origin, %count, %input, %weight, %output) : [index](index, index, i32, offset, buffer, buffer, view<[%weight_bytes]xi8>, buffer)
+    %parallel = func.call pure @llm.projection.raw_decode_eligible(%rows, %input_width, %output_width) : (index, index, index) -> (i1)
+    scf.if %parallel {
+      kernel.launch @llm.projection.raw_decode_rows[%rows, %output_width](%tag, %rows, %input_width, %output_width, %fixed_count, %count_origin, %count, %input, %weight, %output) : [index, index](index, index, index, index, i32, offset, buffer, buffer, view<[%weight_bytes]xi8>, buffer)
+    } else {
+      kernel.launch @llm.projection.f32_rows_kernel[%rows](%input_width, %output_width, %fixed_count, %count_origin, %count, %input, %weight, %output) : [index](index, index, i32, offset, buffer, buffer, view<[%weight_bytes]xi8>, buffer)
+    }
   }
   template.return
 }
+
+kernel.decl @llm.platform.projection.f16_wide_singleton(%columns: index) launch(%input_width: index, %columns0: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %input: buffer, %weight: buffer, %output: buffer)
 
 template.def<@llm.projection.project_prepared> @llm_projection_rows_f16(%policy: index, %rows: index, %capacity: index, %input_width: index, %output_width: index, %tag: index, %weight_bytes: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %input: buffer, %packed: buffer, %weight: view<[%weight_bytes]xi8>, %output: buffer) where [range(%policy, 1, 2), eq(%tag, 1), range(%rows, 1, 512), range(%capacity, 1, 512), le(%rows, %capacity), range(%input_width, 1, 32768), range(%output_width, 1, 262208)] {
   %two = index.constant 2 : index
@@ -126,10 +148,38 @@ template.def<@llm.projection.project_prepared> @llm_projection_rows_f16(%policy:
   %expected = index.mul %elements, %two : index
   template.apply<@llm.projection.contract>(%weight_bytes, %expected, %capacity, %row_limit, %output_width, %width_limit) : (index, index, index, index, index, index)
   %cooperative = func.call pure @llm.projection.raw_singleton_eligible(%rows, %capacity, %input_width, %output_width, %tag) : (index, index, index, index, index) -> (i1)
-  scf.if %cooperative {
-    kernel.launch @llm.projection.raw_singleton_f16[%output_width](%input_width, %output_width, %fixed_count, %count_origin, %count, %input, %weight, %output) : [index](index, index, i32, offset, buffer, buffer, view<[%weight_bytes]xi8>, buffer)
+  %mode = config.get @llm.platform.projection.cooperative_raw_singleton : index
+  %minimum_n = index.constant 65536 : index
+  %min_k = index.constant 1024 : index
+  %max_k = index.constant 4096 : index
+  %packet = index.constant 8 : index
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %enabled = index.cmp eq, %mode, %one : index
+  %singleton = index.cmp eq, %capacity, %one : index
+  %wide_n = index.cmp uge, %output_width, %minimum_n : index
+  %larger = index.cmp uge, %input_width, %min_k : index
+  %smaller = index.cmp ule, %input_width, %max_k : index
+  %rest = index.rem %input_width, %packet : index
+  %aligned = index.cmp eq, %rest, %zero : index
+  %bounded = scalar.andi %larger, %smaller : i1
+  %width_ok = scalar.andi %aligned, %bounded : i1
+  %single_wide = scalar.andi %singleton, %wide_n : i1
+  %wave_route = scalar.andi %single_wide, %width_ok : i1
+  %use_wide = scalar.andi %enabled, %wave_route : i1
+  scf.if %use_wide {
+    kernel.launch @llm.platform.projection.f16_wide_singleton[%output_width](%input_width, %output_width, %fixed_count, %count_origin, %count, %input, %weight, %output) : [index](index, index, i32, offset, buffer, buffer, view<[%weight_bytes]xi8>, buffer)
   } else {
-    kernel.launch @llm.projection.f16_rows_kernel[%rows](%input_width, %output_width, %fixed_count, %count_origin, %count, %input, %weight, %output) : [index](index, index, i32, offset, buffer, buffer, view<[%weight_bytes]xi8>, buffer)
+    scf.if %cooperative {
+      kernel.launch @llm.projection.raw_singleton_f16[%output_width](%input_width, %output_width, %fixed_count, %count_origin, %count, %input, %weight, %output) : [index](index, index, i32, offset, buffer, buffer, view<[%weight_bytes]xi8>, buffer)
+    } else {
+      %parallel = func.call pure @llm.projection.raw_decode_eligible(%rows, %input_width, %output_width) : (index, index, index) -> (i1)
+      scf.if %parallel {
+        kernel.launch @llm.projection.raw_decode_rows[%rows, %output_width](%tag, %rows, %input_width, %output_width, %fixed_count, %count_origin, %count, %input, %weight, %output) : [index, index](index, index, index, index, i32, offset, buffer, buffer, view<[%weight_bytes]xi8>, buffer)
+      } else {
+        kernel.launch @llm.projection.f16_rows_kernel[%rows](%input_width, %output_width, %fixed_count, %count_origin, %count, %input, %weight, %output) : [index](index, index, i32, offset, buffer, buffer, view<[%weight_bytes]xi8>, buffer)
+      }
+    }
   }
   template.return
 }
@@ -146,7 +196,12 @@ template.def<@llm.projection.project_prepared> @llm_projection_rows_bf16(%policy
     %bf16 = scalar.constant true : i1
     kernel.launch @llm.projection.raw_singleton[%output_width](%input_width, %output_width, %bf16, %fixed_count, %count_origin, %count, %input, %weight, %output) : [index](index, index, i1, i32, offset, buffer, buffer, view<[%weight_bytes]xi8>, buffer)
   } else {
-    kernel.launch @llm.projection.bf16_rows_kernel[%rows](%input_width, %output_width, %fixed_count, %count_origin, %count, %input, %weight, %output) : [index](index, index, i32, offset, buffer, buffer, view<[%weight_bytes]xi8>, buffer)
+    %parallel = func.call pure @llm.projection.raw_decode_eligible(%rows, %input_width, %output_width) : (index, index, index) -> (i1)
+    scf.if %parallel {
+      kernel.launch @llm.projection.raw_decode_rows[%rows, %output_width](%tag, %rows, %input_width, %output_width, %fixed_count, %count_origin, %count, %input, %weight, %output) : [index, index](index, index, index, index, i32, offset, buffer, buffer, view<[%weight_bytes]xi8>, buffer)
+    } else {
+      kernel.launch @llm.projection.bf16_rows_kernel[%rows](%input_width, %output_width, %fixed_count, %count_origin, %count, %input, %weight, %output) : [index](index, index, i32, offset, buffer, buffer, view<[%weight_bytes]xi8>, buffer)
+    }
   }
   template.return
 }

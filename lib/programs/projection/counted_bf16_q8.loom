@@ -27,40 +27,60 @@ func.def readonly inline @llm.projection.counted_q8_tile_rows(%rows: index, %cou
   func.return %tiled, %fallback : index, index
 }
 
-kernel.decl @llm.projection.pack_counted_bf16_q8(%rows: index, %width: index) launch(%rows_arg: index, %width_arg: index, %count: buffer, %input: buffer, %first_pack: buffer, %output: buffer, %refine: i1)
+kernel.decl @llm.projection.pack_counted_bf16_q8_pair(%rows: index, %width: index) launch(%rows_arg: index, %width_arg: index, %count: buffer, %input: buffer, %first_pack: buffer, %output: buffer)
 
 kernel.decl @llm.projection.publish_bf16_rows(%rows: index, %width: index) launch(%rows_arg: index, %width_arg: index, %count: buffer, %input: buffer, %residual: buffer, %output: buffer)
 
 kernel.decl @llm.platform.q8_integer_m256(%rows: index, %k: index, %n: index) launch(%rows_arg: index, %k_arg: index, %n_arg: index, %packed: buffer, %weight: buffer, %output: buffer)
 
-kernel.decl @llm.projection.counted_bf16_q8_direct(%rows: index, %columns: index) launch(%width_arg: index, %columns_arg: index, %capacity: index, %weight_base: offset, %count_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+template.decl @llm.platform.projection.launch_counted_q8_m256(%layout: index, %active: index, %rows: index, %K: index, %N: index, %bytes: index, %packed: buffer, %weight: view<[%bytes]xi8>, %output: buffer)
+
+template.def<@llm.platform.projection.launch_counted_q8_m256> @llm_projection_launch_raw_counted_q8_m256(%layout: index, %active: index, %rows: index, %K: index, %N: index, %bytes: index, %packed: buffer, %weight: view<[%bytes]xi8>, %output: buffer) where [eq(%layout, 0)] {
+  kernel.launch @llm.platform.q8_integer_m256[%active, %K, %N](%rows, %K, %N, %packed, %weight, %output) : [index, index, index](index, index, index, buffer, view<[%bytes]xi8>, buffer)
+  template.return
+}
+
+kernel.decl @llm.projection.counted_bf16_q8_direct(%rows: index, %columns: index) launch(%panel16: i1, %width_arg: index, %columns_arg: index, %capacity: index, %weight_base: offset, %count_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
 
 // Keep both products in F32 so callers can apply their own epilogue.
-command.def @llm.projection.counted_bf16_q8_products(%rows: index, %full_rows: index, %K: index, %N: index, %weight_base: offset) launch(%count: buffer, %input: buffer, %weight: buffer, %result: buffer, %correction: buffer) {
+command.def @llm.projection.counted_bf16_q8_products_layout(%panel16: i1, %rows: index, %full_rows: index, %K: index, %N: index, %weight_base: offset) launch(%count: buffer, %input: buffer, %weight: buffer, %result: buffer, %correction: buffer) {
   %per_row = func.call pure @ggml.q8_1_x4.groups_per_row(%K) : (index) -> (index)
   %groups = index.mul %rows, %per_row : index
   %packet_bytes = index.constant 144 : offset
   %packed_bytes = index.scale %groups, %packet_bytes : index, offset -> offset
   %packed = buffer.alloca<global> align(256) %packed_bytes : buffer
   %residual = buffer.alloca<global> align(256) %packed_bytes : buffer
+  kernel.launch @llm.projection.pack_counted_bf16_q8_pair[%full_rows, %K](%rows, %K, %count, %input, %packed, %residual) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  command.launch @llm.projection.counted_q8_packed_products[%panel16, %rows, %full_rows, %K, %N, %weight_base](%packed, %residual, %weight, %result, %correction) : [i1, index, index, index, index, offset](buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+// A producer can publish the main Q8_1 packets and their correction directly.
+// Both banks cover the baked row capacity. Only full_rows may be consumed.
+command.def @llm.projection.counted_q8_packed_products(%panel16: i1, %rows: index, %full_rows: index, %K: index, %N: index, %weight_base: offset) launch(%packed: buffer, %residual: buffer, %weight: buffer, %result: buffer, %correction: buffer) {
   %block_width = index.constant 32 : index
   %block_bytes = index.constant 34 : index
   %blocks = index.div %K, %block_width : index
   %total_blocks = index.mul %blocks, %N : index
   %weight_bytes = index.mul %total_blocks, %block_bytes : index
   %matrix = buffer.view %weight[%weight_base] : buffer -> view<[%weight_bytes]xi8>
-  %first = scalar.constant false : i1
-  %refine = scalar.constant true : i1
-  kernel.launch @llm.projection.pack_counted_bf16_q8[%full_rows, %K](%rows, %K, %count, %input, %input, %packed, %first) : [index, index](index, index, buffer, buffer, buffer, buffer, i1)
-  kernel.launch @llm.projection.pack_counted_bf16_q8[%full_rows, %K](%rows, %K, %count, %input, %packed, %residual, %refine) : [index, index](index, index, buffer, buffer, buffer, buffer, i1)
+  %raw = index.constant 0 : index
+  %panel = index.constant 1 : index
+  %layout = scf.select %panel16, %panel, %raw : index
   command.concurrent {
-    kernel.launch @llm.platform.q8_integer_m256[%full_rows, %K, %N](%rows, %K, %N, %packed, %matrix, %result) : [index, index, index](index, index, index, buffer, view<[%weight_bytes]xi8>, buffer)
-    kernel.launch @llm.platform.q8_integer_m256[%full_rows, %K, %N](%rows, %K, %N, %residual, %matrix, %correction) : [index, index, index](index, index, index, buffer, view<[%weight_bytes]xi8>, buffer)
+    template.apply<@llm.platform.projection.launch_counted_q8_m256>(%layout, %full_rows, %rows, %K, %N, %weight_bytes, %packed, %matrix, %result) : (index, index, index, index, index, index, buffer, view<[%weight_bytes]xi8>, buffer)
+    template.apply<@llm.platform.projection.launch_counted_q8_m256>(%layout, %full_rows, %rows, %K, %N, %weight_bytes, %residual, %matrix, %correction) : (index, index, index, index, index, index, buffer, view<[%weight_bytes]xi8>, buffer)
   }
   command.return
 }
 
-command.def @llm.projection.counted_bf16_q8(%rows: index, %K: index, %N: index, %weight_base: offset) launch(%count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+command.def @llm.projection.counted_bf16_q8_products(%rows: index, %full_rows: index, %K: index, %N: index, %weight_base: offset) launch(%count: buffer, %input: buffer, %weight: buffer, %result: buffer, %correction: buffer) {
+  %raw = scalar.constant false : i1
+  command.launch @llm.projection.counted_bf16_q8_products_layout[%raw, %rows, %full_rows, %K, %N, %weight_base](%count, %input, %weight, %result, %correction) : [i1, index, index, index, index, offset](buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+command.def @llm.projection.counted_bf16_q8_layout(%panel16: i1, %rows: index, %K: index, %N: index, %weight_base: offset) launch(%count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
   %q8 = index.constant 8 : index
   %integer_tile = template.apply<@llm.platform.projection.q8_integer_m256_eligible>(%rows, %K, %N, %q8) : (index, index, index, index) -> (i1)
   scf.if %integer_tile {
@@ -71,11 +91,17 @@ command.def @llm.projection.counted_bf16_q8(%rows: index, %K: index, %N: index, 
     %result_bytes = index.scale %elements, %f32_bytes : index, offset -> offset
     %result = buffer.alloca<global> align(256) %result_bytes : buffer
     %correction = buffer.alloca<global> align(256) %result_bytes : buffer
-    command.launch @llm.projection.counted_bf16_q8_products[%rows, %full_rows, %K, %N, %weight_base](%count, %input, %weight, %result, %correction) : [index, index, index, index, offset](buffer, buffer, buffer, buffer, buffer)
+    command.launch @llm.projection.counted_bf16_q8_products_layout[%panel16, %rows, %full_rows, %K, %N, %weight_base](%count, %input, %weight, %result, %correction) : [i1, index, index, index, index, offset](buffer, buffer, buffer, buffer, buffer)
     kernel.launch @llm.projection.publish_bf16_rows[%full_rows, %N](%rows, %N, %count, %result, %correction, %output) : [index, index](index, index, buffer, buffer, buffer, buffer)
-    kernel.launch @llm.projection.counted_bf16_q8_direct[%fallback_rows, %N](%K, %N, %rows, %weight_base, %count, %input, %weight, %output) : [index, index](index, index, index, offset, buffer, buffer, buffer, buffer)
+    kernel.launch @llm.projection.counted_bf16_q8_direct[%fallback_rows, %N](%panel16, %K, %N, %rows, %weight_base, %count, %input, %weight, %output) : [index, index](i1, index, index, index, offset, buffer, buffer, buffer, buffer)
   } else {
-    kernel.launch @llm.projection.counted_bf16_q8_direct[%rows, %N](%K, %N, %rows, %weight_base, %count, %input, %weight, %output) : [index, index](index, index, index, offset, buffer, buffer, buffer, buffer)
+    kernel.launch @llm.projection.counted_bf16_q8_direct[%rows, %N](%panel16, %K, %N, %rows, %weight_base, %count, %input, %weight, %output) : [index, index](i1, index, index, index, offset, buffer, buffer, buffer, buffer)
   }
+  command.return
+}
+
+command.def @llm.projection.counted_bf16_q8(%rows: index, %K: index, %N: index, %weight_base: offset) launch(%count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %raw = scalar.constant false : i1
+  command.launch @llm.projection.counted_bf16_q8_layout[%raw, %rows, %K, %N, %weight_base](%count, %input, %weight, %output) : [i1, index, index, index, offset](buffer, buffer, buffer, buffer)
   command.return
 }

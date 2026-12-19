@@ -11,7 +11,7 @@ global.rodata.def @ggml_ksigns_iq2xs_data = align(64) bytes("0081820384050687880
 // Both layouts keep an F16 superblock scale followed by eight K32 payloads.
 // XS stores four little-endian grid/sign words and an out-of-line scale byte.
 // XXS packs four byte grid IDs, four seven-bit sign IDs and one scale nibble.
-func.def inline @ggml_iq2_codes_and_scales(%tag: index, %weight: buffer, %origin: offset, %group: index) -> (vector<32xi8>, vector<4xf32>) {
+func.def public inline @ggml_iq2_codes_and_scales_bound(%tag: index, %weight: buffer, %origin: offset, %group: index, %grid_data: buffer, %signs_data: buffer) -> (vector<32xi8>, vector<4xf32>) {
   %g = index.assume %group [range(%group, 0, 7)] : index
   %zero = index.constant 0 : index
   %one = index.constant 1 : index
@@ -46,7 +46,6 @@ func.def inline @ggml_iq2_codes_and_scales(%tag: index, %weight: buffer, %origin
     %bits = scalar.shrui %sign_scale, %shift : i32
     scf.yield %bits : i32
   }
-  %signs_data = global.load @ggml_ksigns_iq2xs_data : buffer
   %signs = buffer.view %signs_data[%zero_offset] : buffer -> view<128xi8>
   %empty = vector.splati 0 : vector<32xi8>
   %empty_scales = vector.splatf 0.0 : vector<4xf32>
@@ -57,8 +56,7 @@ func.def inline @ggml_iq2_codes_and_scales(%tag: index, %weight: buffer, %origin
       %grid_mask = scalar.constant 511 : i32
       %grid_bits = scalar.andi %word, %grid_mask : i32
       %grid_index = index.cast %grid_bits : i32 to index
-      %data = global.load @ggml_iq2xs_grid_data : buffer
-      %table = buffer.view %data[%zero_offset] : buffer -> view<512xi64>
+      %table = buffer.view %grid_data[%zero_offset] : buffer -> view<512xi64>
       %entry = view.load %table[%grid_index] : view<512xi64> -> i64
       %sign_shift = scalar.constant 9 : i32
       %sign = scalar.shrui %word, %sign_shift : i32
@@ -71,8 +69,7 @@ func.def inline @ggml_iq2_codes_and_scales(%tag: index, %weight: buffer, %origin
       %grid_byte = vector.extract %payload[%part] : vector<8xi8> -> i8
       %grid_bits = scalar.extui %grid_byte : i8 to i32
       %grid_index = index.cast %grid_bits : i32 to index
-      %data = global.load @ggml_iq2xxs_grid_data : buffer
-      %table = buffer.view %data[%zero_offset] : buffer -> view<256xi64>
+      %table = buffer.view %grid_data[%zero_offset] : buffer -> view<256xi64>
       %entry = view.load %table[%grid_index] : view<256xi64> -> i64
       %seven = index.constant 7 : index
       %sign_bit = index.mul %part, %seven : index
@@ -116,8 +113,23 @@ func.def inline @ggml_iq2_codes_and_scales(%tag: index, %weight: buffer, %origin
   func.return %codes, %scales : vector<32xi8>, vector<4xf32>
 }
 
-func.def public inline @ggml_iq2_values32(%tag: index, %weight: buffer, %origin: offset, %group: index) -> (vector<32xf32>) {
-  %codes, %scales = func.call @ggml_iq2_codes_and_scales(%tag, %weight, %origin, %group) : (index, buffer, offset, index) -> (vector<32xi8>, vector<4xf32>)
+func.def inline @ggml_iq2_codes_and_scales(%tag: index, %weight: buffer, %origin: offset, %group: index) -> (vector<32xi8>, vector<4xf32>) {
+  %xs = index.constant 17 : index
+  %is_xs = index.cmp eq, %tag, %xs : index
+  %grid_data = scf.if %is_xs -> (buffer) {
+    %data = global.load @ggml_iq2xs_grid_data : buffer
+    scf.yield %data : buffer
+  } else {
+    %data = global.load @ggml_iq2xxs_grid_data : buffer
+    scf.yield %data : buffer
+  }
+  %signs_data = global.load @ggml_ksigns_iq2xs_data : buffer
+  %result0, %result1 = func.call @ggml_iq2_codes_and_scales_bound(%tag, %weight, %origin, %group, %grid_data, %signs_data) : (index, buffer, offset, index, buffer, buffer) -> (vector<32xi8>, vector<4xf32>)
+  func.return %result0, %result1 : vector<32xi8>, vector<4xf32>
+}
+
+func.def public inline @ggml_iq2_values32_bound(%tag: index, %weight: buffer, %origin: offset, %group: index, %grid_data: buffer, %signs_data: buffer) -> (vector<32xf32>) {
+  %codes, %scales = func.call @ggml_iq2_codes_and_scales_bound(%tag, %weight, %origin, %group, %grid_data, %signs_data) : (index, buffer, offset, index, buffer, buffer) -> (vector<32xi8>, vector<4xf32>)
   %zero = index.constant 0 : index
   %one = index.constant 1 : index
   %eight = index.constant 8 : index
@@ -133,6 +145,21 @@ func.def public inline @ggml_iq2_values32(%tag: index, %weight: buffer, %origin:
     scf.yield %next : vector<32xf32>
   }
   func.return %values : vector<32xf32>
+}
+
+func.def public inline @ggml_iq2_values32(%tag: index, %weight: buffer, %origin: offset, %group: index) -> (vector<32xf32>) {
+  %xs = index.constant 17 : index
+  %is_xs = index.cmp eq, %tag, %xs : index
+  %grid_data = scf.if %is_xs -> (buffer) {
+    %data = global.load @ggml_iq2xs_grid_data : buffer
+    scf.yield %data : buffer
+  } else {
+    %data = global.load @ggml_iq2xxs_grid_data : buffer
+    scf.yield %data : buffer
+  }
+  %signs_data = global.load @ggml_ksigns_iq2xs_data : buffer
+  %result0 = func.call @ggml_iq2_values32_bound(%tag, %weight, %origin, %group, %grid_data, %signs_data) : (index, buffer, offset, index, buffer, buffer) -> (vector<32xf32>)
+  func.return %result0 : vector<32xf32>
 }
 
 template.decl @ggml.q8_1_x4.block32(%input: buffer, %row: offset, %block: index) -> (vector<32xi8>, f32)

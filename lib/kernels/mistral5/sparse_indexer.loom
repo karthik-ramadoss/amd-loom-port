@@ -1,0 +1,285 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+target.decl @llm.platform.target.wave32
+
+func.decl @llm.attention.descriptor_position(%row: index, %rows: index, %capacity: index, %origin: offset, %control: buffer) -> (i1, index)
+
+func.decl @qwen38_kv_position(%capacity: index, %map: buffer, %origin: offset, %position: index, %pool: index) -> (index)
+
+func.decl @llm.portable.recurrent.decode_bf16(%stored: i16) -> (f32)
+
+template.decl @llm.normalization.centered_row_topology(%threads: index, %subgroup_only: i1, %width: index, %capacity: index, %row: index, %epsilon: f32, %input: buffer, %gamma: buffer, %bias: buffer, %affine: i1, %output_origin: offset, %output: buffer)
+
+kernel.def target(@llm.platform.target.wave32) @mistral5.index_layernorm(%grid_rows: index) {
+  %one = index.constant 1 : index
+  %subgroup = target.subgroup.size : index
+  kernel.launch.config workgroups(%grid_rows, %one, %one) workgroup_size(%subgroup, %one, %one) : index
+} launch(%rows: index, %width: index, %control_origin: offset, %control: buffer, %input: buffer, %gamma: buffer, %bias: buffer, %output: buffer) {
+  %row0 = kernel.workgroup.id<x> : index
+  %row = index.assume %row0 [lt(%row0, %rows)] : index
+  %subgroup = target.subgroup.size : index
+  %max_position = index.constant 1048576 : index
+  %word = index.constant 4 : offset
+  %bytes = index.scale %width, %word : index, offset -> offset
+  %result_origin = index.scale %row, %bytes : index, offset -> offset
+  %valid, %position = func.call @llm.attention.descriptor_position(%row, %rows, %max_position, %control_origin, %control) : (index, index, index, offset, buffer) -> (i1, index)
+  scf.if %valid {
+    %epsilon = scalar.constant 9.9999999999999995e-07 : f32
+    %yes = scalar.constant true : i1
+    template.apply<@llm.normalization.centered_row_topology>(%subgroup, %yes, %width, %rows, %row, %epsilon, %input, %gamma, %bias, %yes, %result_origin, %output) : (index, i1, index, index, index, f32, buffer, buffer, buffer, i1, offset, buffer)
+  } else {
+    %lane = kernel.workitem.id<x> : index
+    %fzero = scalar.constant 0.0 : f32
+    %out = buffer.view %output[%result_origin] : buffer -> view<[%width]xf32>
+    scf.for %column = [%lane to %width step %subgroup] {
+      view.store %fzero, %out[%column] : f32, view<[%width]xf32>
+    }
+  }
+  kernel.return
+}
+
+// Monotonic unsigned ordering of finite scores. Canonicalize signed zero and
+// give NaNs the lowest rank so a corrupt score cannot outrank a finite one.
+func.def inline @mistral5.index_score_key(%score: f32) -> (i32) {
+  %bits = scalar.bitcast %score : f32 to i32
+  %sign = scalar.constant -2147483648 : i32
+  %all = scalar.constant -1 : i32
+  %zero = scalar.constant 0 : i32
+  %absolute_mask = scalar.constant 2147483647 : i32
+  %infinity = scalar.constant 2139095040 : i32
+  %absolute = scalar.andi %bits, %absolute_mask : i32
+  %is_zero = scalar.cmpi eq, %absolute, %zero : i32
+  %nan = scalar.cmpi ugt, %absolute, %infinity : i32
+  %canonical = scf.select %is_zero, %zero, %bits : i32
+  %negative = scalar.cmpi slt, %canonical, %zero : i32
+  %mask = scf.select %negative, %all, %sign : i32
+  %ordered = scalar.xori %canonical, %mask : i32
+  %result = scf.select %nan, %zero, %ordered : i32
+  func.return %result : i32
+}
+
+// Each subgroup visits a strided share of the logical keys. Reduce dots before
+// multiplying head weights. Short prefixes take every key without scoring.
+kernel.def target(@llm.platform.target.wave32) @mistral5.index_scores(%tile: index, %capacity: index) {
+  %one = index.constant 1 : index
+  %subgroup = target.subgroup.size : index
+  %max_groups = index.constant 1024 : index
+  %groups = index.min %capacity, %max_groups : index
+  kernel.launch.config workgroups(%groups, %tile, %one) workgroup_size(%subgroup, %one, %one) : index
+} launch(%rows: index, %tile: index, %first: index, %capacity: index, %pool: index, %stride: index, %control_origin: offset, %map_origin: offset, %index_origin: offset, %control: buffer, %map: buffer, %query: buffer, %weights: buffer, %arena: buffer, %scores: buffer) {
+  %start = kernel.workgroup.id<x> : index
+  %groups = kernel.workgroup.count<x> : index
+  %tile_row0 = kernel.workgroup.id<y> : index
+  %tile_row = index.assume %tile_row0 [lt(%tile_row0, %tile)] : index
+  %lane = kernel.workitem.id<x> : index
+  %subgroup = target.subgroup.size : index
+  %row0 = index.add %first, %tile_row : index
+  %row = index.assume %row0 [lt(%row0, %rows)] : index
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %three = index.constant 3 : index
+  %width = index.constant 128 : index
+  %top = index.constant 2048 : index
+  %origin = index.constant 0 : offset
+  %valid, %last = func.call @llm.attention.descriptor_position(%row, %rows, %capacity, %control_origin, %control) : (index, index, index, offset, buffer) -> (i1, index)
+  %needs_selection = index.cmp uge, %last, %top : index
+  %active = scalar.andi %valid, %needs_selection : i1
+  scf.if %active {
+    %paged = index.cmp ne, %pool, %zero : index
+    %physical_capacity = scf.select %paged, %pool, %capacity : index
+    %visible = index.add %last, %one : index
+    scf.for %position0 = [%start to %visible step %groups] {
+      %position = index.assume %position0 [range(%position0, 0, 1048575), lt(%position0, %capacity)] : index
+      %physical0 = func.call @qwen38_kv_position(%capacity, %map, %map_origin, %position, %pool) : (index, buffer, offset, index, index) -> (index)
+      %physical = index.assume %physical0 [range(%physical0, 0, 8388607), lt(%physical0, %physical_capacity)] : index
+      %key_stride = index.assume %stride [range(%stride, 128, 256)] : index
+      %keys = buffer.view %arena[%index_origin] : buffer -> view<[%physical_capacity]x[%key_stride]xi16>
+      %queries = buffer.view %query[%origin] : buffer -> view<[%rows]x4x128xf32>
+      %head_weights = buffer.view %weights[%origin] : buffer -> view<[%rows]x4xf32>
+      %fzero = scalar.constant 0.0 : f32
+      // The four index heads share one cached BF16 key. Accumulate all four
+      // head dots while the packet is live instead of reloading the same key
+      // once per head.
+      %dot0, %dot1, %dot2, %dot3 = scf.for %column = [%lane to %width step %subgroup](%acc0 = %fzero : f32, %acc1 = %fzero : f32, %acc2 = %fzero : f32, %acc3 = %fzero : f32) -> (f32, f32, f32, f32) {
+        %packed = view.load %keys[%physical, %column] : view<[%physical_capacity]x[%key_stride]xi16> -> i16
+        %k = func.call @llm.portable.recurrent.decode_bf16(%packed) : (i16) -> (f32)
+        %q0 = view.load %queries[%row, %zero, %column] : view<[%rows]x4x128xf32> -> f32
+        %q1 = view.load %queries[%row, %one, %column] : view<[%rows]x4x128xf32> -> f32
+        %q2 = view.load %queries[%row, %two, %column] : view<[%rows]x4x128xf32> -> f32
+        %q3 = view.load %queries[%row, %three, %column] : view<[%rows]x4x128xf32> -> f32
+        %product0 = scalar.mulf %q0, %k : f32
+        %product1 = scalar.mulf %q1, %k : f32
+        %product2 = scalar.mulf %q2, %k : f32
+        %product3 = scalar.mulf %q3, %k : f32
+        %next0 = scalar.addf %acc0, %product0 : f32
+        %next1 = scalar.addf %acc1, %product1 : f32
+        %next2 = scalar.addf %acc2, %product2 : f32
+        %next3 = scalar.addf %acc3, %product3 : f32
+        scf.yield %next0, %next1, %next2, %next3 : f32, f32, f32, f32
+      }
+      %single = index.cmp eq, %subgroup, %one : index
+      %reduced0, %reduced1, %reduced2, %reduced3 = scf.if %single -> (f32, f32, f32, f32) {
+        scf.yield %dot0, %dot1, %dot2, %dot3 : f32, f32, f32, f32
+      } else {
+        %sum0 = kernel.subgroup.reduce<addf> %dot0 : f32
+        %sum1 = kernel.subgroup.reduce<addf> %dot1 : f32
+        %sum2 = kernel.subgroup.reduce<addf> %dot2 : f32
+        %sum3 = kernel.subgroup.reduce<addf> %dot3 : f32
+        scf.yield %sum0, %sum1, %sum2, %sum3 : f32, f32, f32, f32
+      }
+      %weight0 = view.load %head_weights[%row, %zero] : view<[%rows]x4xf32> -> f32
+      %weight1 = view.load %head_weights[%row, %one] : view<[%rows]x4xf32> -> f32
+      %weight2 = view.load %head_weights[%row, %two] : view<[%rows]x4xf32> -> f32
+      %weight3 = view.load %head_weights[%row, %three] : view<[%rows]x4xf32> -> f32
+      %weighted0 = scalar.mulf %weight0, %reduced0 : f32
+      %weighted1 = scalar.mulf %weight1, %reduced1 : f32
+      %weighted2 = scalar.mulf %weight2, %reduced2 : f32
+      %weighted3 = scalar.mulf %weight3, %reduced3 : f32
+      %sum01 = scalar.addf %weighted0, %weighted1 : f32
+      %sum012 = scalar.addf %sum01, %weighted2 : f32
+      %sum = scalar.addf %sum012, %weighted3 : f32
+      %first_lane = index.cmp eq, %lane, %zero : index
+      scf.if %first_lane {
+        %scale = scalar.constant 0.044194173824159223 : f32
+        %score = scalar.mulf %sum, %scale : f32
+        %key = func.call @mistral5.index_score_key(%score) : (f32) -> (i32)
+        %output = buffer.view %scores[%origin] : buffer -> view<[%tile]x[%capacity]xi32>
+        view.store %key, %output[%tile_row, %position] : i32, view<[%tile]x[%capacity]xi32>
+      }
+    }
+  }
+  kernel.return
+}
+
+// Radix-select the kth score in 32 bounded passes with no sorting workspace.
+// Emit the selected set in causal order, preferring lower token IDs at ties.
+kernel.def target(@llm.platform.target.wave32) @mistral5.index_select(%tile: index) {
+  %one = index.constant 1 : index
+  %subgroup = target.subgroup.size : index
+  kernel.launch.config workgroups(%tile, %one, %one) workgroup_size(%subgroup, %one, %one) : index
+} launch(%rows: index, %tile: index, %first: index, %capacity: index, %control_origin: offset, %control: buffer, %scores: buffer, %selected: buffer) {
+  %tile_row0 = kernel.workgroup.id<x> : index
+  %tile_row = index.assume %tile_row0 [lt(%tile_row0, %tile)] : index
+  %lane = kernel.workitem.id<x> : index
+  %subgroup = target.subgroup.size : index
+  %row0 = index.add %first, %tile_row : index
+  %row = index.assume %row0 [lt(%row0, %rows)] : index
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %top = index.constant 2048 : index
+  %origin = index.constant 0 : offset
+  %zero32 = scalar.constant 0 : i32
+  %k = scalar.constant 2048 : i32
+  %valid, %last = func.call @llm.attention.descriptor_position(%row, %rows, %capacity, %control_origin, %control) : (index, index, index, offset, buffer) -> (i1, index)
+  %prefix = index.add %last, %one : index
+  %visible0 = scf.select %valid, %prefix, %zero : index
+  %visible = index.assume %visible0 [le(%visible0, %capacity)] : index
+  %sparse = index.cmp ugt, %visible, %top : index
+  %ids = buffer.view %selected[%origin] : buffer -> view<[%rows]x2048xi32>
+  %table = buffer.view %scores[%origin] : buffer -> view<[%tile]x[%capacity]xi32>
+  %cutoff, %ties = scf.if %sparse -> (i32, i32) {
+    %bits = index.constant 32 : index
+    %highest_bit = scalar.constant -2147483648 : i32
+    %shift = scalar.constant 1 : i32
+    %threshold, %remaining, %unused_mask = scf.for %bit = [%zero to %bits step %one](%prefix_key = %zero32 : i32, %rank = %k : i32, %mask_bit = %highest_bit : i32) -> (i32, i32, i32) {
+      %target = scalar.ori %prefix_key, %mask_bit : i32
+      %offset_mask = scalar.subi %zero32, %mask_bit : i32
+      %local = scf.for %token = [%lane to %visible step %subgroup](%count = %zero32 : i32) -> (i32) {
+        %value = view.load %table[%tile_row, %token] : view<[%tile]x[%capacity]xi32> -> i32
+        %masked = scalar.andi %value, %offset_mask : i32
+        %matches = scalar.cmpi eq, %masked, %target : i32
+        %delta = scalar.extui %matches : i1 to i32
+        %next = scalar.addi %count, %delta : i32
+        scf.yield %next : i32
+      }
+      %single = index.cmp eq, %subgroup, %one : index
+      %set_count = scf.if %single -> (i32) {
+        scf.yield %local : i32
+      } else {
+        %sum = kernel.subgroup.reduce<addi> %local : i32
+        scf.yield %sum : i32
+      }
+      %take_set = scalar.cmpi uge, %set_count, %rank : i32
+      %clear_rank = scalar.subi %rank, %set_count : i32
+      %next_key = scf.select %take_set, %target, %prefix_key : i32
+      %next_rank = scf.select %take_set, %rank, %clear_rank : i32
+      %next_bit = scalar.shrui %mask_bit, %shift : i32
+      scf.yield %next_key, %next_rank, %next_bit : i32, i32, i32
+    }
+    scf.yield %threshold, %remaining : i32, i32
+  } else {
+    scf.yield %zero32, %zero32 : i32, i32
+  }
+  scf.if %sparse {
+    // Give each lane a contiguous interval so prefix sums retain causal order
+    // and assign threshold ties to the lowest token IDs.
+    %rounded = index.add %visible, %subgroup : index
+    %numerator = index.sub %rounded, %one : index
+    %chunk = index.div %numerator, %subgroup : index
+    %begin = index.mul %lane, %chunk : index
+    %limit = index.add %begin, %chunk : index
+    %scalar_limit = index.cast %limit : index to i32
+    %scalar_extent = index.cast %visible : index to i32
+    %scalar_end = scalar.minui %scalar_limit, %scalar_extent : i32
+    %end = index.cast %scalar_end : i32 to index
+    %greater_count, %equal_count = scf.for %token0 = [%begin to %end step %one](%above = %zero32 : i32, %same = %zero32 : i32) -> (i32, i32) {
+      %token = index.assume %token0 [range(%token0, 0, 1048575), lt(%token0, %capacity)] : index
+      %key = view.load %table[%tile_row, %token] : view<[%tile]x[%capacity]xi32> -> i32
+      %greater = scalar.cmpi ugt, %key, %cutoff : i32
+      %equal = scalar.cmpi eq, %key, %cutoff : i32
+      %greater_delta = scalar.extui %greater : i1 to i32
+      %equal_delta = scalar.extui %equal : i1 to i32
+      %next_above = scalar.addi %above, %greater_delta : i32
+      %next_same = scalar.addi %same, %equal_delta : i32
+      scf.yield %next_above, %next_same : i32, i32
+    }
+    %parallel = index.cmp ugt, %subgroup, %one : index
+    %equal_before = scf.if %parallel -> (i32) {
+      %prefix = kernel.workgroup.scan<addi> %equal_count {direction = forward, mode = exclusive} : i32
+      scf.yield %prefix : i32
+    } else {
+      scf.yield %zero32 : i32
+    }
+    %remaining = scalar.subi %ties, %equal_before : i32
+    %available = scalar.maxsi %remaining, %zero32 : i32
+    %take_ties = scalar.minui %available, %equal_count : i32
+    %selected_count = scalar.addi %greater_count, %take_ties : i32
+    %selected_before = scf.if %parallel -> (i32) {
+      %prefix = kernel.workgroup.scan<addi> %selected_count {direction = forward, mode = exclusive} : i32
+      scf.yield %prefix : i32
+    } else {
+      scf.yield %zero32 : i32
+    }
+    %first_slot = index.cast %selected_before : i32 to index
+    %unused_count, %unused_ties = scf.for %token0 = [%begin to %end step %one](%out = %first_slot : index, %remaining_ties = %take_ties : i32) -> (index, i32) {
+      %token = index.assume %token0 [range(%token0, 0, 1048575), lt(%token0, %capacity)] : index
+      %key = view.load %table[%tile_row, %token] : view<[%tile]x[%capacity]xi32> -> i32
+      %greater = scalar.cmpi ugt, %key, %cutoff : i32
+      %equal = scalar.cmpi eq, %key, %cutoff : i32
+      %has_ties = scalar.cmpi ne, %remaining_ties, %zero32 : i32
+      %take_tie = scalar.andi %equal, %has_ties : i1
+      %take = scalar.ori %greater, %take_tie : i1
+      scf.if %take {
+        %slot = index.assume %out [range(%out, 0, 2047)] : index
+        %id = index.cast %token : index to i32
+        view.store %id, %ids[%row, %slot] : i32, view<[%rows]x2048xi32>
+      }
+      %delta = scf.select %take, %one, %zero : index
+      %next_out = index.add %out, %delta : index
+      %used = scalar.extui %take_tie : i1 to i32
+      %next_remaining = scalar.subi %remaining_ties, %used : i32
+      scf.yield %next_out, %next_remaining : index, i32
+    }
+  } else {
+    %missing = scalar.constant -1 : i32
+    scf.for %slot = [%lane to %top step %subgroup] {
+      %exists = index.cmp ult, %slot, %visible : index
+      %id = index.cast %slot : index to i32
+      %value = scf.select %exists, %id, %missing : i32
+      view.store %value, %ids[%row, %slot] : i32, view<[%rows]x2048xi32>
+    }
+  }
+  kernel.return
+}

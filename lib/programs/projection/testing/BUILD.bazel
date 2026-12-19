@@ -71,7 +71,7 @@ cc_test(
         "//lib/programs/projection:prepared_rows_text",
     ],
     linkstatic = True,
-    shard_count = 4,
+    shard_count = 6,
     deps = [
         "//lib/loom_port/testing:prepared_linker_fixture",
         "@googletest//:gtest",
@@ -103,6 +103,18 @@ alias(
     name = "fixture_config.loom",
     testonly = True,
     actual = ":fixture_config",
+)
+
+genrule(
+    name = "gemma3_fixture",
+    testonly = True,
+    srcs = [
+        "gemma3_fixtures.py",
+        "//lib/programs/projection:interface.loom",
+    ],
+    outs = ["gemma3_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location gemma3_fixtures.py) --output $@ && $(execpath @hrx_system//loom/src/loom/tools/loom-format) --in-place $@",
+    tools = ["@hrx_system//loom/src/loom/tools/loom-format"],
 )
 
 loom_checks(
@@ -157,6 +169,30 @@ loom_checks(
     ],
     execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
     provider_name = "provider",
+)
+
+genrule(
+    name = "counted_bf16_q8_fixtures",
+    testonly = True,
+    srcs = ["counted_bf16_q8_fixtures.py"],
+    outs = ["counted_bf16_q8_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location counted_bf16_q8_fixtures.py) $@",
+)
+
+loom_provider_checks(
+    name = "counted_bf16_q8",
+    checks = [":counted_bf16_q8_fixtures"],
+    execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    parity = True,
+    provider_name = "counted_bf16_q8_provider",
+    provider_srcs = [
+        "//lib/kernels/elementwise:portable_arithmetic.loom",
+        "//lib/kernels/epoch:recurrent_counts.loom",
+        "//lib/kernels/projection:bf16_q8.loom",
+        "//lib/kernels/projection:counted_bf16_q8.loom",
+        "//lib/kernels/projection:q8_values.loom",
+        "//lib/platforms/amdgpu/gfx11:targets.loom",
+    ],
 )
 
 genrule(

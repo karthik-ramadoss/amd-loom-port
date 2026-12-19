@@ -1,0 +1,109 @@
+# Copyright 2026 AMD ROCm™ Software
+# SPDX-License-Identifier: MIT
+
+load("//build_tools:loom_merge.bzl", "loom_merge")
+
+loom_merge(
+    name = "dense_composition",
+    srcs = [
+        "composition.loom",
+        "gated_decode.loom",
+        "qkv_decode.loom",
+        "small_batch.loom",
+        "vec_decode.loom",
+        "wide_head.loom",
+        "//lib/platforms/portable/mma:gate_up.loom",
+        "//lib/platforms/portable/mma:macro_tile.loom",
+        "//lib/platforms/portable/mma:tile.loom",
+    ],
+    visibility = ["//lib/platforms/portable:__pkg__"],
+)
+
+genrule(
+    name = "codebooks",
+    srcs = [
+        "//lib/kernels/projection:iq2.loom",
+        "//lib/kernels/projection:iq2_s.loom",
+        "//lib/kernels/projection:iq3_s.loom",
+        "//lib/kernels/projection:lowbit256_codec.loom",
+        "//lib/kernels/projection:ultralow_codec.loom",
+    ],
+    outs = ["codebooks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location codebooks.py) $@ $(SRCS)",
+    tools = ["codebooks.py"],
+)
+
+filegroup(
+    name = "sources",
+    srcs = [
+        "codecs.loom",
+        "gated_ffn.loom",
+        "lowbit_decode.loom",
+        ":lowbit_tables",
+        "rows.loom",
+        ":codebooks",
+    ],
+    visibility = ["//lib/platforms/portable:__pkg__"],
+)
+
+genrule(
+    name = "fixture",
+    testonly = True,
+    srcs = [
+        "codec_fixtures.py",
+        "//lib/programs/projection/testing/matrix:scenario_helpers",
+    ],
+    outs = ["codec_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location codec_fixtures.py) $@ $(locations //lib/programs/projection/testing/matrix:scenario_helpers)",
+    visibility = ["//lib/platforms/portable/testing:__pkg__"],
+)
+
+exports_files(
+    [
+        "amd_test_target.loom",
+        "gated_decode.loom",
+        "gpu_checks.py",
+        "qkv_decode.loom",
+        "small_batch.loom",
+        "vec_decode.loom",
+    ],
+    visibility = ["//lib/platforms/portable/testing:__pkg__"],
+)
+
+exports_files(
+    ["codec_fixtures.py"],
+    visibility = ["//lib/platforms/portable/mma:__pkg__"],
+)
+
+genrule(
+    name = "wide_head_fixture",
+    testonly = True,
+    srcs = [
+        "codec_fixtures.py",
+        "wide_head_fixtures.py",
+    ],
+    outs = ["wide_head_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location wide_head_fixtures.py) $@",
+    visibility = ["//lib/platforms/portable/testing:__pkg__"],
+)
+
+_LOWBIT_TABLE_SOURCES = [
+    "//lib/kernels/projection:iq2.loom",
+    "//lib/kernels/projection:iq2_s.loom",
+    "//lib/kernels/projection:iq3_s.loom",
+    "//lib/kernels/projection:lowbit256_codec.loom",
+    "//lib/kernels/projection:ultralow_codec.loom",
+]
+
+genrule(
+    name = "lowbit_tables",
+    srcs = ["lowbit_tables.py"] + _LOWBIT_TABLE_SOURCES,
+    outs = ["lowbit_tables.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location lowbit_tables.py) $@ " +
+          " ".join(["$(location %s)" % label for label in _LOWBIT_TABLE_SOURCES]),
+)
+
+exports_files(
+    ["codecs.loom"],
+    visibility = ["//lib/platforms/portable/experts/testing:__pkg__"],
+)

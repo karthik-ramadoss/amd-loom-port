@@ -16,15 +16,15 @@ template.def<@llm.ffn.project_f32_shared_router> @llm_ffn_project_f32_shared_rou
 
 kernel.decl @llm.projection.f32_scalar_bulk(%rows: index) launch(%rows_arg: index, %width_arg: index, %count: buffer, %input: buffer, %weight: buffer, %output: buffer)
 
-template.def<@llm.ffn.project_f32_shared_router> priority(10) @llm_ffn_project_f32_shared_router_bulk(%rows: index, %hidden: index, %count: buffer, %input: buffer, %router: view<1x[%hidden]xf32>, %output: buffer) where [eq(%rows, 512), eq(%hidden, 2048)] {
+template.def<@llm.ffn.project_f32_shared_router> priority(10) @llm_ffn_project_f32_shared_router_bulk(%rows: index, %hidden: index, %count: buffer, %input: buffer, %router: view<1x[%hidden]xf32>, %output: buffer) where [range(%rows, 128, 512), multiple_of(%rows, 8), range(%hidden, 128, 8192), multiple_of(%hidden, 128)] {
   kernel.launch @llm.projection.f32_scalar_bulk[%rows](%rows, %hidden, %count, %input, %router, %output) : [index](index, index, buffer, buffer, view<1x[%hidden]xf32>, buffer)
   template.return
 }
 
-kernel.decl @loom_port.qwen35moe.shared_gate_h2048() launch(%count: buffer, %input: buffer, %weight: buffer, %output: buffer)
+kernel.decl @loom_port.qwen35moe.shared_gate_ordered() launch(%hidden: index, %count: buffer, %input: buffer, %weight: buffer, %output: buffer)
 
-template.def<@llm.ffn.project_f32_shared_router> priority(10) @llm_ffn_project_f32_shared_router_h2048_singleton(%rows: index, %hidden: index, %count: buffer, %input: buffer, %router: view<1x[%hidden]xf32>, %output: buffer) where [eq(%rows, 1), eq(%hidden, 2048)] {
-  kernel.launch @loom_port.qwen35moe.shared_gate_h2048(%count, %input, %router, %output) : (buffer, buffer, view<1x[%hidden]xf32>, buffer)
+template.def<@llm.ffn.project_f32_shared_router> priority(10) @llm_ffn_project_f32_shared_router_ordered_singleton(%rows: index, %hidden: index, %count: buffer, %input: buffer, %router: view<1x[%hidden]xf32>, %output: buffer) where [eq(%rows, 1), range(%hidden, 1024, 4096), multiple_of(%hidden, 16)] {
+  kernel.launch @loom_port.qwen35moe.shared_gate_ordered(%hidden, %count, %input, %router, %output) : (index, buffer, buffer, view<1x[%hidden]xf32>, buffer)
   template.return
 }
 

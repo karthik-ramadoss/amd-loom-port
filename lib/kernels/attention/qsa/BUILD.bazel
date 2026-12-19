@@ -8,6 +8,8 @@ filegroup(
     name = "sources",
     srcs = glob(["*.loom"]) + [
         "//lib/kernels/attention:partial_state.loom",
+        "//lib/kernels/attention:sparse_tiles.loom",
+        "//lib/kernels/elementwise:portable_arithmetic.loom",
         "//lib/kernels/epoch:recurrent_counts.loom",
     ],
 )

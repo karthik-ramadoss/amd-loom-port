@@ -42,20 +42,8 @@ kernel.def @llm.projection.bf16_rows_kernel(%rows0: index) {
   kernel.return
 }
 
-template.def<@llm.projection.unquantized_rows> device @llm_projection_unquantized_rows(%half_weights: i1, %bf16_weights: i1, %input_width0: index, %output_width0: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
-  %input_width = index.assume %input_width0 [range(%input_width0, 1, 32768)] : index
-  %output_width = index.assume %output_width0 [range(%output_width0, 1, 262208)] : index
-  %rows0 = kernel.workgroup.count<x> : index
-  %rows = index.assume %rows0 [range(%rows0, 1, 512)] : index
-  %row0 = kernel.workgroup.id<x> : index
-  %row = index.assume %row0 [range(%row0, 0, 511), lt(%row0, %rows)] : index
-  %thread = kernel.workitem.id<x> : index
-  %zero = index.constant 0 : index
-  %one = index.constant 1 : index
-  %step = index.constant 256 : index
-  %origin = index.constant 0 : offset
+func.def inline @llm.projection.raw_row_active(%row: index, %rows: index, %fixed_count: i32, %count_origin: offset, %count: buffer) -> (i1) {
   %zero32 = scalar.constant 0 : i32
-  %zero_f = scalar.constant 0.0 : f32
   %fixed = scalar.cmpi sge, %fixed_count, %zero32 : i32
   %n32 = scf.if %fixed -> (i32) {
     scf.yield %fixed_count : i32
@@ -70,6 +58,23 @@ template.def<@llm.projection.unquantized_rows> device @llm_projection_unquantize
   %inside = index.cmp ult, %row, %n : index
   %valid = scalar.andi %positive, %fits : i1
   %active = scalar.andi %valid, %inside : i1
+  func.return %active : i1
+}
+
+template.def<@llm.projection.unquantized_rows> device @llm_projection_unquantized_rows(%half_weights: i1, %bf16_weights: i1, %input_width0: index, %output_width0: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %input_width = index.assume %input_width0 [range(%input_width0, 1, 32768)] : index
+  %output_width = index.assume %output_width0 [range(%output_width0, 1, 262208)] : index
+  %rows0 = kernel.workgroup.count<x> : index
+  %rows = index.assume %rows0 [range(%rows0, 1, 512)] : index
+  %row0 = kernel.workgroup.id<x> : index
+  %row = index.assume %row0 [range(%row0, 0, 511), lt(%row0, %rows)] : index
+  %thread = kernel.workitem.id<x> : index
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %step = index.constant 256 : index
+  %origin = index.constant 0 : offset
+  %zero_f = scalar.constant 0.0 : f32
+  %active = func.call @llm.projection.raw_row_active(%row, %rows, %fixed_count, %count_origin, %count) : (index, index, i32, offset, buffer) -> (i1)
   %input_noalias, %weight_noalias, %output_noalias = buffer.assume.noalias %input, %weight, %output : buffer, buffer, buffer
   %x = buffer.view %input_noalias[%origin] : buffer -> view<[%rows]x[%input_width]xf32>
   %y = buffer.view %output_noalias[%origin] : buffer -> view<[%rows]x[%output_width]xf32>
@@ -171,7 +176,7 @@ func.def pure inline @llm.projection.raw_singleton_groups(%columns: index) -> (i
 template.decl @llm.projection.raw_singleton_body(%f16: i1, %bf16: i1, %input_width: index, %output_width: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %input: buffer, %weight: buffer, %output: buffer)
 
 kernel.def target(@llm.platform.target.tuned_wave32) @llm.projection.raw_singleton(%columns: index) {
-  %N = index.assume %columns [range(%columns, 256, 262208)] : index
+  %N = index.assume %columns [range(%columns, 1, 262208)] : index
   %one = index.constant 1 : index
   %wave = index.constant 32 : index
   %groups = func.call pure @llm.projection.raw_singleton_groups(%N) : (index) -> (index)
@@ -200,7 +205,7 @@ template.def<@llm.projection.raw_singleton_body> device @llm_projection_raw_sing
   %N = index.assume %output_width [range(%output_width, 1, 262208)] : index
   %tile = func.call pure @llm.projection.raw_singleton_tile(%N) : (index) -> (index)
   %group0 = kernel.workgroup.id<x> : index
-  %group = index.assume %group0 [range(%group0, 0, 32778)] : index
+  %group = index.assume %group0 [range(%group0, 0, 262207)] : index
   %lane0 = kernel.workitem.id<x> : index
   %lane = index.assume %lane0 [range(%lane0, 0, 31)] : index
   %first = index.mul %group, %tile : index
@@ -232,7 +237,13 @@ template.def<@llm.projection.raw_singleton_body> device @llm_projection_raw_sing
       %wide_min_n = index.constant 65536 : index
       %wide = index.cmp uge, %N, %wide_min_n : index
       %wide_bf16 = scalar.andi %wide, %bf16 : i1
-      %packetized = scalar.ori %wide_bf16, %f16 : i1
+      %narrow_limit = index.constant 256 : index
+      %narrow = index.cmp ult, %N, %narrow_limit : index
+      %false = scalar.constant false : i1
+      %f32 = scalar.cmpi eq, %bf16, %false : i1
+      %narrow_f32 = scalar.andi %narrow, %f32 : i1
+      %packed_half = scalar.ori %wide_bf16, %f16 : i1
+      %packetized = scalar.ori %packed_half, %narrow_f32 : i1
       %sum = scf.if %packetized -> (f32) {
         %packet = index.constant 8 : index
         %dot = scf.for %k = [%zero to %K step %packet](%acc = %zero_f : f32) -> (f32) {
@@ -243,10 +254,17 @@ template.def<@llm.projection.raw_singleton_body> device @llm_projection_raw_sing
             %extended = vector.extf %b : vector<8xbf16> to vector<8xf32>
             scf.yield %extended : vector<8xf32>
           } else {
-            %w = buffer.view %weights[%origin] : buffer -> view<[%N]x[%K]xf16>
-            %b = vector.load %w[%column, %k] : view<[%N]x[%K]xf16> -> vector<8xf16>
-            %extended = vector.extf %b : vector<8xf16> to vector<8xf32>
-            scf.yield %extended : vector<8xf32>
+            %raw = scf.if %f16 -> (vector<8xf32>) {
+              %w = buffer.view %weights[%origin] : buffer -> view<[%N]x[%K]xf16>
+              %b = vector.load %w[%column, %k] : view<[%N]x[%K]xf16> -> vector<8xf16>
+              %extended = vector.extf %b : vector<8xf16> to vector<8xf32>
+              scf.yield %extended : vector<8xf32>
+            } else {
+              %w = buffer.view %weights[%origin] : buffer -> view<[%N]x[%K]xf32>
+              %b = vector.load %w[%column, %k] : view<[%N]x[%K]xf32> -> vector<8xf32>
+              scf.yield %b : vector<8xf32>
+            }
+            scf.yield %raw : vector<8xf32>
           }
           %products = vector.mulf %a, %values : vector<8xf32>
           // Keep F32 accumulation in the original ascending K order.
@@ -275,12 +293,237 @@ template.def<@llm.projection.raw_singleton_body> device @llm_projection_raw_sing
   template.return
 }
 
+config.def @llm.platform.projection.cooperative_raw_singleton = 0 : %mode: index where [range(%mode, 0, 1)]
+
+target.decl @llm.platform.target.wave32
+
+// Narrow outputs use one subgroup per workgroup to spread the columns
+// across more compute units. Wider outputs group four independent columns.
+func.def pure inline @llm.projection.raw_decode_column_tile(%columns: index) -> (index) {
+  %threshold = index.constant 128 : index
+  %one = index.constant 1 : index
+  %four = index.constant 4 : index
+  %narrow = index.cmp ult, %columns, %threshold : index
+  %tile = scf.select %narrow, %one, %four : index
+  func.return %tile : index
+}
+
+// Narrow BF16 projections can feed routing or recurrent state. Stage the
+// products across the workgroup and fold them in the scalar kernel's K order.
+template.decl @llm.projection.raw_bf16_ordered(%row: index, %rows: index, %K: index, %N: index, %column: index, %active: i1, %input: buffer, %weight: buffer, %output: buffer)
+
+template.def<@llm.projection.raw_bf16_ordered> device @llm_projection_raw_bf16_ordered(%row: index, %rows: index, %K: index, %N: index, %column: index, %active: i1, %input: buffer, %weight: buffer, %output: buffer) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %packet = index.constant 8 : index
+  %tile = index.constant 1024 : index
+  %origin = index.constant 0 : offset
+  %bytes = index.constant 4096 : offset
+  %zero_f = scalar.constant 0.0 : f32
+  %allocation = buffer.alloca<workgroup> align(16) %bytes : buffer
+  %products = buffer.view %allocation[%origin] : buffer -> view<1024xf32>
+  %thread0 = kernel.workitem.id<x> : index
+  %thread = index.assume %thread0 [range(%thread0, 0, 127)] : index
+  %local = index.mul %thread, %packet : index
+  %leader = index.cmp eq, %thread, %zero : index
+  %a0, %w0, %y0 = buffer.assume.noalias %input, %weight, %output : buffer, buffer, buffer
+  %sum = scf.if %active -> (f32) {
+    %words = index.constant 4 : offset
+    %stride = index.scale %K, %words : index, offset -> offset
+    %base = index.scale %row, %stride : index, offset -> offset
+    %a = buffer.view %a0[%base] : buffer -> view<[%K]xf32>
+    %w = buffer.view %w0[%origin] : buffer -> view<[%N]x[%K]xi16>
+    %last_packet = index.sub %K, %packet : index
+    %dot = scf.for %start = [%zero to %K step %tile](%acc = %zero_f : f32) -> (f32) {
+      %k0 = index.add %start, %local : index
+      %valid_packet = index.cmp ule, %k0, %last_packet : index
+      scf.if %valid_packet {
+        %k = index.assume %k0 [le(%k0, %last_packet), multiple_of(%k0, 8)] : index
+        %x = vector.load %a[%k] : view<[%K]xf32> -> vector<8xf32>
+        %bits = vector.load %w[%column, %k] : view<[%N]x[%K]xi16> -> vector<8xi16>
+        %wide = vector.extui %bits : vector<8xi16> to vector<8xi32>
+        %shift = vector.splati 16 : vector<8xi32>
+        %high = vector.shli %wide, %shift : vector<8xi32>
+        %b = vector.bitcast %high : vector<8xi32> to vector<8xf32>
+        %product = vector.mulf %x, %b : vector<8xf32>
+        %offset = index.assume %local [range(%local, 0, 1016), multiple_of(%local, 8)] : index
+        vector.store %product, %products[%offset] : vector<8xf32>, view<1024xf32>
+      }
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      %next = scf.if %leader -> (f32) {
+        %left = index.sub %K, %start : index
+        %count = index.min %left, %tile : index
+        %fold = scf.for %i0 = [%zero to %count step %packet](%ordered = %acc : f32) -> (f32) {
+          %i = index.assume %i0 [range(%i0, 0, 1016), multiple_of(%i0, 8)] : index
+          %v = vector.load %products[%i] : view<1024xf32> -> vector<8xf32>
+          %packet_sum = scf.for %j = [%zero to %packet step %one](%partial = %ordered : f32) -> (f32) unroll schedule(linear) {
+            %term = vector.extract %v[%j] : vector<8xf32> -> f32
+            %total = scalar.addf %partial, %term : f32
+            scf.yield %total : f32
+          }
+          scf.yield %packet_sum : f32
+        }
+        scf.yield %fold : f32
+      } else {
+        scf.yield %zero_f : f32
+      }
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      scf.yield %next : f32
+    }
+    scf.yield %dot : f32
+  } else {
+    scf.yield %zero_f : f32
+  }
+  scf.if %leader {
+    %y = buffer.view %y0[%origin] : buffer -> view<[%rows]x[%N]xf32>
+    view.store %sum, %y[%row, %column] : f32, view<[%rows]x[%N]xf32>
+  }
+  template.return
+}
+
+// Each subgroup streams one weight row and reduces its lane-local F32 sums.
+kernel.def target(@llm.platform.target.wave32) @llm.projection.raw_decode_rows(%rows: index, %columns: index) {
+  %one = index.constant 1 : index
+  %tile0 = func.call pure @llm.projection.raw_decode_column_tile(%columns) : (index) -> (index)
+  %tile = index.assume %tile0 [range(%tile0, 1, 4)] : index
+  %threads = index.constant 128 : index
+  %tail = index.sub %tile, %one : index
+  %rounded = index.add %columns, %tail : index
+  %groups = index.div %rounded, %tile : index
+  kernel.launch.config workgroups(%groups, %rows, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%tag: index, %rows_arg: index, %width: index, %columns: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %rows = index.assume %rows_arg [range(%rows_arg, 1, 4)] : index
+  %K = index.assume %width [range(%width, 64, 32768)] : index
+  %N = index.assume %columns [range(%columns, 8, 262208)] : index
+  %origin = index.constant 0 : offset
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %tile = func.call pure @llm.projection.raw_decode_column_tile(%N) : (index) -> (index)
+  %packet = index.constant 8 : index
+  %bf16_tag = index.constant 30 : index
+  %bf16 = index.cmp eq, %tag, %bf16_tag : index
+  %f16 = index.cmp eq, %tag, %one : index
+  %wave = target.subgroup.size : index
+  %lane = kernel.subgroup.lane.id : index
+  %subgroup = kernel.subgroup.id : index
+  %group = kernel.workgroup.id<x> : index
+  %row0 = kernel.workgroup.id<y> : index
+  %row = index.assume %row0 [lt(%row0, %rows)] : index
+  %active = func.call @llm.projection.raw_row_active(%row, %rows, %fixed_count, %count_origin, %count) : (index, index, i32, offset, buffer) -> (i1)
+  %narrow = index.cmp eq, %tile, %one : index
+  %remainder = index.rem %K, %packet : index
+  %aligned_k = index.cmp eq, %remainder, %zero : index
+  %bf16_narrow = scalar.andi %bf16, %narrow : i1
+  %ordered = scalar.andi %bf16_narrow, %aligned_k : i1
+  scf.if %ordered {
+    %column = index.assume %group [lt(%group, %N)] : index
+    %aligned_width = index.assume %K [multiple_of(%K, 8)] : index
+    template.apply<@llm.projection.raw_bf16_ordered>(%row, %rows, %aligned_width, %N, %column, %active, %input, %weight, %output) : (index, index, index, index, index, i1, buffer, buffer, buffer)
+  } else {
+    %column0 = index.madd %group, %tile, %subgroup : index
+    %in_tile = index.cmp ult, %subgroup, %tile : index
+    %in_columns = index.cmp ult, %column0, %N : index
+    %inside = scalar.andi %in_tile, %in_columns : i1
+    scf.if %inside {
+      %column = index.assume %column0 [lt(%column0, %N)] : index
+      %x0, %w0, %y0 = buffer.assume.noalias %input, %weight, %output : buffer, buffer, buffer
+      %zero_f = scalar.constant 0.0 : f32
+      %partial = scf.if %active -> (f32) {
+        %words = index.constant 4 : offset
+        %stride_bytes = index.scale %K, %words : index, offset -> offset
+        %base = index.scale %row, %stride_bytes : index, offset -> offset
+        %x = buffer.view %x0[%base] : buffer -> view<[%K]xf32>
+        %tail = index.rem %K, %packet : index
+        %aligned = index.cmp eq, %tail, %zero : index
+        %dot = scf.if %aligned -> (f32) {
+          %start = index.mul %lane, %packet : index
+          %step = index.mul %wave, %packet : index
+          %last = index.sub %K, %packet : index
+          %zero_v = vector.splatf 0.0 : vector<8xf32>
+          %sums = scf.for %k0 = [%start to %K step %step](%acc = %zero_v : vector<8xf32>) -> (vector<8xf32>) {
+            %k = index.assume %k0 [le(%k0, %last), multiple_of(%k0, 8)] : index
+            %a = vector.load %x[%k] : view<[%K]xf32> -> vector<8xf32>
+            %b = scf.if %bf16 -> (vector<8xf32>) {
+              %w = buffer.view %w0[%origin] : buffer -> view<[%N]x[%K]xi16>
+              %bits = vector.load %w[%column, %k] : view<[%N]x[%K]xi16> -> vector<8xi16>
+              %extended = vector.extui %bits : vector<8xi16> to vector<8xi32>
+              %shift = vector.splati 16 : vector<8xi32>
+              %high = vector.shli %extended, %shift : vector<8xi32>
+              %value = vector.bitcast %high : vector<8xi32> to vector<8xf32>
+              scf.yield %value : vector<8xf32>
+            } else {
+              %value = scf.if %f16 -> (vector<8xf32>) {
+                %w = buffer.view %w0[%origin] : buffer -> view<[%N]x[%K]xf16>
+                %half = vector.load %w[%column, %k] : view<[%N]x[%K]xf16> -> vector<8xf16>
+                %wide = vector.extf %half : vector<8xf16> to vector<8xf32>
+                scf.yield %wide : vector<8xf32>
+              } else {
+                %w = buffer.view %w0[%origin] : buffer -> view<[%N]x[%K]xf32>
+                %raw = vector.load %w[%column, %k] : view<[%N]x[%K]xf32> -> vector<8xf32>
+                scf.yield %raw : vector<8xf32>
+              }
+              scf.yield %value : vector<8xf32>
+            }
+            %product = vector.mulf %a, %b : vector<8xf32>
+            %next = vector.addf %acc, %product : vector<8xf32>
+            scf.yield %next : vector<8xf32>
+          }
+          %local = vector.reduce<addf> %sums, %zero_f : vector<8xf32>, f32
+          scf.yield %local : f32
+        } else {
+          // Ragged rows can start at unaligned addresses. Keep the same
+          // subgroup ownership without issuing partial vector loads.
+          %sum = scf.for %k0 = [%lane to %K step %wave](%acc = %zero_f : f32) -> (f32) {
+            %k = index.assume %k0 [lt(%k0, %K)] : index
+            %product = template.apply<@llm.projection.raw_singleton_product>(%f16, %bf16, %K, %N, %column, %k, %x, %w0) : (i1, i1, index, index, index, index, view<[%K]xf32>, buffer) -> (f32)
+            %next = scalar.addf %acc, %product : f32
+            scf.yield %next : f32
+          }
+          scf.yield %sum : f32
+        }
+        scf.yield %dot : f32
+      } else {
+        scf.yield %zero_f : f32
+      }
+      %total = kernel.subgroup.reduce<addf> %partial : f32
+      %first = index.cmp eq, %lane, %zero : index
+      scf.if %first {
+        %y = buffer.view %y0[%origin] : buffer -> view<[%rows]x[%N]xf32>
+        view.store %total, %y[%row, %column] : f32, view<[%rows]x[%N]xf32>
+      }
+    }
+  }
+  kernel.return
+}
+
+func.def pure inline @llm.projection.raw_decode_eligible(%rows: index, %K: index, %N: index) -> (i1) {
+  %zero = index.constant 0 : index
+  %four = index.constant 4 : index
+  %min_k = index.constant 64 : index
+  %min_n = index.constant 8 : index
+  %mode = config.get @llm.platform.projection.cooperative_raw_singleton : index
+  %enabled = index.cmp ne, %mode, %zero : index
+  %small = index.cmp ule, %rows, %four : index
+  %k_ok = index.cmp uge, %K, %min_k : index
+  %n_ok = index.cmp uge, %N, %min_n : index
+  %wide = scalar.andi %k_ok, %n_ok : i1
+  %shape = scalar.andi %small, %wide : i1
+  %parallel = scalar.andi %enabled, %shape : i1
+  func.return %parallel : i1
+}
+
 template.decl @llm.projection.f32_view_rows(%rows: index, %input_width: index, %output_width: index, %count: view<3xi32>, %input: view<[%rows]x[%input_width]xf32>, %weight: view<[%output_width]x[%input_width]xf32>, %output: buffer)
 
 template.def<@llm.projection.f32_view_rows> @llm_projection_f32_view_rows(%rows: index, %input_width: index, %output_width: index, %count: view<3xi32>, %input: view<[%rows]x[%input_width]xf32>, %weight: view<[%output_width]x[%input_width]xf32>, %output: buffer) where [range(%rows, 1, 512), range(%input_width, 1, 32768), range(%output_width, 1, 32768)] {
   %dynamic = scalar.constant -1 : i32
   %origin = index.constant 0 : offset
-  kernel.launch @llm.projection.f32_rows_kernel[%rows](%input_width, %output_width, %dynamic, %origin, %count, %input, %weight, %output) : [index](index, index, i32, offset, view<3xi32>, view<[%rows]x[%input_width]xf32>, view<[%output_width]x[%input_width]xf32>, buffer)
+  %tag = index.constant 0 : index
+  %parallel = func.call pure @llm.projection.raw_decode_eligible(%rows, %input_width, %output_width) : (index, index, index) -> (i1)
+  scf.if %parallel {
+    kernel.launch @llm.projection.raw_decode_rows[%rows, %output_width](%tag, %rows, %input_width, %output_width, %dynamic, %origin, %count, %input, %weight, %output) : [index, index](index, index, index, index, i32, offset, view<3xi32>, view<[%rows]x[%input_width]xf32>, view<[%output_width]x[%input_width]xf32>, buffer)
+  } else {
+    kernel.launch @llm.projection.f32_rows_kernel[%rows](%input_width, %output_width, %dynamic, %origin, %count, %input, %weight, %output) : [index](index, index, i32, offset, view<3xi32>, view<[%rows]x[%input_width]xf32>, view<[%output_width]x[%input_width]xf32>, buffer)
+  }
   template.return
 }
 

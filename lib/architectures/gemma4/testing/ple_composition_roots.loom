@@ -44,7 +44,32 @@ func.decl pure @loom_port.config.layer_ple(%layer: index) -> (index, index, inde
 
 kernel.decl @gemma4_ple_combine(%C: index, %L: index) launch(%C0: index, %L0: index, %eps: f32, %ps: f32, %es: f32, %cs: f32, %count: buffer, %projected: buffer, %embedded: buffer, %gamma: buffer, %output: buffer)
 
-kernel.decl @gemma4_ple_slice(%C: index, %L: index) launch(%C0: index, %L0: index, %layer: index, %count: buffer, %ple: buffer, %output: buffer)
+kernel.def @gemma4_ple_slice(%C: index, %L: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%C, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%C0: index, %L0: index, %layer0: index, %count: buffer, %ple: buffer, %output: buffer) {
+  %C = index.assume %C0 [range(%C0, 1, 512)] : index
+  %L = index.assume %L0 [range(%L0, 1, 256)] : index
+  %layer = index.assume %layer0 [range(%layer0, 0, 255), lt(%layer0, %L)] : index
+  %r0 = kernel.workgroup.id<x> : index
+  %r = index.assume %r0 [lt(%r0, %C)] : index
+  %j0 = kernel.workitem.id<x> : index
+  %j = index.assume %j0 [range(%j0, 0, 255)] : index
+  %zero = index.constant 0 : offset
+  %out = buffer.view %output[%zero] : buffer -> view<[%C]x256xf32>
+  %active = func.call @llm.decoder.active_row(%r, %C, %count) : (index, index, buffer) -> (i1)
+  %value = scf.if %active -> (f32) {
+    %pv = buffer.view %ple[%zero] : buffer -> view<[%C]x[%L]x256xf32>
+    %v = view.load %pv[%r, %layer, %j] : view<[%C]x[%L]x256xf32> -> f32
+    scf.yield %v : f32
+  } else {
+    %z = scalar.constant 0.0 : f32
+    scf.yield %z : f32
+  }
+  view.store %value, %out[%r, %j] : f32, view<[%C]x256xf32>
+  kernel.return
+}
 
 config.decl @loom_port.serving.token_capacity : index
 

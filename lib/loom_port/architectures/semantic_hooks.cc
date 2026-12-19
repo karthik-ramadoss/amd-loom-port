@@ -274,7 +274,6 @@ bool EmitPaddedDecoderFacts(Producer &p, const model::ModelDescriptor &m,
   }
   EmitDecoderRootFacts(p, m, s, spec, embedding);
   EmitDecoderStateFacts(p, m, s, layout, m.layers.size(), M, base);
-  p.Real("loom_port.model.embedding_scale", float(std::sqrt(double(E))));
   for (const auto &fact : std::vector<std::pair<const char *, uint64_t>>{
            {"padded_kv_width", M},
            {"cache_bytes", cache.arena_end},
@@ -591,6 +590,10 @@ bool EmitGatedDeltaFacts(Producer &p, const model::ModelDescriptor &m,
   uint64_t plane_token_bytes, all_token_bytes, capacity_bytes, private_stride,
       arena_bytes;
   const auto plane_count = 2 * attention_count;
+  // Standalone Qwen maps signed i32 page IDs to byte offsets. Give elastic
+  // sizing the full 17-bit physical page range used by its numerical paths.
+  if (!o.dflash)
+    p.pool_capacity_limit = Producer::kWidePoolCapacityLimit;
   if (!ComputeRecurrentSizes(m.ssm->convolution_kernel, QKV, D, W, &recurrent,
                              nullptr) ||
       !Sum(recurrent.convolution_history_bytes, recurrent.recurrent_state_bytes,
@@ -599,7 +602,7 @@ bool EmitGatedDeltaFacts(Producer &p, const model::ModelDescriptor &m,
       !Product(KH, H, &plane_token_bytes) ||
       !Product(2, plane_token_bytes, &plane_token_bytes) ||
       !Product(plane_count, plane_token_bytes, &all_token_bytes) ||
-      !Product(all_token_bytes, 4194304, &capacity_bytes) ||
+      !Product(all_token_bytes, p.pool_capacity_limit, &capacity_bytes) ||
       !Sum(state_bytes, 256 + 2048 + 256, &private_stride) ||
       !Sum(private_stride, capacity_bytes, &arena_bytes))
     return Fail(error, "overflowing Qwen state or cache allocation");
@@ -651,6 +654,7 @@ bool EmitGatedDeltaFacts(Producer &p, const model::ModelDescriptor &m,
   p.Index("qwen.model.kv_row_bytes", plane_token_bytes * 2);
   p.Index("qwen.model.target_kv_planes", plane_count);
   p.Index("qwen.model.target_kv_token_bytes", all_token_bytes);
+  p.Index("qwen.model.max_pool_capacity", p.pool_capacity_limit);
   p.Index("qwen.model.head_gate_size", 2 * H);
   p.Index("qwen.model.hidden_q8_row_bytes", E / 128 * 144);
   p.Index("qwen.model.hidden_q8_depth4_bytes", 4 * E / 128 * 144);
@@ -889,10 +893,8 @@ bool EmitLoopFacts(Producer &p, const model::ModelDescriptor &m,
       m.key_head_width != 128 || m.value_head_width != 128 || m.rope.width ||
       m.rope.scaling_kind != "none" || !PositiveF32(m.rms_epsilon) || m.ssm ||
       m.short_convolution || m.low_rank_attention || m.vision_language ||
-      m.decision || m.output_tied_to_embedding || !s.token_capacity ||
-      s.token_capacity > 512 || s.context_capacity < s.token_capacity ||
-      s.context_capacity > spec.context_limit)
-    return Fail(error, "unsupported Inkling numerical profile or capacities");
+      m.decision || m.output_tied_to_embedding)
+    return Fail(error, "unsupported Inkling numerical profile");
   const auto &f = *m.inkling2;
   const auto &e = *m.routed_experts;
   if (f.padded_vocabulary_size < 256 ||

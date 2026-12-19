@@ -1,5 +1,11 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
+config.decl @llm.platform.attention.portable_fused_prepare : index
+
+config.def @llm.platform.attention.fused_factor_rope_decode = 0 : index
+
+kernel.decl @llm.attention.qk_rope_store_h256(%rows0: index, %qh0$65: index, %kh0$66: index, %mode0: index) launch(%mode: index, %qh0$69: index, %kh0$70: index, %capacity0: index, %pool0: index, %pairs: index, %step: f32, %epsilon: f32, %factor: f32, %low: f32, %high: f32, %amplitude: f32, %original: index, %scale: f32, %stride: offset, %key_origin: offset, %value_origin: offset, %control_origin: offset, %map_origin: offset, %count: buffer, %epoch: buffer, %map: buffer, %q: buffer, %k: buffer, %v: buffer, %q_parameter: buffer, %k_parameter: buffer, %v_bias: buffer, %query: buffer, %cache: buffer)
+
 template.decl @llm.attention.f32_workspace(%rows: index, %qwidth: index, %kv: index, %word: offset) -> (buffer, buffer, buffer, buffer, buffer, buffer)
 
 template.decl @llm.projection.policy_qkv(%profile: index, %rows: index, %hidden: index, %q_size: index, %kv: index, %q_tag: index, %k_tag: index, %v_tag: index, %q_bytes: index, %k_bytes: index, %v_bytes: index, %count: buffer, %normalized: buffer, %q_weight: view<[%q_bytes]xi8>, %k_weight: view<[%k_bytes]xi8>, %v_weight: view<[%v_bytes]xi8>, %q: buffer, %k: buffer, %v: buffer)
@@ -8,7 +14,7 @@ template.decl @llm.projection.policy_rows(%profile: index, %rows: index, %input_
 
 kernel.decl @gemma3_rmsnorm_active_f32(%rows$24: index) launch(%rows$25: index, %begin: index, %origin: offset, %count: buffer, %input: buffer, %gamma: buffer, %output: buffer)
 
-kernel.decl @gemma3_residual(%rows: index) launch(%count: buffer, %source: buffer, %residual: buffer)
+template.decl @llm.gemma.add_branch(%rows: index, %width: index, %normalized: i1, %count: buffer, %input: buffer, %gamma: view<[%width]xf32>, %residual: buffer)
 
 func.decl pure @loom_port.config.layer_window(%layer: index) -> (index, index)
 
@@ -62,16 +68,6 @@ template.def<@llm.gemma.attention> @llm_gemma_attention(%layer: index, %phase: i
   %projected = buffer.alloca<global> align(256) %projected_bytes : buffer
   template.apply<@llm.projection.policy_qkv>(%policy, %rows, %hidden, %qwidth, %kv, %qt, %kt, %vt, %qb, %kb, %vb, %count, %normalized, %qw, %kw, %vw, %q, %k, %v) : (index, index, index, index, index, index, index, index, index, index, index, buffer, buffer, view<[%qb]xi8>, view<[%kb]xi8>, view<[%vb]xi8>, buffer, buffer, buffer)
   %unit = scalar.constant 1.0 : f32
-  scf.if %head_norm {
-    %qnorm = command.parameter %parameters, "blk.{}.attn_q_norm.weight"[%layer] : view<[%h]xf32>
-    %knorm = command.parameter %parameters, "blk.{}.attn_k_norm.weight"[%layer] : view<[%h]xf32>
-    kernel.launch @gemma3_prepare_qk[%rows, %qh](%layer, %control_origin, %control, %q, %qnorm, %query) : [index, index](index, offset, buffer, buffer, view<[%h]xf32>, buffer)
-    kernel.launch @gemma3_prepare_qk[%rows, %kh](%layer, %control_origin, %control, %k, %knorm, %rotated_key) : [index, index](index, offset, buffer, buffer, view<[%h]xf32>, buffer)
-  } else {
-    kernel.launch @llm.gemma.prepare_plain_qk[%rows, %qh](%query_scale, %layer, %control_origin, %control, %q, %query) : [index, index](f32, index, offset, buffer, buffer, buffer)
-    kernel.launch @llm.gemma.prepare_plain_qk[%rows, %kh](%unit, %layer, %control_origin, %control, %k, %rotated_key) : [index, index](f32, index, offset, buffer, buffer, buffer)
-  }
-  kernel.launch @gemma3_publish_kv[%rows](%layer, %cache_base, %control_origin, %map_origin, %control, %map, %rotated_key, %v, %cache) : [index](index, offset, offset, offset, buffer, buffer, buffer, buffer, buffer)
   %capacity = config.get @loom_port.attention.cache_capacity : index
   %pool = config.get @loom_port.attention.pool_capacity : index
   %attention_scale = config.get @loom_port.model.attention_scale : f32
@@ -90,9 +86,72 @@ template.def<@llm.gemma.attention> @llm_gemma_attention(%layer: index, %phase: i
   %value_add = index.scale %value_plane, %plane_stride : index, offset -> offset
   %key_origin = index.add %cache_base, %key_add : offset
   %value_origin = index.add %cache_base, %value_add : offset
+  %head_width = index.constant 256 : index
+  %singleton = index.cmp eq, %rows, %one_layer : index
+  %width_ok = index.cmp eq, %h, %head_width : index
+  %capability = config.get @llm.platform.attention.fused_factor_rope_decode : index
+  %enabled = index.cmp ne, %capability, %z : index
+  %normalized_h256 = scalar.andi %head_norm, %width_ok : i1
+  %decode = scalar.andi %enabled, %singleton : i1
+  %fused_decode = scalar.andi %decode, %normalized_h256 : i1
+  %setting = config.get @llm.platform.attention.portable_fused_prepare : index
+  %portable = index.cmp ne, %setting, %z : index
+  %fused_portable = scalar.andi %portable, %width_ok : i1
+  %fused = scalar.ori %fused_decode, %fused_portable : i1
+  scf.if %fused {
+    %rms_mode = index.constant 12 : index
+    %plain_mode = index.constant 13 : index
+    %mode = scf.select %head_norm, %rms_mode, %plain_mode : index
+    %pairs = index.constant 128 : index
+    %is_local = index.cmp ne, %local, %z : index
+    %local_step = config.get @loom_port.model.rope_log_step_local : f32
+    %global_step = config.get @loom_port.model.rope_log_step_global : f32
+    %step = scf.select %is_local, %local_step, %global_step : f32
+    %global_factor = config.get @loom_port.model.rope_factor_global : f32
+    %factor = scf.select %is_local, %unit, %global_factor : f32
+    %epsilon = config.get @loom_port.model.rms_epsilon : f32
+    %qnorm, %knorm = scf.if %head_norm -> (view<[%h]xf32>, view<[%h]xf32>) {
+      %qweight = command.parameter %parameters, "blk.{}.attn_q_norm.weight"[%layer] : view<[%h]xf32>
+      %kweight = command.parameter %parameters, "blk.{}.attn_k_norm.weight"[%layer] : view<[%h]xf32>
+      scf.yield %qweight, %kweight : view<[%h]xf32>, view<[%h]xf32>
+    } else {
+      %q_unused = buffer.view %q[%origin] : buffer -> view<[%h]xf32>
+      %k_unused = buffer.view %k[%origin] : buffer -> view<[%h]xf32>
+      scf.yield %q_unused, %k_unused : view<[%h]xf32>, view<[%h]xf32>
+    }
+    kernel.launch @llm.attention.qk_rope_store_h256[%rows, %qh, %kh, %mode](%mode, %qh, %kh, %capacity, %pool, %pairs, %step, %epsilon, %factor, %unit, %unit, %unit, %z, %query_scale, %row_stride, %key_origin, %value_origin, %control_origin, %map_origin, %count, %control, %map, %q, %k, %v, %qnorm, %knorm, %v, %query, %cache) : [index, index, index, index](index, index, index, index, index, index, f32, f32, f32, f32, f32, f32, index, f32, offset, offset, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, view<[%h]xf32>, view<[%h]xf32>, buffer, buffer, buffer)
+  } else {
+    scf.if %head_norm {
+      %qnorm = command.parameter %parameters, "blk.{}.attn_q_norm.weight"[%layer] : view<[%h]xf32>
+      %knorm = command.parameter %parameters, "blk.{}.attn_k_norm.weight"[%layer] : view<[%h]xf32>
+      kernel.launch @gemma3_prepare_qk[%rows, %qh](%layer, %control_origin, %control, %q, %qnorm, %query) : [index, index](index, offset, buffer, buffer, view<[%h]xf32>, buffer)
+      kernel.launch @gemma3_prepare_qk[%rows, %kh](%layer, %control_origin, %control, %k, %knorm, %rotated_key) : [index, index](index, offset, buffer, buffer, view<[%h]xf32>, buffer)
+    } else {
+      kernel.launch @llm.gemma.prepare_plain_qk[%rows, %qh](%query_scale, %layer, %control_origin, %control, %q, %query) : [index, index](f32, index, offset, buffer, buffer, buffer)
+      kernel.launch @llm.gemma.prepare_plain_qk[%rows, %kh](%unit, %layer, %control_origin, %control, %k, %rotated_key) : [index, index](f32, index, offset, buffer, buffer, buffer)
+    }
+    kernel.launch @gemma3_publish_kv[%rows](%layer, %cache_base, %control_origin, %map_origin, %control, %map, %rotated_key, %v, %cache) : [index](index, offset, offset, offset, buffer, buffer, buffer, buffer, buffer)
+  }
+  %scale = scf.select %head_norm, %attention_scale, %unit : f32
+  template.apply<@llm.attention.attend_gemma_rows>(%h, %rows, %qh, %kh, %capacity, %window, %pool, %scale, %cap, %row_stride, %key_origin, %value_origin, %map_origin, %control_origin, %origin, %control, %map, %query, %cache, %attended) : (index, index, index, index, index, index, index, f32, f32, offset, offset, offset, offset, offset, offset, buffer, buffer, buffer, buffer, buffer)
+  template.apply<@llm.projection.policy_rows>(%policy, %rows, %qwidth, %hidden, %ot, %ob, %count, %attended, %ow, %projected) : (index, index, index, index, index, index, buffer, buffer, view<[%ob]xi8>, buffer)
+  %postgamma = scf.if %branch_norm -> (view<[%hidden]xf32>) {
+    %gamma = command.parameter %parameters, "blk.{}.post_attention_norm.weight"[%layer] : view<[%hidden]xf32>
+    scf.yield %gamma : view<[%hidden]xf32>
+  } else {
+    %unused = buffer.view %projected[%origin] : buffer -> view<[%hidden]xf32>
+    scf.yield %unused : view<[%hidden]xf32>
+  }
+  template.apply<@llm.gemma.add_branch>(%rows, %hidden, %branch_norm, %count, %projected, %postgamma, %residual) : (index, index, i1, buffer, buffer, view<[%hidden]xf32>, buffer)
+  template.return
+}
+
+template.decl @llm.attention.attend_gemma_rows(%h: index, %rows: index, %qh: index, %kh: index, %capacity: index, %window: index, %pool: index, %scale: f32, %cap: f32, %row_stride: offset, %key_origin: offset, %value_origin: offset, %map_origin: offset, %control_origin: offset, %origin: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %attended: buffer)
+
+template.def<@llm.attention.attend_gemma_rows> @llm_attention_attend_gemma_rows(%h: index, %rows: index, %qh: index, %kh: index, %capacity: index, %window: index, %pool: index, %scale: f32, %cap: f32, %row_stride: offset, %key_origin: offset, %value_origin: offset, %map_origin: offset, %control_origin: offset, %origin: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %attended: buffer) {
+  %one_layer = index.constant 1 : index
   %strict_count = scalar.constant false : i1
   %head_gate = scalar.constant false : i1
-  %normal_scale = scf.select %head_norm, %attention_scale, %unit : f32
   %zero_float = scalar.constant 0.0 : f32
   %capped = scalar.cmpf ogt, %cap, %zero_float : f32
   %h256 = index.constant 256 : index
@@ -114,27 +173,17 @@ template.def<@llm.gemma.attention> @llm_gemma_attention(%layer: index, %phase: i
     %dummy_bytes = index.constant 16 : offset
     %bytes = scf.select %decode, %record_bytes, %dummy_bytes : offset
     %partials = buffer.alloca<global> align(256) %bytes : buffer
-    kernel.launch @llm.attention.softcapped_h256[%rows, %parts](%rows, %parts, %capacity, %window, %pool, %key_origin, %value_origin, %map_origin, %control_origin, %cap, %normal_scale, %control, %map, %query, %cache, %attended, %partials) : [index, index](index, index, index, index, index, offset, offset, offset, offset, f32, f32, buffer, buffer, buffer, buffer, buffer, buffer)
+    kernel.launch @llm.attention.softcapped_h256[%rows, %parts](%rows, %parts, %capacity, %window, %pool, %key_origin, %value_origin, %map_origin, %control_origin, %cap, %scale, %control, %map, %query, %cache, %attended, %partials) : [index, index](index, index, index, index, index, offset, offset, offset, offset, f32, f32, buffer, buffer, buffer, buffer, buffer, buffer)
     scf.if %decode {
       kernel.launch @llm.attention.softcapped_h256_merge(%parts, %partials, %attended) : (index, buffer, buffer)
     }
   } else {
     %scalar_path = scalar.ori %capped, %other_width : i1
     scf.if %scalar_path {
-      kernel.launch @llm.attention.attend_scaled_rows_with_softcap[%rows, %qh](%cap, %rows, %qh, %kh, %capacity, %window, %normal_scale, %pool, %row_stride, %key_origin, %value_origin, %map_origin, %control_origin, %origin, %origin, %control, %map, %query, %cache, %attended, %strict_count, %head_gate, %origin, %query) : [index, index](f32, index, index, index, index, index, f32, index, offset, offset, offset, offset, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, i1, i1, offset, buffer)
+      kernel.launch @llm.attention.attend_scaled_rows_with_softcap[%rows, %qh](%cap, %rows, %qh, %kh, %capacity, %window, %scale, %pool, %row_stride, %key_origin, %value_origin, %map_origin, %control_origin, %origin, %origin, %control, %map, %query, %cache, %attended, %strict_count, %head_gate, %origin, %query) : [index, index](f32, index, index, index, index, index, f32, index, offset, offset, offset, offset, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, i1, i1, offset, buffer)
     } else {
-      template.apply<@llm.attention.attend_h256>(%rows, %qh, %kh, %capacity, %window, %normal_scale, %pool, %row_stride, %key_origin, %value_origin, %map_origin, %control_origin, %origin, %origin, %control, %map, %query, %cache, %attended, %strict_count, %head_gate, %origin, %query) : (index, index, index, index, index, f32, index, offset, offset, offset, offset, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, i1, i1, offset, buffer)
+      template.apply<@llm.attention.attend_h256>(%rows, %qh, %kh, %capacity, %window, %scale, %pool, %row_stride, %key_origin, %value_origin, %map_origin, %control_origin, %origin, %origin, %control, %map, %query, %cache, %attended, %strict_count, %head_gate, %origin, %query) : (index, index, index, index, index, f32, index, offset, offset, offset, offset, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, i1, i1, offset, buffer)
     }
   }
-  template.apply<@llm.projection.policy_rows>(%policy, %rows, %qwidth, %hidden, %ot, %ob, %count, %attended, %ow, %projected) : (index, index, index, index, index, index, buffer, buffer, view<[%ob]xi8>, buffer)
-  %result = scf.if %branch_norm -> (buffer) {
-    %postgamma = command.parameter %parameters, "blk.{}.post_attention_norm.weight"[%layer] : view<[%hidden]xf32>
-    %post = buffer.alloca<global> align(256) %projected_bytes : buffer
-    kernel.launch @gemma3_rmsnorm_active_f32[%rows](%rows, %zero, %origin, %count, %projected, %postgamma, %post) : [index](index, index, offset, buffer, buffer, view<[%hidden]xf32>, buffer)
-    scf.yield %post : buffer
-  } else {
-    scf.yield %projected : buffer
-  }
-  kernel.launch @gemma3_residual[%rows](%count, %result, %residual) : [index](buffer, buffer, buffer)
   template.return
 }

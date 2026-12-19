@@ -1,5 +1,10 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
+
+func.decl pure @llm.arithmetic.bf16_dot_pairs_8(%a: vector<8xbf16>, %b: vector<8xbf16>, %c: vector<4xf32>) -> (vector<4xf32>)
+
+func.decl pure @llm.arithmetic.mul_add(%a: f32, %b: f32, %c: f32) -> (f32)
+
 // Ordinary numerical closure adapted from Flash-Next donor279afe36.
 config.decl @loom_port.model.hidden_size : index
 
@@ -66,7 +71,7 @@ kernel.def target(@llm.platform.target.wave32) @qwen4exp_qsa_index_dot(%count: i
     %partial = scf.for %channel = [%first to %hidden step %stride](%accumulator = %c0v : vector<4xf32>) -> (vector<4xf32>) {
       %values = vector.load %inputs[%token, %channel] : view<[%tokens]x[%hidden]xbf16> -> vector<8xbf16>
       %coefficients = vector.load %weights[%row, %channel] : view<[%rows]x[%hidden]xbf16> -> vector<8xbf16>
-      %next = vector.dot2f %values, %coefficients, %accumulator : vector<8xbf16>, vector<8xbf16>, vector<4xf32>
+      %next = func.call pure @llm.arithmetic.bf16_dot_pairs_8(%values, %coefficients, %accumulator) : (vector<8xbf16>, vector<8xbf16>, vector<4xf32>) -> (vector<4xf32>)
       scf.yield %next : vector<4xf32>
     }
     %c0 = scalar.constant 0.0 : f32
@@ -108,7 +113,7 @@ func.def public inline @qwen4exp_qsa_normalize_rotate(%width_arg: index, %positi
     } else {
       scf.yield %c0, %c0 : f32, f32
     }
-    %next_sum = scalar.fmaf %value, %value, %sum : f32
+    %next_sum = func.call pure @llm.arithmetic.mul_add(%value, %value, %sum) : (f32, f32, f32) -> (f32)
     %next_values = vector.insert %value into %retained_values[%slot] : f32, vector<8xf32>
     %next_gammas = vector.insert %gamma into %retained_gammas[%slot] : f32, vector<8xf32>
     scf.yield %next_sum, %next_values, %next_gammas : f32, vector<8xf32>, vector<8xf32>

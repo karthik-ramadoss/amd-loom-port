@@ -9,6 +9,7 @@
 #include "lib/loom_port/schedule_router.h"
 #include "loomc/source.h"
 #include "loomc/target/amdgpu.h"
+#include "loomc/target/configured.h"
 #include "gtest/gtest.h"
 #include <cstdlib>
 #include <filesystem>
@@ -30,18 +31,22 @@ bool Ok(loomc_status_t status) {
 } // namespace
 void CheckPlatformMaterialization(const model::GgufCatalog &catalog,
                                   std::string *materialized,
-                                  uint64_t prefill_capacity) {
+                                  uint64_t prefill_capacity,
+                                  std::string_view platform_selector) {
   model::ModelDescriptor m;
   std::string error;
   ASSERT_TRUE(model::LoadModelDescriptor(catalog, &m, &error)) << error;
-  CheckPlatformMaterialization(m, materialized, prefill_capacity);
+  CheckPlatformMaterialization(m, materialized, prefill_capacity,
+                               platform_selector);
 }
 void CheckPlatformMaterialization(const model::ModelDescriptor &m,
                                   std::string *materialized,
-                                  uint64_t prefill_capacity) {
+                                  uint64_t prefill_capacity,
+                                  std::string_view platform_selector) {
   SCOPED_TRACE(m.family);
+  SCOPED_TRACE(platform_selector);
   const auto *arch = SelectArchitecture(m.family);
-  const auto *platform = SelectPlatform("amdgpu:gfx11-generic");
+  const auto *platform = SelectPlatform(platform_selector);
   ASSERT_NE(arch, nullptr);
   ASSERT_NE(platform, nullptr);
   ConfigurationFacts facts;
@@ -65,8 +70,11 @@ void CheckPlatformMaterialization(const model::ModelDescriptor &m,
     source +=
         "config.def @" + m.family + ".publication." + slot + " = 2 : i32\n";
   loomc_target_environment_t *e = nullptr;
-  ASSERT_TRUE(
-      Ok(loomc_target_environment_create_amdgpu(loomc_allocator_system(), &e)));
+  const bool spirv = std::string_view(platform->backend) == "spirv";
+  ASSERT_TRUE(Ok(spirv ? loomc_target_environment_create_configured(
+                             loomc_allocator_system(), &e)
+                       : loomc_target_environment_create_amdgpu(
+                             loomc_allocator_system(), &e)));
   Owner<loomc_target_environment_t, loomc_target_environment_release>
       environment(e, loomc_target_environment_release);
   loomc_context_target_options_t target{};

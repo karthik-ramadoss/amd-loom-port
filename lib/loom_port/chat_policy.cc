@@ -85,7 +85,8 @@ bool PrepareTemplate(
   // The output parsers consume marker bytes, not individual token IDs. They
   // impose no additional atomic-token requirements on template literals.
   if (!FinalizeTokenPolicy(gguf, token_bindings, metadata, publication,
-                           frame_suffixes, {}, &tokens, error, builtin_chatml))
+                           frame_suffixes, {}, &tokens, error, builtin_chatml,
+                           analyzed.format.prompt_only))
     return false;
 
   if (!publication) {
@@ -100,7 +101,7 @@ bool PrepareTemplate(
       host.canonical_terminal = terminal;
       if (!FinalizeTokenPolicy(gguf, token_bindings, metadata, host,
                                frame_suffixes, {}, &tokens, error,
-                               builtin_chatml))
+                               builtin_chatml, analyzed.format.prompt_only))
         return false;
     }
   }
@@ -266,6 +267,11 @@ bool SelectChatTemplateSource(const model::TextMetadata &metadata,
     }
     if (!selected && metadata.templates.empty() &&
         metadata.named_template_order.empty()) {
+      if (metadata.pre_tokenizer == "tekken" && metadata.merges &&
+          !metadata.merges->count())
+        return Fail(error,
+                    "compact Tekken GGUF has no stock chat template; supply "
+                    "--chat-template-file");
       *out = {std::string(kBuiltinChatMlSourceKey), std::nullopt,
               std::string(kBuiltinChatMl)};
       if (error)

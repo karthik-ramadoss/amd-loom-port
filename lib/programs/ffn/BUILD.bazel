@@ -142,6 +142,8 @@ filegroup(
         "//lib/kernels/experts:common.loom",
         "//lib/kernels/experts:mxfp4.loom",
         "//lib/kernels/experts:mxfp4_biased.loom",
+        "//lib/kernels/experts:pack_split_q8.loom",
+        "//lib/kernels/quantization:split_q8.loom",
         "//lib/kernels/projection:q8_values.loom",
     ],
 )
@@ -168,6 +170,7 @@ filegroup(
         "//lib/kernels/experts:nvfp4.loom",
         "//lib/kernels/experts:situ.loom",
         "//lib/kernels/experts:situ_rows.loom",
+        "//lib/kernels/elementwise:portable_arithmetic.loom",
         "//lib/kernels/projection:f16_staging.loom",
         "//lib/kernels/projection:qk_common.loom",
         "//lib/kernels/projection:q5_0_f16_staging.loom",
@@ -293,5 +296,16 @@ filegroup(
 
 exports_files([
     "latent_expert_routing.loom",
+    "latent_relu2_experts.loom",
     "latent_selected_experts.loom",
 ])
+
+filegroup(
+    name = "latent_relu2_experts_sources",
+    srcs = [
+        "latent_relu2_experts.loom",
+        ":grouped_generic_program_sources",
+        "//lib/kernels/experts:grouped_half_epilogue.loom",
+        "//lib/kernels/routing:all_sources",
+    ],
+)

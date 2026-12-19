@@ -24,6 +24,16 @@ build --@hrx_system//loom/config/arch:enable=amdgpu,vm,x86
 build --@hrx_system//loom/config/emit:enable=elf,vm
 build --@hrx_system//loom/config/execute:enable=iree_hal,iree_vm
 
+# Host toolchain and runtime support for offline SPIR-V and Vulkan.
+build:spirv --@hrx_system//runtime/config/hal:drivers=task,amd,vulkan
+build:spirv --@hrx_system//loom/config/arch:enable=amdgpu,spirv,vm,x86
+build:spirv --@hrx_system//loom/config/emit:enable=elf,spirv,vm
+
+# Match CI's optimized validation build while keeping link time bounded.
+build:spirv-opt --config=spirv
+build:spirv-opt --compilation_mode=opt
+build:spirv-opt --features=-thin_lto
+
 common --repo_env=IREE_DEPENDENCY_MODE=pinned
 common --repo_env=IREE_ROCM_DEPENDENCY_MODE=pinned
 common --repo_env=IREE_HAL_AMDGPU_DEVICE_TOOLCHAIN=auto

@@ -1,7 +1,10 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
+func.decl pure @llm.arithmetic.mul_add(%a: f32, %b: f32, %c: f32) -> (f32)
+
 // Four static taps are oldest first; dynamic taps use current-first lag order.
-// Compute and history publication are separate ordered launches. No aliasing.
+// Singleton decode owns its history per column. Multi-row launches publish
+// after all rows have read the previous history.
 func.decl @llm.convolution.shortconv3_control(%rows: index, %origin: offset, %count: buffer, %epoch: buffer) -> (i1, index, i1)
 
 func.def inline @llm.inkling2.convolution_input(%rows: index, %width: index, %row: index, %lag: index, %column: index, %fresh: i1, %history_origin: offset, %input: buffer, %state: buffer) -> (f32) {
@@ -31,12 +34,27 @@ func.def inline @llm.inkling2.convolution_input(%rows: index, %width: index, %ro
   func.return %value : f32
 }
 
+func.def inline @llm.inkling2.publish_column(%rows: index, %width: index, %last: index, %column: index, %fresh: i1, %history_origin: offset, %input: buffer, %state: buffer) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  // Read all three into private values before any retained-state store.
+  %oldest = func.call @llm.inkling2.convolution_input(%rows, %width, %last, %two, %column, %fresh, %history_origin, %input, %state) : (index, index, index, index, index, i1, offset, buffer, buffer) -> (f32)
+  %middle = func.call @llm.inkling2.convolution_input(%rows, %width, %last, %one, %column, %fresh, %history_origin, %input, %state) : (index, index, index, index, index, i1, offset, buffer, buffer) -> (f32)
+  %newest = func.call @llm.inkling2.convolution_input(%rows, %width, %last, %zero, %column, %fresh, %history_origin, %input, %state) : (index, index, index, index, index, i1, offset, buffer, buffer) -> (f32)
+  %history = buffer.view %state[%history_origin] : buffer -> view<[%width]x3xf32>
+  view.store %oldest, %history[%column, 0] : f32, view<[%width]x3xf32>
+  view.store %middle, %history[%column, 1] : f32, view<[%width]x3xf32>
+  view.store %newest, %history[%column, 2] : f32, view<[%width]x3xf32>
+  func.return
+}
+
 kernel.def @llm.inkling2.convolution(%rows: index, %width: index) {
   %one = index.constant 1 : index
   %threads = index.constant 256 : index
   %blocks = index.div %width, %threads : index
   kernel.launch.config workgroups(%rows, %blocks, %one) workgroup_size(%threads, %one, %one) : index
-} launch(%rows_arg: index, %width_arg: index, %dynamic: i1, %history_origin: offset, %control_origin: offset, %count: buffer, %epoch: buffer, %input: buffer, %weight: buffer, %taps: buffer, %state: buffer, %output: buffer) {
+} launch(%rows_arg: index, %width_arg: index, %dynamic: i1, %publish: i1, %history_origin: offset, %control_origin: offset, %count: buffer, %epoch: buffer, %input: buffer, %weight: buffer, %taps: buffer, %state: buffer, %output: buffer) {
   %rows = index.assume %rows_arg [range(%rows_arg, 1, 512)] : index
   %width = index.assume %width_arg [range(%width_arg, 1024, 2304), multiple_of(%width_arg, 256)] : index
   %row0 = kernel.workgroup.id<x> : index
@@ -66,7 +84,7 @@ kernel.def @llm.inkling2.convolution(%rows: index, %width: index) {
       %lag = index.sub %three, %bounded_tap : index
       %source = func.call @llm.inkling2.convolution_input(%rows, %width, %row, %lag, %column, %fresh, %history_origin, %input, %state) : (index, index, index, index, index, i1, offset, buffer, buffer) -> (f32)
       %coefficient = view.load %coefficients[%column, %bounded_tap] : view<[%width]x4xf32> -> f32
-      %next = scalar.fmaf %coefficient, %source, %acc : f32
+      %next = func.call pure @llm.arithmetic.mul_add(%coefficient, %source, %acc) : (f32, f32, f32) -> (f32)
       scf.yield %next : f32
     }
     %current = func.call @llm.inkling2.convolution_input(%rows, %width, %row, %zero, %column, %fresh, %history_origin, %input, %state) : (index, index, index, index, index, i1, offset, buffer, buffer) -> (f32)
@@ -77,7 +95,7 @@ kernel.def @llm.inkling2.convolution(%rows: index, %width: index) {
         %bounded_lag = index.assume %lag [range(%lag, 0, 3)] : index
         %source = func.call @llm.inkling2.convolution_input(%rows, %width, %row, %bounded_lag, %column, %fresh, %history_origin, %input, %state) : (index, index, index, index, index, i1, offset, buffer, buffer) -> (f32)
         %coefficient = view.load %dynamic_taps[%row, %head, %bounded_lag] : view<[%rows]x[%heads]x4xf32> -> f32
-        %next = scalar.fmaf %coefficient, %source, %acc : f32
+        %next = func.call pure @llm.arithmetic.mul_add(%coefficient, %source, %acc) : (f32, f32, f32) -> (f32)
         scf.yield %next : f32
       }
       %sum = scalar.addf %residual, %extra : f32
@@ -88,6 +106,9 @@ kernel.def @llm.inkling2.convolution(%rows: index, %width: index) {
       %divisor = scalar.constant 2.2360679774997898 : f32
       %scaled = scalar.divf %residual, %divisor : f32
       scf.yield %scaled : f32
+    }
+    scf.if %publish {
+      func.call @llm.inkling2.publish_column(%rows, %width, %row, %column, %fresh, %history_origin, %input, %state) : (index, index, index, index, i1, offset, buffer, buffer)
     }
     scf.yield %combined : f32
   } else {
@@ -114,18 +135,21 @@ kernel.def @llm.inkling2.convolution_commit(%rows: index, %width: index) {
   scf.if %valid {
     %active = index.assume %active0 [range(%active0, 1, 512), le(%active0, %rows)] : index
     %one = index.constant 1 : index
-    %two = index.constant 2 : index
-    %three = index.constant 3 : index
     %last = index.sub %active, %one : index
-    // Read all three into private values before any retained-state store.
-    %oldest = func.call @llm.inkling2.convolution_input(%rows, %width, %last, %two, %column, %fresh, %history_origin, %input, %state) : (index, index, index, index, index, i1, offset, buffer, buffer) -> (f32)
-    %middle = func.call @llm.inkling2.convolution_input(%rows, %width, %last, %one, %column, %fresh, %history_origin, %input, %state) : (index, index, index, index, index, i1, offset, buffer, buffer) -> (f32)
-    %zero = index.constant 0 : index
-    %newest = func.call @llm.inkling2.convolution_input(%rows, %width, %last, %zero, %column, %fresh, %history_origin, %input, %state) : (index, index, index, index, index, i1, offset, buffer, buffer) -> (f32)
-    %history = buffer.view %state[%history_origin] : buffer -> view<[%width]x3xf32>
-    view.store %oldest, %history[%column, 0] : f32, view<[%width]x3xf32>
-    view.store %middle, %history[%column, 1] : f32, view<[%width]x3xf32>
-    view.store %newest, %history[%column, 2] : f32, view<[%width]x3xf32>
+    func.call @llm.inkling2.publish_column(%rows, %width, %last, %column, %fresh, %history_origin, %input, %state) : (index, index, index, index, i1, offset, buffer, buffer)
   }
   kernel.return
+}
+
+template.decl @llm.inkling2.convolve(%rows: index, %width: index, %dynamic: i1, %history_origin: offset, %control_origin: offset, %count: buffer, %epoch: buffer, %input: buffer, %weight: view<[%width]x4xf32>, %taps: buffer, %state: buffer, %output: buffer)
+
+template.def<@llm.inkling2.convolve> @inkling2_convolve(%rows: index, %width: index, %dynamic: i1, %history_origin: offset, %control_origin: offset, %count: buffer, %epoch: buffer, %input: buffer, %weight: view<[%width]x4xf32>, %taps: buffer, %state: buffer, %output: buffer) {
+  %one = index.constant 1 : index
+  %singleton = index.cmp eq, %rows, %one : index
+  kernel.launch @llm.inkling2.convolution[%rows, %width](%rows, %width, %dynamic, %singleton, %history_origin, %control_origin, %count, %epoch, %input, %weight, %taps, %state, %output) : [index, index](index, index, i1, i1, offset, offset, buffer, buffer, buffer, view<[%width]x4xf32>, buffer, buffer, buffer)
+  %multiple = index.cmp ugt, %rows, %one : index
+  scf.if %multiple {
+    kernel.launch @llm.inkling2.convolution_commit[%rows, %width](%rows, %width, %history_origin, %control_origin, %count, %epoch, %input, %state) : [index, index](index, index, offset, offset, buffer, buffer, buffer, buffer)
+  }
+  template.return
 }

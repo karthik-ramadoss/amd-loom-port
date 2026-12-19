@@ -524,3 +524,21 @@ check.scenario @shortconv.wide2048.fresh {
 }
 
 check.benchmark<@shortconv.wide2048.fresh> @bench_shortconv_wide2048_fresh
+
+command.decl @shortconv.wide2048_p512() launch(%count: buffer, %epoch: buffer, %input: buffer, %weight: buffer, %state: buffer, %output: buffer)
+
+check.scenario @shortconv.wide2048.p512 {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %count = check.generate.fill value(512) : tensor<3xi32>
+    %epoch = check.generate.fill value(0) : tensor<5xi32>
+    %input = check.generate.iota offset(0.25) step(1.1920928955078125e-07) : tensor<3145728xf32>
+    %weight = check.generate.iota offset(-0.25) step(3.0517578125e-05) : tensor<14336xf32>
+    %state = check.generate.fill value(-777.0) : tensor<12296xf32>
+    %storage = check.generate.fill value(123.5) : tensor<1048584xf32>
+    %output = check.tensor.view %storage offset(16) : tensor<1048584xf32> -> tensor<1048576xf32>
+    check.invoke<@shortconv.wide2048_p512>(%count, %epoch, %input, %weight, %state, %output) : (tensor<3xi32>, tensor<5xi32>, tensor<3145728xf32>, tensor<14336xf32>, tensor<12296xf32>, tensor<1048576xf32>) -> ()
+  }
+  check.return
+}
+
+check.benchmark<@shortconv.wide2048.p512> @bench_shortconv_wide2048_p512

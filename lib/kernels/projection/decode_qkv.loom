@@ -10,6 +10,59 @@ func.decl @ggml_q5k_q8_1_x4_row_lane(%width: index, %weight: buffer, %weight_row
 
 func.decl @ggml_q6k_q8_1_x4_row_lane(%width: index, %weight: buffer, %weight_row: offset, %packed: buffer, %origin: offset, %lane: index) -> (f32)
 
+template.decl @ggml.q8_1_x4.word(%input: buffer, %origin: offset, %block: index, %word: index) -> (vector<4xi8>, f32)
+
+func.def inline @llm.projection.decode_q8_row(%width: index, %column: index, %weight: buffer, %packed: buffer, %lane: index) -> (f32) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %four = index.constant 4 : index
+  %eight = index.constant 8 : index
+  %block_width = index.constant 32 : index
+  %block_bytes = index.constant 34 : offset
+  %payload_offset = index.constant 2 : offset
+  %chunk_bytes = index.constant 8 : offset
+  %activation_origin = index.constant 0 : offset
+  %f0 = scalar.constant 0.0 : f32
+  %i0 = vector.splati 0 : vector<1xi32>
+  %blocks = index.div %width, %block_width : index
+  %stride = index.scale %blocks, %block_bytes : index, offset -> offset
+  %row = index.scale %column, %stride : index, offset -> offset
+  %block_slot = index.div %lane, %four : index
+  %chunk = index.rem %lane, %four : index
+  %first_word = index.mul %chunk, %two : index
+  %second_word = index.add %first_word, %one : index
+  %chunk_offset = index.scale %chunk, %chunk_bytes : index, offset -> offset
+  // A Wave32 covers eight complete Q8_0 blocks per step. Both dot4s
+  // share the block scale and combine in integer space before scaling.
+  %result = scf.for %base = [%zero to %blocks step %eight](%acc = %f0 : f32) -> (f32) {
+    %b = index.add %base, %block_slot : index
+    %block = index.assume %b [range(%b, 0, 255), lt(%b, %blocks)] : index
+    %block_offset = index.scale %block, %block_bytes : index, offset -> offset
+    %origin = index.add %row, %block_offset : offset
+    %payload = index.add %origin, %payload_offset : offset
+    %code_origin = index.add %payload, %chunk_offset : offset
+    %d_view = buffer.view %weight[%origin] : buffer -> view<1xf16>
+    %w_view = buffer.view %weight[%code_origin] : buffer -> view<8xi8>
+    %d16 = view.load %d_view[0] : view<1xf16> -> f16
+    %d = scalar.extf %d16 : f16 to f32
+    %codes = vector.load %w_view[0] : view<8xi8> -> vector<8xi8>
+    %lo = vector.slice %codes[0] : vector<8xi8> -> vector<4xi8>
+    %hi = vector.slice %codes[4] : vector<8xi8> -> vector<4xi8>
+    %x0, %dx = template.apply<@ggml.q8_1_x4.word>(%packed, %activation_origin, %block, %first_word) : (buffer, offset, index, index) -> (vector<4xi8>, f32)
+    %x1, %unused_dx = template.apply<@ggml.q8_1_x4.word>(%packed, %activation_origin, %block, %second_word) : (buffer, offset, index, index) -> (vector<4xi8>, f32)
+    %first = vector.dot4i<s8s8> %lo, %x0, %i0 : vector<4xi8>, vector<4xi8>, vector<1xi32>
+    %both = vector.dot4i<s8s8> %hi, %x1, %first : vector<4xi8>, vector<4xi8>, vector<1xi32>
+    %dot = vector.extract %both[0] : vector<1xi32> -> i32
+    %float_dot = scalar.sitofp %dot : i32 to f32
+    %scale = scalar.mulf<reassoc|nnan|ninf|nsz> %d, %dx : f32
+    %scaled = scalar.mulf<reassoc|nnan|ninf|nsz> %float_dot, %scale : f32
+    %next = scalar.addf<reassoc|nnan|ninf|nsz> %acc, %scaled : f32
+    scf.yield %next : f32
+  }
+  func.return %result : f32
+}
+
 func.def pure inline @llm.projection.decode_qkv_tiles(%columns: index) -> (index) {
   %tail = index.constant 7 : index
   %waves = index.constant 8 : index
@@ -18,21 +71,27 @@ func.def pure inline @llm.projection.decode_qkv_tiles(%columns: index) -> (index
   func.return %tiles : index
 }
 
-template.decl @llm.projection.decode_packed_dot(%tag: index, %width: index, %column: index, %weight: buffer, %packed: buffer) -> (f32)
+template.decl @llm.projection.decode_packed_dot(%qkv: i1, %tag: index, %width: index, %column: index, %weight: buffer, %packed: buffer) -> (f32)
 
-template.def<@llm.projection.decode_packed_dot> device @llm_decode_packed_dot(%tag: index, %width: index, %column: index, %weight: buffer, %packed: buffer) -> (f32) {
+template.def<@llm.projection.decode_packed_dot> device @llm_decode_packed_dot(%qkv: i1, %tag: index, %width: index, %column: index, %weight: buffer, %packed: buffer) -> (f32) {
   %origin = index.constant 0 : offset
   %lane = kernel.subgroup.lane.id : index
-  %block32 = index.constant 32 : index
   %block256 = index.constant 256 : index
-  %blocks32 = index.div %width, %block32 : index
   %blocks256 = index.div %width, %block256 : index
   %partial = scf.switch %tag -> (f32) {
     case 8 {
-      %block_bytes = index.constant 34 : offset
-      %stride = index.scale %blocks32, %block_bytes : index, offset -> offset
-      %row = index.scale %column, %stride : index, offset -> offset
-      %value = func.call @ggml_block32_q8_1_x4_row_lane(%tag, %width, %weight, %row, %packed, %origin, %lane) : (index, index, buffer, offset, buffer, offset, index) -> (f32)
+      %value = scf.if %qkv -> (f32) {
+        %paired = func.call @llm.projection.decode_q8_row(%width, %column, %weight, %packed, %lane) : (index, index, buffer, buffer, index) -> (f32)
+        scf.yield %paired : f32
+      } else {
+        %block32 = index.constant 32 : index
+        %block_bytes = index.constant 34 : offset
+        %blocks32 = index.div %width, %block32 : index
+        %stride = index.scale %blocks32, %block_bytes : index, offset -> offset
+        %row = index.scale %column, %stride : index, offset -> offset
+        %standard = func.call @ggml_block32_q8_1_x4_row_lane(%tag, %width, %weight, %row, %packed, %origin, %lane) : (index, index, buffer, offset, buffer, offset, index) -> (f32)
+        scf.yield %standard : f32
+      }
       scf.yield %value : f32
     }
     case 12 {
@@ -126,7 +185,8 @@ kernel.def target(@llm.platform.target.wave32) @llm.projection.decode_qkv(%query
   %live = index.cmp ult, %column0, %columns : index
   scf.if %live {
     %column = index.assume %column0 [range(%column0, 0, 32767), lt(%column0, %columns)] : index
-    %value = template.apply<@llm.projection.decode_packed_dot>(%tag, %width, %column, %weight, %packet) : (index, index, index, buffer, buffer) -> (f32)
+    %qkv = scalar.constant true : i1
+    %value = template.apply<@llm.projection.decode_packed_dot>(%qkv, %tag, %width, %column, %weight, %packet) : (i1, index, index, index, buffer, buffer) -> (f32)
     %zero = index.constant 0 : index
     %origin = index.constant 0 : offset
     %lane = kernel.subgroup.lane.id : index
@@ -161,8 +221,9 @@ kernel.def target(@llm.platform.target.wave32) @llm.projection.decode_gate_up(%c
   scf.if %valid {
     %column = index.assume %column0 [range(%column0, 0, 32767), lt(%column0, %columns)] : index
     %product = scf.if %active -> (f32) {
-      %gate = template.apply<@llm.projection.decode_packed_dot>(%gt, %width, %column, %gw, %packet) : (index, index, index, buffer, buffer) -> (f32)
-      %up = template.apply<@llm.projection.decode_packed_dot>(%ut, %width, %column, %uw, %packet) : (index, index, index, buffer, buffer) -> (f32)
+      %qkv = scalar.constant false : i1
+      %gate = template.apply<@llm.projection.decode_packed_dot>(%qkv, %gt, %width, %column, %gw, %packet) : (i1, index, index, index, buffer, buffer) -> (f32)
+      %up = template.apply<@llm.projection.decode_packed_dot>(%qkv, %ut, %width, %column, %uw, %packet) : (i1, index, index, index, buffer, buffer) -> (f32)
       %activated = scalar.siluf<afn> %gate : f32
       %value = scalar.mulf<nnan|ninf|nsz> %activated, %up : f32
       scf.yield %value : f32

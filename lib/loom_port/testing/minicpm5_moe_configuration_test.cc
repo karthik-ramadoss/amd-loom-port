@@ -44,6 +44,50 @@ TEST(MiniCpm5MoeConfiguration, PreservesGraphSemanticsAndMaterializes) {
   testing::CheckPlatformMaterialization(model, nullptr, 512);
 }
 
+TEST(MiniCpm5MoeConfiguration, MissingAndUnsetGatingMatchExplicitSigmoid) {
+  const auto configure = [](const model::GgufCatalog &catalog,
+                            ConfigurationFacts *facts, std::string *error) {
+    model::ModelDescriptor descriptor;
+    return model::LoadModelDescriptor(catalog, &descriptor, error) &&
+           DeriveConfiguration(descriptor, "fixture.gguf", {512, 32768}, facts,
+                               error);
+  };
+  const auto catalog = testing::minicpm5_moe::Catalog();
+  ConfigurationFacts implicit;
+  std::string error;
+  ASSERT_TRUE(configure(catalog, &implicit, &error)) << error;
+  for (uint64_t gating : {0, 2}) {
+    SCOPED_TRACE(gating);
+    auto declared = catalog;
+    declared.metadata.push_back({"minicpm5_moe.expert_gating_func", 4, gating});
+    ConfigurationFacts facts;
+    ASSERT_TRUE(configure(declared, &facts, &error)) << error;
+    EXPECT_EQ(facts.source, implicit.source);
+  }
+}
+
+TEST(MiniCpm5MoeConfiguration, RejectsConflictingOrMalformedGating) {
+  for (const model::MetadataRecord &record : {
+           model::MetadataRecord{"minicpm5_moe.expert_gating_func", 4,
+                                 uint64_t{1}},
+           model::MetadataRecord{"minicpm5_moe.expert_gating_func", 8,
+                                 std::string("sigmoid")},
+       }) {
+    auto catalog = testing::minicpm5_moe::Catalog();
+    catalog.metadata.push_back(record);
+    model::ModelDescriptor descriptor;
+    std::string error;
+    EXPECT_FALSE(model::LoadModelDescriptor(catalog, &descriptor, &error));
+    EXPECT_NE(
+        error.find(
+            record.source_type == 4
+                ? "unsupported decoder routing policy"
+                : "expected integer metadata: minicpm5_moe.expert_gating_func"),
+        std::string::npos)
+        << error;
+  }
+}
+
 TEST(MiniCpm5MoeConfiguration, RejectsMissingCorrectionAndWrongFanout) {
   for (int trial = 0; trial < 2; ++trial) {
     auto catalog = testing::minicpm5_moe::Catalog();

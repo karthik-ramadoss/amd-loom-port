@@ -4,6 +4,8 @@
 #include "lib/loom_port/chat_policy.h"
 #include "lib/text/serve/template_analysis.h"
 #include <cstdlib>
+#include <cstring>
+#include <limits>
 #include <filesystem>
 #include "lib/loom_port/token_policy.h"
 #include "lib/loom_port/tokenizer_materialization.h"
@@ -34,13 +36,21 @@ struct Fixture {
   Fixture(const std::vector<std::string> &pieces, std::string pre = "",
           std::vector<int32_t> types = {}, int eos = -1,
           const std::vector<std::string> &merges = {}, int bos = -1,
-          std::string_view tokenizer_model = "gpt2") {
+          std::string_view tokenizer_model = "gpt2",
+          const std::vector<float> &scores = {},
+          std::optional<bool> space_prefix = std::nullopt,
+          std::optional<bool> add_bos = std::nullopt,
+          std::optional<bool> add_eos = std::nullopt,
+          bool compact_tekken = false) {
+    const bool write_merges = !merges.empty() || compact_tekken;
+    const bool has_model = write_merges || !scores.empty();
     std::string b = "GGUF";
     N(b, 3, 4);
     N(b, 0, 8);
     N(b,
-      2 + !pre.empty() + !types.empty() + (eos >= 0) + 2 * !merges.empty() +
-          (bos >= 0),
+      2 + !pre.empty() + !types.empty() + (eos >= 0) + has_model +
+          write_merges + (bos >= 0) + !scores.empty() +
+          space_prefix.has_value() + add_bos.has_value() + add_eos.has_value(),
       8);
     Str(b, "general.architecture");
     N(b, 8, 4);
@@ -69,10 +79,12 @@ struct Fixture {
       N(b, 4, 4);
       N(b, eos, 4);
     }
-    if (!merges.empty()) {
+    if (has_model) {
       Str(b, "tokenizer.ggml.model");
       N(b, 8, 4);
       Str(b, std::string(tokenizer_model));
+    }
+    if (write_merges) {
       Str(b, "tokenizer.ggml.merges");
       N(b, 9, 4);
       N(b, 8, 4);
@@ -84,6 +96,27 @@ struct Fixture {
       Str(b, "tokenizer.ggml.bos_token_id");
       N(b, 4, 4);
       N(b, bos, 4);
+    }
+    if (!scores.empty()) {
+      Str(b, "tokenizer.ggml.scores");
+      N(b, 9, 4);
+      N(b, 6, 4);
+      N(b, scores.size(), 8);
+      for (float score : scores) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &score, sizeof(bits));
+        N(b, bits, 4);
+      }
+    }
+    for (const auto &[key, value] :
+         {std::pair{"tokenizer.ggml.add_space_prefix", space_prefix},
+          std::pair{"tokenizer.ggml.add_bos_token", add_bos},
+          std::pair{"tokenizer.ggml.add_eos_token", add_eos}}) {
+      if (value) {
+        Str(b, key);
+        N(b, 7, 4);
+        N(b, *value, 1);
+      }
     }
     while (b.size() % 32)
       b += '\0';
@@ -231,9 +264,110 @@ std::vector<std::string> ByteVocabulary() {
   return pieces;
 }
 
+TEST(TokenMaterialization, TekkenNum3PreservesControlIdsAndTextBoundaries) {
+  auto bytes = ByteVocabulary();
+  std::vector<std::string> pieces{"<unk>",
+                                  "<s>",
+                                  "</s>",
+                                  "[INST]",
+                                  "[/INST]",
+                                  "[AVAILABLE_TOOLS]",
+                                  "[/AVAILABLE_TOOLS]",
+                                  "[TOOL_RESULTS]",
+                                  "[/TOOL_RESULTS]",
+                                  "[TOOL_CALLS]",
+                                  "[IMG]",
+                                  "<pad>",
+                                  "[IMG_BREAK]",
+                                  "[IMG_END]"};
+  const int32_t think = pieces.size();
+  pieces.insert(pieces.end(), {"[THINK]", "[/THINK]", "[ARGS]"});
+  const int32_t specials = pieces.size();
+  pieces.insert(pieces.end(), bytes.begin(), bytes.end());
+  const int32_t d12 = pieces.size();
+  pieces.insert(pieces.end(), {"12", "123", "23", "234", "34", "345", "45",
+                               "456", "56", "567"});
+  const auto acute = bytes[0xcc] + bytes[0x81];
+  const auto accented_e = "e" + acute;
+  const int32_t accented_pair = pieces.size();
+  const auto a_tilde = bytes[0xc3] + bytes[0x83];
+  const auto c_cedilla = bytes[0xc3] + bytes[0x87];
+  const int32_t uppercase = accented_pair + 2;
+  pieces.insert(pieces.end(), {accented_e + accented_e, "aB", a_tilde + "O",
+                               c_cedilla + a_tilde + "O", bytes[' '] + "a"});
+  auto types = std::vector<int32_t>(pieces.size(), 1);
+  std::fill_n(types.begin(), specials, 3);
+  Fixture f(pieces, "tekken-num3", types, 2,
+            {"1 2", "12 3", "2 3", "23 4", "3 4", "34 5", "4 5", "45 6", "5 6",
+             "56 7"},
+            1);
+  std::string json;
+  ASSERT_TRUE(ReconstructTokenizer(f.file.get(), f.text, &json, &f.error))
+      << f.error;
+  TokenConventions conventions;
+  ASSERT_TRUE(f.Resolve(&conventions)) << f.error;
+  NativeTokenizer tokenizer;
+  std::string derived;
+  ASSERT_TRUE(
+      MaterializeTokenizer(json, conventions, &derived, &f.error, &tokenizer))
+      << f.error;
+  const auto *raw = tokenizer.get();
+  for (const auto &[source, expected] :
+       std::vector<std::pair<const char *, std::vector<int32_t>>>{
+           {"<unk></s><pad>[IMG_BREAK][IMG_END]", {1, 0, 2, 11, 12, 13}},
+           {"1234", {1, specials + '1', d12 + 3}},
+           {"12345", {1, d12, d12 + 5}},
+           {"123456", {1, d12 + 1, d12 + 7}},
+           {"1234567", {1, specials + '1', d12 + 3, d12 + 9}},
+           {"e\u0301e\u0301", {1, accented_pair}},
+           {"aB", {1, specials + 'a', specials + 'B'}},
+           {"ÃO", {1, uppercase}},
+           {"ÇÃO", {1, uppercase + 1}},
+           {"  \n  aB",
+            {1, specials + ' ', specials + ' ', specials + '\n', specials + ' ',
+             uppercase + 2, specials + 'B'}}}) {
+    SCOPED_TRACE(source);
+    int32_t ids[32];
+    iree_host_size_t count = 0;
+    ASSERT_TRUE(iree_status_is_ok(iree_tokenizer_encode(
+        raw, iree_make_cstring_view(source),
+        IREE_TOKENIZER_ENCODE_FLAG_ADD_SPECIAL_TOKENS,
+        iree_tokenizer_make_token_output(ids, nullptr, nullptr, 32),
+        iree_allocator_system(), &count)));
+    EXPECT_EQ(std::vector<int32_t>(ids, ids + count), expected);
+  }
+  const int32_t markers[] = {1, think, think + 1, 9, think + 2, 2};
+  char decoded[128];
+  iree_host_size_t length = 0;
+  ASSERT_TRUE(iree_status_is_ok(iree_tokenizer_decode(
+      raw, iree_tokenizer_make_token_id_list(markers, 6),
+      IREE_TOKENIZER_DECODE_FLAG_SKIP_SPECIAL_TOKENS,
+      iree_make_mutable_string_view(decoded, sizeof(decoded)),
+      iree_allocator_system(), &length)));
+  EXPECT_EQ(std::string_view(decoded, length),
+            "[THINK][/THINK][TOOL_CALLS][ARGS]");
+}
+
+TEST(TokenMaterialization, CompactTekkenRequiresTokenizerAndTemplateOverrides) {
+  Fixture compact(ByteVocabulary(), "tekken", {}, 2, {}, 1, "gpt2", {}, {}, {},
+                  {}, true);
+  std::string json = "unchanged";
+  EXPECT_FALSE(ReconstructTokenizer(compact.file.get(), compact.text, &json,
+                                    &compact.error));
+  EXPECT_EQ(json, "unchanged");
+  EXPECT_NE(compact.error.find("compact Tekken GGUF has no BPE merge table"),
+            std::string::npos);
+  EXPECT_NE(compact.error.find("--tokenizer"), std::string::npos);
+  ChatTemplateSelection selected;
+  EXPECT_FALSE(
+      SelectChatTemplateSource(compact.text, {}, &selected, &compact.error));
+  EXPECT_NE(compact.error.find("--chat-template-file"), std::string::npos);
+}
+
 TEST(TokenMaterialization, ReconstructsAuditedBpeProfilesWithStableTokenIds) {
   auto pieces = ByteVocabulary();
-  pieces.insert(pieces.end(), {"12", "123", "1234", "<bos>", "<eos>"});
+  pieces.insert(pieces.end(),
+                {"12", "123", "1234", "<bos>", "<eos>", "23", "234"});
   auto types = std::vector<int32_t>(pieces.size(), 1);
   types[259] = types[260] = 3;
   struct Example {
@@ -244,6 +378,7 @@ TEST(TokenMaterialization, ReconstructsAuditedBpeProfilesWithStableTokenIds) {
   const std::vector<Example> examples = {
       {"llama-bpe", true, {257, '4'}},
       {"tekken", true, {'1', '2', '3', '4'}},
+      {"tekken-num3", true, {'1', 262}},
       {"llama4", false, {257, '4'}},
       {"gpt-4o", false, {257, '4'}},
       {"deepseek-r1-qwen", false, {'1', '2', '3', '4'}},
@@ -253,7 +388,8 @@ TEST(TokenMaterialization, ReconstructsAuditedBpeProfilesWithStableTokenIds) {
   };
   for (const auto &example : examples) {
     SCOPED_TRACE(example.pre);
-    Fixture f(pieces, example.pre, types, 260, {"1 2", "12 3", "123 4"}, 259);
+    Fixture f(pieces, example.pre, types, 260,
+              {"1 2", "12 3", "123 4", "2 3", "23 4"}, 259);
     std::string json;
     ASSERT_TRUE(ReconstructTokenizer(f.file.get(), f.text, &json, &f.error))
         << f.error;
@@ -358,7 +494,8 @@ void ExpectSingleTokenCredit(const iree_tokenizer_t *tokenizer,
 void ExpectTokenizerGoldens(Fixture &fixture,
                             const std::vector<TokenizerGolden> &examples,
                             std::optional<int32_t> bos = std::nullopt,
-                            bool check_single_credit = false) {
+                            bool check_single_credit = false,
+                            bool check_eos = false) {
   std::string json;
   ASSERT_TRUE(ReconstructTokenizer(fixture.file.get(), fixture.text, &json,
                                    &fixture.error))
@@ -376,8 +513,15 @@ void ExpectTokenizerGoldens(Fixture &fixture,
       auto expected_ids = example.ids;
       std::string expected_decoded(example.decoded);
       if (add_special && bos) {
+        if (fixture.text.add_space_prefix.value_or(false) &&
+            !example.ids.empty())
+          expected_decoded.insert(0, " ");
         expected_ids.insert(expected_ids.begin(), *bos);
         expected_decoded.insert(0, "<bos>");
+      }
+      if (add_special && check_eos) {
+        expected_ids.push_back(2);
+        expected_decoded += "</s>";
       }
       int32_t ids[64];
       iree_host_size_t count = 0;
@@ -397,6 +541,78 @@ void ExpectTokenizerGoldens(Fixture &fixture,
       EXPECT_EQ(std::string_view(bytes, size), expected_decoded);
     }
   }
+}
+
+struct SentencePieceVocabulary {
+  std::vector<std::string> pieces = {"<unk>", "<bos>",  "</s>",    "a",
+                                     "e",     "ae",     "ea",      u8"▁",
+                                     u8"▁▁",  "<tool>", "<unused>"};
+  std::vector<int32_t> types = {2, 3, 3, 1, 1, 1, 1, 1, 1, 4, 5};
+  std::vector<float> scores = {0, 0, 0, -1, -1, 10, 10, -1, -5, 0, 0};
+  static constexpr int32_t kByteBase = 11;
+
+  SentencePieceVocabulary() {
+    for (int byte = 0; byte < 256; ++byte) {
+      char name[7];
+      std::snprintf(name, sizeof(name), "<0x%02X>", byte);
+      pieces.emplace_back(name);
+      types.push_back(6);
+      scores.push_back(0);
+    }
+  }
+};
+
+TEST(TokenMaterialization, ReconstructsSentencePieceWithTiedPriorities) {
+  const SentencePieceVocabulary vocab;
+  for (const std::string &pre : {std::string{}, std::string{"default"}}) {
+    SCOPED_TRACE(pre);
+    Fixture fixture(vocab.pieces, pre, vocab.types, 2, {}, 1, "llama",
+                    vocab.scores, true, true, true);
+    EXPECT_TRUE(fixture.text.IsSentencePieceBpe());
+    constexpr int32_t byte = SentencePieceVocabulary::kByteBase;
+    ExpectTokenizerGoldens(
+        fixture,
+        {{"", {}, ""},
+         {"aea", {7, 5, 3}, "aea"},
+         {"eae", {7, 6, 4}, "eae"},
+         {"  a ", {8, 7, 3, 7}, "  a "},
+         {u8"▁▁a", {8, 7, 3}, "  a"},
+         {"a<tool>e", {7, 3, 9, 7, 4}, "a<tool> e"},
+         {u8"🙂",
+          {7, byte + 0xf0, byte + 0x9f, byte + 0x99, byte + 0x82},
+          u8"🙂"}},
+        1, true, true);
+  }
+}
+
+TEST(TokenMaterialization, SentencePieceCanDisableDummyPrefixAndFraming) {
+  const SentencePieceVocabulary vocab;
+  Fixture fixture(vocab.pieces, "default", vocab.types, 2, {}, 1, "llama",
+                  vocab.scores, false, false, false);
+  ExpectTokenizerGoldens(fixture, {{"aea", {5, 3}, "aea"},
+                                   {" e", {7, 4}, " e"},
+                                   {"<tool>e", {9, 4}, "<tool>e"}});
+}
+
+TEST(TokenMaterialization, SentencePieceRejectsBadScoresAndByteAlphabet) {
+  SentencePieceVocabulary vocab;
+  auto check = [&](const char *expected) {
+    Fixture fixture(vocab.pieces, "default", vocab.types, 2, {}, 1, "llama",
+                    vocab.scores);
+    std::string json = "untouched";
+    EXPECT_FALSE(ReconstructTokenizer(fixture.file.get(), fixture.text, &json,
+                                      &fixture.error));
+    EXPECT_NE(fixture.error.find(expected), std::string::npos) << fixture.error;
+    EXPECT_EQ(json, "untouched");
+  };
+  vocab.scores[3] = std::numeric_limits<float>::quiet_NaN();
+  check("nonfinite SentencePiece score");
+  vocab.scores[3] = -1;
+  vocab.scores.pop_back();
+  check("one score per vocabulary ID");
+  vocab.types.pop_back();
+  vocab.pieces.pop_back();
+  check("complete byte fallback alphabet");
 }
 
 TEST(TokenMaterialization, ReconstructsLegacyDefaultBpeLikeLlamaCpp) {
@@ -1214,23 +1430,78 @@ TEST(TokenMaterialization, ExtendsOnlyMatchingUserDefinedSuffix) {
   }
 }
 
-TEST(TokenMaterialization, RemovesRedundantNewlineLookahead) {
+TEST(TokenMaterialization, PreservesLagunaNewlineSplitLookahead) {
   const std::string original =
-      R"json({"model":{"type":"BPE","vocab":{"a":0,"b":1,"\r":2,"\n":3,"\r\n":4},"merges":[["\r","\n"]]},"pre_tokenizer":{"type":"Sequence","pretokenizers":[{"type":"Split","pattern":{"Regex":"(?:\\r?\\n)+(?!\\r?\\n)"},"behavior":"MergedWithNext","invert":false}]}})json";
+      R"json({"model":{"type":"BPE","vocab":{"a":0,"b":1,"\r":2,"\n":3,"\r\n":4,"\r\n\r\n":5,"\n\n":6},"merges":[["\r","\n"],["\r\n","\r\n"],["\n","\n"]]},"pre_tokenizer":{"type":"Sequence","pretokenizers":[{"type":"Split","pattern":{"Regex":"(?:\\r?\\n)+(?!\\r?\\n)"},"behavior":"MergedWithNext","invert":false}]}})json";
   std::string derived, error;
   NativeTokenizer tokenizer;
   ASSERT_TRUE(MaterializeTokenizer(original, {}, &derived, &error, &tokenizer))
       << error;
-  EXPECT_NE(derived.find(R"((?:\\r?\\n)+)"), std::string::npos);
-  EXPECT_EQ(derived.find("(?!"), std::string::npos);
-  int32_t ids[8];
-  iree_host_size_t count = 0;
-  ASSERT_TRUE(iree_status_is_ok(iree_tokenizer_encode(
-      tokenizer.get(), IREE_SV("a\r\n\nb"), 0,
-      iree_tokenizer_make_token_output(ids, nullptr, nullptr, 8),
-      iree_allocator_system(), &count)));
-  EXPECT_EQ((std::vector<int32_t>{0, 4, 3, 1}),
-            std::vector<int32_t>(ids, ids + count));
+  EXPECT_TRUE(derived.empty());
+  const std::vector<std::pair<const char *, std::vector<int32_t>>> cases = {
+      {"a\r\n\nb", {0, 4, 3, 1}},
+      {"a\r\n\r\nb", {0, 5, 1}},
+      {"a\n\nb", {0, 6, 1}},
+      {"a\n\rb", {0, 3, 2, 1}},
+  };
+  for (const auto &[input, expected] : cases) {
+    int32_t ids[8];
+    iree_host_size_t count = 0;
+    ASSERT_TRUE(iree_status_is_ok(iree_tokenizer_encode(
+        tokenizer.get(), iree_make_cstring_view(input), 0,
+        iree_tokenizer_make_token_output(ids, nullptr, nullptr, 8),
+        iree_allocator_system(), &count)));
+    EXPECT_EQ(expected, std::vector<int32_t>(ids, ids + count));
+  }
+}
+
+TEST(TokenMaterialization, SupportsAddedTokensAcrossManyBytePrefixes) {
+  std::vector<std::string> prefixes;
+  for (char c = '!'; c <= '~'; ++c)
+    prefixes.emplace_back(1, c);
+  prefixes.insert(prefixes.end(), {"é", "Ω", "中", "🙂"});
+  ASSERT_EQ(prefixes.size(), 98u);
+
+  for (bool normalized : {false, true}) {
+    SCOPED_TRACE(normalized);
+    std::string original =
+        R"({"normalizer":{"type":"NFC"},"model":{"type":"BPE","vocab":{" ":0)";
+    std::string added;
+    for (size_t i = 0; i < prefixes.size(); ++i) {
+      const auto &prefix = prefixes[i];
+      const std::string escaped =
+          prefix == "\"" || prefix == "\\" ? "\\" + prefix : prefix;
+      const std::string piece = "\"" + escaped + "x\"";
+      const std::string id = std::to_string(i + 1);
+      original += "," + piece + ":" + id;
+      if (i)
+        added += ',';
+      added +=
+          R"({"id":)" + id + R"(,"content":)" + piece +
+          R"(,"single_word":false,"lstrip":false,"rstrip":false,"normalized":)" +
+          (normalized ? "true" : "false") + R"(,"special":)" +
+          (i % 2 == 0 ? "true}" : "false}");
+    }
+    original += R"(},"merges":[]},"added_tokens":[)" + added + "]}";
+    std::string derived, error;
+    NativeTokenizer tokenizer;
+    ASSERT_TRUE(
+        MaterializeTokenizer(original, {}, &derived, &error, &tokenizer))
+        << error;
+    EXPECT_TRUE(derived.empty());
+    for (size_t i = 0; i < prefixes.size(); ++i) {
+      const std::string prompt = " " + prefixes[i] + "x ";
+      SCOPED_TRACE(prompt);
+      int32_t ids[4];
+      iree_host_size_t count = 0;
+      ASSERT_TRUE(iree_status_is_ok(iree_tokenizer_encode(
+          tokenizer.get(), iree_make_string_view(prompt.data(), prompt.size()),
+          0, iree_tokenizer_make_token_output(ids, nullptr, nullptr, 4),
+          iree_allocator_system(), &count)));
+      EXPECT_EQ((std::vector<int32_t>{0, static_cast<int32_t>(i + 1), 0}),
+                std::vector<int32_t>(ids, ids + count));
+    }
+  }
 }
 
 TEST(TokenMaterialization, DanglingByteBpeUnknownRequiresCompleteAlphabet) {
@@ -1255,10 +1526,13 @@ TEST(TokenMaterialization, DanglingByteBpeUnknownRequiresCompleteAlphabet) {
     if (size == alphabet.size()) {
       ASSERT_TRUE(MaterializeTokenizer(original, {}, &derived, &error))
           << error;
-      EXPECT_NE(derived.find(R"("unk_token":null)"), std::string::npos);
+      EXPECT_TRUE(derived.empty());
     } else {
       EXPECT_FALSE(MaterializeTokenizer(original, {}, &derived, &error));
-      EXPECT_NE(error.find("unk_token '[UNK]' not found"), std::string::npos);
+      EXPECT_NE(
+          error.find(
+              "model vocabulary lacks unk_token '[UNK]' and the ByteLevel spelling"),
+          std::string::npos);
     }
   }
 }

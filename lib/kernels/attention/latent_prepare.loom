@@ -32,7 +32,7 @@ kernel.def @llm.attention.prepare_latent_qk(%rows: index, %planes: index) {
     %key_plane = index.cmp eq, %plane, %heads : index
     %position32 = index.cast %position : index to i32
     %half = index.div %rope, %two : index
-    %source, %target = scf.if %key_plane -> (view<[%rope]xf32>, view<[%rope]xf32>) {
+    %source_offset, %target_offset = scf.if %key_plane -> (offset, offset) {
       %source_view = buffer.view %key_input[%zero] : buffer -> view<[%rows]x[%width]xf32>
       %target_view = buffer.view %key[%zero] : buffer -> view<[%rows]x[%width]xf32>
       %gamma_view = buffer.view %gamma[%zero] : buffer -> view<[%rank]xf32>
@@ -59,9 +59,7 @@ kernel.def @llm.attention.prepare_latent_qk(%rows: index, %planes: index) {
       %base = index.mul %row, %width : index
       %tail = index.add %base, %rank : index
       %offset = index.scale %tail, %word : index, offset -> offset
-      %input = buffer.view %key_input[%offset] : buffer -> view<[%rope]xf32>
-      %output = buffer.view %key[%offset] : buffer -> view<[%rope]xf32>
-      scf.yield %input, %output : view<[%rope]xf32>, view<[%rope]xf32>
+      scf.yield %offset, %offset : offset, offset
     } else {
       %row0_base = index.mul %row, %heads : index
       %row_head = index.add %row0_base, %plane : index
@@ -71,9 +69,7 @@ kernel.def @llm.attention.prepare_latent_qk(%rows: index, %planes: index) {
       %base = index.mul %row_head, %width : index
       %tail = index.add %base, %rank : index
       %offset = index.scale %tail, %word : index, offset -> offset
-      %input = buffer.view %query_input[%qoff] : buffer -> view<[%rope]xf32>
-      %output = buffer.view %query[%offset] : buffer -> view<[%rope]xf32>
-      scf.yield %input, %output : view<[%rope]xf32>, view<[%rope]xf32>
+      scf.yield %qoff, %offset : offset, offset
     }
     %has_lane = index.cmp ult, %lane, %rope : index
     scf.if %has_lane {
@@ -96,8 +92,19 @@ kernel.def @llm.attention.prepare_latent_qk(%rows: index, %planes: index) {
         scf.yield %low, %pair, %peer : i1, index, index
       }
       %partner = index.assume %partner0 [lt(%partner0, %rope)] : index
-      %x = view.load %source[%i] : view<[%rope]xf32> -> f32
-      %other = view.load %source[%partner] : view<[%rope]xf32> -> f32
+      // Merge scalar offsets. SPIR-V cannot lower the dynamic view results
+      // of the workgroup-uniform plane branch.
+      %x, %other = scf.if %key_plane -> (f32, f32) {
+        %source = buffer.view %key_input[%source_offset] : buffer -> view<[%rope]xf32>
+        %value = view.load %source[%i] : view<[%rope]xf32> -> f32
+        %peer = view.load %source[%partner] : view<[%rope]xf32> -> f32
+        scf.yield %value, %peer : f32, f32
+      } else {
+        %source = buffer.view %query_input[%source_offset] : buffer -> view<[%rope]xf32>
+        %value = view.load %source[%i] : view<[%rope]xf32> -> f32
+        %peer = view.load %source[%partner] : view<[%rope]xf32> -> f32
+        scf.yield %value, %peer : f32, f32
+      }
       %rotated = scf.if %yarn -> (f32) {
         %frequency, %phase = template.apply<@llm.attention.yarn_frequency_phase>(%pair, %step, %position32, %factor, %low, %high) : (index, f32, i32, f32, f32, f32) -> (f32, f32)
         %sin0, %cos0 = template.apply<@llm.attention.rope_phase_sincos>(%phase) : (f32) -> (f32, f32)
@@ -115,7 +122,13 @@ kernel.def @llm.attention.prepare_latent_qk(%rows: index, %planes: index) {
         %scaled = scalar.mulf %v, %amplitude : f32
         scf.yield %scaled : f32
       }
-      view.store %rotated, %target[%i] : f32, view<[%rope]xf32>
+      scf.if %key_plane {
+        %target = buffer.view %key[%target_offset] : buffer -> view<[%rope]xf32>
+        view.store %rotated, %target[%i] : f32, view<[%rope]xf32>
+      } else {
+        %target = buffer.view %query[%target_offset] : buffer -> view<[%rope]xf32>
+        view.store %rotated, %target[%i] : f32, view<[%rope]xf32>
+      }
     }
   }
   kernel.return

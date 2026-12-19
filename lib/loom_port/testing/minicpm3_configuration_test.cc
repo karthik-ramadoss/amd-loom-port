@@ -77,6 +77,22 @@ MiniCpm3Catalog(uint64_t ffn = 6400, int down = -1, uint64_t layers = 62,
   }
   return c;
 }
+#ifdef LOOM_PORT_TEST_HAS_SPIRV
+TEST(MiniCpm3, MaterializesPortableAbsorbedAttention) {
+  std::string ir;
+  testing::CheckPlatformMaterialization(MiniCpm3Catalog(), &ir, 17,
+                                        "spirv:vulkan1.3+coop-matrix");
+  EXPECT_NE(ir.find("absorb_combined_key"), std::string::npos);
+  EXPECT_NE(ir.find("kernel.def target(@llm.platform.target.wave32) "
+                    "@llm.projection.q6k_add_residual"),
+            std::string::npos);
+  EXPECT_NE(ir.find("kernel.launch @llm.attention.attend_latent_prefix"),
+            std::string::npos);
+  EXPECT_EQ(ir.find("kernel.launch @llm.portable.attention.mma_prefill"),
+            std::string::npos);
+}
+#endif
+
 TEST(PlatformMaterialization, minicpm3) {
   ::hrx::loom_port::testing::CheckPlatformMaterialization(MiniCpm3Catalog());
 }
@@ -102,8 +118,9 @@ TEST(MiniCpm3, MaterializesAlternateMlaRanksAndKvStride) {
   model::ModelDescriptor m;
   std::string error;
   ASSERT_TRUE(model::LoadModelDescriptor(catalog, &m, &error)) << error;
+  m.training_context = 65536;
   ConfigurationFacts facts;
-  ASSERT_TRUE(DeriveConfiguration(m, "fixture", {17, 512}, &facts, &error))
+  ASSERT_TRUE(DeriveConfiguration(m, "fixture", {17, 65536}, &facts, &error))
       << error;
   for (const auto &definition : {
            "q_lora_rank = 512",

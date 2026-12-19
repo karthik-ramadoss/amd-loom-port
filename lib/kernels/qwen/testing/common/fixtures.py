@@ -8,9 +8,10 @@ is actual-side test setup; those cases check outer bank guards, not every byte
 of untouched bank padding. Projection cases check all packed/weight bytes. Byte patterns select explicit,
 closed-form K-block values. Projection Q8 values are exactly +/-127; FFN needs
 only four scalar SiLU values per row followed by one known quantized sum.
-Production math is never imported. Regenerate fixtures.loom with this script.
+Production math is never imported. Bazel generates the fixture module.
 """
 
+import argparse
 import math
 import struct
 from pathlib import Path
@@ -29,6 +30,9 @@ from fixture_helpers import (
 )
 
 ROOT = Path(__file__).parent
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--output", type=Path, help="write only the fixture module")
+args = parser.parse_args()
 
 anchors = {}
 for rows in (1, 3):
@@ -156,7 +160,10 @@ for rows in (1, 3):
             "residual_mod4": result,
         }
 
-(ROOT / "fixtures.loom").write_text("".join(out))
+(args.output or ROOT / "fixtures.loom").write_text("".join(out), encoding="utf-8")
+if args.output is not None:
+    raise SystemExit(0)
+
 import json
 
 (ROOT / "anchors.json").write_text(json.dumps(anchors, indent=2) + "\n")

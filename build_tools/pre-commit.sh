@@ -80,6 +80,7 @@ if ! bash "$snapshot/build_tools/format.sh" --check 9>&-; then
 fi
 
 if $check_loom_duplicates; then
+  python3 -I "$snapshot/build_tools/check_platform_routes.py" "$root" --staged "$snapshot" --base "$head" 9>&-
   analyzer=${HRX_LOOM_ANALYZE:-${XDG_CACHE_HOME:-$HOME/.cache}/loom-port/loom-analysis/bin/loom-analyze}
   python3 -I "$snapshot/build_tools/check_loom_duplicates.py" "$root" "$snapshot" "$head" "$analyzer" 9>&-
 fi

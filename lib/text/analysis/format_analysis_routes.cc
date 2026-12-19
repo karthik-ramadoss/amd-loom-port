@@ -1,6 +1,7 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 #include "lib/text/analysis/format_analysis_internal.h"
+#include "lib/text/analysis/syntax_queries.h"
 
 #include "lib/jinja/source_template.h"
 
@@ -109,6 +110,18 @@ void Analysis::Narrow(const Expr &condition, bool truth, Path *path) {
     Narrow(condition.args[1], truth, path);
     return;
   }
+  if (truth && IsBinary(condition, ">") && IntegerIs(condition.args[1], 0)) {
+    const auto &length = condition.args[0];
+    if (length.kind == Expr::Kind::Filter && length.args.size() == 1 &&
+        (length.text == "length" || length.text == "count") &&
+        RecordField(length.args[0]) == Origin::Content &&
+        Domain(Origin::Content, *path) == 4) {
+      // The left side of the short-circuit guard has proved non-null STRING.
+      // In this domain a successful positive length entails truthiness.
+      path->future_truth[Origin::Content] = true;
+      return;
+    }
+  }
   if (condition.kind != Expr::Kind::Test || condition.args.empty() ||
       condition.args[0].kind != Expr::Kind::Name)
     return;
@@ -201,6 +214,9 @@ std::optional<bool> Analysis::RecordCondition(const Expr &expression,
   for (const bool assumed : {true, false}) {
     Path narrowed = path;
     Narrow(expression, assumed, &narrowed);
+    if (std::any_of(narrowed.domains.begin(), narrowed.domains.end(),
+                    [](const auto &entry) { return entry.second == 0; }))
+      return !assumed;
     for (const auto &[predicate, expected] : path.future_conditions)
       if (const auto truth = RecordTruth(predicate, narrowed);
           truth && *truth != expected)
@@ -242,870 +258,6 @@ std::optional<Expr> Analysis::UnreachablePositiveLength(const Expr &test,
       return null_test;
     }
   return std::nullopt;
-}
-
-std::optional<std::string> Analysis::Access(const Expr &expression) const {
-  if (expression.kind == Expr::Kind::Name)
-    return expression.text;
-  if (expression.kind == Expr::Kind::GetAttr && expression.args.size() == 1) {
-    if (auto parent = Access(expression.args[0]))
-      return *parent + "." + expression.text;
-  }
-  if (expression.kind == Expr::Kind::GetItem && expression.args.size() == 2 &&
-      expression.args[1].kind == Expr::Kind::String) {
-    if (auto parent = Access(expression.args[0]))
-      return *parent + "." + expression.args[1].text;
-  }
-  return std::nullopt;
-}
-
-void Analysis::References(const Expr &expression,
-                          std::set<std::string> *out) const {
-  if (expression.kind == Expr::Kind::Call && !expression.args.empty() &&
-      expression.args[0].kind == Expr::Kind::GetAttr) {
-    // A method is not another mutable namespace field.
-    for (const auto &base : expression.args[0].args)
-      References(base, out);
-    for (size_t i = 1; i < expression.args.size(); ++i)
-      References(expression.args[i], out);
-    return;
-  }
-  if (auto access = Access(expression)) {
-    out->insert(*access);
-    return;
-  }
-  for (const auto &child : expression.args)
-    References(child, out);
-}
-
-void Analysis::NodeReferences(const std::vector<Node> &nodes,
-                              std::set<std::string> *out) const {
-  for (const auto &node : nodes) {
-    References(node.expression, out);
-    if (node.predicate)
-      References(*node.predicate, out);
-    // A retained macro can capture a namespace solely to write it. Its
-    // constructor/aliases must survive slicing even without a field read.
-    if (node.kind == Node::Kind::Set &&
-        node.text.find('.') != std::string::npos)
-      out->insert(node.text);
-    for (const auto &value : node.defaults)
-      References(value, out);
-    NodeReferences(node.body, out);
-    NodeReferences(node.otherwise, out);
-  }
-}
-
-void Analysis::OutputRoots(const std::vector<Node> &nodes,
-                           std::set<std::string> *out, std::string_view message,
-                           std::set<std::string> *literals) const {
-  for (const auto &node : nodes) {
-    if (node.kind == Node::Kind::Macro)
-      continue;
-    if (node.kind == Node::Kind::Output) {
-      References(node.expression, out);
-      if (literals)
-        References(node.expression, literals);
-    }
-    if (node.kind == Node::Kind::If && !message.empty())
-      if (auto role = RoleGuard(node.expression, message)) {
-        OutputRoots(*role ? node.body : node.otherwise, out, message, literals);
-        continue;
-      }
-    if ((node.kind == Node::Kind::If || node.kind == Node::Kind::For) &&
-        (HasOutput(node.body) || HasOutput(node.otherwise)))
-      References(node.expression, out);
-    if (node.predicate)
-      References(*node.predicate, out);
-    OutputRoots(node.body, out, message, literals);
-    OutputRoots(node.otherwise, out, message, literals);
-  }
-}
-
-void Analysis::GatherDependencies(const std::vector<Node> &nodes,
-                                  std::set<std::string> controls) {
-  for (const auto &node : nodes) {
-    if (node.kind == Node::Kind::Macro) {
-      auto &refs = definitions_[node.text];
-      NodeReferences(node.body, &refs);
-      // Macro assignments own a lexical frame. A private namespace with the
-      // same spelling as a module namespace is not a captured dependency.
-      // Keep scalar locals: macro slicing uses their dependency names.
-      std::set<std::string> locals(node.parameters.begin(),
-                                   node.parameters.end());
-      std::set<std::string> inputs, namespaces;
-      CaptureInputs(node.body, &locals, &inputs);
-      auto constructors = [&](auto &&self,
-                              const std::vector<Node> &body) -> void {
-        for (const auto &statement : body) {
-          if (statement.kind == Node::Kind::Macro)
-            continue;
-          const auto &value = statement.expression;
-          if (statement.kind == Node::Kind::Set &&
-              statement.text.find('.') == std::string::npos &&
-              value.kind == Expr::Kind::Call && !value.args.empty() &&
-              value.args[0].kind == Expr::Kind::Name &&
-              value.args[0].text == "namespace" && !macros_.count("namespace"))
-            namespaces.insert(statement.text);
-          self(self, statement.body);
-          self(self, statement.otherwise);
-        }
-      };
-      constructors(constructors, node.body);
-      for (const auto &input : inputs)
-        namespaces.erase(input.substr(0, input.find('.')));
-      for (auto it = refs.begin(); it != refs.end();)
-        if (namespaces.count(it->substr(0, it->find('.'))))
-          it = refs.erase(it);
-        else
-          ++it;
-      for (const auto &value : node.defaults)
-        References(value, &refs);
-      for (const auto &parameter : node.parameters) {
-        RemoveBindingRoot(parameter, &refs);
-      }
-      auto &literal = literal_definitions_[node.text];
-      std::set<std::string> control_dependencies;
-      OutputRoots(node.body, &control_dependencies, {}, &literal);
-      for (const auto &parameter : node.parameters) {
-        RemoveBindingRoot(parameter, &literal);
-      }
-      continue;
-    }
-    if (node.kind == Node::Kind::Capture) {
-      auto &refs = definitions_[node.text];
-      NodeReferences(node.body, &refs);
-      refs.insert(controls.begin(), controls.end());
-      OutputRoots(node.body, &literal_definitions_[node.text]);
-    }
-    if (node.kind == Node::Kind::Set) {
-      auto &refs = definitions_[node.text];
-      References(node.expression, &refs);
-      References(node.expression, &literal_definitions_[node.text]);
-      refs.insert(controls.begin(), controls.end());
-      if (MessageSequence(node.expression) ||
-          tool_result_reorder_aliases_.count(node.offset))
-        message_sequences_.insert(node.text);
-      if (node.expression.kind == Expr::Kind::Call &&
-          !node.expression.args.empty() &&
-          node.expression.args[0].kind == Expr::Kind::Name &&
-          node.expression.args[0].text == "namespace") {
-        namespace_roots_.insert(node.text);
-        for (size_t i = 1; i < node.expression.args.size(); ++i)
-          if (i < node.expression.keywords.size() &&
-              !node.expression.keywords[i].empty()) {
-            auto &field =
-                definitions_[node.text + "." + node.expression.keywords[i]];
-            References(node.expression.args[i], &field);
-            References(node.expression.args[i],
-                       &literal_definitions_[node.text + "." +
-                                             node.expression.keywords[i]]);
-            field.insert(controls.begin(), controls.end());
-          }
-      }
-    }
-    auto nested_controls = controls;
-    if (node.kind == Node::Kind::If || node.kind == Node::Kind::For)
-      References(node.expression, &nested_controls);
-    if (node.predicate)
-      References(*node.predicate, &nested_controls);
-    const bool message_loop =
-        node.kind == Node::Kind::For && MessageSequence(node.expression);
-    if (node.kind == Node::Kind::For) {
-      const auto comma = node.text.find(',');
-      for (const auto &name :
-           {node.text.substr(0, comma), comma == std::string::npos
-                                            ? std::string()
-                                            : node.text.substr(comma + 1)})
-        if (!name.empty()) {
-          auto &refs = definitions_[name];
-          References(node.expression, &refs);
-          References(node.expression, &literal_definitions_[name]);
-          refs.insert(controls.begin(), controls.end());
-        }
-      auto &loop = definitions_["loop"];
-      References(node.expression, &loop);
-    }
-    if ((message_loop && !ValidationScan(node)) ||
-        (node.kind == Node::Kind::If && MentionsGeneration(node.expression) &&
-         (HasOutput(node.body) || HasOutput(node.otherwise)))) {
-      OutputRoots(node.body, &analysis_roots_, message_loop ? node.text : "",
-                  &literal_roots_);
-      OutputRoots(node.otherwise, &analysis_roots_,
-                  message_loop ? node.text : "", &literal_roots_);
-      References(node.expression, &analysis_roots_);
-    }
-    GatherDependencies(node.body, nested_controls);
-    GatherDependencies(node.otherwise, nested_controls);
-  }
-}
-
-std::set<std::string> Analysis::NeededClosure(std::set<std::string> pending,
-                                              bool literals_only) const {
-  std::set<std::string> result;
-  while (!pending.empty()) {
-    auto name = *pending.begin();
-    pending.erase(pending.begin());
-    if (!result.insert(name).second)
-      continue;
-    const auto &definitions =
-        literals_only ? literal_definitions_ : definitions_;
-    if (const auto found = definitions.find(name); found != definitions.end())
-      pending.insert(found->second.begin(), found->second.end());
-    if (const auto snapshot = selector_binding_expressions_.find(name);
-        snapshot != selector_binding_expressions_.end())
-      References(snapshot->second, &pending);
-    const auto dot = name.find('.');
-    if (dot != std::string::npos &&
-        !namespace_roots_.count(name.substr(0, dot)))
-      pending.insert(name.substr(0, dot));
-  }
-  return result;
-}
-
-void Analysis::SelectorEffectRoots(const std::vector<Node> &nodes,
-                                   const std::set<std::string> &needed,
-                                   std::set<std::string> *roots,
-                                   std::set<std::string> controls,
-                                   bool adaptation) {
-  for (const auto &node : nodes) {
-    if (node.kind == Node::Kind::Macro)
-      continue;
-    if (!adaptation && validation_scans_.count(node.offset)) {
-      std::set<std::string> locals, inputs;
-      CaptureInputs({node}, &locals, &inputs);
-      roots->insert(inputs.begin(), inputs.end());
-      roots->insert(controls.begin(), controls.end());
-    }
-    if ((node.kind == Node::Kind::Capture &&
-         (!adaptation || Relevant(node.text, needed))) ||
-        (node.predicate && !adaptation)) {
-      // Buffered computations execute even when their text is unused. Keep
-      // their transitive macro/scalar inputs and source error paths alive.
-      NodeReferences(node.body, roots);
-      NodeReferences(node.otherwise, roots);
-      References(node.expression, roots);
-      if (node.predicate)
-        References(*node.predicate, roots);
-      roots->insert(controls.begin(), controls.end());
-    }
-    if (node.kind == Node::Kind::Output || node.kind == Node::Kind::If ||
-        (adaptation &&
-         (node.kind == Node::Kind::For || node.kind == Node::Kind::Set))) {
-      const auto &e = node.expression;
-      bool retain = false;
-      for (const auto &field : needed) {
-        const auto dot = field.find('.');
-        if (retain || dot == std::string::npos ||
-            !namespace_roots_.count(field.substr(0, dot)))
-          continue;
-        Path caller;
-        retain = MacroExpressionMayWrite(e, field, caller, {}) ||
-                 (adaptation && node.predicate &&
-                  MacroExpressionMayWrite(*node.predicate, field, caller, {}));
-      }
-      if (retain) {
-        selector_effect_outputs_.insert(node.offset);
-        References(e, roots);
-        if (node.predicate)
-          References(*node.predicate, roots);
-        roots->insert(controls.begin(), controls.end());
-      }
-    }
-    auto nested = controls;
-    if (node.kind == Node::Kind::If || node.kind == Node::Kind::For)
-      References(node.expression, &nested);
-    if (node.predicate)
-      References(*node.predicate, &nested);
-    SelectorEffectRoots(node.body, needed, roots, nested, adaptation);
-    SelectorEffectRoots(node.otherwise, needed, roots, nested, adaptation);
-  }
-}
-
-std::set<std::string>
-Analysis::SelectorDependencies(std::set<std::string> roots, bool adaptation) {
-  // Reuse the existing source write query and ordinary dependency closure.
-  // A retained call may read another field whose earlier writer is needed.
-  for (;;) {
-    if (!adaptation)
-      jinja::VisitSyntax(
-          ast_.body,
-          [&](const Node &node) {
-            if (validation_scans_.count(node.offset)) {
-              References(node.expression, &roots);
-              NodeReferences(node.body, &roots);
-              NodeReferences(node.otherwise, &roots);
-            }
-          },
-          [](const Expr &) {});
-    auto needed = NeededClosure(roots);
-    const auto prior_roots = roots.size();
-    SelectorEffectRoots(ast_.body, needed, &roots, {}, adaptation);
-    if (roots.size() == prior_roots)
-      return needed;
-  }
-}
-
-void Analysis::CloseNamespaceAliasDependencies(const std::vector<Node> &nodes) {
-  // Preserve the source-owned edges before adding field-to-constructor and
-  // alias closure edges used by slicing. Compact admission uses this copy to
-  // distinguish a real whole-namespace observation from synthetic ownership.
-  source_definitions_ = definitions_;
-  std::map<std::string, std::set<std::string>> aliases;
-  auto gather = [&](auto &&self, const std::vector<Node> &body) -> void {
-    for (const auto &node : body) {
-      if (node.kind == Node::Kind::Set &&
-          node.text.find('.') == std::string::npos &&
-          node.expression.kind == Expr::Kind::Name) {
-        aliases[node.text].insert(node.expression.text);
-        aliases[node.expression.text].insert(node.text);
-      }
-      self(self, node.body);
-      self(self, node.otherwise);
-    }
-  };
-  gather(gather, nodes);
-  std::set<std::string> pending = namespace_roots_;
-  while (!pending.empty()) {
-    const auto root = *pending.begin();
-    pending.erase(pending.begin());
-    for (const auto &alias : aliases[root])
-      if (namespace_roots_.insert(alias).second)
-        pending.insert(alias);
-  }
-  std::vector<std::string> fields;
-  for (const auto &[name, unused] : definitions_) {
-    const auto dot = name.find('.');
-    if (dot != std::string::npos && namespace_roots_.count(name.substr(0, dot)))
-      fields.push_back(name);
-  }
-  for (const auto &field : fields) {
-    const auto dot = field.find('.');
-    const auto root = field.substr(0, dot);
-    std::set<std::string> reached{root}, work{root};
-    definitions_[field].insert(root);
-    while (!work.empty()) {
-      const auto current = *work.begin();
-      work.erase(work.begin());
-      for (const auto &alias : aliases[current])
-        if (reached.insert(alias).second)
-          work.insert(alias);
-    }
-    for (const auto &alias : reached) {
-      if (alias == root)
-        continue;
-      const auto shared_field = alias + field.substr(dot);
-      definitions_[shared_field].insert(field);
-      definitions_[field].insert(shared_field);
-      literal_definitions_[shared_field].insert(field);
-      literal_definitions_[field].insert(shared_field);
-      namespace_field_aliases_[shared_field].insert(field);
-      namespace_field_aliases_[field].insert(shared_field);
-    }
-  }
-}
-
-bool Analysis::Relevant(const std::string &name,
-                        const std::set<std::string> &needed) const {
-  if (needed.count(name))
-    return true;
-  if (namespace_roots_.count(name)) {
-    const auto field = needed.lower_bound(name + ".");
-    return field != needed.end() &&
-           field->compare(0, name.size() + 1, name + ".") == 0;
-  }
-  return false;
-}
-
-bool Analysis::RawArguments(const Expr &expression) const {
-  const auto path = Access(expression);
-  return path && *path == worker_call_ + ".function.arguments";
-}
-
-bool Analysis::ArgumentTypeGuard(const Expr &expression) const {
-  if (expression.kind == Expr::Kind::Test && !expression.args.empty() &&
-      RawArguments(expression.args[0]))
-    return true;
-  for (const auto &child : expression.args)
-    if (ArgumentTypeGuard(child))
-      return true;
-  return false;
-}
-
-bool Analysis::DecodedArgumentMember(const Expr &expression) const {
-  if ((expression.kind == Expr::Kind::GetAttr ||
-       expression.kind == Expr::Kind::GetItem) &&
-      !expression.args.empty() && RawArguments(expression.args[0]))
-    return true;
-  for (const auto &child : expression.args)
-    if (DecodedArgumentMember(child))
-      return true;
-  return false;
-}
-
-bool Analysis::NegativeMappingGuard(const Expr &expression,
-                                    bool negative) const {
-  if (expression.kind == Expr::Kind::Unary && expression.text == "not" &&
-      expression.args.size() == 1)
-    return NegativeMappingGuard(expression.args[0], !negative);
-  if (expression.kind == Expr::Kind::Test && expression.text == "mapping" &&
-      !expression.args.empty() && RawArguments(expression.args[0]))
-    return negative;
-  // Only a conjunct actually constrains the rejected path. An OR arm alone
-  // cannot establish a source mapping invariant.
-  if (expression.kind == Expr::Kind::Binary && expression.args.size() == 2 &&
-      expression.text == (negative ? "or" : "and"))
-    return NegativeMappingGuard(expression.args[0], negative) ||
-           NegativeMappingGuard(expression.args[1], negative);
-  return false;
-}
-
-bool Analysis::ContainsConjunct(const Expr &expression,
-                                const Expr &required) const {
-  if (required.kind == Expr::Kind::Boolean &&
-      (required.text == "true" || required.text == "True"))
-    return true;
-  if (SameExpressionIgnoringLocations(expression, required))
-    return true;
-  if (IsBinary(expression, "and"))
-    return ContainsConjunct(expression.args[0], required) ||
-           ContainsConjunct(expression.args[1], required);
-  return false;
-}
-
-bool Analysis::ImpliesConjunction(const Expr &expression,
-                                  const Expr &required) const {
-  if (IsBinary(required, "and"))
-    return ImpliesConjunction(expression, required.args[0]) &&
-           ImpliesConjunction(expression, required.args[1]);
-  return ContainsConjunct(expression, required);
-}
-
-Expr Analysis::SimplifyBoolean(Expr expression) const {
-  for (auto &child : expression.args)
-    child = SimplifyBoolean(std::move(child));
-  auto boolean = [](const Expr &value) -> std::optional<bool> {
-    if (value.kind != Expr::Kind::Boolean)
-      return std::nullopt;
-    return value.text == "true" || value.text == "True";
-  };
-  if (expression.kind == Expr::Kind::Unary && expression.text == "not" &&
-      expression.args.size() == 1) {
-    if (auto value = boolean(expression.args[0]))
-      return MakeBoolean(!*value);
-  }
-  if (expression.kind == Expr::Kind::Binary && expression.args.size() == 2 &&
-      (expression.text == "and" || expression.text == "or")) {
-    const bool conjunction = expression.text == "and";
-    if (SameExpressionIgnoringLocations(expression.args[0], expression.args[1]))
-      return std::move(expression.args[0]);
-    for (size_t i = 0; i < 2; ++i)
-      if (expression.args[i].kind == Expr::Kind::Unary &&
-          expression.args[i].text == "not" &&
-          expression.args[i].args.size() == 1 &&
-          SameExpressionIgnoringLocations(expression.args[i].args[0],
-                                          expression.args[1 - i]))
-        return MakeBoolean(!conjunction);
-    for (size_t i = 0; i < 2; ++i)
-      if (auto value = boolean(expression.args[i])) {
-        if (*value != conjunction)
-          return MakeBoolean(*value);
-        return std::move(expression.args[1 - i]);
-      }
-  }
-  return expression;
-}
-
-Expr Analysis::RepresentationWorld(const Expr &expression, bool mapping) const {
-  if (expression.kind == Expr::Kind::Test && !expression.args.empty()) {
-    const Expr *subject = &expression.args[0];
-    // The exact absent/falsy-to-empty-object idiom preserves a mapping in
-    // both branches. Its STRING world remains value-dependent, so retain
-    // that original expression rather than assuming a nonempty wire value.
-    if (mapping)
-      if (const auto *fallback = EmptyArgumentFallback(*subject))
-        subject = fallback;
-    if (RawArguments(*subject)) {
-      const auto mask = TestMask(expression.text);
-      if (mask != 127)
-        return MakeBoolean((mask & (mapping ? 32 : 4)) != 0);
-    }
-  }
-  if (mapping && expression.kind == Expr::Kind::Binary &&
-      expression.args.size() == 2 &&
-      (expression.text == "==" || expression.text == "!="))
-    for (size_t i = 0; i < 2; ++i)
-      if (RawArguments(expression.args[i]) &&
-          expression.args[1 - i].kind == Expr::Kind::String)
-        return MakeBoolean(expression.text == "!=");
-  Expr result = expression;
-  for (auto &child : result.args)
-    child = RepresentationWorld(child, mapping);
-  return SimplifyBoolean(std::move(result));
-}
-
-void Analysis::RecordMappingDemand(Expr predicate, Expr raw_mapping) {
-  if (DecodedArgumentMember(predicate) || DecodedArgumentMember(raw_mapping)) {
-    for (const auto &mandatory : projection_rules_[0])
-      if (ImpliesConjunction(predicate, mandatory) &&
-          ImpliesConjunction(raw_mapping, mandatory))
-        return;
-    Fail(predicate.offset,
-         "argument projection guard depends on a decoded argument member");
-    return;
-  }
-  projection_raw_mapping_rules_.push_back(std::move(raw_mapping));
-  auto &rules = projection_rules_[0];
-  if (!ContainsGuard(rules, predicate))
-    rules.push_back(std::move(predicate));
-}
-
-void Analysis::ObserveProjection(size_t feature, Path &path) {
-  if (feature == 0)
-    path.adaptation.arguments_need_mapping = true;
-  if (feature == 1)
-    path.adaptation.arguments_observe_string = true;
-  if (feature == 2)
-    path.adaptation.content_observes_representation = true;
-  if (!projection_mode_)
-    return;
-  Expr predicate = Conjunction(path.guards);
-  if (feature < 2)
-    predicate = RepresentationWorld(predicate, feature == 0);
-  predicate = SimplifyBoolean(std::move(predicate));
-  if (feature == 0) {
-    RecordMappingDemand(std::move(predicate),
-                        RepresentationWorld(Conjunction(path.guards), false));
-    return;
-  }
-  auto &rules = projection_rules_[feature];
-  if (!ContainsGuard(rules, predicate))
-    rules.push_back(std::move(predicate));
-}
-
-Expr Analysis::ProjectionPredicate(size_t feature) const {
-  Expr result = MakeBoolean(false);
-  for (const auto &rule : projection_rules_[feature])
-    result = MakeBinary("or", std::move(result), rule);
-  return SimplifyBoolean(std::move(result));
-}
-
-// This is a bounded optimization test, not source admission or general
-// effect inference. Unknown calls/macros and mutable namespace dependencies
-// keep the existing projection tree, including through aliases/defaults.
-bool Analysis::CompactExpression(const Expr &e) const {
-  switch (e.kind) {
-  case Expr::Kind::Call:
-    // JSON get is deterministic and has no source callbacks. The path proof
-    // below separately guarantees flattening cannot expose its type error.
-    if (e.args.empty() ||
-        !((e.args[0].kind == Expr::Kind::GetAttr && e.args[0].text == "get") ||
-          (e.args[0].kind == Expr::Kind::Name &&
-           e.args[0].text == "namespace" && !macros_.count("namespace"))))
-      return false;
-    break;
-  case Expr::Kind::Filter:
-    if (e.text != "default" && e.text != "d" && e.text != "trim" &&
-        e.text != "length" && e.text != "list")
-      return false;
-    break;
-  case Expr::Kind::Test:
-    if (e.text != "defined" && e.text != "undefined" && e.text != "string" &&
-        e.text != "iterable" && e.text != "sequence" && e.text != "mapping" &&
-        e.text != "none" && e.text != "number" && e.text != "integer" &&
-        e.text != "boolean" && e.text != "true" && e.text != "false")
-      return false;
-    break;
-  default:
-    break;
-  }
-  return std::all_of(e.args.begin(), e.args.end(), [&](const Expr &child) {
-    return CompactExpression(child);
-  });
-}
-
-bool Analysis::CompactDecisionExpression(
-    const Expr &expression, std::set<std::string> *active,
-    std::set<std::string> *complete) const {
-  if (!CompactExpression(expression))
-    return false;
-  bool valid = true;
-  jinja::VisitSyntax(expression, [&](const Expr &item) {
-    if (!valid || item.kind != Expr::Kind::Name)
-      return;
-    const auto snapshot = selector_binding_expressions_.find(item.text);
-    if (snapshot == selector_binding_expressions_.end())
-      return;
-    if (complete->count(item.text))
-      return;
-    if (!active->insert(item.text).second) {
-      valid = false;
-      return;
-    }
-    valid = CompactDecisionExpression(snapshot->second, active, complete);
-    active->erase(item.text);
-    if (valid)
-      complete->insert(item.text);
-  });
-  return valid;
-}
-
-bool Analysis::CompactDecisionExpression(
-    const Expr &expression, std::set<std::string> *complete) const {
-  std::set<std::string> active;
-  return CompactDecisionExpression(expression, &active, complete);
-}
-
-bool Analysis::CompactDecisionsEligible(
-    const std::vector<Expr> &predicates,
-    const std::vector<Node> &retained_nodes) const {
-  // The old tree can simplify its second decision to a new path-specific
-  // root, which then becomes a fact for the third decision. A flat program
-  // must not invent a global fact for that conditional root.
-  if (std::all_of(predicates.begin(), predicates.end(), [](const Expr &e) {
-        return e.kind != Expr::Kind::Boolean;
-      })) {
-    bool rewrites_second = false;
-    jinja::VisitSyntax(predicates[1], [&](const Expr &e) {
-      rewrites_second |= SameExpressionIgnoringLocations(e, predicates[0]);
-    });
-    if (rewrites_second)
-      return false;
-  }
-  // JSON get is the one admitted predicate operation which can raise on its
-  // receiver. When calls are present, prove the old tree evaluates every
-  // dynamic root unchanged under all preceding paths; otherwise flattening
-  // could expose a guarded error. Existing call-free roots retain their
-  // established compact-table proof below.
-  bool has_call = false;
-  for (const auto &predicate : predicates)
-    jinja::VisitSyntax(predicate, [&](const Expr &item) {
-      has_call |= item.kind == Expr::Kind::Call;
-    });
-  if (has_call) {
-    std::vector<std::vector<Expr>> paths(1);
-    for (const auto &predicate : predicates) {
-      std::vector<std::vector<Expr>> next;
-      for (const auto &path : paths) {
-        if (!SameExpressionIgnoringLocations(GuardedBoolean(predicate, path),
-                                             predicate))
-          return false;
-        if (predicate.kind == Expr::Kind::Boolean) {
-          next.push_back(path);
-        } else {
-          auto yes = path, no = path;
-          yes.push_back(predicate);
-          no.push_back(MakeUnary("not", predicate));
-          next.push_back(std::move(yes));
-          next.push_back(std::move(no));
-        }
-      }
-      paths = std::move(next);
-    }
-  }
-  std::set<std::string> needed;
-  std::set<std::string> complete_snapshots;
-  const auto compact_expression = [&](const Expr &expression) {
-    return CompactDecisionExpression(expression, &complete_snapshots);
-  };
-  for (const auto &predicate : predicates) {
-    if (!compact_expression(predicate))
-      return false;
-    References(predicate, &needed);
-  }
-  // Full dependency closure includes values already materialized by the
-  // shared prelude. Stability below concerns only values evaluated by the
-  // ordered decisions, plus alternate spellings of the same namespace field.
-  std::set<std::string> decision_needed = needed;
-  std::set<std::string> pending_aliases = decision_needed;
-  while (!pending_aliases.empty()) {
-    const auto name = *pending_aliases.begin();
-    pending_aliases.erase(pending_aliases.begin());
-    const auto aliases = namespace_field_aliases_.find(name);
-    if (aliases == namespace_field_aliases_.end())
-      continue;
-    for (const auto &alias : aliases->second)
-      if (decision_needed.insert(alias).second)
-        pending_aliases.insert(alias);
-  }
-  // definitions_ also contains a synthetic root edge for each namespace
-  // field so slicing retains its constructor. Distinguish that ownership
-  // edge from a real whole-object observation: the latter can see every
-  // field write and is not eligible for field-sensitive stability.
-  std::set<std::string> whole_namespaces;
-  std::set<std::string> pending = needed, visited;
-  for (const auto &name : needed)
-    if (namespace_roots_.count(name))
-      whole_namespaces.insert(name);
-  while (!pending.empty()) {
-    const auto name = *pending.begin();
-    pending.erase(pending.begin());
-    if (!visited.insert(name).second)
-      continue;
-    const auto follow = [&](const std::set<std::string> &references) {
-      for (const auto &reference : references) {
-        const auto dot = reference.find('.');
-        const auto root = reference.substr(0, dot);
-        if (dot == std::string::npos && namespace_roots_.count(root) &&
-            reference == root)
-          whole_namespaces.insert(root);
-        pending.insert(reference);
-      }
-    };
-    if (const auto definition = source_definitions_.find(name);
-        definition != source_definitions_.end())
-      follow(definition->second);
-    if (const auto snapshot = selector_binding_expressions_.find(name);
-        snapshot != selector_binding_expressions_.end()) {
-      std::set<std::string> references;
-      References(snapshot->second, &references);
-      follow(references);
-    }
-  }
-  if (!whole_namespaces.empty())
-    return false;
-  needed = NeededClosure(std::move(needed));
-  for (const auto &name : needed) {
-    if (const auto snapshot = selector_binding_expressions_.find(name);
-        snapshot != selector_binding_expressions_.end() &&
-        !compact_expression(snapshot->second))
-      return false;
-  }
-  // An unsupported source guard is harmless for a final namespace boolean
-  // when every successful prelude path still leaves that field boolean. Keep
-  // this deliberately narrower than general value/effect inference.
-  const auto definitely_boolean_field = [&](const std::string &field) {
-    const auto dot = field.find('.');
-    if (dot == std::string::npos)
-      return false;
-    const auto root = field.substr(0, dot);
-    if (!namespace_roots_.count(root) || NamespaceEscapes(ast_.body, root))
-      return false;
-    const auto member = field.substr(dot + 1);
-    size_t root_assignments = 0;
-    bool initialized = false, valid = true;
-    const auto scan = [&](auto &&self, const std::vector<Node> &nodes,
-                          bool top_level) -> void {
-      for (const auto &node : nodes) {
-        if (node.kind == Node::Kind::Set && node.text == root) {
-          ++root_assignments;
-          const bool constructor =
-              top_level && node.expression.kind == Expr::Kind::Call &&
-              !node.expression.args.empty() &&
-              node.expression.args[0].kind == Expr::Kind::Name &&
-              node.expression.args[0].text == "namespace" &&
-              !macros_.count("namespace");
-          if (!constructor) {
-            valid = false;
-          } else {
-            for (size_t i = 1; i < node.expression.args.size(); ++i)
-              if (i < node.expression.keywords.size() &&
-                  node.expression.keywords[i] == member) {
-                initialized =
-                    node.expression.args[i].kind == Expr::Kind::Boolean;
-                break;
-              }
-          }
-        } else if (node.kind == Node::Kind::Set && node.text == field &&
-                   node.expression.kind != Expr::Kind::Boolean) {
-          valid = false;
-        }
-        self(self, node.body, false);
-        self(self, node.otherwise, false);
-      }
-    };
-    scan(scan, ast_.body, true);
-    bool retained_constructor = false;
-    for (const auto &node : retained_nodes)
-      retained_constructor |= node.kind == Node::Kind::Set &&
-                              node.text == root &&
-                              node.expression.kind == Expr::Kind::Call;
-    return valid && initialized && retained_constructor &&
-           root_assignments == 1;
-  };
-  const auto stable_definitions = [&](auto &&self,
-                                      const std::vector<Node> &nodes,
-                                      bool stable_control) -> bool {
-    for (const auto &node : nodes) {
-      // A captured rendered value can conceal invocation/default effects.
-      if ((node.kind == Node::Kind::Set || node.kind == Node::Kind::Capture) &&
-          Relevant(node.text, decision_needed) &&
-          (node.kind == Node::Kind::Capture ||
-           !compact_expression(node.expression) ||
-           (!stable_control && !(node.expression.kind == Expr::Kind::Boolean &&
-                                 definitely_boolean_field(node.text)))))
-        return false;
-      if (node.kind == Node::Kind::Macro)
-        continue;
-      const bool nested_stable =
-          stable_control && compact_expression(node.expression) &&
-          (!node.predicate || compact_expression(*node.predicate));
-      if (!self(self, node.body, nested_stable) ||
-          !self(self, node.otherwise, nested_stable))
-        return false;
-    }
-    return true;
-  };
-  return stable_definitions(stable_definitions, retained_nodes, true);
-}
-
-Expr Analysis::GuardedBoolean(const Expr &expression,
-                              const std::vector<Expr> &guards) const {
-  for (const auto &guard : guards) {
-    if (SameExpressionIgnoringLocations(expression, guard))
-      return MakeBoolean(true);
-    if (guard.kind == Expr::Kind::Unary && guard.text == "not" &&
-        guard.args.size() == 1 &&
-        SameExpressionIgnoringLocations(expression, guard.args[0]))
-      return MakeBoolean(false);
-  }
-  Expr result = expression;
-  for (auto &child : result.args)
-    child = GuardedBoolean(child, guards);
-  return SimplifyBoolean(std::move(result));
-}
-
-Node Analysis::ProjectionTree(size_t feature,
-                              const std::vector<Expr> &predicates,
-                              TextAdaptation facts, std::vector<Expr> path) {
-  if (feature == predicates.size()) {
-    // Explicit STRING handling wins over the mapping-only representation.
-    if (facts.arguments_observe_string)
-      facts.arguments_need_mapping = false;
-    const int64_t mask =
-        (facts.arguments_need_mapping ? kTextAdaptationMappingArguments : 0) |
-        (facts.arguments_observe_string ? kTextAdaptationArgumentStrings : 0) |
-        (facts.content_observes_representation ? kTextAdaptationOriginalContent
-                                               : 0);
-    return Selection(static_cast<size_t>(mask), TextStartupMode::Content);
-  }
-  const Expr predicate = GuardedBoolean(predicates[feature], path);
-  auto set = [&](TextAdaptation *value, bool enabled) {
-    if (feature == 0)
-      value->arguments_need_mapping = enabled;
-    if (feature == 1)
-      value->arguments_observe_string = enabled;
-    if (feature == 2)
-      value->content_observes_representation = enabled;
-  };
-  if (predicate.kind == Expr::Kind::Boolean) {
-    set(&facts, predicate.text == "true" || predicate.text == "True");
-    return ProjectionTree(feature + 1, predicates, facts, std::move(path));
-  }
-  Node branch;
-  branch.kind = Node::Kind::If;
-  branch.expression = predicate;
-  TextAdaptation yes = facts, no = facts;
-  set(&yes, true);
-  set(&no, false);
-  auto otherwise = path;
-  path.push_back(predicate);
-  otherwise.push_back(MakeUnary("not", predicate));
-  branch.body.push_back(
-      ProjectionTree(feature + 1, predicates, yes, std::move(path)));
-  branch.otherwise.push_back(
-      ProjectionTree(feature + 1, predicates, no, std::move(otherwise)));
-  return branch;
 }
 
 std::optional<int64_t> Analysis::GuardInteger(const Expr &expression) const {
@@ -1485,7 +637,150 @@ Analysis::Analysis(const SourceTemplate &source,
   GatherRecursiveDependencies();
 }
 
-bool Analysis::Run(TextFormatAnalysis *out) {
+bool Analysis::DescribeBodyRoutes(
+    std::vector<std::vector<Expr>> *routes,
+    std::vector<TextFormatAlternative> *alternatives) {
+  std::vector<const Path *> route_sources;
+  bool rejected_format = false;
+  size_t remaining_witnesses = 24;
+  for (const auto &body : bodies_) {
+    TextFormatAlternative alternative;
+    if (rejected_format) {
+      // Each body has its own source route and output. Probe other already
+      // discovered routes with the same input facts, without merging any
+      // rejected route or rerunning symbolic path discovery.
+      if (!diagnostic_ || !remaining_witnesses-- ||
+          diagnostic_->missing_features_limited) {
+        if (diagnostic_)
+          diagnostic_->missing_features_limited = true;
+        break;
+      }
+      failed_ = false;
+    }
+    if (!Describe(body.parts, &alternative))
+      rejected_format = true;
+    if (rejected_format)
+      continue;
+    alternative.completion_guards = body.proof_guards;
+    const auto routing = RuntimeGuards(body);
+    auto it = std::find_if(routes->begin(), routes->end(), [&](const auto &g) {
+      return SameGuards(g, routing);
+    });
+    if (it == routes->end()) {
+      routes->push_back(routing);
+      alternatives->push_back(std::move(alternative));
+      route_sources.push_back(&body);
+    } else {
+      const size_t id = static_cast<size_t>(it - routes->begin());
+      if (!Merge(alternative, &(*alternatives)[id]))
+        return false;
+      route_sources[id] = nullptr;
+    }
+  }
+  if (rejected_format)
+    return false;
+  return QualifyRetentionStreams(alternatives, route_sources);
+}
+
+bool Analysis::BuildFormatSelector(const std::vector<std::vector<Expr>> &routes,
+                                   const std::vector<Node> &prelude,
+                                   TextFormatAnalysis *result) {
+  // The generation suffix is a separate source path. Its guards combine with
+  // request-qualified body routes, while payload conditions never enter here.
+  if (generations_.empty())
+    generations_.push_back(Path{});
+  const bool counted_body =
+      std::any_of(routes.begin(), routes.end(), [&](const auto &guards) {
+        return std::any_of(
+            guards.begin(), guards.end(),
+            [&](const Expr &guard) { return CountDependent(guard); });
+      });
+  if (counted_body)
+    for (const auto &generation : generations_)
+      for (const auto &guard : generation.guards)
+        if (CountDependent(guard))
+          return Fail(
+              guard.offset,
+              "count-dependent body and generation routes need an unsupported cross-domain proof");
+  std::vector<Node> choices;
+  auto body_formats = std::move(result->alternatives);
+  for (size_t id = 0; id < routes.size(); ++id) {
+    for (const auto &generation : generations_) {
+      std::string prefix;
+      if (!LiteralText(generation.parts, &prefix))
+        return Fail(0, "generation prefix has a non-finite source value");
+      auto guards = routes[id];
+      bool compatible = true;
+      for (const auto &guard : generation.guards)
+        compatible &= AddGuard(&guards, guard);
+      if (!compatible)
+        continue;
+      auto format = body_formats[id];
+      TextStartupMode mode = TextStartupMode::Content;
+      if (format.reasoning_message) {
+        if (!prefix.empty() && prefix != format.assistant_header)
+          return Fail(
+              0, "message generation prefix does not match its source header");
+        mode = TextStartupMode::ReasoningMayOpen;
+      } else if (!prefix.empty() && !format.reasoning_open.empty()) {
+        if (prefix.find(format.reasoning_close) != std::string::npos &&
+            !format.reasoning_close.empty())
+          mode = TextStartupMode::Content;
+        else if (prefix.find(format.reasoning_open) != std::string::npos)
+          mode = TextStartupMode::ReasoningOpen;
+        else
+          mode = TextStartupMode::ReasoningMayOpen;
+      }
+      // Entry literals belong to this source route. A different request's
+      // prefix must never overwrite/freeze the first observed prefix.
+      format.generation_prefix = prefix;
+      if (!prefix.empty())
+        format.generation_frame_tail = generation.generation_frame_tail;
+      format.startup_mode = mode;
+      const size_t selected_id = result->alternatives.size();
+      result->alternatives.push_back(std::move(format));
+      result->format_route_guards.push_back(guards);
+      Node branch;
+      branch.kind = Node::Kind::If;
+      branch.expression = Conjunction(guards);
+      branch.body.push_back(Selection(selected_id, mode));
+      choices.push_back(std::move(branch));
+    }
+  }
+  // Nest, rather than emit independent Ifs: exactly one terminal is executed.
+  std::vector<Node> tail{UnmatchedSelection()};
+  for (auto it = choices.rbegin(); it != choices.rend(); ++it) {
+    it->otherwise = std::move(tail);
+    std::vector<Node> moved;
+    moved.push_back(std::move(*it));
+    tail = std::move(moved);
+  }
+  result->selector_template.body = prelude;
+  result->selector_prelude_size = prelude.size();
+  if (selector_needed_.count(target_missing_))
+    result->target_missing_binding = target_missing_;
+  result->selector_template.body.insert(result->selector_template.body.end(),
+                                        tail.begin(), tail.end());
+  return true;
+}
+
+Path Analysis::InitialPath(Value generation) const {
+  Path initial;
+  auto &messages = initial.bindings["messages"];
+  messages = {Origin::Messages, Name("messages")};
+  messages.truth = true;
+  messages.root_index_identity = true;
+  messages.defined = true;
+  initial.bindings["add_generation_prompt"] = std::move(generation);
+  for (const auto &[name, bytes] : globals_.strings)
+    initial.bindings[name] = Constant(bytes, Name(name));
+  initial.module_bindings = initial.bindings;
+  return initial;
+}
+
+bool Analysis::Run(TextFormatAnalysis *out,
+                   DefaultOutputLimits default_limits) {
+  default_output_limits_ = std::move(default_limits);
   report_format_features_ = true;
   if (!CheckLoopExits())
     return false;
@@ -1534,59 +829,46 @@ bool Analysis::Run(TextFormatAnalysis *out) {
   target_missing_ = FreshCountName("__text_target_missing");
   selector_binding_expressions_[target_missing_] = MakeInteger(1);
   RegisterSequenceCount(0, 0, 0, Name("messages"), 0, false, true);
-  Path initial;
-  initial.bindings["messages"] = {Origin::Messages, Name("messages")};
-  initial.bindings["messages"].truth = true;
-  initial.bindings["messages"].root_index_identity = true;
-  initial.bindings["messages"].defined = true;
   // The shared LIVE/COMPLETED environment always supplies the generation
   // control. Unlike ordinary kwargs, it is not an omitted source option.
-  initial.bindings["add_generation_prompt"] = {Origin::Request,
-                                               Name("add_generation_prompt")};
-  initial.bindings["add_generation_prompt"].defined = true;
-  for (const auto &[name, bytes] : globals_.strings)
-    initial.bindings[name] = Constant(bytes, Name(name));
-  initial.module_bindings = initial.bindings;
-  // Discover emitted assistant bodies; historical bookkeeping remains in the
-  // selector slice, never contributes marker literals from system prose.
-  ScanTop(ast.body, {initial});
-  if (failed_)
-    return false;
-  ProvePromptPrefix();
-  bodies_ = FormatChoices(bodies_, true);
-  // Splitting a request guard can expose an arm which emits no assistant
-  // bytes. It is not a format: preserve its non-admission through the guarded
-  // selector's unmatched terminal, rather than assigning it a frame/stop.
-  // Nonempty partial frames still undergo normal description/token checks.
-  bodies_.erase(
-      std::remove_if(bodies_.begin(), bodies_.end(),
-                     [](const Path &path) { return path.parts.empty(); }),
-      bodies_.end());
-  generations_ = FormatChoices(generations_);
-  if (failed_)
-    return false;
-  if (bodies_.empty())
-    return Fail(0, "no supported assistant content emission was found");
-  projection_mode_ = true;
-  ScanTop(ast.body, {initial});
-  projection_mode_ = false;
-  if (failed_)
-    return false;
+  Value generation{Origin::Request, Name("add_generation_prompt")};
+  generation.defined = true;
+  const Path initial = InitialPath(std::move(generation));
+  auto prompt_only = PromptOnlyGeneration();
+  if (prompt_only) {
+    bodies_.emplace_back();
+    generations_ = FormatChoices(Walk({*prompt_only}, {initial}, {}));
+    projection_rules_[2].push_back(MakeBoolean(true));
+  } else {
+    // Discover emitted assistant bodies; historical bookkeeping remains in the
+    // selector slice, never contributes marker literals from system prose.
+    ScanTop(ast.body, {initial});
+    if (failed_)
+      return false;
+    ProvePromptPrefix();
+    bodies_ = FormatChoices(bodies_, true);
+    // Splitting a request guard can expose an arm which emits no assistant
+    // bytes. It is not a format: preserve its non-admission through the guarded
+    // selector's unmatched terminal, rather than assigning it a frame/stop.
+    // Nonempty partial frames still undergo normal description/token checks.
+    bodies_.erase(
+        std::remove_if(bodies_.begin(), bodies_.end(),
+                       [](const Path &path) { return path.parts.empty(); }),
+        bodies_.end());
+    generations_ = FormatChoices(generations_);
+    if (failed_)
+      return false;
+    if (bodies_.empty())
+      return Fail(0, "no supported assistant content emission was found");
+    projection_mode_ = true;
+    ScanTop(ast.body, {initial});
+    projection_mode_ = false;
+    if (failed_)
+      return false;
+  }
   std::set<std::string> selector_roots;
-  auto part_roots = [&](auto &&self, const Parts &parts) -> void {
-    for (const auto &part : parts) {
-      References(part.predicate, &selector_roots);
-      References(part.value_expression, &selector_roots);
-      References(part.body_error, &selector_roots);
-      References(part.otherwise_error, &selector_roots);
-      NodeReferences(part.body_error_statements.body, &selector_roots);
-      NodeReferences(part.otherwise_error_statements.body, &selector_roots);
-      self(self, part.body);
-      self(self, part.otherwise);
-    }
-  };
   for (const auto &path : bodies_) {
-    part_roots(part_roots, path.parts);
+    PartReferences(path.parts, &selector_roots);
     for (const auto &guard : path.guards)
       References(guard, &selector_roots);
   }
@@ -1616,181 +898,15 @@ bool Analysis::Run(TextFormatAnalysis *out) {
   EmitCountDefinitions(0, false, true, &prelude);
   SlicePrelude(ast.body, &prelude);
   TextFormatAnalysis result;
+  for (const auto &limit : default_output_limits_)
+    result.lossless_output_omissions.insert(limit.second);
+  result.prompt_only = prompt_only.has_value();
   std::vector<std::vector<Expr>> routes;
-  std::vector<const Path *> route_sources;
-  bool rejected_format = false;
-  size_t remaining_witnesses = 24;
-  for (const auto &body : bodies_) {
-    TextFormatAlternative alternative;
-    if (rejected_format) {
-      // Each body has its own source route and output. Probe other already
-      // discovered routes with the same input facts, without merging any
-      // rejected route or rerunning symbolic path discovery.
-      if (!diagnostic_ || !remaining_witnesses-- ||
-          diagnostic_->missing_features_limited) {
-        if (diagnostic_)
-          diagnostic_->missing_features_limited = true;
-        break;
-      }
-      failed_ = false;
-    }
-    if (!Describe(body.parts, &alternative))
-      rejected_format = true;
-    if (rejected_format)
-      continue;
-    alternative.completion_guards = body.proof_guards;
-    const auto routing = RuntimeGuards(body);
-    auto it = std::find_if(routes.begin(), routes.end(), [&](const auto &g) {
-      return SameGuards(g, routing);
-    });
-    if (it == routes.end()) {
-      routes.push_back(routing);
-      result.alternatives.push_back(std::move(alternative));
-      route_sources.push_back(&body);
-    } else {
-      const size_t id = static_cast<size_t>(it - routes.begin());
-      if (!Merge(alternative, &result.alternatives[id]))
-        return false;
-      route_sources[id] = nullptr;
-    }
-  }
-  if (rejected_format)
+  if (!DescribeBodyRoutes(&routes, &result.alternatives))
     return false;
-  if (!QualifyRetentionStreams(&result.alternatives, route_sources))
+  if (!BuildFormatSelector(routes, prelude, &result))
     return false;
-  // The generation suffix is a separate source path. Its guards combine with
-  // request-qualified body routes, while payload conditions never enter here.
-  if (generations_.empty())
-    generations_.push_back(Path{});
-  const bool counted_body =
-      std::any_of(routes.begin(), routes.end(), [&](const auto &guards) {
-        return std::any_of(
-            guards.begin(), guards.end(),
-            [&](const Expr &guard) { return CountDependent(guard); });
-      });
-  if (counted_body)
-    for (const auto &generation : generations_)
-      for (const auto &guard : generation.guards)
-        if (CountDependent(guard))
-          return Fail(
-              guard.offset,
-              "count-dependent body and generation routes need an unsupported cross-domain proof");
-  std::vector<Node> choices;
-  auto body_formats = std::move(result.alternatives);
-  std::vector<std::vector<Expr>> selected_guards;
-  for (size_t id = 0; id < routes.size(); ++id) {
-    for (const auto &generation : generations_) {
-      std::string prefix;
-      if (!LiteralText(generation.parts, &prefix))
-        return Fail(0, "generation prefix has a non-finite source value");
-      auto guards = routes[id];
-      bool compatible = true;
-      for (const auto &guard : generation.guards)
-        compatible &= AddGuard(&guards, guard);
-      if (!compatible)
-        continue;
-      auto format = body_formats[id];
-      TextStartupMode mode = TextStartupMode::Content;
-      if (format.reasoning_message) {
-        if (!prefix.empty() && prefix != format.assistant_header)
-          return Fail(
-              0, "message generation prefix does not match its source header");
-        mode = TextStartupMode::ReasoningMayOpen;
-      } else if (!prefix.empty() && !format.reasoning_open.empty()) {
-        if (prefix.find(format.reasoning_close) != std::string::npos &&
-            !format.reasoning_close.empty())
-          mode = TextStartupMode::Content;
-        else if (prefix.find(format.reasoning_open) != std::string::npos)
-          mode = TextStartupMode::ReasoningOpen;
-        else
-          mode = TextStartupMode::ReasoningMayOpen;
-      }
-      // Entry literals belong to this source route. A different request's
-      // prefix must never overwrite/freeze the first observed prefix.
-      format.generation_prefix = prefix;
-      if (!prefix.empty())
-        format.generation_frame_tail = generation.generation_frame_tail;
-      format.startup_mode = mode;
-      const size_t selected_id = result.alternatives.size();
-      result.alternatives.push_back(std::move(format));
-      selected_guards.push_back(guards);
-      Node branch;
-      branch.kind = Node::Kind::If;
-      branch.expression = Conjunction(guards);
-      branch.body.push_back(Selection(selected_id, mode));
-      choices.push_back(std::move(branch));
-    }
-  }
-  // Nest, rather than emit independent Ifs: exactly one terminal is executed.
-  std::vector<Node> tail{UnmatchedSelection()};
-  for (auto it = choices.rbegin(); it != choices.rend(); ++it) {
-    it->otherwise = std::move(tail);
-    std::vector<Node> moved;
-    moved.push_back(std::move(*it));
-    tail = std::move(moved);
-  }
-  result.selector_template.body = prelude;
-  result.selector_prelude_size = prelude.size();
-  if (selector_needed_.count(target_missing_))
-    result.target_missing_binding = target_missing_;
-  result.selector_template.body.insert(result.selector_template.body.end(),
-                                       tail.begin(), tail.end());
-  // Projection runs on canonical wire arguments, before source rendering.
-  // Only its own dependencies/effects may execute here; the format selector
-  // above still owns complete buffered source validation after adaptation.
-  auto format_needed = std::move(selector_needed_);
-  auto format_effects = std::move(selector_effect_outputs_);
-  selector_effect_outputs_.clear();
-  selector_needed_ = SelectorDependencies(std::move(adaptation_roots), true);
-  if (selector_needed_.count(target_missing_)) {
-    Node missing;
-    missing.kind = Node::Kind::Set;
-    missing.text = target_missing_;
-    missing.expression = MakeInteger(1);
-    result.adaptation_selector_template.body.push_back(std::move(missing));
-  }
-  EmitCountDefinitions(0, false, true,
-                       &result.adaptation_selector_template.body);
-  SlicePrelude(ast.body, &result.adaptation_selector_template.body, true);
-  selector_needed_ = std::move(format_needed);
-  selector_effect_outputs_ = std::move(format_effects);
-  std::vector<Expr> projection_predicates;
-  for (size_t feature = 0; feature < 3; ++feature)
-    projection_predicates.push_back(ProjectionPredicate(feature));
-  Expr raw_mapping = MakeBoolean(false);
-  for (const auto &rule : projection_raw_mapping_rules_)
-    raw_mapping = MakeBinary("or", std::move(raw_mapping), rule);
-  raw_mapping = SimplifyBoolean(std::move(raw_mapping));
-  projection_predicates[0] =
-      SimplifyBoolean(MakeBinary("or", projection_predicates[0], raw_mapping));
-  Expr rejected_string = MakeBoolean(false);
-  for (const auto &rule : projection_rejection_rules_)
-    rejected_string = MakeBinary("or", std::move(rejected_string), rule);
-  rejected_string = SimplifyBoolean(std::move(rejected_string));
-  projection_predicates[1] = SimplifyBoolean(MakeBinary(
-      "and", projection_predicates[1],
-      MakeUnary("not", MakeBinary("or", raw_mapping, rejected_string))));
-  auto compact_predicates = projection_predicates;
-  for (auto &predicate : compact_predicates)
-    predicate = FactorBooleanPathsImpl(SimplifyBoolean(std::move(predicate)));
-  // Factoring is a compact-program optimization only. Prove both the
-  // original expression and its ordered-prefix form so factoring cannot
-  // hide an effect which would have kept the conservative tree.
-  if (CompactDecisionsEligible(projection_predicates,
-                               result.adaptation_selector_template.body) &&
-      CompactDecisionsEligible(compact_predicates,
-                               result.adaptation_selector_template.body)) {
-    TextDecisionProgram compact;
-    compact.prelude = result.adaptation_selector_template;
-    std::copy(compact_predicates.begin(), compact_predicates.end(),
-              compact.predicates.begin());
-    // Explicit STRING observation suppresses mapping-only adaptation.
-    compact.selections = {0, 1, 2, 2, 4, 5, 6, 6};
-    result.compact_adaptation = std::move(compact);
-  }
-  result.adaptation_selector_template.body.push_back(
-      ProjectionTree(0, projection_predicates, {}, {}));
-  result.format_route_guards = std::move(selected_guards);
+  BuildAdaptationSelector(std::move(adaptation_roots), &result);
   result.predicate_bindings = predicate_bindings_;
   result.completion_message_loops = completion_message_loops_;
   result.completion_prompt_prefixes = completion_prompt_prefixes_;
@@ -1829,17 +945,8 @@ bool Analysis::RunContinuation(const TextFormatAnalysis &formats,
   target_missing_ = FreshCountName("__text_target_missing");
   user_ordinal_ = FreshCountName("__text_continued_user_ordinal");
   RegisterSequenceCount(0, 0, 0, Name("messages"), 0, false, true);
-  Path initial;
-  initial.bindings["messages"] = {Origin::Messages, Name("messages")};
-  initial.bindings["messages"].defined = true;
-  initial.bindings["messages"].truth = true;
-  initial.bindings["messages"].root_index_identity = true;
-  initial.bindings["add_generation_prompt"] =
-      Constant(true, Name("add_generation_prompt"));
-  for (const auto &[name, bytes] : globals_.strings)
-    initial.bindings[name] = Constant(bytes, Name(name));
-  initial.module_bindings = initial.bindings;
-  auto default_paths = ScanTop(ast.body, {std::move(initial)});
+  auto default_paths = ScanTop(
+      ast.body, {InitialPath(Constant(true, Name("add_generation_prompt")))});
   if (failed_)
     return false;
   if (bodies_.size() != 1 || !bodies_.front().guards.empty())
@@ -1857,23 +964,10 @@ bool Analysis::RunContinuation(const TextFormatAnalysis &formats,
       Append(&result.pattern, std::move(part));
   }
   std::set<std::string> roots;
-  auto references = [&](auto &&self, const Parts &parts) -> void {
-    for (const auto &part : parts) {
-      References(part.predicate, &roots);
-      References(part.value_expression, &roots);
-      References(part.body_error, &roots);
-      References(part.otherwise_error, &roots);
-      NodeReferences(part.body_error_statements.body, &roots);
-      NodeReferences(part.otherwise_error_statements.body, &roots);
-      self(self, part.body);
-      self(self, part.otherwise);
-      result.evidence.push_back(part.source);
-    }
-  };
-  references(references, result.pattern);
+  PartReferences(result.pattern, &roots, &result.evidence);
   selector_needed_ = SelectorDependencies(std::move(roots));
   for (const auto &name : selector_needed_)
-    if (name == "messages" || name.compare(0, 9, "messages.") == 0 ||
+    if (name == "messages" || syntax::IsBindingField(name, "messages") ||
         name == user_ordinal_ || count_target_names_.count(name) ||
         count_targets_.count(name))
       return Fail(0,

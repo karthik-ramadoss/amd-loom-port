@@ -1,12 +1,15 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 
+config.decl @loom_port.dflash.logit_scale : f32
+
+config.decl @loom_port.dflash.logit_softcap : f32
+
 // Device partial and merged top-k selection over finite F32 rows. One
 // 256-thread workgroup retains each 4096-element tile once and emits up to 16
 // ordered winners. Disjoint partial lists merge without rereading the full
 // input. Equal values choose the lowest unique nonnegative ID; exhausted
 // tails emit negative infinity and INT_MAX.
-
 template.decl @selection.topk_tile_f32(%count: index, %output_row: index, %output_rows: index, %values: vector<16xf32>, %ids: vector<16xi32>, %output_values: buffer, %output_ids: buffer)
 
 template.decl @selection.topk_partial_f32(%rows: index, %columns: index, %count: index, %input: buffer, %output_values: buffer, %output_ids: buffer)
@@ -76,12 +79,32 @@ template.def<@selection.topk_partial_f32> device @topk_partial_f32(%rows: index,
   %largest = scalar.constant 2147483647 : i32
   %negative_vector = vector.splatf -inf : vector<16xf32>
   %largest_vector = vector.splati 2147483647 : vector<16xi32>
+  %scale = config.get @loom_port.dflash.logit_scale : f32
+  %cap = config.get @loom_port.dflash.logit_softcap : f32
+  %zero_f = scalar.constant 0.0 : f32
+  %one_f = scalar.constant 1.0 : f32
+  %softcap = scalar.cmpf ogt, %cap, %zero_f : f32
+  %inverse = scf.if %softcap -> (f32) {
+    %ratio = scalar.divf %one_f, %cap : f32
+    scf.yield %ratio : f32
+  } else {
+    scf.yield %one_f : f32
+  }
   %values, %ids = scf.for %slot = [%c0 to %c16 step %c1](%scores = %negative_vector : vector<16xf32>, %tokens = %largest_vector : vector<16xi32>) -> (vector<16xf32>, vector<16xi32>) unroll {
     %stride = index.mul %slot, %threads : index
     %column = index.add %first, %stride : index
     %live = index.cmp ult, %column, %columns : index
     %value, %id = scf.if %live -> (f32, i32) {
-      %value = view.load %x[%row, %column] : view<[%rows]x[%columns]xf32> -> f32
+      %raw = view.load %x[%row, %column] : view<[%rows]x[%columns]xf32> -> f32
+      %scaled = scalar.mulf %raw, %scale : f32
+      %value = scf.if %softcap -> (f32) {
+        %normalized = scalar.mulf %scaled, %inverse : f32
+        %bounded = scalar.tanhf<afn> %normalized : f32
+        %mapped = scalar.mulf %bounded, %cap : f32
+        scf.yield %mapped : f32
+      } else {
+        scf.yield %scaled : f32
+      }
       %id = index.cast %column : index to i32
       scf.yield %value, %id : f32, i32
     } else {

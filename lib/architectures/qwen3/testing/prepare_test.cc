@@ -24,13 +24,13 @@ TEST(Qwen3PreparationTest, SingletonStagesSelectOneRowExecution) {
 }
 
 TEST(Qwen3PreparationTest, CompleteRecordsRegistrationsAndNativeImports) {
-  CheckPreparationRecords(kCase, {{1, 63},
-                                  {2, 64},
+  CheckPreparationRecords(kCase, {{1, 64},
+                                  {2, 128},
                                   {8, 256},
-                                  {17, 129},
-                                  {128, 129},
-                                  {129, 129},
-                                  {512, 513}});
+                                  {17, 192},
+                                  {128, 192},
+                                  {129, 192},
+                                  {512, 576}});
 }
 
 TEST(Qwen3PreparationTest, UnsupportedRequestsReachRealRequireImport) {
@@ -46,7 +46,7 @@ TEST(Qwen3PreparationTest, DifferentGeometryUsesSharedBuckets) {
   fallback.model = +[]() { return Qwen3ModelFacts(); };
   fallback.layers = 2;
   CheckPreparationRecords(fallback, {{1, 64},
-                                     {2, 64},
+                                     {2, 128},
                                      {3, 64},
                                      {64, 128},
                                      {96, 128},

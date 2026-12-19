@@ -93,6 +93,8 @@ config.decl @loom_port.model.logit_cap : f32
 
 config.decl @loom_port.model.embedding_scale : f32
 
+config.decl @loom_port.model.initial_embedding_norm_fusion : index
+
 config.decl @loom_port.model.rope_log_step_local : f32
 
 config.decl @loom_port.model.rope_log_step_global : f32

@@ -27,7 +27,7 @@ def main():
     out = h.Emit()
     out.add(
         """kernel.decl @llm.inkling2.prepare_heads(%T:index,%heads:index,%H:index) launch(%T:index,%heads:index,%H:index,%mode:index,%limit:f32,%count:buffer,%input:buffer,%gamma:buffer,%output:buffer)
-kernel.decl @llm.inkling2.attend(%T:index) launch(%T:index,%capacity:index,%pool:index,%window:index,%ko:offset,%vo:offset,%mo:offset,%co:offset,%count:buffer,%epoch:buffer,%map:buffer,%q:buffer,%r:buffer,%table:buffer,%sink:buffer,%cache:buffer,%output:buffer)"""
+template.decl @llm.inkling2.relative_attention(%T:index,%capacity:index,%pool:index,%window:index,%ko:offset,%vo:offset,%mo:offset,%co:offset,%count:buffer,%epoch:buffer,%map:buffer,%q:buffer,%r:buffer,%table:view<1024x16xf32>,%sink:buffer,%cache:buffer,%output:buffer)"""
     )
 
     def emit(name, data, expected, command, args, size):
@@ -102,18 +102,26 @@ kernel.decl @llm.inkling2.attend(%T:index) launch(%T:index,%capacity:index,%pool
 
     # The distant cases distinguish local masking from zero relative bias on
     # older full-attention keys. Every head and value lane has distinct data.
-    for base, window, active, physical_pool, capacity in [
-        (0, 0, 2, None, 128),
-        (63, 0, 2, None, 128),
-        (1024, 0, 2, None, 1088),
-        (1024, 1024, 2, None, 1088),
-        (0, 0, 0, None, 128),
-        (63, 0, 2, 4160, 128),
-        (8191, 0, 2, 128, 32768),
-        (32766, 0, 2, 128, 32768),
-        (32766, 1024, 2, 128, 32768),
+    for T, base, window, active, physical_pool, C in [
+        (2, 0, 0, 2, None, 128),
+        (2, 63, 0, 2, None, 128),
+        (1, 4, 0, 1, None, 64),
+        (1, 511, 0, 1, None, 512),
+        (1, 2047, 0, 1, 128, 2048),
+        (1, 2047, 511, 1, 128, 2048),
+        (1, 16383, 0, 1, 128, 16384),
+        (1, 1024, 192, 1, None, 1088),
+        (1, 1024, 192, 0, None, 1088),
+        (2, 1024, 0, 2, None, 1088),
+        (2, 1024, 1024, 2, None, 1088),
+        (2, 0, 0, 0, None, 128),
+        (2, 63, 0, 2, 4160, 128),
+        (2, 8191, 0, 2, 128, 32768),
+        (2, 32766, 0, 2, 128, 32768),
+        (2, 32766, 1024, 2, 128, 32768),
+        (4, 1022, 0, 3, 128, 1088),
+        (4, 1022, 1024, 3, 128, 1088),
     ]:
-        T, C = 2, capacity
         pool = physical_pool or C
         pages = C // 64
         page_map = list(reversed(range(pages)))
@@ -215,7 +223,8 @@ kernel.decl @llm.inkling2.attend(%T:index) launch(%T:index,%capacity:index,%pool
  %window=index.constant {window}:index
  %z=index.constant 0:offset
  %vo=index.constant {pool*2048}:offset
- kernel.launch @llm.inkling2.attend[%T](%T,%C,%P,%window,%z,%vo,%z,%z,%count,%epoch,%map,%q,%r,%table,%sink,%cache,%output):[index](index,index,index,index,offset,offset,offset,offset,buffer,buffer,buffer,buffer,buffer,buffer,buffer,buffer,buffer)"""
+ %table_view=buffer.view %table[%z]:buffer -> view<1024x16xf32>
+ template.apply<@llm.inkling2.relative_attention>(%T,%C,%P,%window,%z,%vo,%z,%z,%count,%epoch,%map,%q,%r,%table_view,%sink,%cache,%output):(index,index,index,index,offset,offset,offset,offset,buffer,buffer,buffer,buffer,buffer,view<1024x16xf32>,buffer,buffer,buffer)"""
         emit(
             f"relative_b{base}_w{window}_n{active}_p{pool}",
             data,
@@ -224,6 +233,10 @@ kernel.decl @llm.inkling2.attend(%T:index) launch(%T:index,%capacity:index,%pool
             list(data) + ["output"],
             T * 3072,
         )
+        if T == 1 and base == 511:
+            out.add(
+                "check.benchmark<@relative_b511_w0_n1_p512> @inkling_relative_kv512"
+            )
     # Publish across a logical page boundary into unequal physical pages. Check
     # both complete planes, untouched holes and owner guards bitwise.
     out.add(

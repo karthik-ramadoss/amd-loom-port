@@ -1,67 +1,59 @@
 diff --git a/runtime/src/iree/tokenizer/format/huggingface/model_json.c b/runtime/src/iree/tokenizer/format/huggingface/model_json.c
 --- a/runtime/src/iree/tokenizer/format/huggingface/model_json.c
 +++ b/runtime/src/iree/tokenizer/format/huggingface/model_json.c
-@@ -28,16 +28,18 @@
+@@ -377,6 +377,8 @@ typedef enum iree_tokenizer_bpe_field_e {
+   IREE_TOKENIZER_BPE_FIELD_BYTE_FALLBACK,
+   IREE_TOKENIZER_BPE_FIELD_FUSE_UNK,
+   IREE_TOKENIZER_BPE_FIELD_IGNORE_MERGES,
++  IREE_TOKENIZER_BPE_FIELD_GGUF_NEWLINE_RUNS,
++  IREE_TOKENIZER_BPE_FIELD_GGUF_HYBRID_DNA,
+   IREE_TOKENIZER_BPE_FIELD_DROPOUT,
+ } iree_tokenizer_bpe_field_t;
  
- // Reference: tokenizers/src/models/bpe/model.rs (BPE struct fields)
- static const iree_string_view_t kBPEAllowedKeys[] = {
--    IREE_SVL("type"),                       // "BPE"
--    IREE_SVL("vocab"),                      // {token: id, ...}
--    IREE_SVL("merges"),                     // ["a b", ...] or [["a","b"], ...]
--    IREE_SVL("dropout"),                    // float|null (training only)
--    IREE_SVL("unk_token"),                  // string|null
--    IREE_SVL("continuing_subword_prefix"),  // string|null
--    IREE_SVL("end_of_word_suffix"),         // string|null (CLIP uses "</w>")
--    IREE_SVL("fuse_unk"),                   // bool (default false)
--    IREE_SVL("byte_fallback"),              // bool (default false)
--    IREE_SVL("ignore_merges"),              // bool (default false)
-+    IREE_SVL("type"),                      // "BPE"
-+    IREE_SVL("vocab"),                     // {token: id, ...}
-+    IREE_SVL("merges"),                    // ["a b", ...] or [["a","b"], ...]
-+    IREE_SVL("dropout"),                   // float|null (training only)
-+    IREE_SVL("unk_token"),                 // string|null
-+    IREE_SVL("continuing_subword_prefix"), // string|null
-+    IREE_SVL("end_of_word_suffix"),        // string|null (CLIP uses "</w>")
-+    IREE_SVL("fuse_unk"),                  // bool (default false)
-+    IREE_SVL("byte_fallback"),             // bool (default false)
-+    IREE_SVL("ignore_merges"),             // bool (default false)
-+    IREE_SVL("gguf_newline_runs"),          // bool (default false)
-+    IREE_SVL("gguf_hybrid_dna"),           // bool (default false)
+@@ -393,6 +395,8 @@ static const iree_string_view_t kBPEFieldNames[] = {
+     [IREE_TOKENIZER_BPE_FIELD_BYTE_FALLBACK] = IREE_SVL("byte_fallback"),
+     [IREE_TOKENIZER_BPE_FIELD_FUSE_UNK] = IREE_SVL("fuse_unk"),
+     [IREE_TOKENIZER_BPE_FIELD_IGNORE_MERGES] = IREE_SVL("ignore_merges"),
++    [IREE_TOKENIZER_BPE_FIELD_GGUF_NEWLINE_RUNS] = IREE_SVL("gguf_newline_runs"),
++    [IREE_TOKENIZER_BPE_FIELD_GGUF_HYBRID_DNA] = IREE_SVL("gguf_hybrid_dna"),
+     [IREE_TOKENIZER_BPE_FIELD_DROPOUT] = IREE_SVL("dropout"),
  };
  
- // Reference: tokenizers/src/models/wordpiece/serialization.rs
-@@ -347,6 +349,15 @@
-   IREE_RETURN_AND_END_ZONE_IF_ERROR(
-       z0, iree_json_try_lookup_bool(model_json, IREE_SV("ignore_merges"), false,
-                                     &ignore_merges));
-+
-+  bool newline_runs = false;
-+  IREE_RETURN_AND_END_ZONE_IF_ERROR(
-+      z0, iree_json_try_lookup_bool(model_json, IREE_SV("gguf_newline_runs"),
-+                                    false, &newline_runs));
-+  bool hybrid_dna = false;
-+  IREE_RETURN_AND_END_ZONE_IF_ERROR(
-+      z0, iree_json_try_lookup_bool(model_json, IREE_SV("gguf_hybrid_dna"),
-+                                    false, &hybrid_dna));
- 
-   // Reject features that affect merge/word computation which we do not
-   // implement. continuing_subword_prefix prepends a prefix (e.g. "##") to all
-@@ -471,6 +482,20 @@
-     flags |= IREE_TOKENIZER_BPE_FLAG_IGNORE_MERGES;
+@@ -475,6 +479,8 @@ static iree_status_t iree_tokenizer_bpe_field(void* user_data,
+     case IREE_TOKENIZER_BPE_FIELD_BYTE_FALLBACK:
+     case IREE_TOKENIZER_BPE_FIELD_FUSE_UNK:
+     case IREE_TOKENIZER_BPE_FIELD_IGNORE_MERGES:
++    case IREE_TOKENIZER_BPE_FIELD_GGUF_NEWLINE_RUNS:
++    case IREE_TOKENIZER_BPE_FIELD_GGUF_HYBRID_DNA:
+       if (type == IREE_JSON_VALUE_TYPE_FALSE ||
+           type == IREE_JSON_VALUE_TYPE_NULL) {
+         break;
+@@ -488,8 +494,12 @@ static iree_status_t iree_tokenizer_bpe_field(void* user_data,
+         fields->flags &= ~IREE_TOKENIZER_BPE_FLAG_NO_BYTE_FALLBACK;
+       } else if (field == IREE_TOKENIZER_BPE_FIELD_FUSE_UNK) {
+         fields->flags |= IREE_TOKENIZER_BPE_FLAG_FUSE_UNK;
+-      } else {
++      } else if (field == IREE_TOKENIZER_BPE_FIELD_IGNORE_MERGES) {
+         fields->flags |= IREE_TOKENIZER_BPE_FLAG_IGNORE_MERGES;
++      } else if (field == IREE_TOKENIZER_BPE_FIELD_GGUF_NEWLINE_RUNS) {
++        fields->flags |= IREE_TOKENIZER_BPE_FLAG_GGUF_NEWLINE_RUNS;
++      } else {
++        fields->flags |= IREE_TOKENIZER_BPE_FLAG_GGUF_HYBRID_DNA;
+       }
+       break;
+     case IREE_TOKENIZER_BPE_FIELD_DROPOUT:
+@@ -623,6 +633,16 @@ iree_status_t iree_tokenizer_huggingface_parse_bpe_model(
+     }
    }
  
-+  if (newline_runs) {
-+    flags |= IREE_TOKENIZER_BPE_FLAG_GGUF_NEWLINE_RUNS;
-+  }
-+  if (hybrid_dna && iree_status_is_ok(status)) {
-+    flags |= IREE_TOKENIZER_BPE_FLAG_GGUF_HYBRID_DNA;
-+    if (!iree_all_bits_set(flags, IREE_TOKENIZER_BPE_FLAG_BYTE_LEVEL_INPUT) ||
-+        iree_tokenizer_vocab_lookup(vocab, IREE_SV("<dna>")) < 0 ||
-+        iree_tokenizer_vocab_lookup(vocab, IREE_SV("</dna>")) < 0 ||
-+        iree_tokenizer_vocab_lookup(vocab, IREE_SV("<oov>")) < 0) {
-+      status = iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
-+                                "invalid GGUF hybrid DNA BPE vocabulary");
-+    }
++  if (iree_status_is_ok(status) &&
++      iree_all_bits_set(flags, IREE_TOKENIZER_BPE_FLAG_GGUF_HYBRID_DNA) &&
++      (!iree_all_bits_set(flags, IREE_TOKENIZER_BPE_FLAG_BYTE_LEVEL_INPUT) ||
++       iree_tokenizer_vocab_lookup(vocab, IREE_SV("<dna>")) < 0 ||
++       iree_tokenizer_vocab_lookup(vocab, IREE_SV("</dna>")) < 0 ||
++       iree_tokenizer_vocab_lookup(vocab, IREE_SV("<oov>")) < 0)) {
++    status = iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
++                              "invalid GGUF hybrid DNA BPE vocabulary");
 +  }
 +
    // Create BPE model.

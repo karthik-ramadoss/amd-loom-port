@@ -6,8 +6,14 @@ package(default_visibility = ["//visibility:public"])
 
 exports_files([
     "compressed_mma.loom",
-    "compressed_decode.loom",
+    "situ_decode.loom",
+    "singleton_router.loom",
 ])
+
+alias(
+    name = "compressed_decode.loom",
+    actual = ":situ_decode.loom",
+)
 
 filegroup(
     name = "sources",
@@ -21,7 +27,7 @@ filegroup(
 filegroup(
     name = "compressed_decode_sources",
     srcs = [
-        "compressed_decode.loom",
+        "situ_decode.loom",
         "//lib/platforms/amdgpu/gfx11/vector:sources",
     ],
 )
@@ -46,6 +52,7 @@ filegroup(
         "//lib/kernels/experts:nvfp4.loom",
         "//lib/kernels/experts:situ.loom",
         "//lib/kernels/experts:situ_decode_rows.loom",
+        "//lib/kernels/elementwise:portable_arithmetic.loom",
         "//lib/kernels/projection:q8_values.loom",
     ],
 )
@@ -59,6 +66,7 @@ exports_files([
     "bucket_q8.loom",
     "grouped_generic.loom",
     "grouped_matrix.loom",
+    "latent_mxfp4.loom",
 ])
 
 filegroup(
@@ -95,6 +103,8 @@ filegroup(
     name = "grouped_generic_sources",
     srcs = [
         "grouped_generic.loom",
+        "singleton_pack.loom",
+        "//lib/kernels/experts:grouped_geometry.loom",
         "bucket_q8.loom",
         ":grouped_half_sources",
     ],

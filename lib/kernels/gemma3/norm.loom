@@ -3,6 +3,8 @@
 // Curated from the legacy pipeline work on bindings.loom; independently maintained by Loom Port.
 template.decl @llm.rmsnorm.row(%hidden_size0: index, %element_count_f32: f32, %input_row_count: index, %input_row: index, %output_origin: offset, %output_is_f16: i1, %epsilon: f32, %input: buffer, %weight: buffer, %output: buffer)
 
+template.decl @llm.rmsnorm.row_add_residual(%width: index, %divisor: f32, %rows: index, %row: index, %out: offset, %epsilon: f32, %input: buffer, %gamma: buffer, %residual: buffer)
+
 func.decl @llm.active_row(%row: index, %begin: index, %fixed_count: i32, %origin: offset, %count: buffer) -> (i1)
 
 kernel.def @gemma3_rmsnorm_active_f32(%token_count0: index) {
@@ -38,4 +40,66 @@ kernel.def @gemma3_rmsnorm_active_f32(%token_count0: index) {
     }
   }
   kernel.return
+}
+
+kernel.decl @gemma3_residual(%rows: index) launch(%count: buffer, %source: buffer, %residual: buffer)
+
+template.decl @llm.gemma.norm_residual(%rows: index, %hidden: index, %count: buffer, %branch: buffer, %gamma: view<[%hidden]xf32>, %residual: buffer)
+
+template.def<@llm.gemma.norm_residual> @llm_gemma_norm_residual(%rows: index, %hidden: index, %count: buffer, %branch: buffer, %gamma: view<[%hidden]xf32>, %residual: buffer) {
+  %zero = index.constant 0 : index
+  %origin = index.constant 0 : offset
+  %word = index.constant 4 : offset
+  %elements = index.mul %rows, %hidden : index
+  %bytes = index.scale %elements, %word : index, offset -> offset
+  %normalized = buffer.alloca<global> align(256) %bytes : buffer
+  kernel.launch @gemma3_rmsnorm_active_f32[%rows](%rows, %zero, %origin, %count, %branch, %gamma, %normalized) : [index](index, index, offset, buffer, buffer, view<[%hidden]xf32>, buffer)
+  kernel.launch @gemma3_residual[%rows](%count, %normalized, %residual) : [index](buffer, buffer, buffer)
+  template.return
+}
+
+// A singleton branch has a single owner for the RMS reduction and residual.
+// Use the same clamped count and F32 arithmetic as the separate kernels.
+kernel.def @llm.rmsnorm.add_branch_singleton() {
+  %one = index.constant 1 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%width: index, %epsilon: f32, %count: buffer, %input: buffer, %gamma: buffer, %residual: buffer) {
+  %one = index.constant 1 : index
+  %zero = index.constant 0 : index
+  %origin = index.constant 0 : offset
+  %dynamic = scalar.constant -1 : i32
+  %active = func.call @llm.active_row(%zero, %zero, %dynamic, %origin, %count) : (index, index, i32, offset, buffer) -> (i1)
+  scf.if %active {
+    %width32 = index.cast %width : index to i32
+    %divisor = scalar.uitofp %width32 : i32 to f32
+    template.apply<@llm.rmsnorm.row_add_residual>(%width, %divisor, %one, %zero, %origin, %epsilon, %input, %gamma, %residual) : (index, f32, index, index, offset, f32, buffer, buffer, buffer)
+  }
+  kernel.return
+}
+
+config.def @llm.platform.normalization.branch_residual_decode = 0 : index
+
+template.decl @llm.gemma.add_branch(%rows: index, %width: index, %normalized: i1, %count: buffer, %input: buffer, %gamma: view<[%width]xf32>, %residual: buffer)
+
+template.def<@llm.gemma.add_branch> @llm_gemma_add_branch(%rows: index, %width: index, %normalized: i1, %count: buffer, %input: buffer, %gamma: view<[%width]xf32>, %residual: buffer) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %origin = index.constant 0 : offset
+  %policy = config.get @llm.platform.normalization.branch_residual_decode : index
+  %enabled = index.cmp ne, %policy, %zero : index
+  %singleton = index.cmp eq, %rows, %one : index
+  %native = scalar.andi %enabled, %singleton : i1
+  %fused = scalar.andi %native, %normalized : i1
+  scf.if %fused {
+    %epsilon = config.get @loom_port.model.rms_epsilon : f32
+    kernel.launch @llm.rmsnorm.add_branch_singleton(%width, %epsilon, %count, %input, %gamma, %residual) : (index, f32, buffer, buffer, view<[%width]xf32>, buffer)
+  } else {
+    scf.if %normalized {
+      template.apply<@llm.gemma.norm_residual>(%rows, %width, %count, %input, %gamma, %residual) : (index, index, buffer, buffer, view<[%width]xf32>, buffer)
+    } else {
+      kernel.launch @gemma3_residual[%rows](%count, %input, %residual) : [index](buffer, buffer, buffer)
+    }
+  }
+  template.return
 }

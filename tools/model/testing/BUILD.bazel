@@ -196,3 +196,14 @@ cc_test(
         "@googletest//:gtest_main",
     ],
 )
+
+cc_test(
+    name = "mistral5_descriptor_test",
+    size = "small",
+    srcs = ["mistral5_descriptor_test.cc"],
+    copts = _CXXOPTS,
+    deps = [
+        "//tools/model:model_descriptor",
+        "@googletest//:gtest_main",
+    ],
+)

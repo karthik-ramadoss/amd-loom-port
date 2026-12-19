@@ -37,7 +37,7 @@ func.def inline @llm.q8_bucket.assignment(%rows: index, %map: buffer, %row: inde
   func.return %logical, %valid : index, i1
 }
 
-func.def inline @llm.q8_bucket.wmma_k32(%input_lo: vector<16xf16>, %input_hi: vector<16xf16>, %weight: buffer, %offset: offset, %initial: vector<8xf32>) -> (vector<8xf32>) {
+func.def inline @llm.q8_bucket.wmma_k32(%input_lo: vector<16xf16>, %input_hi: vector<16xf16>, %input2_lo: vector<16xf16>, %input2_hi: vector<16xf16>, %paired: i1, %weight: buffer, %offset: offset, %initial: vector<8xf32>, %initial2: vector<8xf32>) -> (vector<8xf32>, vector<8xf32>) {
   %tile = index.constant 16 : index
   %zero = index.constant 0 : index
   %header_bytes = index.constant 2 : offset
@@ -55,7 +55,68 @@ func.def inline @llm.q8_bucket.wmma_k32(%input_lo: vector<16xf16>, %input_hi: ve
   %seed = vector.fragment<init> %initial shape [%tile, %tile] : vector<8xf32>
   %first = template.apply<@llm.platform.mma.logical.acfba6679be0>(%input_lo, %lo, %seed) : (vector<16xf16>, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
   %result = template.apply<@llm.platform.mma.logical.acfba6679be0>(%input_hi, %hi, %first) : (vector<16xf16>, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
-  func.return %result : vector<8xf32>
+  %result2 = scf.if %paired -> (vector<8xf32>) {
+    %seed2 = vector.fragment<init> %initial2 shape [%tile, %tile] : vector<8xf32>
+    %first2 = template.apply<@llm.platform.mma.logical.acfba6679be0>(%input2_lo, %lo, %seed2) : (vector<16xf16>, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+    %next2 = template.apply<@llm.platform.mma.logical.acfba6679be0>(%input2_hi, %hi, %first2) : (vector<16xf16>, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+    scf.yield %next2 : vector<8xf32>
+  } else {
+    scf.yield %initial2 : vector<8xf32>
+  }
+  func.return %result, %result2 : vector<8xf32>, vector<8xf32>
+}
+
+func.def inline @llm.q8_bucket.input_k32(%input: buffer, %input_extent: index, %width: index, %assignments: index, %top: index, %gated: i1, %entry: index, %live: i1, %k_base: index, %k_high: index, %last_half: index) -> (vector<16xf16>, vector<16xf16>) {
+  %origin = index.constant 0 : offset
+  %input_view = buffer.view %input[%origin] : buffer -> view<[%input_extent]x[%width]xbf16>
+  %low, %high = scf.if %live -> (vector<16xf16>, vector<16xf16>) {
+    %assignment = index.assume %entry [range(%entry, 0, 16383), lt(%entry, %assignments)] : index
+    %token = index.div %assignment, %top : index
+    %source_row = scf.select %gated, %token, %assignment : index
+    %source = index.assume %source_row [lt(%source_row, %input_extent)] : index
+    %k = index.assume %k_base [le(%k_base, %last_half)] : index
+    %k_hi = index.assume %k_high [le(%k_high, %last_half)] : index
+    %lo = vector.load %input_view[%source, %k] : view<[%input_extent]x[%width]xbf16> -> vector<16xbf16>
+    %hi = vector.load %input_view[%source, %k_hi] : view<[%input_extent]x[%width]xbf16> -> vector<16xbf16>
+    %lo_wide = vector.extf %lo : vector<16xbf16> to vector<16xf32>
+    %hi_wide = vector.extf %hi : vector<16xbf16> to vector<16xf32>
+    %lo_half = vector.fptrunc %lo_wide : vector<16xf32> to vector<16xf16>
+    %hi_half = vector.fptrunc %hi_wide : vector<16xf32> to vector<16xf16>
+    scf.yield %lo_half, %hi_half : vector<16xf16>, vector<16xf16>
+  } else {
+    %zero_half = vector.splatf 0.0 : vector<16xf16>
+    scf.yield %zero_half, %zero_half : vector<16xf16>, vector<16xf16>
+  }
+  func.return %low, %high : vector<16xf16>, vector<16xf16>
+}
+
+func.def inline @llm.q8_bucket.store_tile(%rows: index, %map: buffer, %assignment_limit: index, %shared: i1, %gated: i1, %assignments: index, %features: index, %column: index, %group: index, %lane_half: index, %gate: vector<8xf32>, %up: vector<8xf32>, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %eight = index.constant 8 : index
+  %tile = index.constant 16 : index
+  %first_row = index.madd %group, %tile, %lane_half : index
+  %out = buffer.view %output[%origin] : buffer -> view<[%assignments]x[%features]xbf16>
+  scf.for %slot = [%zero to %eight step %one] unroll schedule(linear) {
+    %row = index.madd %slot, %two, %first_row : index
+    %destination_unchecked, %valid = func.call @llm.q8_bucket.assignment(%rows, %map, %row, %assignment_limit, %shared) : (index, buffer, index, index, i1) -> (index, i1)
+    scf.if %valid {
+      %destination = index.assume %destination_unchecked [range(%destination_unchecked, 0, 16383), lt(%destination_unchecked, %assignments)] : index
+      %g = vector.extract %gate[%slot] : vector<8xf32> -> f32
+      %value = scf.if %gated -> (bf16) {
+        %u = vector.extract %up[%slot] : vector<8xf32> -> f32
+        %activation = func.call @llm.experts.bf16_swiglu(%g, %u) : (f32, f32) -> (bf16)
+        scf.yield %activation : bf16
+      } else {
+        %rounded = scalar.fptrunc %g : f32 to bf16
+        scf.yield %rounded : bf16
+      }
+      view.store %value, %out[%destination, %column] : bf16, view<[%assignments]x[%features]xbf16>
+    }
+  }
+  func.return
 }
 
 kernel.def target(@llm.platform.target.wave32) @llm.platform.experts.bucket_q8_wmma(%rows: index, %gated: i1, %shared: i1, %occupied: view<1xi32>, %capacity: index, %minimum: index, %selection_count: view<3xi32>) {
@@ -94,13 +155,12 @@ kernel.def target(@llm.platform.target.wave32) @llm.platform.experts.bucket_q8_w
   %groups = index.cast %groups_word : i32 to index
   %assignment_groups = index.assume %groups [range(%groups, 0, 1264)] : index
   kernel.launch.config workgroups(%feature_groups, %assignment_groups, %one) workgroup_size(%threads, %one, %one) : index
-} launch(%capacity: index, %rows_arg: index, %gated: i1, %shared: i1, %map: buffer, %tiles: buffer, %active_count: buffer, %input: buffer, %gate_weight: buffer, %up_weight: buffer, %output: buffer) {
+} launch(%capacity: index, %rows_arg: index, %gated: i1, %shared: i1, %map: buffer, %tiles: buffer, %active_count: buffer, %occupied_rows: buffer, %input: buffer, %gate_weight: buffer, %up_weight: buffer, %output: buffer) {
   %rows = index.assume %rows_arg [range(%rows_arg, 16, 20224), multiple_of(%rows_arg, 16)] : index
   %zero = index.constant 0 : index
   %one = index.constant 1 : index
   %two = index.constant 2 : index
   %unroll_factor = index.constant 4 : index
-  %eight = index.constant 8 : index
   %tile = index.constant 16 : index
   %block_width = index.constant 32 : index
   %origin = index.constant 0 : offset
@@ -117,10 +177,67 @@ kernel.def target(@llm.platform.target.wave32) @llm.platform.experts.bucket_q8_w
       %mapped_expert = view.load %tile_map[%group] : view<[%tile_count]xi32> -> i32
       scf.yield %mapped_expert : i32
     }
+    %odd = index.rem %group, %two : index
+    %leader_group = index.cmp eq, %odd, %zero : index
+    // Each even/odd pair shares weights only when both tiles belong to one expert.
+    // Otherwise both workgroups retain their original tile. Down stays single-tile.
+    %other, %same = scf.if %gated -> (index, i1) {
+      %adjacent = scf.if %leader_group -> (index) {
+        %next = index.add %group, %one : index
+        scf.yield %next : index
+      } else {
+        %previous = index.sub %group, %one : index
+        scf.yield %previous : index
+      }
+      // At most 1264 tiles launch. Changing the low bit stays in that range.
+      %neighbor = index.assume %adjacent [range(%adjacent, 0, 1263)] : index
+      %limit = scf.if %shared -> (index) {
+        %count_view = buffer.view %active_count[%origin] : buffer -> view<3xi32>
+        %live = view.load %count_view[0] : view<3xi32> -> i32
+        %live_n = index.cast %live : i32 to index
+        %tail = index.constant 15 : index
+        %rounded = index.add %live_n, %tail : index
+        scf.yield %rounded : index
+      } else {
+        %used_view = buffer.view %occupied_rows[%origin] : buffer -> view<1xi32>
+        %used_word = view.load %used_view[0] : view<1xi32> -> i32
+        %used = func.call pure @llm.experts.grouped_dispatch_rows(%rows, %used_word) : (index, i32) -> (index)
+        scf.yield %used : index
+      }
+      %usable = index.div %limit, %tile : index
+      %below = index.cmp ult, %neighbor, %usable : index
+      %inside = index.cmp ult, %neighbor, %tile_count : index
+      %have_neighbor = scalar.andi %below, %inside : i1
+      %compatible = scf.if %have_neighbor -> (i1) {
+        %match = scf.if %shared -> (i1) {
+          %yes = scalar.constant true : i1
+          scf.yield %yes : i1
+        } else {
+          %other_tile = index.assume %neighbor [lt(%neighbor, %tile_count)] : index
+          %neighbors = buffer.view %tiles[%origin] : buffer -> view<[%tile_count]xi32>
+          %next_expert = view.load %neighbors[%other_tile] : view<[%tile_count]xi32> -> i32
+          %same_expert = scalar.cmpi eq, %expert_word, %next_expert : i32
+          scf.yield %same_expert : i1
+        }
+        scf.yield %match : i1
+      } else {
+        %no = scalar.constant false : i1
+        scf.yield %no : i1
+      }
+      scf.yield %neighbor, %compatible : index, i1
+    } else {
+      %no = scalar.constant false : i1
+      scf.yield %group, %no : index, i1
+    }
+    %paired = scalar.andi %same, %leader_group : i1
+    %occupied_elsewhere = scalar.xori %paired, %same : i1
+    %yes = scalar.constant true : i1
+    %owns = scalar.xori %occupied_elsewhere, %yes : i1
     %experts = config.get @llm.experts.bf16.expert_count : index
     %expert_limit = index.cast %experts : index to i32
     %expert_live = scalar.cmpi ult, %expert_word, %expert_limit : i32
-    scf.if %expert_live {
+    %work = scalar.andi %expert_live, %owns : i1
+    scf.if %work {
       %expert = index.cast %expert_word : i32 to index
       %E = config.get @llm.experts.bf16.hidden_size : index
       %F = config.get @llm.experts.bf16.expert_width : index
@@ -138,7 +255,6 @@ kernel.def target(@llm.platform.target.wave32) @llm.platform.experts.bucket_q8_w
       %width = scf.select %gated, %E, %F : index
       %features = scf.select %gated, %F, %E : index
       %input_extent = scf.select %gated, %capacity, %assignments : index
-      %input_view = buffer.view %input[%origin] : buffer -> view<[%input_extent]x[%width]xbf16>
       %lane = kernel.subgroup.lane.id : index
       %local_column = index.rem %lane, %tile : index
       %wave = kernel.subgroup.id : index
@@ -149,7 +265,15 @@ kernel.def target(@llm.platform.target.wave32) @llm.platform.experts.bucket_q8_w
       %wave_live = index.cmp ult, %wave_column, %features : index
       scf.if %wave_live {
         %operand_row = index.madd %group, %tile, %local_column : index
-        %assignment$139, %assignment_live = func.call @llm.q8_bucket.assignment(%rows, %map, %operand_row, %assignment_limit, %shared) : (index, buffer, index, index, i1) -> (index, i1)
+        %entry, %assignment_live = func.call @llm.q8_bucket.assignment(%rows, %map, %operand_row, %assignment_limit, %shared) : (index, buffer, index, index, i1) -> (index, i1)
+        %assignment2, %assignment2_live = scf.if %paired -> (index, i1) {
+          %operand2 = index.madd %other, %tile, %local_column : index
+          %entry, %valid = func.call @llm.q8_bucket.assignment(%rows, %map, %operand2, %assignment_limit, %shared) : (index, buffer, index, index, i1) -> (index, i1)
+          scf.yield %entry, %valid : index, i1
+        } else {
+          %no = scalar.constant false : i1
+          scf.yield %zero, %no : index, i1
+        }
         %feature = index.add %wave_column, %local_column : index
         %weight_row = index.madd %expert, %features, %feature : index
         %blocks = index.div %width, %block_width : index
@@ -157,65 +281,52 @@ kernel.def target(@llm.platform.target.wave32) @llm.platform.experts.bucket_q8_w
         %weight_stride = index.scale %blocks, %packed_size : index, offset -> offset
         %weight_base = index.scale %weight_row, %weight_stride : index, offset -> offset
         %empty = vector.splatf 0.0 : vector<8xf32>
-        %gate, %up = scf.for %block = [%zero to %blocks step %one](%gate_acc = %empty : vector<8xf32>, %up_acc = %empty : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>) unroll(%unroll_factor) schedule(interleaved) {
-          %k$153 = index.mul %block, %block_width : index
-          %k_hi$154 = index.add %k$153, %tile : index
+        %gate, %up, %gate2, %up2 = scf.for %block = [%zero to %blocks step %one](%gate_acc = %empty : vector<8xf32>, %up_acc = %empty : vector<8xf32>, %gate2_acc = %empty : vector<8xf32>, %up2_acc = %empty : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) unroll(%unroll_factor) schedule(interleaved) {
+          %k_base = index.mul %block, %block_width : index
+          %k_high = index.add %k_base, %tile : index
           %last_half = index.sub %width, %tile : index
-          %lo, %hi = scf.if %assignment_live -> (vector<16xf16>, vector<16xf16>) {
-            %assignment = index.assume %assignment$139 [range(%assignment$139, 0, 16383), lt(%assignment$139, %assignments)] : index
-            %token = index.div %assignment, %top : index
-            %source_row = scf.select %gated, %token, %assignment : index
-            %source = index.assume %source_row [lt(%source_row, %input_extent)] : index
-            %k = index.assume %k$153 [le(%k$153, %last_half)] : index
-            %k_hi = index.assume %k_hi$154 [le(%k_hi$154, %last_half)] : index
-            %lo = vector.load %input_view[%source, %k] : view<[%input_extent]x[%width]xbf16> -> vector<16xbf16>
-            %hi = vector.load %input_view[%source, %k_hi] : view<[%input_extent]x[%width]xbf16> -> vector<16xbf16>
-            %lo_wide = vector.extf %lo : vector<16xbf16> to vector<16xf32>
-            %hi_wide = vector.extf %hi : vector<16xbf16> to vector<16xf32>
-            %lo_half = vector.fptrunc %lo_wide : vector<16xf32> to vector<16xf16>
-            %hi_half = vector.fptrunc %hi_wide : vector<16xf32> to vector<16xf16>
-            scf.yield %lo_half, %hi_half : vector<16xf16>, vector<16xf16>
-          } else {
-            %zero_half = vector.splatf 0.0 : vector<16xf16>
-            scf.yield %zero_half, %zero_half : vector<16xf16>, vector<16xf16>
-          }
+          %lo, %hi = func.call @llm.q8_bucket.input_k32(%input, %input_extent, %width, %assignments, %top, %gated, %entry, %assignment_live, %k_base, %k_high, %last_half) : (buffer, index, index, index, index, i1, index, i1, index, index, index) -> (vector<16xf16>, vector<16xf16>)
+          %lo2, %hi2 = func.call @llm.q8_bucket.input_k32(%input, %input_extent, %width, %assignments, %top, %gated, %assignment2, %assignment2_live, %k_base, %k_high, %last_half) : (buffer, index, index, index, index, i1, index, i1, index, index, index) -> (vector<16xf16>, vector<16xf16>)
           %delta = index.scale %block, %packed_size : index, offset -> offset
           %at = index.add %weight_base, %delta : offset
-          %gate_next = func.call @llm.q8_bucket.wmma_k32(%lo, %hi, %gate_weight, %at, %gate_acc) : (vector<16xf16>, vector<16xf16>, buffer, offset, vector<8xf32>) -> (vector<8xf32>)
-          %up_next = scf.if %gated -> (vector<8xf32>) {
-            %acc = func.call @llm.q8_bucket.wmma_k32(%lo, %hi, %up_weight, %at, %up_acc) : (vector<16xf16>, vector<16xf16>, buffer, offset, vector<8xf32>) -> (vector<8xf32>)
-            scf.yield %acc : vector<8xf32>
+          %gate_next, %gate2_next = func.call @llm.q8_bucket.wmma_k32(%lo, %hi, %lo2, %hi2, %paired, %gate_weight, %at, %gate_acc, %gate2_acc) : (vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>, i1, buffer, offset, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>, vector<8xf32>)
+          %up_next, %up2_next = scf.if %gated -> (vector<8xf32>, vector<8xf32>) {
+            %acc, %acc2 = func.call @llm.q8_bucket.wmma_k32(%lo, %hi, %lo2, %hi2, %paired, %up_weight, %at, %up_acc, %up2_acc) : (vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>, i1, buffer, offset, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>, vector<8xf32>)
+            scf.yield %acc, %acc2 : vector<8xf32>, vector<8xf32>
           } else {
-            scf.yield %up_acc : vector<8xf32>
+            scf.yield %up_acc, %up2_acc : vector<8xf32>, vector<8xf32>
           }
-          scf.yield %gate_next, %up_next : vector<8xf32>, vector<8xf32>
+          scf.yield %gate_next, %up_next, %gate2_next, %up2_next : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
         }
         %feature_live = index.cmp ult, %feature, %features : index
         scf.if %feature_live {
           %column = index.assume %feature [lt(%feature, %features)] : index
           %lane_half = index.div %lane, %tile : index
-          %first_row = index.madd %group, %tile, %lane_half : index
-          %out = buffer.view %output[%origin] : buffer -> view<[%assignments]x[%features]xbf16>
-          scf.for %slot = [%zero to %eight step %one] unroll schedule(linear) {
-            %row = index.madd %slot, %two, %first_row : index
-            %destination$183, %valid = func.call @llm.q8_bucket.assignment(%rows, %map, %row, %assignment_limit, %shared) : (index, buffer, index, index, i1) -> (index, i1)
-            scf.if %valid {
-              %destination = index.assume %destination$183 [range(%destination$183, 0, 16383), lt(%destination$183, %assignments)] : index
-              %g = vector.extract %gate[%slot] : vector<8xf32> -> f32
-              %value = scf.if %gated -> (bf16) {
-                %u = vector.extract %up[%slot] : vector<8xf32> -> f32
-                %activation = func.call @llm.experts.bf16_swiglu(%g, %u) : (f32, f32) -> (bf16)
-                scf.yield %activation : bf16
-              } else {
-                %rounded = scalar.fptrunc %g : f32 to bf16
-                scf.yield %rounded : bf16
-              }
-              view.store %value, %out[%destination, %column] : bf16, view<[%assignments]x[%features]xbf16>
-            }
+          func.call @llm.q8_bucket.store_tile(%rows, %map, %assignment_limit, %shared, %gated, %assignments, %features, %column, %group, %lane_half, %gate, %up, %output) : (index, buffer, index, i1, i1, index, index, index, index, index, vector<8xf32>, vector<8xf32>, buffer)
+          scf.if %paired {
+            func.call @llm.q8_bucket.store_tile(%rows, %map, %assignment_limit, %shared, %gated, %assignments, %features, %column, %other, %lane_half, %gate2, %up2, %output) : (index, buffer, index, i1, i1, index, index, index, index, index, vector<8xf32>, vector<8xf32>, buffer)
           }
         }
       }
     }
   }
   kernel.return
+}
+
+config.decl @llm.platform.experts.bucket_q8_wmma_enabled : index
+
+template.decl @llm.platform.experts.bucket_q8_available() -> (i1)
+
+template.def<@llm.platform.experts.bucket_q8_available> priority(10) @llm_gfx11_bucket_q8_available() -> (i1) {
+  %enabled = config.get @llm.platform.experts.bucket_q8_wmma_enabled : index
+  %zero = index.constant 0 : index
+  %available = index.cmp ne, %enabled, %zero : index
+  template.return %available : i1
+}
+
+template.decl @llm.platform.experts.bucket_q8(%capacity: index, %rows: index, %gated: i1, %shared: i1, %occupied: view<1xi32>, %minimum: index, %count: view<3xi32>, %map: buffer, %tiles: buffer, %input: buffer, %gate: buffer, %up: buffer, %output: buffer)
+
+template.def<@llm.platform.experts.bucket_q8> priority(10) @llm_gfx11_bucket_q8_launch(%capacity: index, %rows: index, %gated: i1, %shared: i1, %occupied: view<1xi32>, %minimum: index, %count: view<3xi32>, %map: buffer, %tiles: buffer, %input: buffer, %gate: buffer, %up: buffer, %output: buffer) {
+  kernel.launch @llm.platform.experts.bucket_q8_wmma[%rows, %gated, %shared, %occupied, %capacity, %minimum, %count](%capacity, %rows, %gated, %shared, %map, %tiles, %count, %occupied, %input, %gate, %up, %output) : [index, i1, i1, view<1xi32>, index, index, view<3xi32>](index, index, i1, i1, buffer, buffer, view<3xi32>, view<1xi32>, buffer, buffer, buffer, buffer)
+  template.return
 }

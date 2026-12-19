@@ -1,0 +1,49 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+kernel.decl @llm.mistral5.wide_seed(%rows$0: index) launch(%rows$1: index, %width: index, %count: buffer, %input: buffer, %state: buffer)
+
+kernel.decl @llm.mistral5.wide_seed_serial(%rows$5: index) launch(%rows$6: index, %width: index, %count: buffer, %input: buffer, %state: buffer)
+
+kernel.decl @llm.mistral5.wide_row(%rows$8: index) launch(%rows$9: index, %width: index, %mode: index, %encoding: index, %baked_read: i1, %epsilon: f32, %count: buffer, %update: buffer, %read_weights: buffer, %write_weights: buffer, %retention: buffer, %gamma: buffer, %state: buffer, %output: buffer)
+
+kernel.decl @llm.mistral5.wide_row_serial(%rows$23: index) launch(%rows$24: index, %width: index, %mode: index, %encoding: index, %baked_read: i1, %epsilon: f32, %count: buffer, %update: buffer, %read_weights: buffer, %write_weights: buffer, %retention: buffer, %gamma: buffer, %state: buffer, %output: buffer)
+
+// Set one workitem for a serial CPU target.
+config.def @llm.mistral5.wide_residual_serial = 0 : %serial: index where [range(%serial, 0, 1)]
+
+// Each active input row seeds three streams. Inactive rows are reset to +0.
+template.decl @llm.mistral5.wide_residual_seed(%rows: index, %width: index, %count: buffer, %input: buffer, %state: buffer)
+
+template.def<@llm.mistral5.wide_residual_seed> @llm_mistral5_wide_residual_seed(%rows: index, %width: index, %count: buffer, %input: buffer, %state: buffer) where [range(%rows, 1, 512), range(%width, 1, 8192)] {
+  %serial_mode = config.get @llm.mistral5.wide_residual_serial : index
+  %one = index.constant 1 : index
+  %serial = index.cmp eq, %serial_mode, %one : index
+  scf.if %serial {
+    kernel.launch @llm.mistral5.wide_seed_serial[%rows](%rows, %width, %count, %input, %state) : [index](index, index, buffer, buffer, buffer)
+  } else {
+    kernel.launch @llm.mistral5.wide_seed[%rows](%rows, %width, %count, %input, %state) : [index](index, index, buffer, buffer, buffer)
+  }
+  template.return
+}
+
+// Modes 0 through 4 are read, write, write/read, read/RMSNorm and
+// write/read/RMSNorm. Writes update the three streams in place.
+// Encodings 0, 1 and 2 select vector logits, verified diagonal F32 hc_mix
+// and verified diagonal F16 hc_mix. A matrix caller supplies baked write
+// gains and a matrix whose off-diagonal elements are zero. Read weights
+// belong to the next sublayer or final head and independently select logits
+// or baked coefficients. The F32 output and stream buffers are distinct.
+template.decl @llm.mistral5.wide_residual(%rows: index, %width: index, %mode: index, %encoding: index, %baked_read: i1, %epsilon: f32, %count: buffer, %update: buffer, %read_weights: buffer, %write_weights: buffer, %retention: buffer, %gamma: buffer, %state: buffer, %output: buffer)
+
+template.def<@llm.mistral5.wide_residual> @llm_mistral5_wide_residual(%rows: index, %width: index, %mode: index, %encoding: index, %baked_read: i1, %epsilon: f32, %count: buffer, %update: buffer, %read_weights: buffer, %write_weights: buffer, %retention: buffer, %gamma: buffer, %state: buffer, %output: buffer) where [range(%rows, 1, 512), range(%width, 1, 8192), range(%mode, 0, 4), range(%encoding, 0, 2)] {
+  %serial_mode = config.get @llm.mistral5.wide_residual_serial : index
+  %one = index.constant 1 : index
+  %serial = index.cmp eq, %serial_mode, %one : index
+  scf.if %serial {
+    kernel.launch @llm.mistral5.wide_row_serial[%rows](%rows, %width, %mode, %encoding, %baked_read, %epsilon, %count, %update, %read_weights, %write_weights, %retention, %gamma, %state, %output) : [index](index, index, index, index, i1, f32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  } else {
+    kernel.launch @llm.mistral5.wide_row[%rows](%rows, %width, %mode, %encoding, %baked_read, %epsilon, %count, %update, %read_weights, %write_weights, %retention, %gamma, %state, %output) : [index](index, index, index, index, i1, f32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  }
+  template.return
+}

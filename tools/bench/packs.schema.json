@@ -1,0 +1,98 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Loom Port model benchmark packs",
+  "type": "object",
+  "required": ["schema_version", "architectures", "models"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "architectures": {
+      "type": "array", "minItems": 1,
+      "items": {"$ref": "#/$defs/architecture"}
+    },
+    "models": {
+      "type": "array", "minItems": 1,
+      "items": {"$ref": "#/$defs/model"}
+    }
+  },
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[a-z0-9]+(?:[.-][a-z0-9]+)*$"},
+    "positive": {"type": "integer", "minimum": 1},
+    "count": {"type": "integer", "minimum": 0},
+    "revision": {"type": "string", "pattern": "^[a-f0-9]{40}$"},
+    "digest": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "ids": {
+      "type": "array",
+      "items": {"type": "integer", "minimum": 0, "maximum": 2147483647}
+    },
+    "architecture": {
+      "type": "object",
+      "required": ["id", "name", "gguf_architecture", "source", "layer_count", "embedding_length", "context_length", "parameters", "layer_profiles"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "name": {"type": "string"},
+        "gguf_architecture": {"type": "string", "minLength": 1},
+        "source": {
+          "type": "object",
+          "required": ["repo", "revision", "filename", "header_sha256"],
+          "properties": {
+            "repo": {"type": "string"},
+            "revision": {"$ref": "#/$defs/revision"},
+            "filename": {"type": "string"},
+            "header_sha256": {"$ref": "#/$defs/digest"}
+          }
+        },
+        "layer_count": {"$ref": "#/$defs/positive"},
+        "embedding_length": {"$ref": "#/$defs/positive"},
+        "context_length": {"$ref": "#/$defs/positive"},
+        "parameters": {"type": "object"},
+        "layer_profiles": {
+          "type": "array", "minItems": 1,
+          "items": {"$ref": "#/$defs/profile"}
+        }
+      }
+    },
+    "profile": {
+      "type": "object",
+      "required": ["layers", "qh", "kvh", "key_width", "value_width", "ffn_width", "tensors"],
+      "properties": {
+        "layers": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/count"}},
+        "qh": {"$ref": "#/$defs/count"},
+        "kvh": {"$ref": "#/$defs/count"},
+        "key_width": {"$ref": "#/$defs/count"},
+        "value_width": {"$ref": "#/$defs/count"},
+        "ffn_width": {"$ref": "#/$defs/count"},
+        "experts": {"$ref": "#/$defs/count"},
+        "top_k": {"$ref": "#/$defs/count"},
+        "shared_experts": {"$ref": "#/$defs/count"},
+        "tensors": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array", "minItems": 2, "maxItems": 2,
+            "prefixItems": [
+              {"$ref": "#/$defs/count"},
+              {"type": "array", "minItems": 1, "maxItems": 4, "items": {"$ref": "#/$defs/positive"}}
+            ]
+          }
+        }
+      }
+    },
+    "model": {
+      "type": "object",
+      "required": ["id", "architecture", "pack", "repo", "revision", "filename", "approx_bytes", "default_capacity", "raw_prompt_ids_512", "raw_prompt_ids_2048", "raw_prompt_ids_continuation"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "architecture": {"$ref": "#/$defs/id"},
+        "pack": {"enum": ["starter", "large"]},
+        "repo": {"type": "string", "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"},
+        "revision": {"$ref": "#/$defs/revision"},
+        "filename": {"type": "string", "pattern": "\\.gguf$"},
+        "approx_bytes": {"$ref": "#/$defs/positive"},
+        "sha256": {"anyOf": [{"$ref": "#/$defs/digest"}, {"type": "null"}]},
+        "default_capacity": {"type": "integer", "minimum": 64, "multipleOf": 64},
+        "raw_prompt_ids_512": {"$ref": "#/$defs/ids", "minItems": 512, "maxItems": 512},
+        "raw_prompt_ids_2048": {"$ref": "#/$defs/ids", "minItems": 2048, "maxItems": 2048},
+        "raw_prompt_ids_continuation": {"$ref": "#/$defs/ids", "minItems": 512, "maxItems": 512}
+      }
+    }
+  }
+}

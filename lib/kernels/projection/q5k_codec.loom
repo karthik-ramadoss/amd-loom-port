@@ -77,3 +77,24 @@ template.def<@ggml.q5k.scale_min.header> device @ggml_q5k_scale_min_header(%head
   %scale, %minimum = template.apply<@ggml.qk.packed_scale_min>(%header_words, %group) : (vector<4xi32>, index) -> (f32, f32)
   template.return %scale, %minimum : f32, f32
 }
+
+template.decl @ggml.q5k.column_values16(%weight: buffer, %origin: offset, %column: index) -> (vector<16xf32>)
+
+template.def<@ggml.q5k.column_values16> device @ggml_q5k_column_values16(%weight: buffer, %origin: offset, %column: index) -> (vector<16xf32>) {
+  %block_size = index.constant 256 : index
+  %group_size = index.constant 32 : index
+  %packet_size = index.constant 16 : index
+  %two = index.constant 2 : index
+  %block = index.div %column, %block_size : index
+  %local = index.rem %column, %block_size : index
+  %group = index.div %local, %group_size : index
+  %packet = index.div %local, %packet_size : index
+  %half = index.rem %packet, %two : index
+  %codes, %scale, %minimum = template.apply<@ggml.q5k.chunk>(%weight, %origin, %block, %group, %half) : (buffer, offset, index, index, index) -> (vector<16xi8>, f32, f32)
+  %values = vector.uitofp %codes : vector<16xi8> to vector<16xf32>
+  %scales = vector.splat %scale : vector<16xf32>
+  %minima = vector.splat %minimum : vector<16xf32>
+  %scaled = vector.mulf %values, %scales : vector<16xf32>
+  %decoded = vector.subf %scaled, %minima : vector<16xf32>
+  template.return %decoded : vector<16xf32>
+}

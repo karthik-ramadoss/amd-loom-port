@@ -57,7 +57,8 @@ private:
                                   const std::optional<PublicationTokenFacts> &,
                                   const std::vector<std::string> &,
                                   const std::vector<std::string> &,
-                                  BoundTokenPolicy *, std::string *, bool);
+                                  BoundTokenPolicy *, std::string *, bool,
+                                  bool);
 };
 // external_names comes from the existing compiler's lexical binding analysis.
 // Referenced missing roles stay absent, retaining source guards and defaults.
@@ -81,13 +82,14 @@ bool PrepareTokenBindings(
 // disabled. Ordinary text delimiters add no atomic obligations; only actual
 // native consumers contribute required_atomic_markers. Built-in ChatML may
 // keep its literal frame ending when the vocabulary has no matching special.
+// Proved prompt-only templates use the runtime stop without frame reuse.
 bool FinalizeTokenPolicy(
     FILE *gguf, const PreparedTokenBindings &, const model::TextMetadata &,
     const std::optional<PublicationTokenFacts> &,
     const std::vector<std::string> &frame_suffixes,
     const std::vector<std::string> &required_atomic_markers,
     BoundTokenPolicy *out, std::string *error,
-    bool allow_literal_frame_suffix = false);
+    bool allow_literal_frame_suffix = false, bool prompt_only = false);
 // Data-only bytes emitter shared by package binding and focused native
 // fixtures.
 std::string EmitTerminalMarkerSource(std::string_view piece);

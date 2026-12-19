@@ -123,3 +123,29 @@ func.def public inline @qwen38_row_kv_origin(%rows: buffer, %row: index, %layer_
   %origin = index.add %row_origin, %layer_origin : offset
   func.return %origin : offset
 }
+
+// The portable single-span attention provider resolves the live scheduler
+// binding here, alongside the Qwen row-table ABI. In span layout, %vo
+// is the byte size of the key plane within this resident row.
+template.decl @llm.portable.attention.bindings(%span_layout: i1, %capacity: index, %ko: offset, %vo: offset, %mo: offset, %co: offset, %control: buffer, %map: buffer) -> (i1, index, offset, offset, offset, offset)
+
+template.def<@llm.portable.attention.bindings> priority(10) @qwen38_portable_attention_bindings(%span_layout: i1, %capacity: index, %ko: offset, %vo: offset, %mo: offset, %co: offset, %control: buffer, %map: buffer) -> (i1, index, offset, offset, offset, offset) {
+  %zero = index.constant 0 : index
+  %live, %first, %key, %value, %map_at, %descriptor = scf.if %span_layout -> (i1, index, offset, offset, offset, offset) {
+    %active = func.call @qwen38_span_active(%control, %zero) : (buffer, index) -> (i1)
+    %start, %key_at, %value_at, %row_map, %epoch_at = scf.if %active -> (index, offset, offset, offset, offset) {
+      %at, %begin, %row = func.call @qwen38_span_binding(%control, %zero) : (buffer, index) -> (offset, index, index)
+      %k = func.call @qwen38_row_kv_origin(%map, %row, %ko) : (buffer, index, offset) -> (offset)
+      %v = index.add %k, %vo : offset
+      %m = func.call @qwen38_row_kv_map_origin(%capacity, %row) : (index, index) -> (offset)
+      scf.yield %begin, %k, %v, %m, %at : index, offset, offset, offset, offset
+    } else {
+      scf.yield %zero, %ko, %vo, %mo, %co : index, offset, offset, offset, offset
+    }
+    scf.yield %active, %start, %key_at, %value_at, %row_map, %epoch_at : i1, index, offset, offset, offset, offset
+  } else {
+    %yes = scalar.constant true : i1
+    scf.yield %yes, %zero, %ko, %vo, %mo, %co : i1, index, offset, offset, offset, offset
+  }
+  template.return %live, %first, %key, %value, %map_at, %descriptor : i1, index, offset, offset, offset, offset
+}

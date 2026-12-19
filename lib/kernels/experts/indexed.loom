@@ -1,10 +1,12 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
+
+func.decl @llm.experts.accumulate_product(%lhs: f32, %rhs: f32, %accumulator: f32) -> (f32)
+
 // Extracted from Qwen3-30B-A3B-2507 cached program/llm.loom,
 // SHA256 056a85bd103c55f9a2fc80cdc2448695ceb8b39ae55a92ea4a014a4c1a3a8d89.
 // Active math, split metadata, reductions and precision retain donor semantics.
 // Fixed-capacity uniform count guards are the maintained wrapper adaptation.
-
 // Shared indexed schedules. Launch workloads supply the codec facts used
 // to specialize each materialized device kernel.
 target.decl @llm.platform.target.wave32
@@ -25,7 +27,7 @@ func.decl @llm.quantization.split_q8.pack_wave_value(%rows: index, %width: index
 
 // The split activation packet holds all code rows before their scale/sum pairs.
 // A padded lane returns zeros and a clamped group without reading either view.
-func.def inline @llm.experts.load_indexed_activation(%x: buffer, %width: index, %cgroups: index, %tokens: index, %a: index, %input_repeat: index, %workitem: index) -> (i1, index, vector<32xi8>, f32, f32) {
+func.def public inline @llm.experts.load_indexed_activation(%x: buffer, %width: index, %cgroups: index, %tokens: index, %a: index, %input_repeat: index, %workitem: index) -> (i1, index, vector<32xi8>, f32, f32) {
   %zero = index.constant 0 : offset
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
@@ -708,7 +710,7 @@ kernel.def target(@llm.platform.target.wave32) @llm.experts.indexed_down_accumul
           scf.yield %next : f32
         }
         %product = scalar.addf %sum, %zero_f : f32
-        %next = scalar.fmaf %weight, %product, %acc : f32
+        %next = func.call @llm.experts.accumulate_product(%weight, %product, %acc) : (f32, f32, f32) -> (f32)
         scf.yield %next : f32
       }
       %published = scf.if %post_add -> (f32) {

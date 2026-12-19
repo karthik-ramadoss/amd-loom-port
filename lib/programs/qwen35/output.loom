@@ -7,6 +7,12 @@ template.decl @llm.projection.project_packed(%policy: index, %weight_tag: index,
 
 template.decl @llm.projection.project_prepared(%policy: index, %rows: index, %capacity: index, %input_width: index, %output_width: index, %tag: index, %weight_bytes: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %input: buffer, %packed: buffer, %weight: view<[%weight_bytes]xi8>, %output: buffer)
 
+template.decl @llm.platform.output.wide_head_supported(%K: index, %N: index, %tag: index, %B: index) -> (i1)
+
+template.decl @llm.platform.output.wide_head(%K: index, %N: index, %tag: index, %B: index, %greedy: i1, %input: buffer, %weight: view<[%B]xi8>, %output: buffer) -> (i1)
+
+template.decl @llm.platform.output.packed_top1(%policy: index, %K: index, %N: index, %tag: index, %B: index, %packed: buffer, %weight: view<[%B]xi8>, %output: buffer) -> (i1)
+
 config.decl @loom_port.model.tie_word_embeddings : index
 
 config.decl @qwen.model.argmax_partial_row_bytes : index
@@ -56,9 +62,6 @@ command.def @loom_port.qwen.head(%token_capacity: index, %output_capacity: index
   %norm_bytes = index.cast %hidden_row : index to offset
   %logit_bytes = index.cast %logits_row : index to offset
   %partial_bytes = index.cast %partial_row : index to offset
-  %logits = buffer.alloca<global> align(256) %logit_bytes : buffer
-  %partial_logits = buffer.alloca<global> align(256) %partial_bytes : buffer
-  %partial_ids = buffer.alloca<global> align(256) %partial_bytes : buffer
   %epsilon = config.get @loom_port.model.rms_epsilon : f32
   %gamma = command.parameter %parameters, "output_norm.weight" : view<[%hidden]xf32>
   %output_bytes = config.get @loom_port.model.output_weight_bytes : index
@@ -72,35 +75,57 @@ command.def @loom_port.qwen.head(%token_capacity: index, %output_capacity: index
     %separate = command.parameter %parameters, "output.weight" : view<[%output_bytes]xi8>
     scf.yield %separate : view<[%output_bytes]xi8>
   }
-  %canonical = index.constant 1 : index
-  %fixed_count = scalar.constant 1 : i32
   %output_tag = config.get @loom_port.model.output_tag : index
-  %bf16 = index.constant 30 : index
-  %raw = index.cmp eq, %output_tag, %bf16 : index
-  scf.if %raw {
+  %wide = template.apply<@llm.platform.output.wide_head_supported>(%hidden, %vocab, %output_tag, %output_bytes) : (index, index, index, index) -> (i1)
+  scf.if %wide {
     %normalized = buffer.alloca<global> align(256) %norm_bytes : buffer
     kernel.launch @qwen38_output_normalize_spans[%one](%epoch, %epsilon, %residual, %gamma, %normalized) : [index](buffer, f32, buffer, view<[%hidden]xf32>, buffer)
-    template.apply<@llm.projection.project_prepared>(%canonical, %one, %one, %hidden, %vocab, %output_tag, %output_bytes, %fixed_count, %origin, %epoch, %normalized, %normalized, %weight, %logits) : (index, index, index, index, index, index, index, i32, offset, buffer, buffer, buffer, view<[%output_bytes]xi8>, buffer)
+    %greedy = scalar.constant true : i1
+    %selected = template.apply<@llm.platform.output.wide_head>(%hidden, %vocab, %output_tag, %output_bytes, %greedy, %normalized, %weight, %selected_ids) : (index, index, index, index, i1, buffer, view<[%output_bytes]xi8>, buffer) -> (i1)
   } else {
-    %q8_row = config.get @qwen.model.hidden_q8_row_bytes : index
-    %q8_bytes = index.cast %q8_row : index to offset
-    %q8 = buffer.alloca<global> align(256) %q8_bytes : buffer
-    %limit = index.constant 8192 : index
-    %block = index.constant 128 : index
-    %remainder = index.rem %hidden, %block : index
-    %aligned = index.cmp eq, %remainder, %zero : index
-    %bounded = index.cmp ule, %hidden, %limit : index
-    %fused = scalar.andi %aligned, %bounded : i1
-    scf.if %fused {
-      kernel.launch @qwen38_output_normalize_q8(%epoch, %epsilon, %residual, %gamma, %q8) : (buffer, f32, buffer, view<[%hidden]xf32>, buffer)
+    %canonical = index.constant 1 : index
+    %fixed_count = scalar.constant 1 : i32
+    %bf16 = index.constant 30 : index
+    %raw = index.cmp eq, %output_tag, %bf16 : index
+    %packed, %selected = scf.if %raw -> (buffer, i1) {
+      %no = scalar.constant false : i1
+      scf.yield %epoch, %no : buffer, i1
     } else {
-      %normalized = buffer.alloca<global> align(256) %norm_bytes : buffer
-      kernel.launch @qwen38_output_normalize_spans[%one](%epoch, %epsilon, %residual, %gamma, %normalized) : [index](buffer, f32, buffer, view<[%hidden]xf32>, buffer)
-      template.apply<@llm.projection.pack_input>(%canonical, %one, %one, %hidden, %zero, %fixed_count, %origin, %epoch, %normalized, %q8) : (index, index, index, index, index, i32, offset, buffer, buffer, buffer)
+      %q8_row = config.get @qwen.model.hidden_q8_row_bytes : index
+      %q8_bytes = index.cast %q8_row : index to offset
+      %q8 = buffer.alloca<global> align(256) %q8_bytes : buffer
+      %limit = index.constant 8192 : index
+      %block = index.constant 128 : index
+      %remainder = index.rem %hidden, %block : index
+      %aligned = index.cmp eq, %remainder, %zero : index
+      %bounded = index.cmp ule, %hidden, %limit : index
+      %fused = scalar.andi %aligned, %bounded : i1
+      scf.if %fused {
+        kernel.launch @qwen38_output_normalize_q8(%epoch, %epsilon, %residual, %gamma, %q8) : (buffer, f32, buffer, view<[%hidden]xf32>, buffer)
+      } else {
+        %normalized = buffer.alloca<global> align(256) %norm_bytes : buffer
+        kernel.launch @qwen38_output_normalize_spans[%one](%epoch, %epsilon, %residual, %gamma, %normalized) : [index](buffer, f32, buffer, view<[%hidden]xf32>, buffer)
+        template.apply<@llm.projection.pack_input>(%canonical, %one, %one, %hidden, %zero, %fixed_count, %origin, %epoch, %normalized, %q8) : (index, index, index, index, index, i32, offset, buffer, buffer, buffer)
+      }
+      %fused_head = template.apply<@llm.platform.output.packed_top1>(%canonical, %hidden, %vocab, %output_tag, %output_bytes, %q8, %weight, %selected_ids) : (index, index, index, index, index, buffer, view<[%output_bytes]xi8>, buffer) -> (i1)
+      scf.yield %q8, %fused_head : buffer, i1
     }
-    template.apply<@llm.projection.project_packed>(%canonical, %output_tag, %one, %one, %hidden, %vocab, %output_bytes, %zero, %fixed_count, %origin, %epoch, %q8, %weight, %logits) : (index, index, index, index, index, index, index, index, i32, offset, buffer, buffer, view<[%output_bytes]xi8>, buffer)
+    %no = scalar.constant false : i1
+    %fallback = scalar.cmpi eq, %selected, %no : i1
+    scf.if %fallback {
+      %logits = buffer.alloca<global> align(256) %logit_bytes : buffer
+      %partial_logits = buffer.alloca<global> align(256) %partial_bytes : buffer
+      %partial_ids = buffer.alloca<global> align(256) %partial_bytes : buffer
+      scf.if %raw {
+        %normalized = buffer.alloca<global> align(256) %norm_bytes : buffer
+        kernel.launch @qwen38_output_normalize_spans[%one](%epoch, %epsilon, %residual, %gamma, %normalized) : [index](buffer, f32, buffer, view<[%hidden]xf32>, buffer)
+        template.apply<@llm.projection.project_prepared>(%canonical, %one, %one, %hidden, %vocab, %output_tag, %output_bytes, %fixed_count, %origin, %epoch, %normalized, %normalized, %weight, %logits) : (index, index, index, index, index, index, index, i32, offset, buffer, buffer, buffer, view<[%output_bytes]xi8>, buffer)
+      } else {
+        template.apply<@llm.projection.project_packed>(%canonical, %output_tag, %one, %one, %hidden, %vocab, %output_bytes, %zero, %fixed_count, %origin, %epoch, %packed, %weight, %logits) : (index, index, index, index, index, index, index, index, i32, offset, buffer, buffer, view<[%output_bytes]xi8>, buffer)
+      }
+      kernel.launch @qwen38_greedy_argmax_partial_rows_f32[%one, %vocab](%one, %vocab, %logits, %partial_logits, %partial_ids) : [index, index](index, index, buffer, buffer, buffer)
+      kernel.launch @qwen38_greedy_argmax_reduce_rows_f32[%one, %vocab](%one, %vocab, %partial_logits, %partial_ids, %selected_ids) : [index, index](index, index, buffer, buffer, buffer)
+    }
   }
-  kernel.launch @qwen38_greedy_argmax_partial_rows_f32[%one, %vocab](%one, %vocab, %logits, %partial_logits, %partial_ids) : [index, index](index, index, buffer, buffer, buffer)
-  kernel.launch @qwen38_greedy_argmax_reduce_rows_f32[%one, %vocab](%one, %vocab, %partial_logits, %partial_ids, %selected_ids) : [index, index](index, index, buffer, buffer, buffer)
   command.return
 }

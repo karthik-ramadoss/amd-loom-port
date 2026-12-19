@@ -25,7 +25,7 @@ func.def @hc.seed(%residual: buffer, %gamma: buffer, %down: buffer, %up: buffer,
   %gam = buffer.view %gamma[%o] : buffer -> view<4x2560xf32>
   %dw = buffer.view %down[%o] : buffer -> view<320x320x17xi16>
   %uw = buffer.view %up[%o] : buffer -> view<10240x10x17xi16>
-  %db = buffer.view %down[%o] : buffer -> view<3481600xi8>
+  %db = buffer.view %down[%o] : buffer -> view<3525120xi8>
   %ub = buffer.view %up[%o] : buffer -> view<3481600xi8>
   %inj = buffer.view %iw[%o] : buffer -> view<4x10240xf32>
   %scale = scalar.constant 10240 : i16
@@ -38,6 +38,20 @@ func.def @hc.seed(%residual: buffer, %gamma: buffer, %down: buffer, %up: buffer,
     %g = scalar.mulf %sf, %half : f32
     %rv = scalar.fptrunc %sf : f32 to bf16
     %column = index.mul %stream, %E : index
+    // The packed injection rows are appended after the rank projection.
+    %packed_bytes = index.constant 3481600 : index
+    %packed_origin = index.madd %stream, %Dbytes, %packed_bytes : index
+    %packed_block = index.div %column, %block : index
+    %encoded_block = index.madd %packed_block, %packed, %packed_origin : index
+    %scale_slot = index.div %encoded_block, %two : index
+    %weights16 = buffer.view %down[%o] : buffer -> view<1762560xi16>
+    %inject_scale = scalar.constant 11264 : i16
+    view.store %inject_scale, %weights16[%scale_slot] : i16, view<1762560xi16>
+    %inject_code = index.constant 16 : index
+    %scaled_code = index.mul %si, %inject_code : index
+    %code8 = index.cast %scaled_code : index to i8
+    %code_slot = index.add %encoded_block, %two : index
+    view.store %code8, %db[%code_slot] : i8, view<3525120xi8>
     view.store %sf, %inj[%stream, %column] : f32, view<4x10240xf32>
     scf.for %f = [%z to %E step %one] {
       view.store %g, %gam[%stream, %f] : f32, view<4x2560xf32>
@@ -55,7 +69,7 @@ func.def @hc.seed(%residual: buffer, %gamma: buffer, %down: buffer, %up: buffer,
     %b = index.div %col, %block : index
     %bi = index.madd %b, %packed, %two : index
     %i = index.madd %r, %Dbytes, %bi : index
-    view.store %code, %db[%i] : i8, view<3481600xi8>
+    view.store %code, %db[%i] : i8, view<3525120xi8>
   }
   scf.for %r = [%z to %U step %one] {
     scf.for %b = [%z to %B step %one] {
@@ -95,12 +109,32 @@ kernel.def @hc.seed_kernel() {
   kernel.return
 }
 
-command.def public @hc.actual() launch(%count: buffer, %residual: buffer, %gamma: buffer, %down: buffer, %up: buffer, %iw: buffer, %injection: buffer, %mixed: buffer, %output: buffer) {
-  %o = index.constant 0 : offset
-  kernel.launch @hc.seed_kernel(%residual, %gamma, %down, %up, %iw) : (buffer, buffer, buffer, buffer, buffer)
+command.def public @hc.prefill() launch(%count: buffer, %residual: buffer, %gamma: buffer, %down: buffer, %up: buffer, %iw: buffer, %injection: buffer, %mixed: buffer, %output: buffer) {
   %packed = scalar.constant false : i1
   %prefill = scalar.constant true : i1
-  command.launch @qwen4exp_hyperconnection[%packed, %prefill](%count, %residual, %gamma, %down, %up, %iw, %injection, %mixed) : [i1, i1](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.launch @hc.run[%packed, %prefill](%count, %residual, %gamma, %down, %up, %iw, %injection, %mixed, %output) : [i1, i1](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+command.def public @hc.decode_split() launch(%count: buffer, %residual: buffer, %gamma: buffer, %down: buffer, %up: buffer, %iw: buffer, %injection: buffer, %mixed: buffer, %output: buffer) {
+  %packed = scalar.constant false : i1
+  %prefill = scalar.constant false : i1
+  command.launch @hc.run[%packed, %prefill](%count, %residual, %gamma, %down, %up, %iw, %injection, %mixed, %output) : [i1, i1](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+command.def public @hc.decode_packed() launch(%count: buffer, %residual: buffer, %gamma: buffer, %down: buffer, %up: buffer, %iw: buffer, %injection: buffer, %mixed: buffer, %output: buffer) {
+  %packed = scalar.constant true : i1
+  %prefill = scalar.constant false : i1
+  command.launch @hc.run[%packed, %prefill](%count, %residual, %gamma, %down, %up, %iw, %injection, %mixed, %output) : [i1, i1](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+command.def @hc.run(%packed: i1, %prefill: i1) launch(%count: buffer, %residual: buffer, %gamma: buffer, %down: buffer, %up: buffer, %iw: buffer, %injection: buffer, %mixed: buffer, %output: buffer) {
+  %o = index.constant 0 : offset
+  kernel.launch @hc.seed_kernel(%residual, %gamma, %down, %up, %iw) : (buffer, buffer, buffer, buffer, buffer)
+  %injection_weight = scf.select %packed, %down, %iw : buffer
+  command.launch @qwen4exp_hyperconnection[%packed, %prefill](%count, %residual, %gamma, %down, %up, %injection_weight, %injection, %mixed) : [i1, i1](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   command.launch @qwen4exp_hyperconnection_combine(%count, %residual, %mixed, %injection, %output) : (buffer, buffer, buffer, buffer, buffer)
   command.return
 }
@@ -196,7 +230,7 @@ check.scenario @hc.rows0 {
     %count = check.generate.fill value(0) : tensor<3xi32>
     %residual = check.generate.fill value(0) : tensor<174080xi16>
     %gamma = check.generate.fill value(0.0) : tensor<10240xf32>
-    %down = check.generate.fill value(0) : tensor<3481600xi8>
+    %down = check.generate.fill value(0) : tensor<3525120xi8>
     %up = check.generate.fill value(0) : tensor<3481600xi8>
     %iw = check.generate.fill value(0.0) : tensor<40960xf32>
     %injection_owner = check.generate.fill value(-99.0) : tensor<84xf32>
@@ -211,11 +245,11 @@ check.scenario @hc.rows0 {
     %output = check.tensor.view %output_owner offset(16) : tensor<174096xi16> -> tensor<174080xi16>
     %output_prefix = check.tensor.view %output_owner offset(0) : tensor<174096xi16> -> tensor<8xi16>
     %output_suffix = check.tensor.view %output_owner offset(348176) : tensor<174096xi16> -> tensor<8xi16>
-    check.compare<@hc.actual, @hc.expected>(%count, %residual, %gamma, %down, %up, %iw, %injection, %mixed, %output) : (tensor<3xi32>, tensor<174080xi16>, tensor<10240xf32>, tensor<3481600xi8>, tensor<3481600xi8>, tensor<40960xf32>, tensor<68xf32>, tensor<43520xi16>, tensor<174080xi16>) -> () {
+    check.compare<@hc.decode_split, @hc.expected>(%count, %residual, %gamma, %down, %up, %iw, %injection, %mixed, %output) : (tensor<3xi32>, tensor<174080xi16>, tensor<10240xf32>, tensor<3525120xi8>, tensor<3481600xi8>, tensor<40960xf32>, tensor<68xf32>, tensor<43520xi16>, tensor<174080xi16>) -> () {
       check.expect.bitwise actual(%count) expected(%count) : tensor<3xi32>
       check.expect.bitwise actual(%residual) expected(%residual) : tensor<174080xi16>
       check.expect.bitwise actual(%gamma) expected(%gamma) : tensor<10240xf32>
-      check.expect.bitwise actual(%down) expected(%down) : tensor<3481600xi8>
+      check.expect.bitwise actual(%down) expected(%down) : tensor<3525120xi8>
       check.expect.bitwise actual(%up) expected(%up) : tensor<3481600xi8>
       check.expect.bitwise actual(%iw) expected(%iw) : tensor<40960xf32>
       check.expect.approximate actual(%injection) expected(%injection) atol(0.0001) rtol(0.00050000000000000001) nan(same) : tensor<68xf32>, tensor<68xf32>
@@ -237,7 +271,7 @@ check.scenario @hc.rows1 {
     %count = check.generate.fill value(1) : tensor<3xi32>
     %residual = check.generate.fill value(0) : tensor<174080xi16>
     %gamma = check.generate.fill value(0.0) : tensor<10240xf32>
-    %down = check.generate.fill value(0) : tensor<3481600xi8>
+    %down = check.generate.fill value(0) : tensor<3525120xi8>
     %up = check.generate.fill value(0) : tensor<3481600xi8>
     %iw = check.generate.fill value(0.0) : tensor<40960xf32>
     %injection_owner = check.generate.fill value(-99.0) : tensor<84xf32>
@@ -252,11 +286,11 @@ check.scenario @hc.rows1 {
     %output = check.tensor.view %output_owner offset(16) : tensor<174096xi16> -> tensor<174080xi16>
     %output_prefix = check.tensor.view %output_owner offset(0) : tensor<174096xi16> -> tensor<8xi16>
     %output_suffix = check.tensor.view %output_owner offset(348176) : tensor<174096xi16> -> tensor<8xi16>
-    check.compare<@hc.actual, @hc.expected>(%count, %residual, %gamma, %down, %up, %iw, %injection, %mixed, %output) : (tensor<3xi32>, tensor<174080xi16>, tensor<10240xf32>, tensor<3481600xi8>, tensor<3481600xi8>, tensor<40960xf32>, tensor<68xf32>, tensor<43520xi16>, tensor<174080xi16>) -> () {
+    check.compare<@hc.decode_packed, @hc.expected>(%count, %residual, %gamma, %down, %up, %iw, %injection, %mixed, %output) : (tensor<3xi32>, tensor<174080xi16>, tensor<10240xf32>, tensor<3525120xi8>, tensor<3481600xi8>, tensor<40960xf32>, tensor<68xf32>, tensor<43520xi16>, tensor<174080xi16>) -> () {
       check.expect.bitwise actual(%count) expected(%count) : tensor<3xi32>
       check.expect.bitwise actual(%residual) expected(%residual) : tensor<174080xi16>
       check.expect.bitwise actual(%gamma) expected(%gamma) : tensor<10240xf32>
-      check.expect.bitwise actual(%down) expected(%down) : tensor<3481600xi8>
+      check.expect.bitwise actual(%down) expected(%down) : tensor<3525120xi8>
       check.expect.bitwise actual(%up) expected(%up) : tensor<3481600xi8>
       check.expect.bitwise actual(%iw) expected(%iw) : tensor<40960xf32>
       check.expect.approximate actual(%injection) expected(%injection) atol(0.0001) rtol(0.00050000000000000001) nan(same) : tensor<68xf32>, tensor<68xf32>
@@ -278,7 +312,7 @@ check.scenario @hc.rows17 {
     %count = check.generate.fill value(17) : tensor<3xi32>
     %residual = check.generate.fill value(0) : tensor<174080xi16>
     %gamma = check.generate.fill value(0.0) : tensor<10240xf32>
-    %down = check.generate.fill value(0) : tensor<3481600xi8>
+    %down = check.generate.fill value(0) : tensor<3525120xi8>
     %up = check.generate.fill value(0) : tensor<3481600xi8>
     %iw = check.generate.fill value(0.0) : tensor<40960xf32>
     %injection_owner = check.generate.fill value(-99.0) : tensor<84xf32>
@@ -293,11 +327,11 @@ check.scenario @hc.rows17 {
     %output = check.tensor.view %output_owner offset(16) : tensor<174096xi16> -> tensor<174080xi16>
     %output_prefix = check.tensor.view %output_owner offset(0) : tensor<174096xi16> -> tensor<8xi16>
     %output_suffix = check.tensor.view %output_owner offset(348176) : tensor<174096xi16> -> tensor<8xi16>
-    check.compare<@hc.actual, @hc.expected>(%count, %residual, %gamma, %down, %up, %iw, %injection, %mixed, %output) : (tensor<3xi32>, tensor<174080xi16>, tensor<10240xf32>, tensor<3481600xi8>, tensor<3481600xi8>, tensor<40960xf32>, tensor<68xf32>, tensor<43520xi16>, tensor<174080xi16>) -> () {
+    check.compare<@hc.prefill, @hc.expected>(%count, %residual, %gamma, %down, %up, %iw, %injection, %mixed, %output) : (tensor<3xi32>, tensor<174080xi16>, tensor<10240xf32>, tensor<3525120xi8>, tensor<3481600xi8>, tensor<40960xf32>, tensor<68xf32>, tensor<43520xi16>, tensor<174080xi16>) -> () {
       check.expect.bitwise actual(%count) expected(%count) : tensor<3xi32>
       check.expect.bitwise actual(%residual) expected(%residual) : tensor<174080xi16>
       check.expect.bitwise actual(%gamma) expected(%gamma) : tensor<10240xf32>
-      check.expect.bitwise actual(%down) expected(%down) : tensor<3481600xi8>
+      check.expect.bitwise actual(%down) expected(%down) : tensor<3525120xi8>
       check.expect.bitwise actual(%up) expected(%up) : tensor<3481600xi8>
       check.expect.bitwise actual(%iw) expected(%iw) : tensor<40960xf32>
       check.expect.approximate actual(%injection) expected(%injection) atol(0.0001) rtol(0.00050000000000000001) nan(same) : tensor<68xf32>, tensor<68xf32>
@@ -458,6 +492,48 @@ check.scenario @q8.scale_after_block_stride32 {
       check.expect.bitwise actual(%input) expected(%input) : tensor<96xi16>
       check.expect.bitwise actual(%weight) expected(%weight) : tensor<102xi8>
       check.expect.bitwise actual(%output) expected(%output) : tensor<1xf32>
+    }
+  }
+  check.return
+}
+
+kernel.decl @qwen4exp_hc_normalize(%neural_enabled: i1, %row_capacity: index, %bf16_gamma$384: i1) launch(%bf16_gamma$385: i1, %capacity_argument: index, %span_arg: buffer, %residual_arg: buffer, %gamma_arg: buffer, %normalized_arg: buffer)
+
+command.def public @hc.normalize_bf16_gamma() launch(%count: buffer, %input: buffer, %gamma: buffer, %output: buffer) {
+  %yes = scalar.constant true : i1
+  %capacity = index.constant 17 : index
+  %launch_rows = index.constant 2 : index
+  kernel.launch @qwen4exp_hc_normalize[%yes, %launch_rows, %yes](%yes, %capacity, %count, %input, %gamma, %output) : [i1, index, i1](i1, index, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+func.def @hc.normalize_expected(%count: buffer, %input: buffer, %gamma: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %live = buffer.view %output[%origin] : buffer -> view<30720xi16>
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %live_elements = index.constant 30720 : index
+  // With input 1 and gamma 2, 2/sqrt(1 + 1e-6) rounds to BF16 2.
+  %two_bits = scalar.constant 16384 : i16
+  scf.for %i = [%zero to %live_elements step %one] {
+    view.store %two_bits, %live[%i] : i16, view<30720xi16>
+  }
+  func.return
+}
+
+check.scenario @hc.normalize_three_active_rows {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %count = check.generate.fill value(3) : tensor<3xi32>
+    %input = check.generate.fill value(16256) : tensor<174080xi16>
+    %gamma = check.generate.fill value(16384) : tensor<10240xi16>
+    %owner = check.generate.fill value(32705) : tensor<174096xi16>
+    %output = check.tensor.view %owner offset(16) : tensor<174096xi16> -> tensor<174080xi16>
+    %prefix = check.tensor.view %owner offset(0) : tensor<174096xi16> -> tensor<8xi16>
+    %suffix = check.tensor.view %owner offset(348176) : tensor<174096xi16> -> tensor<8xi16>
+    check.compare<@hc.normalize_bf16_gamma, @hc.normalize_expected>(%count, %input, %gamma, %output) : (tensor<3xi32>, tensor<174080xi16>, tensor<10240xi16>, tensor<174080xi16>) -> () {
+      check.expect.bitwise actual(%output) expected(%output) : tensor<174080xi16>
+      check.expect.bitwise actual(%prefix) expected(%prefix) : tensor<8xi16>
+      check.expect.bitwise actual(%suffix) expected(%suffix) : tensor<8xi16>
     }
   }
   check.return

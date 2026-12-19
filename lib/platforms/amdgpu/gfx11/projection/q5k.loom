@@ -26,3 +26,209 @@ kernel.def target(@llm.platform.target.wave32) export("llm.platform.q5k_scaled_f
   template.apply<@llm.platform.projection.scaled_f16.product_store>(%reject_invalid_count, %tag, %depth, %factor, %matrix_accumulation, %matrix_tile, %matrix_tile, %rows_arg, %rows_arg, %k_arg, %n_arg, %matrix_row_bytes, %count, %x, %scales, %w, %y) : (index, index, index, index, index, index, index, index, index, index, index, offset, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
+
+template.decl @ggml.q5k.chunk_codes(%weight: buffer, %block_origin: offset, %group: index, %half: index) -> (vector<16xi8>)
+
+template.decl @ggml.q5k.scale_min.header(%header: vector<4xi32>, %group: index) -> (f32, f32)
+
+template.decl @llm.platform.projection.m256_prefetch(%tag: index, %weight: buffer, %row: offset, %column: index) -> (vector<4xi32>, vector<4xi32>, i8, f16)
+
+template.decl @llm.platform.projection.m256_decode(%tag: index, %column: index, %words0: vector<4xi32>, %words1: vector<4xi32>, %scale_code: i8, %block_scale: f16) -> (vector<16xf16>)
+
+template.decl @llm.platform.projection.m256_single_tile(%tag: index, %block_bytes: offset, %compute_zero: i1, %allow_column_tail: i1, %rows: index, %width: index, %columns: index, %input: buffer, %scales: buffer, %weight: buffer, %output: buffer, %accumulate: i1, %map: buffer, %map_origin: offset, %plane: offset, %cache: buffer, %fresh: i1)
+
+template.def<@llm.platform.projection.m256_prefetch> device @llm_platform_projection_m256_prefetch_13(%tag: index, %weight: buffer, %row: offset, %column: index) -> (vector<4xi32>, vector<4xi32>, i8, f16) where [eq(%tag, 13)] {
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c256 = index.constant 256 : index
+  %bytes = index.constant 176 : offset
+  %block = index.div %column, %c256 : index
+  %within = index.rem %column, %c256 : index
+  %group = index.div %within, %c32 : index
+  %lane = index.rem %within, %c32 : index
+  %half = index.div %lane, %c16 : index
+  %block_offset = index.scale %block, %bytes : index, offset -> offset
+  %origin = index.add %row, %block_offset : offset
+  %header_view = buffer.view %weight[%origin] : buffer -> view<4xi32>
+  %header = vector.load %header_view[0] : view<4xi32> -> vector<4xi32>
+  %codes = template.apply<@ggml.q5k.chunk_codes>(%weight, %origin, %group, %half) : (buffer, offset, index, index) -> (vector<16xi8>)
+  %words = vector.bitcast %codes : vector<16xi8> to vector<4xi32>
+  %unused_code = scalar.constant 0 : i8
+  %unused_scale = scalar.constant 0.0 : f16
+  template.return %words, %header, %unused_code, %unused_scale : vector<4xi32>, vector<4xi32>, i8, f16
+}
+
+template.def<@llm.platform.projection.m256_decode> device @llm_platform_projection_m256_decode_13(%tag: index, %column: index, %words: vector<4xi32>, %header: vector<4xi32>, %unused_code: i8, %unused_scale: f16) -> (vector<16xf16>) where [eq(%tag, 13)] {
+  %c32 = index.constant 32 : index
+  %c256 = index.constant 256 : index
+  %within = index.rem %column, %c256 : index
+  %group = index.div %within, %c32 : index
+  %scale, %minimum = template.apply<@ggml.q5k.scale_min.header>(%header, %group) : (vector<4xi32>, index) -> (f32, f32)
+  %codes = vector.bitcast %words : vector<4xi32> to vector<16xi8>
+  %values = vector.uitofp %codes : vector<16xi8> to vector<16xf16>
+  %negative = scalar.negf %minimum : f32
+  %half_scale = scalar.fptrunc %scale : f32 to f16
+  %half_minimum = scalar.fptrunc %negative : f32 to f16
+  %scales = vector.splat %half_scale : vector<16xf16>
+  %minima = vector.splat %half_minimum : vector<16xf16>
+  %decoded = vector.fmaf %values, %scales, %minima : vector<16xf16>
+  template.return %decoded : vector<16xf16>
+}
+
+kernel.def target(@llm.platform.target.wave32) @llm.platform.q5k_prefill_m256(%rows: index, %columns: index) {
+  %one = index.constant 1 : index
+  %m = index.constant 256 : index
+  %n = index.constant 128 : index
+  %row_tiles = index.div %rows, %m : index
+  %column_tiles = index.div %columns, %n : index
+  kernel.launch.config workgroups(%column_tiles, %row_tiles, %one) workgroup_size(%m, %one, %one) : index
+} launch(%rows: index, %width: index, %columns: index, %input: buffer, %scales: buffer, %weight: buffer, %output: buffer) {
+  %tag = index.constant 13 : index
+  %block_bytes = index.constant 176 : offset
+  %zero = index.constant 0 : offset
+  %overwrite_inactive = scalar.constant true : i1
+  %no = scalar.constant false : i1
+  template.apply<@llm.platform.projection.m256_single_tile>(%tag, %block_bytes, %overwrite_inactive, %no, %rows, %width, %columns, %input, %scales, %weight, %output, %no, %output, %zero, %zero, %output, %no) : (index, offset, i1, i1, index, index, index, buffer, buffer, buffer, buffer, i1, buffer, offset, offset, buffer, i1)
+  kernel.return
+}
+
+template.decl @llm.projection.matrix(%capacity: index, %width: index, %columns: index, %tag: index, %bytes: index, %count: buffer, %input: buffer, %weight: view<[%bytes]xi8>, %output: buffer)
+
+template.decl @llm.projection.contract(%bytes: index, %expected: index, %rows: index, %row_limit: index, %width: index, %width_limit: index)
+
+template.decl @llm.projection.allocate_scaled_f16(%rows: index, %width: index) -> (buffer, buffer)
+
+template.decl @llm.projection.prepare_matrix_scaled_f16(%capacity: index, %rows: index, %width: index, %count: buffer, %input: buffer, %scales: buffer, %prepared: buffer)
+
+template.def<@llm.projection.matrix> priority(20) @llm_platform_q5k_prefill_m256(%capacity: index, %width: index, %columns: index, %tag: index, %bytes: index, %count: buffer, %input: buffer, %weight: view<[%bytes]xi8>, %output: buffer) where [eq(%tag, 13), ge(%capacity, 256), le(%capacity, 512), multiple_of(%capacity, 256), range(%width, 1024, 32768), multiple_of(%width, 256), range(%columns, 512, 32768), multiple_of(%columns, 128)] {
+  %row_bytes = template.apply<@ggml.qk.row_bytes>(%tag, %width) : (index, index) -> (offset)
+  %row_size = index.cast %row_bytes : offset to index
+  %expected = index.mul %columns, %row_size : index
+  %max_rows = index.constant 512 : index
+  %max_columns = index.constant 32768 : index
+  template.apply<@llm.projection.contract>(%bytes, %expected, %capacity, %max_rows, %columns, %max_columns) : (index, index, index, index, index, index)
+  %prepared, %scales = template.apply<@llm.projection.allocate_scaled_f16>(%capacity, %width) : (index, index) -> (buffer, buffer)
+  template.apply<@llm.projection.prepare_matrix_scaled_f16>(%capacity, %capacity, %width, %count, %input, %scales, %prepared) : (index, index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @llm.platform.q5k_prefill_m256[%capacity, %columns](%capacity, %width, %columns, %prepared, %scales, %weight, %output) : [index, index](index, index, index, buffer, buffer, view<[%bytes]xi8>, buffer)
+  template.return
+}
+
+template.decl @llm.projection.project_packed(%policy: index, %tag: index, %launch_rows: index, %capacity: index, %width: index, %columns: index, %bytes: index, %row: index, %fixed: i32, %count_origin: offset, %count: buffer, %packed: buffer, %weight: view<[%bytes]xi8>, %output: buffer)
+
+config.decl @ggml.linear_q5k_q8_1_x4.token_capacity : %value: index where [range(%value, 1, 2048)]
+
+config.decl @ggml.linear_q5k_q8_1_x4.output_capacity : %value: index where [range(%value, 1, 262144)]
+
+kernel.def target(@llm.platform.target.wave32) @llm.platform.q5k_decode_q8(%columns: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 256 : index
+  %subgroup = target.subgroup.size : index
+  %channels = index.div %threads, %subgroup : index
+  %tiles = index.div %columns, %channels : index
+  kernel.launch.config workgroups(%tiles, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%width_arg: index, %columns_arg: index, %packed: buffer, %weight: buffer, %output: buffer) {
+  %width = index.assume %width_arg [range(%width_arg, 1024, 32768), multiple_of(%width_arg, 1024)] : index
+  %columns = index.assume %columns_arg [range(%columns_arg, 256, 262144), multiple_of(%columns_arg, 8)] : index
+  %zero = index.constant 0 : index
+  %two = index.constant 2 : index
+  %four = index.constant 4 : index
+  %eight = index.constant 8 : index
+  %c32 = index.constant 32 : index
+  %byte0 = index.constant 0 : offset
+  %header_bytes = index.constant 16 : offset
+  %code_bytes = index.constant 48 : offset
+  %weight_packet = index.constant 176 : offset
+  %activation_packet = index.constant 144 : offset
+  %subgroup = target.subgroup.size : index
+  %threads = index.constant 256 : index
+  %channels = index.div %threads, %subgroup : index
+  %tile = kernel.workgroup.id<x> : index
+  %wave = kernel.subgroup.id : index
+  %channel_raw = index.madd %tile, %channels, %wave : index
+  %channel = index.assume %channel_raw [lt(%channel_raw, %columns)] : index
+  %groups = index.div %width, %c32 : index
+  %blocks = index.div %groups, %eight : index
+  %row_bytes = index.scale %blocks, %weight_packet : index, offset -> offset
+  %row = index.scale %channel, %row_bytes : index, offset -> offset
+  %lane = kernel.subgroup.lane.id : index
+  %weight_group = index.rem %lane, %eight : index
+  %pair = index.div %weight_group, %two : index
+  %low_word = index.mul %pair, %eight : index
+  %nibble = index.rem %weight_group, %two : index
+  %low_shift_index = index.mul %nibble, %four : index
+  %low_shift_scalar = index.cast %low_shift_index : index to i32
+  %low_shift = vector.splat %low_shift_scalar : vector<8xi32>
+  %high_shift_scalar = index.cast %weight_group : index to i32
+  %high_shift = vector.splat %high_shift_scalar : vector<8xi32>
+  %nibble_mask = vector.splati 252645135 : vector<8xi32>
+  %one_per_byte = vector.splati 16843009 : vector<8xi32>
+  %bit_four = vector.splati 4 : vector<8xi32>
+  %zero_i = scalar.constant 0 : i32
+  %izero = vector.splat %zero_i : vector<8xi32>
+  %zero_f = scalar.constant 0.0 : f32
+  %sum = scf.for %group_raw = [%lane to %groups step %subgroup](%acc = %zero_f : f32) -> (f32) {
+    %group = index.assume %group_raw [lt(%group_raw, %groups)] : index
+    %block = index.div %group, %eight : index
+    %weight_add = index.scale %block, %weight_packet : index, offset -> offset
+    %base = index.add %row, %weight_add : offset
+    %header_view = buffer.view %weight[%base] : buffer -> view<4xi32>
+    %header = vector.load %header_view[0] : view<4xi32> -> vector<4xi32>
+    %d, %dm = template.apply<@ggml.q5k.scale_min.header>(%header, %weight_group) : (vector<4xi32>, index) -> (f32, f32)
+    %hi_base = index.add %base, %header_bytes : offset
+    %lo_base = index.add %base, %code_bytes : offset
+    %hi_view = buffer.view %weight[%hi_base] : buffer -> view<8xi32>
+    %lo_view = buffer.view %weight[%lo_base] : buffer -> view<32xi32>
+    %hi = vector.load %hi_view[0] : view<8xi32> -> vector<8xi32>
+    %lo = vector.load %lo_view[%low_word] : view<32xi32> -> vector<8xi32>
+    %high_shifted = vector.shrui %hi, %high_shift : vector<8xi32>
+    %high_bits = vector.andi %high_shifted, %one_per_byte : vector<8xi32>
+    %fifths = vector.shli %high_bits, %bit_four : vector<8xi32>
+    %low_shifted = vector.shrui %lo, %low_shift : vector<8xi32>
+    %low_bits = vector.andi %low_shifted, %nibble_mask : vector<8xi32>
+    %code_words = vector.ori %low_bits, %fifths : vector<8xi32>
+    %codes = vector.bitcast %code_words : vector<8xi32> to vector<32xi8>
+    %packet = index.div %group, %four : index
+    %within = index.rem %group, %four : index
+    %packet_base = index.scale %packet, %activation_packet : index, offset -> offset
+    %activation_base = index.add %packet_base, %header_bytes : offset
+    %meta_view = buffer.view %packed[%packet_base] : buffer -> view<4xi32>
+    %activation_view = buffer.view %packed[%activation_base] : buffer -> view<32xi32>
+    %word_index = index.mul %within, %eight : index
+    %activation_words = vector.load %activation_view[%word_index] : view<32xi32> -> vector<8xi32>
+    %activation = vector.bitcast %activation_words : vector<8xi32> to vector<32xi8>
+    %meta_word = vector.load %meta_view[%within] : view<4xi32> -> vector<1xi32>
+    %meta = vector.bitcast %meta_word : vector<1xi32> to vector<2xf16>
+    %scale_half = vector.extract %meta[0] : vector<2xf16> -> f16
+    %sum_half = vector.extract %meta[1] : vector<2xf16> -> f16
+    %scale = scalar.extf %scale_half : f16 to f32
+    %activation_sum = scalar.extf %sum_half : f16 to f32
+    %dots = vector.dot4i<u8s8> %codes, %activation, %izero : vector<32xi8>, vector<32xi8>, vector<8xi32>
+    %dot_int = vector.reduce<addi> %dots, %zero_i : vector<8xi32>, i32
+    %dot = scalar.sitofp %dot_int : i32 to f32
+    %multiplier = scalar.mulf %d, %scale : f32
+    %bias = scalar.mulf %dm, %activation_sum : f32
+    %value = scalar.mulf %dot, %multiplier : f32
+    %corrected = scalar.subf %value, %bias : f32
+    %next = scalar.addf %acc, %corrected : f32
+    scf.yield %next : f32
+  }
+  %product = kernel.subgroup.reduce<addf> %sum : f32
+  %first = index.cmp eq, %lane, %zero : index
+  scf.if %first {
+    %out = buffer.view %output[%byte0] : buffer -> view<[%columns]xf32>
+    view.store %product, %out[%channel] : f32, view<[%columns]xf32>
+  }
+  kernel.return
+}
+
+// Four Q5_K blocks occupy a wave when lanes each consume one Q8_1 group.
+template.def<@llm.projection.project_packed> priority(10) @llm_platform_q5k_decode_packed(%policy: index, %tag: index, %launch_rows: index, %capacity: index, %width: index, %columns: index, %bytes: index, %row: index, %fixed: i32, %count_origin: offset, %count: buffer, %packed: buffer, %weight: view<[%bytes]xi8>, %output: buffer) where [eq(%policy, 1), eq(%tag, 13), eq(%launch_rows, 1), eq(%capacity, 1), eq(%row, 0), range(%width, 1024, 32768), multiple_of(%width, 1024), range(%columns, 256, 262144), multiple_of(%columns, 8)] {
+  %row_bytes = template.apply<@ggml.qk.row_bytes>(%tag, %width) : (index, index) -> (offset)
+  %row_size = index.cast %row_bytes : offset to index
+  %expected = index.mul %columns, %row_size : index
+  %max_rows = config.get @ggml.linear_q5k_q8_1_x4.token_capacity : index
+  %max_columns = config.get @ggml.linear_q5k_q8_1_x4.output_capacity : index
+  template.apply<@llm.projection.contract>(%bytes, %expected, %capacity, %max_rows, %columns, %max_columns) : (index, index, index, index, index, index)
+  kernel.launch @llm.platform.q5k_decode_q8[%columns](%width, %columns, %packed, %weight, %output) : [index](index, index, buffer, view<[%bytes]xi8>, buffer)
+  template.return
+}

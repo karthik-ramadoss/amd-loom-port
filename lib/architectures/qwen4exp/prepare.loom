@@ -508,7 +508,23 @@ func.def public @prepare(%prefill: i64, %context: i64, %pool: i64, %rows: i64, %
     %decode_root = scf.select %private_pool, %private_decode, %paged_decode : buffer
     %decode_stage = func.call @declare_stage(%decode_root, %one64, %weights, %one32, %one64, %one64, %packet_capacity, %zero64, %shadow_origin, %zero64) : (buffer, i64, buffer, i32, i64, i64, i64, i64, i64, i64) -> (i32)
     %two64 = scalar.constant 2 : i64
-    %shape_count = index.constant 8 : index
+    %maximum_shapes = index.constant 8 : index
+    %shape_count = scf.if %dflash -> (index) {
+      // Serve bounds each one-row workload by prefill capacity. Also keep
+      // the full draft-plus-anchor shape available for verification.
+      %limit = scalar.maxui %prefill, %verification : i64
+      %unused, %count = scf.for %i = [%one to %maximum_shapes step %one](%bound = %two64 : i64, %entries = %one : index) -> (i64, index) {
+        %more = scalar.cmpi ult, %bound, %limit : i64
+        %doubled = scalar.shli %bound, %one64 : i64
+        %incremented = index.add %entries, %one : index
+        %next_bound = scf.select %more, %doubled, %bound : i64
+        %next_entries = scf.select %more, %incremented, %entries : index
+        scf.yield %next_bound, %next_entries : i64, index
+      }
+      scf.yield %count : index
+    } else {
+      scf.yield %maximum_shapes : index
+    }
     %target_first, %proposal_first, %warm_first = scf.if %enabled -> (i32, i32, i32) {
       %target_root = global.load @target_root : buffer
       %target_first = scf.for %i = [%zero to %shape_count step %one](%first = %zero32 : i32) -> (i32) {
@@ -579,7 +595,7 @@ func.def public @prepare(%prefill: i64, %context: i64, %pool: i64, %rows: i64, %
     // layout. Speculative target variants add the predictor tail and therefore
     // remain outside Serve's strict shared-stage layout check while retaining
     // the same checkpoint source domain.
-    %shape_catalog = scalar.constant 8 : i32
+    %shape_catalog = index.cast %shape_count : index to i32
     %resident_marker = scalar.constant -1 : i32
     %state2 = scf.select %enabled, %shape_catalog, %capacity32 : i32
     %state3 = scf.select %enabled, %proposal_first, %resident_marker : i32

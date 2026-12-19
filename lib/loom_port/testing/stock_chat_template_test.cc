@@ -13,6 +13,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -189,7 +190,7 @@ TEST(StockChatTemplateTest, LowersNamespaceRebindingInStockTemplates) {
   }
 }
 
-TEST(StockChatTemplateTest, DirkStripsMarkersButNeedsAHistoryCaptureCodec) {
+TEST(StockChatTemplateTest, DirkStripsMarkersAndQualifiesToolValueFraming) {
   constexpr char path[] = "qwen35/dirk-cdff39fb.jinja";
   const auto source = ReadStock(path);
   ASSERT_FALSE(source.empty());
@@ -237,15 +238,44 @@ TEST(StockChatTemplateTest, DirkStripsMarkersButNeedsAHistoryCaptureCodec) {
         &error))
         << error;
     EXPECT_EQ(plain, legacy);
-    AnalyzedTemplate analyzed;
-    EXPECT_FALSE(AnalyzeTemplate(source, path, input, bindings,
-                                 {root.string(), {}, bytecode}, &analyzed,
-                                 &diagnostic));
-    EXPECT_EQ(diagnostic.line, 363u);
-    EXPECT_NE(diagnostic.message.find("value codec"), std::string::npos)
-        << FormatDiagnostic(diagnostic);
-    EXPECT_EQ(diagnostic.message.find("bounded analysis budget"),
+    const std::string with_tools =
+        R"({"messages":[{"role":"user","content":"Question"},)"
+        R"({"role":"assistant","content":"Answer","tool_calls":[)"
+        R"({"function":{"name":"lookup","arguments":{"x":"long value"}}}]}],)"
+        R"("tools":[],"bos_token":"<bos>","eos_token":"<eos>","enable_thinking":false)";
+    std::string xml, clipped, json;
+    ASSERT_TRUE(renderer->Render(with_tools + "}", &xml, &error)) << error;
+    EXPECT_NE(xml.find("<parameter=x>\nlong value\n</parameter>"),
               std::string::npos);
+    ASSERT_TRUE(renderer->Render(with_tools + R"(,"max_tool_arg_chars":2})",
+                                 &clipped, &error))
+        << error;
+    EXPECT_NE(clipped.find(
+                  "<parameter=x>\nlo\n[TRUNCATED - original length 10 chars]"),
+              std::string::npos);
+    ASSERT_TRUE(renderer->Render(with_tools + R"(,"tool_call_format":"json"})",
+                                 &json, &error))
+        << error;
+    EXPECT_NE(json.find(R"("arguments": {"x": "long value"})"),
+              std::string::npos)
+        << json;
+    auto empty = with_tools;
+    const std::string args = R"({"x":"long value"})";
+    const auto arguments = empty.find(args);
+    ASSERT_NE(arguments, std::string::npos);
+    empty.replace(arguments, args.size(), R"("")");
+    ASSERT_TRUE(renderer->Render(empty + R"(,"tool_call_format":"json"})",
+                                 &json, &error))
+        << error;
+    EXPECT_NE(json.find(R"("arguments": {})"), std::string::npos) << json;
+    TextFormatAnalysis format;
+    ASSERT_TRUE(AnalyzeTextFormat(source, path, bindings, &format, &diagnostic))
+        << FormatDiagnostic(diagnostic);
+    EXPECT_TRUE(format.lossless_output_omissions.count("max_tool_arg_chars"));
+    TextTurnControls turn;
+    EXPECT_TRUE(EmitTextTurnControls(source, path, format, bindings, &turn,
+                                     &diagnostic))
+        << FormatDiagnostic(diagnostic);
   }
 }
 
@@ -266,6 +296,18 @@ TEST(StockChatTemplateTest, HistoryCanChangeAdmittedReasoningEfforts) {
            R"("add_generation_prompt":true,"enable_thinking":true,"reasoning_effort":")" +
            std::string(effort) + R"("})";
   };
+  // Keep the same stock history scan, but make its override depend on the
+  // incoming request. The literal allowlist alone cannot qualify that domain.
+  auto request_dependent = source;
+  constexpr std::string_view override_guard = "if store.reasoning_effort";
+  const auto guard = request_dependent.find(override_guard);
+  ASSERT_NE(guard, std::string::npos);
+  request_dependent.insert(guard + override_guard.size(),
+                           " and reasoning_effort == 'unrecognized'");
+  GeneratedTemplate unproved_input;
+  ASSERT_TRUE(
+      CompileTemplate(request_dependent, path, &unproved_input, &diagnostic))
+      << FormatDiagnostic(diagnostic);
   for (bool bytecode : {false, true}) {
     SCOPED_TRACE(bytecode);
     std::unique_ptr<PreparedTemplate> renderer;
@@ -284,9 +326,18 @@ TEST(StockChatTemplateTest, HistoryCanChangeAdmittedReasoningEfforts) {
     EXPECT_EQ(tagged, explicit_low);
 
     AnalyzedTemplate analyzed;
-    EXPECT_FALSE(AnalyzeTemplate(source, path, input, bindings,
-                                 {root.string(), {}, bytecode}, &analyzed,
-                                 &diagnostic));
+    ASSERT_TRUE(AnalyzeTemplate(source, path, input, bindings,
+                                {root.string(), {}, bytecode}, &analyzed,
+                                &diagnostic))
+        << FormatDiagnostic(diagnostic);
+    EXPECT_TRUE(analyzed.reasoning.enabled);
+    EXPECT_EQ(analyzed.reasoning.effort_mask, 44);   // low, medium, xhigh
+    EXPECT_EQ(analyzed.reasoning.default_effort, 5); // xhigh
+
+    AnalyzedTemplate rejected;
+    EXPECT_FALSE(AnalyzeTemplate(request_dependent, path, unproved_input,
+                                 bindings, {root.string(), {}, bytecode},
+                                 &rejected, &diagnostic));
     EXPECT_EQ(diagnostic.line, 3120u);
     EXPECT_NE(
         FormatDiagnostic(diagnostic).find("analysis.reasoning-effort-domain"),
@@ -443,6 +494,90 @@ TEST(StockChatTemplateTest, AnalyzesWave6cStructuralRegressions) {
         ASSERT_TRUE(EmitTextTurnControls(source, fixture, analyzed.format,
                                          bindings, &controls, &diagnostic))
             << FormatDiagnostic(diagnostic);
+      }
+    }
+  }
+}
+
+TEST(StockChatTemplateTest, NemoChonkHistoryMatchesStockJinja) {
+  constexpr std::string_view text =
+      R"({"messages":[{"role":"system","content":"Policy"},{"role":"user","content":"Question"}],)"
+      R"("reasoning_effort":"low","bos_token":"<s>","eos_token":"</s>")";
+  constexpr std::string_view tool_history =
+      R"({"messages":[{"role":"system","content":[{"type":"text","text":"Policy"},)"
+      R"({"type":"thinking","thinking":"Consider"}]},)"
+      R"({"role":"user","content":[{"type":"text","text":"Question"},{"type":"image_url"}]},)"
+      R"({"role":"assistant","content":[{"type":"thinking","thinking":"Trace"},)"
+      R"({"type":"text","text":"Answer"}],"tool_calls":[{"id":"call42",)"
+      R"("function":{"name":"lookup","arguments":{"city":"Paris"}}}]},)"
+      R"({"role":"tool","tool_call_id":"call42","content":"Result"}],)"
+      R"("tools":[{"type":"function","function":{"name":"lookup"}}],)"
+      R"("reasoning_effort":"max","bos_token":"<s>","eos_token":"</s>")";
+  const std::string text_expected =
+      "<s>[SYSTEM_PROMPT]Policy[/SYSTEM_PROMPT]"
+      "[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS]"
+      "[INST]Question[/INST]";
+  const std::string tool_prefix =
+      "<s>[SYSTEM_PROMPT]Policy[THINK]Consider[/THINK][/SYSTEM_PROMPT]"
+      "[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"lookup\"}}]"
+      "[/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"max\"}"
+      "[/MODEL_SETTINGS][INST]Question[IMG][/INST][THINK]Trace[/THINK]"
+      "Answer[TOOL_CALLS]lookup";
+  const auto root = Root();
+  for (const auto [fixture, tools, identifiers] :
+       {std::tuple{"mistral5/e3cf896f.jinja", false, false},
+        std::tuple{"mistral5/0755a8bb.jinja", true, false},
+        std::tuple{"mistral5/c343f261.jinja", true, true}}) {
+    SCOPED_TRACE(fixture);
+    const auto source = ReadStock(fixture);
+    Diagnostic diagnostic;
+    GeneratedTemplate generated;
+    ASSERT_TRUE(CompileTemplate(source, fixture, &generated, &diagnostic))
+        << FormatDiagnostic(diagnostic);
+    for (const bool bytecode : {false, true}) {
+      SCOPED_TRACE(bytecode);
+      AnalyzedTemplate analyzed;
+      TextFormatBindings bindings;
+      bindings.strings = {{"bos_token", "<s>"}, {"eos_token", "</s>"}};
+      ASSERT_TRUE(AnalyzeTemplate(source, fixture, generated, bindings,
+                                  {root.string(), {}, bytecode}, &analyzed,
+                                  &diagnostic))
+          << FormatDiagnostic(diagnostic);
+      TextTurnControls controls;
+      ASSERT_TRUE(EmitTextTurnControls(source, fixture, analyzed.format,
+                                       bindings, &controls, &diagnostic))
+          << FormatDiagnostic(diagnostic);
+      if (tools) {
+        EXPECT_FALSE(analyzed.format.alternatives.empty());
+        for (const auto &format : analyzed.format.alternatives) {
+          EXPECT_EQ(format.tools.kind, TextToolKind::NamedArguments);
+          EXPECT_EQ(format.tools.open, "[TOOL_CALLS]");
+          EXPECT_EQ(format.tools.name_boundary, "[ARGS]");
+        }
+      }
+      std::unique_ptr<PreparedTemplate> renderer;
+      std::string error, rendered;
+      ASSERT_TRUE(PreparedTemplate::Prepare(analyzed.renderer, root.string(),
+                                            {}, bytecode, &renderer, &error))
+          << error;
+      // The original templates end in [/INST] and do not append an explicit
+      // assistant header under the generation flag.
+      for (const auto *flag : {",\"add_generation_prompt\":false}",
+                               ",\"add_generation_prompt\":true}"}) {
+        ASSERT_TRUE(
+            renderer->Render(std::string(text) + flag, &rendered, &error))
+            << error;
+        EXPECT_EQ(rendered, text_expected);
+        if (tools) {
+          ASSERT_TRUE(renderer->Render(std::string(tool_history) + flag,
+                                       &rendered, &error))
+              << error;
+          EXPECT_EQ(rendered,
+                    tool_prefix + (identifiers ? "[CALL_ID]call42" : "") +
+                        "[ARGS]{\"city\": \"Paris\"}</s>[TOOL_RESULTS]" +
+                        (identifiers ? "[CALL_ID]call42[TOOL_CONTENT]" : "") +
+                        "Result[/TOOL_RESULTS]");
+        }
       }
     }
   }

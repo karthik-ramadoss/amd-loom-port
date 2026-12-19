@@ -1,0 +1,487 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+template.decl @llm.portable.mma.f16_operand_elements() -> (index)
+
+template.def<@llm.portable.mma.f16_operand_elements> device @llm_portable_mma_f16_operand_elements() -> (index) {
+  %elements = index.constant 16 : index
+  template.return %elements : index
+}
+
+target.decl @llm.platform.target.wave32
+
+func.decl @ggml.q8_0.f16_values16(%weight: buffer, %row_origin: offset, %column: index) -> (vector<16xf16>)
+
+template.decl @llm.portable.projection.weights16(%tag: index, %weight: buffer, %origin: offset, %column: index) -> (vector<16xf32>)
+
+func.decl @llm.portable.projection.decode_half16(%tag: index, %weight: buffer, %origin: offset, %column: index, %grid: buffer, %signs: buffer) -> (vector<16xf16>)
+
+func.decl pure @ggml.q8_1_x4.groups_per_row(%width: index) -> (index)
+
+// Resolve the scale and payload of the canonical 144-byte activation group.
+func.def inline @llm_portable_mma_packed_address(%input: buffer, %width: index, %row: index, %column: index) -> (offset, index, f32) {
+  %group_size = index.constant 128 : index
+  %block_size = index.constant 32 : index
+  %two = index.constant 2 : index
+  %group_bytes = index.constant 144 : offset
+  %header_bytes = index.constant 16 : offset
+  %groups = func.call pure @ggml.q8_1_x4.groups_per_row(%width) : (index) -> (index)
+  %group = index.div %column, %group_size : index
+  %at = index.madd %row, %groups, %group : index
+  %base = index.scale %at, %group_bytes : index, offset -> offset
+  %within = index.rem %column, %group_size : index
+  %block = index.div %within, %block_size : index
+  %scale_index = index.mul %block, %two : index
+  %header = buffer.view %input[%base] : buffer -> view<8xf16>
+  %half = view.load %header[%scale_index] : view<8xf16> -> f16
+  %payload_base = index.add %base, %header_bytes : offset
+  %scale = scalar.extf %half : f16 to f32
+  func.return %payload_base, %within, %scale : offset, index, f32
+}
+
+func.def inline @llm_portable_mma_packed_value(%input: buffer, %width: index, %row: index, %column: index) -> (f16) {
+  %payload_base, %within, %scale = func.call @llm_portable_mma_packed_address(%input, %width, %row, %column) : (buffer, index, index, index) -> (offset, index, f32)
+  %payload = buffer.view %input[%payload_base] : buffer -> view<128xi8>
+  %code = view.load %payload[%within] : view<128xi8> -> i8
+  %value = scalar.sitofp %code : i8 to f32
+  %decoded = scalar.mulf %value, %scale : f32
+  %result = scalar.fptrunc %decoded : f32 to f16
+  func.return %result : f16
+}
+
+// Four aligned channels always share a scale and stay in the same Q8 block.
+func.def inline @llm_portable_mma_packed_values4(%input: buffer, %width: index, %row: index, %column: index) -> (vector<4xf16>) {
+  %payload_base, %within, %scale = func.call @llm_portable_mma_packed_address(%input, %width, %row, %column) : (buffer, index, index, index) -> (offset, index, f32)
+  %start = index.assume %within [range(%within, 0, 124), multiple_of(%within, 4)] : index
+  %payload = buffer.view %input[%payload_base] : buffer -> view<128xi8>
+  %codes = vector.load %payload[%start] : view<128xi8> -> vector<4xi8>
+  %values = vector.sitofp %codes : vector<4xi8> to vector<4xf32>
+  %scales = vector.splat %scale : vector<4xf32>
+  %scaled = vector.mulf %values, %scales : vector<4xf32>
+  %result = vector.fptrunc %scaled : vector<4xf32> to vector<4xf16>
+  func.return %result : vector<4xf16>
+}
+
+template.decl @llm.portable.mma.stage_input(%tm: index, %m: index, %k: index, %codec: index, %input_half: i1, %input_packed: i1, %active: index, %row_start: index, %depth: index, %bank: index, %left: buffer, %input: buffer)
+
+template.def<@llm.portable.mma.stage_input> device @llm_portable_mma_stage_input(%tm: index, %m: index, %k: index, %codec: index, %input_half: i1, %input_packed: i1, %active: index, %row_start: index, %depth: index, %bank: index, %left: buffer, %input: buffer) {
+  %zero = index.constant 0 : index
+  %two = index.constant 2 : index
+  %panel = index.constant 32 : index
+  %k_tail = index.rem %k, %panel : index
+  %aligned = index.cmp eq, %k_tail, %zero : index
+  %nonempty_k = index.cmp uge, %k, %panel : index
+  %full_panels = scalar.andi %aligned, %nonempty_k : i1
+  %orig = index.constant 0 : offset
+  %zero_half = scalar.constant 0.0 : f16
+  %thread = kernel.workitem.id<x> : index
+  %eight = index.constant 8 : index
+  %width = target.subgroup.size : index
+  %waves = index.div %tm, %eight : index
+  %threads = index.mul %waves, %width : index
+  %left_rows = index.mul %tm, %two : index
+  %cells = index.mul %tm, %panel : index
+  %a_base = index.mul %bank, %tm : index
+  %a_tile = buffer.view %left[%orig] : buffer -> view<[%left_rows]x32xi16>
+  scf.if %full_panels {
+    // Copy complete K32 panels four activation elements at a time.
+    %four = index.constant 4 : index
+    %a_chunks = index.div %cells, %four : index
+    scf.for %i = [%thread to %a_chunks step %threads] {
+      %elem = index.mul %i, %four : index
+      %r = index.div %elem, %panel : index
+      %d0 = index.rem %elem, %panel : index
+      %d = index.assume %d0 [range(%d0, 0, 28), multiple_of(%d0, 4)] : index
+      %row = index.add %row_start, %r : index
+      %x = index.add %depth, %d : index
+      %k_last = index.sub %k, %four : index
+      %row_live = index.cmp ult, %row, %active : index
+      %depth_live = index.cmp ule, %x, %k_last : index
+      %valid = scalar.andi %row_live, %depth_live : i1
+      %half = scf.if %valid -> (vector<4xf16>) {
+        %row_in = index.assume %row [lt(%row, %m)] : index
+        %x_in = index.assume %x [range(%x, 0, %k_last), multiple_of(%x, 4)] : index
+        %v = scf.if %input_packed -> (vector<4xf16>) {
+          %a = func.call @llm_portable_mma_packed_values4(%input, %k, %row_in, %x_in) : (buffer, index, index, index) -> (vector<4xf16>)
+          scf.yield %a : vector<4xf16>
+        } else {
+          %raw = scf.if %input_half -> (vector<4xf16>) {
+            %source = buffer.view %input[%orig] : buffer -> view<[%m]x[%k]xf16>
+            %a = vector.load %source[%row_in, %x_in] : view<[%m]x[%k]xf16> -> vector<4xf16>
+            scf.yield %a : vector<4xf16>
+          } else {
+            %source = buffer.view %input[%orig] : buffer -> view<[%m]x[%k]xf32>
+            %a = vector.load %source[%row_in, %x_in] : view<[%m]x[%k]xf32> -> vector<4xf32>
+            %b = vector.fptrunc %a : vector<4xf32> to vector<4xf16>
+            scf.yield %b : vector<4xf16>
+          }
+          scf.yield %raw : vector<4xf16>
+        }
+        scf.yield %v : vector<4xf16>
+      } else {
+        %empty = vector.splatf 0.0 : vector<4xf16>
+        scf.yield %empty : vector<4xf16>
+      }
+      %bits = vector.bitcast %half : vector<4xf16> to vector<4xi16>
+      %a_row0 = index.add %a_base, %r : index
+      %a_row = index.assume %a_row0 [lt(%a_row0, %left_rows)] : index
+      vector.store %bits, %a_tile[%a_row, %d] : vector<4xi16>, view<[%left_rows]x32xi16>
+    }
+  } else {
+    scf.for %i = [%thread to %cells step %threads] {
+      %r = index.div %i, %panel : index
+      %d = index.rem %i, %panel : index
+      %row = index.add %row_start, %r : index
+      %x = index.add %depth, %d : index
+      %row_live = index.cmp ult, %row, %active : index
+      %depth_live = index.cmp ult, %x, %k : index
+      %valid = scalar.andi %row_live, %depth_live : i1
+      %half = scf.if %valid -> (f16) {
+        %row_in = index.assume %row [lt(%row, %m)] : index
+        %x_in = index.assume %x [lt(%x, %k)] : index
+        %half = scf.if %input_packed -> (f16) {
+          %a = func.call @llm_portable_mma_packed_value(%input, %k, %row_in, %x_in) : (buffer, index, index, index) -> (f16)
+          scf.yield %a : f16
+        } else {
+          %unpacked = scf.if %input_half -> (f16) {
+            %source = buffer.view %input[%orig] : buffer -> view<[%m]x[%k]xf16>
+            %a = view.load %source[%row_in, %x_in] : view<[%m]x[%k]xf16> -> f16
+            scf.yield %a : f16
+          } else {
+            %source = buffer.view %input[%orig] : buffer -> view<[%m]x[%k]xf32>
+            %a = view.load %source[%row_in, %x_in] : view<[%m]x[%k]xf32> -> f32
+            %b = scalar.fptrunc %a : f32 to f16
+            scf.yield %b : f16
+          }
+          scf.yield %unpacked : f16
+        }
+        scf.yield %half : f16
+      } else {
+        scf.yield %zero_half : f16
+      }
+      %bits = scalar.bitcast %half : f16 to i16
+      %a_row0 = index.add %a_base, %r : index
+      %a_row = index.assume %a_row0 [lt(%a_row0, %left_rows)] : index
+      view.store %bits, %a_tile[%a_row, %d] : i16, view<[%left_rows]x32xi16>
+    }
+  }
+  template.return
+}
+
+template.decl @llm.portable.mma.stage_weight(%tm: index, %k: index, %n: index, %codec: index, %stride: offset, %col_start: index, %depth: index, %bank: index, %right: buffer, %weight: buffer, %grid: buffer, %signs: buffer)
+
+template.def<@llm.portable.mma.stage_weight> device @llm_portable_mma_stage_weight(%tm: index, %k: index, %n: index, %codec: index, %stride: offset, %col_start: index, %depth: index, %bank: index, %right: buffer, %weight: buffer, %grid: buffer, %signs: buffer) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %tile = index.constant 16 : index
+  %panel = index.constant 32 : index
+  %tn = index.constant 64 : index
+  %tasks = index.constant 128 : index
+  %q8_tag = index.constant 8 : index
+  %q8 = index.cmp eq, %codec, %q8_tag : index
+  %k_tail = index.rem %k, %tile : index
+  %full_slices = index.cmp eq, %k_tail, %zero : index
+  %orig = index.constant 0 : offset
+  %zero_bits = scalar.constant 0 : i16
+  %thread = kernel.workitem.id<x> : index
+  %eight = index.constant 8 : index
+  %width = target.subgroup.size : index
+  %waves = index.div %tm, %eight : index
+  %threads = index.mul %waves, %width : index
+  %b_base = index.mul %bank, %panel : index
+  %b_tile = buffer.view %right[%orig] : buffer -> view<64x64xi16>
+  // One task decodes sixteen adjacent K elements in one output-major row.
+  // Both neighboring M subgroups consume those halves through the shared tile.
+  scf.for %i = [%thread to %tasks step %threads] {
+    %linear_column = index.rem %i, %tn : index
+    // Each wave writes one halfword per LDS dword during Q8_0 staging.
+    // Keep the fragment-facing row layout and LDS size unchanged.
+    %lane = index.rem %linear_column, %panel : index
+    %halfword = index.div %linear_column, %panel : index
+    %dword = index.mul %lane, %two : index
+    %striped_column = index.add %dword, %halfword : index
+    %column0 = scf.select %q8, %striped_column, %linear_column : index
+    %column = index.assume %column0 [lt(%column0, %tn)] : index
+    %section = index.div %i, %tn : index
+    %section_k = index.mul %section, %tile : index
+    %start = index.add %depth, %section_k : index
+    %col = index.add %col_start, %column : index
+    %col_valid = index.cmp ult, %col, %n : index
+    %depth_valid = index.cmp ult, %start, %k : index
+    %valid = scalar.andi %col_valid, %depth_valid : i1
+    %values = scf.if %valid -> (vector<16xf16>) {
+      %row = index.scale %col, %stride : index, offset -> offset
+      %half = scf.if %q8 -> (vector<16xf16>) {
+        %w = func.call @ggml.q8_0.f16_values16(%weight, %row, %start) : (buffer, offset, index) -> (vector<16xf16>)
+        scf.yield %w : vector<16xf16>
+      } else {
+        %w = func.call @llm.portable.projection.decode_half16(%codec, %weight, %row, %start, %grid, %signs) : (index, buffer, offset, index, buffer, buffer) -> (vector<16xf16>)
+        scf.yield %w : vector<16xf16>
+      }
+      scf.yield %half : vector<16xf16>
+    } else {
+      %z = vector.splatf 0.0 : vector<16xf16>
+      scf.yield %z : vector<16xf16>
+    }
+    scf.for %i16 = [%zero to %tile step %one] unroll {
+      %x = index.add %start, %i16 : index
+      // On aligned inputs the earlier start guard covers the whole slice.
+      %in_range = index.cmp ult, %x, %k : index
+      %live = scalar.ori %full_slices, %in_range : i1
+      %bits = scf.if %live -> (i16) {
+        %value = vector.extract %values[%i16] : vector<16xf16> -> f16
+        %stored = scalar.bitcast %value : f16 to i16
+        scf.yield %stored : i16
+      } else {
+        scf.yield %zero_bits : i16
+      }
+      %panel_row = index.add %section_k, %i16 : index
+      %row0 = index.add %b_base, %panel_row : index
+      %row = index.assume %row0 [range(%row0, 0, 63)] : index
+      view.store %bits, %b_tile[%row, %column] : i16, view<64x64xi16>
+    }
+  }
+  template.return
+}
+
+template.decl @llm.portable.mma.stage(%tm: index, %m: index, %k: index, %n: index, %codec: index, %input_half: i1, %input_packed: i1, %stride: offset, %active: index, %row_start: index, %col_start: index, %depth: index, %bank: index, %left: buffer, %right: buffer, %input: buffer, %weight: buffer, %grid: buffer, %signs: buffer)
+
+template.def<@llm.portable.mma.stage> device @llm_portable_mma_stage(%tm: index, %m: index, %k: index, %n: index, %codec: index, %input_half: i1, %input_packed: i1, %stride: offset, %active: index, %row_start: index, %col_start: index, %depth: index, %bank: index, %left: buffer, %right: buffer, %input: buffer, %weight: buffer, %grid: buffer, %signs: buffer) {
+  template.apply<@llm.portable.mma.stage_input>(%tm, %m, %k, %codec, %input_half, %input_packed, %active, %row_start, %depth, %bank, %left, %input) : (index, index, index, index, i1, i1, index, index, index, index, buffer, buffer)
+  template.apply<@llm.portable.mma.stage_weight>(%tm, %k, %n, %codec, %stride, %col_start, %depth, %bank, %right, %weight, %grid, %signs) : (index, index, index, index, offset, index, index, index, buffer, buffer, buffer, buffer)
+  template.return
+}
+
+// Each subgroup owns two adjacent N16 accumulator fragments. Four subgroups
+// cover 32x64, and eight cover 64x64. Two K32 banks let the workgroup stage
+// the next panel after capturing the current fragments. The end-of-panel
+// barrier both publishes the new bank and retires reads of the old bank.
+template.decl @llm.portable.mma.macro.body(%tm: index, %m: index, %k: index, %n: index, %stride: offset, %codec: index, %input_half: i1, %input_packed: i1, %count: buffer, %input: buffer, %weight: buffer, %output: buffer, %grid: buffer, %signs: buffer)
+
+template.def<@llm.portable.mma.macro.body> device @llm_portable_mma_macro_body(%tm: index, %m: index, %k: index, %n: index, %stride: offset, %codec: index, %input_half: i1, %input_packed: i1, %count: buffer, %input: buffer, %weight: buffer, %output: buffer, %grid: buffer, %signs: buffer) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %packet = index.constant 4 : index
+  %tile = index.constant 16 : index
+  %panel = index.constant 32 : index
+  %tn = index.constant 64 : index
+  %orig = index.constant 0 : offset
+  %row_bytes = index.constant 64 : offset
+  %result_stride = index.constant 256 : offset
+  %right_bytes = index.constant 8192 : offset
+  %zero_f = scalar.constant 0.0 : f32
+  %zero_i32 = scalar.constant 0 : i32
+  %thread = kernel.workitem.id<x> : index
+  %eight = index.constant 8 : index
+  %width = target.subgroup.size : index
+  %waves = index.div %tm, %eight : index
+  %threads = index.mul %waves, %width : index
+  %wave = kernel.subgroup.id : index
+  %group_x = kernel.workgroup.id<x> : index
+  %group_y = kernel.workgroup.id<y> : index
+  %row_start = index.mul %group_y, %tm : index
+  %col_start = index.mul %group_x, %tn : index
+  %row_wave = index.div %wave, %two : index
+  %col_wave = index.rem %wave, %two : index
+  %r0 = index.mul %row_wave, %tile : index
+  %last_c_row = index.sub %tm, %tile : index
+  %r = index.assume %r0 [range(%r0, 0, %last_c_row), multiple_of(%r0, 16)] : index
+  %c0 = index.mul %col_wave, %panel : index
+  %c = index.assume %c0 [range(%c0, 0, 32), multiple_of(%c0, 32)] : index
+  %right_col = index.add %c, %tile : index
+  %count_view = buffer.view %count[%orig] : buffer -> view<1xi32>
+  %active_word = view.load %count_view[0] : view<1xi32> -> i32
+  %m32 = index.cast %m : index to i32
+  %bounded = scalar.cmpi sle, %active_word, %m32 : i32
+  %nonempty = scalar.cmpi sgt, %active_word, %zero_i32 : i32
+  %valid = scalar.andi %bounded, %nonempty : i1
+  %active = index.cast %active_word : i32 to index
+  %occupied = index.cmp ult, %row_start, %active : index
+  %run = scalar.andi %valid, %occupied : i1
+  scf.if %run {
+    %left_rows = index.mul %tm, %two : index
+    %last_a_row = index.sub %left_rows, %tile : index
+    %left_bytes = index.scale %left_rows, %row_bytes : index, offset -> offset
+    // Accumulators stay in subgroup fragments throughout the K loop. Reserve
+    // one publication stripe instead of a full Mx64 F32 result tile, then let
+    // each owning subgroup pair publish its stripe in turn.
+    %result_bytes = index.scale %tile, %result_stride : index, offset -> offset
+    %left = buffer.alloca<workgroup> align(16) %left_bytes : buffer
+    %right = buffer.alloca<workgroup> align(16) %right_bytes : buffer
+    %result = buffer.alloca<workgroup> align(16) %result_bytes : buffer
+    %a_tile = buffer.view %left[%orig] : buffer -> view<[%left_rows]x32xf16>
+    %b_tile = buffer.view %right[%orig] : buffer -> view<64x64xf16>
+    %c_tile = buffer.view %result[%orig] : buffer -> view<16x64xf32>
+    %stripe_cells = index.mul %tile, %tn : index
+    %stripe_chunks = index.div %stripe_cells, %packet : index
+    %zero4 = vector.splat %zero_f : vector<4xf32>
+    scf.for %i = [%thread to %stripe_chunks step %threads] {
+      %elem = index.mul %i, %packet : index
+      %rr0 = index.div %elem, %tn : index
+      %rr = index.assume %rr0 [lt(%rr0, %tile)] : index
+      %cc0 = index.rem %elem, %tn : index
+      %cc = index.assume %cc0 [range(%cc0, 0, 60), multiple_of(%cc0, 4)] : index
+      vector.store %zero4, %c_tile[%rr, %cc] : vector<4xf32>, view<16x64xf32>
+    }
+    template.apply<@llm.portable.mma.stage>(%tm, %m, %k, %n, %codec, %input_half, %input_packed, %stride, %active, %row_start, %col_start, %zero, %zero, %left, %right, %input, %weight, %grid, %signs) : (index, index, index, index, index, i1, i1, offset, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer)
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %operand_elements = template.apply<@llm.portable.mma.f16_operand_elements>() : () -> (index)
+    %init0 = vector.fragment.load<init> %c_tile[%zero, %c] shape [%tile, %tile] : view<16x64xf32> -> vector<8xf32>
+    %init1 = vector.fragment.load<init> %c_tile[%zero, %right_col] shape [%tile, %tile] : view<16x64xf32> -> vector<8xf32>
+    %result0, %result1, %last_bank = scf.for %depth = [%zero to %k step %panel](%acc0 = %init0 : vector<8xf32>, %acc1 = %init1 : vector<8xf32>, %bank = %zero : index) -> (vector<8xf32>, vector<8xf32>, index) {
+      %next_bank0 = index.sub %one, %bank : index
+      %next_bank = index.assume %next_bank0 [range(%next_bank0, 0, 1)] : index
+      %ar_base = index.mul %bank, %tm : index
+      %ar0 = index.add %ar_base, %r : index
+      %ar = index.assume %ar0 [range(%ar0, 0, %last_a_row), multiple_of(%ar0, 16)] : index
+      %br0 = index.mul %bank, %panel : index
+      %br = index.assume %br0 [range(%br0, 0, 32), multiple_of(%br0, 32)] : index
+      %br1 = index.add %br, %tile : index
+      %a0 = vector.fragment.load<lhs> %a_tile[%ar, 0] shape [%tile, %tile] : view<[%left_rows]x32xf16> -> vector<[%operand_elements]xf16>
+      %a1 = vector.fragment.load<lhs> %a_tile[%ar, %tile] shape [%tile, %tile] : view<[%left_rows]x32xf16> -> vector<[%operand_elements]xf16>
+      %b00 = vector.fragment.load<rhs> %b_tile[%br, %c] shape [%tile, %tile] : view<64x64xf16> -> vector<[%operand_elements]xf16>
+      %b01 = vector.fragment.load<rhs> %b_tile[%br, %right_col] shape [%tile, %tile] : view<64x64xf16> -> vector<[%operand_elements]xf16>
+      %b10 = vector.fragment.load<rhs> %b_tile[%br1, %c] shape [%tile, %tile] : view<64x64xf16> -> vector<[%operand_elements]xf16>
+      %b11 = vector.fragment.load<rhs> %b_tile[%br1, %right_col] shape [%tile, %tile] : view<64x64xf16> -> vector<[%operand_elements]xf16>
+      %next_depth = index.add %depth, %panel : index
+      %more = index.cmp ult, %next_depth, %k : index
+      scf.if %more {
+        template.apply<@llm.portable.mma.stage>(%tm, %m, %k, %n, %codec, %input_half, %input_packed, %stride, %active, %row_start, %col_start, %next_depth, %next_bank, %left, %right, %input, %weight, %grid, %signs) : (index, index, index, index, index, i1, i1, offset, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer)
+      }
+      %first0 = vector.mma %a0, %b00, %acc0 : vector<[%operand_elements]xf16>, vector<[%operand_elements]xf16>, vector<8xf32>
+      %first1 = vector.mma %a0, %b01, %acc1 : vector<[%operand_elements]xf16>, vector<[%operand_elements]xf16>, vector<8xf32>
+      %next0 = vector.mma %a1, %b10, %first0 : vector<[%operand_elements]xf16>, vector<[%operand_elements]xf16>, vector<8xf32>
+      %next1 = vector.mma %a1, %b11, %first1 : vector<[%operand_elements]xf16>, vector<[%operand_elements]xf16>, vector<8xf32>
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      scf.yield %next0, %next1, %next_bank : vector<8xf32>, vector<8xf32>, index
+    }
+    %out = buffer.view %output[%orig] : buffer -> view<[%m]x[%n]xf32>
+    scf.for %stripe = [%zero to %tm step %tile] {
+      %owns_stripe = index.cmp eq, %r, %stripe : index
+      scf.if %owns_stripe {
+        vector.fragment.store<result> %result0, %c_tile[%zero, %c] shape [%tile, %tile] : vector<8xf32>, view<16x64xf32>
+        vector.fragment.store<result> %result1, %c_tile[%zero, %right_col] shape [%tile, %tile] : vector<8xf32>, view<16x64xf32>
+      }
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      scf.for %i = [%thread to %stripe_chunks step %threads] {
+        %elem = index.mul %i, %packet : index
+        %rr0 = index.div %elem, %tn : index
+        %rr = index.assume %rr0 [lt(%rr0, %tile)] : index
+        %cc0 = index.rem %elem, %tn : index
+        %cc = index.assume %cc0 [range(%cc0, 0, 60), multiple_of(%cc0, 4)] : index
+        %stripe_start = index.add %row_start, %stripe : index
+        %row = index.add %stripe_start, %rr : index
+        %col = index.add %col_start, %cc : index
+        %row_live = index.cmp ult, %row, %active : index
+        %col_end = index.add %col, %packet : index
+        %full_columns = index.cmp ule, %col_end, %n : index
+        %full_write = scalar.andi %row_live, %full_columns : i1
+        scf.if %full_write {
+          %n_last = index.sub %n, %packet : index
+          %row_in = index.assume %row [lt(%row, %m)] : index
+          %col_in = index.assume %col [range(%col, 0, %n_last), multiple_of(%col, 4)] : index
+          %values = vector.load %c_tile[%rr, %cc] : view<16x64xf32> -> vector<4xf32>
+          vector.store %values, %out[%row_in, %col_in] : vector<4xf32>, view<[%m]x[%n]xf32>
+        } else {
+          scf.for %lane = [%zero to %packet step %one] unroll {
+            %tail_col = index.add %col, %lane : index
+            %col_live = index.cmp ult, %tail_col, %n : index
+            %write = scalar.andi %row_live, %col_live : i1
+            scf.if %write {
+              %row_in = index.assume %row [lt(%row, %m)] : index
+              %col_in = index.assume %tail_col [lt(%tail_col, %n)] : index
+              %local_col = index.add %cc, %lane : index
+              %value = view.load %c_tile[%rr, %local_col] : view<16x64xf32> -> f32
+              view.store %value, %out[%row_in, %col_in] : f32, view<[%m]x[%n]xf32>
+            }
+          }
+        }
+      }
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    }
+  }
+  template.return
+}
+
+kernel.def target(@llm.platform.target.wave32) @llm.portable.mma.macro32(%M: index, %N: index, %tag: index) {
+  %one = index.constant 1 : index
+  %tm = index.constant 32 : index
+  %tn = index.constant 64 : index
+  %m_tail = index.constant 31 : index
+  %n_tail = index.constant 63 : index
+  %mr = index.add %M, %m_tail : index
+  %nr = index.add %N, %n_tail : index
+  %groups_m = index.div %mr, %tm : index
+  %groups_n = index.div %nr, %tn : index
+  %waves = index.constant 4 : index
+  %width = target.subgroup.size : index
+  %threads = index.mul %waves, %width : index
+  kernel.launch.config workgroups(%groups_n, %groups_m, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%m: index, %k: index, %n: index, %stride: offset, %tag: index, %input_half: i1, %input_packed: i1, %count: buffer, %input: buffer, %weight: buffer, %output: buffer, %grid: buffer, %signs: buffer) {
+  %tm = index.constant 32 : index
+  template.apply<@llm.portable.mma.macro.body>(%tm, %m, %k, %n, %stride, %tag, %input_half, %input_packed, %count, %input, %weight, %output, %grid, %signs) : (index, index, index, index, offset, index, i1, i1, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+kernel.def target(@llm.platform.target.wave32) @llm.portable.mma.macro64(%M: index, %N: index, %tag: index) {
+  %one = index.constant 1 : index
+  %tm = index.constant 64 : index
+  %tn = index.constant 64 : index
+  %m_tail = index.constant 63 : index
+  %n_tail = index.constant 63 : index
+  %mr = index.add %M, %m_tail : index
+  %nr = index.add %N, %n_tail : index
+  %groups_m = index.div %mr, %tm : index
+  %groups_n = index.div %nr, %tn : index
+  %waves = index.constant 8 : index
+  %width = target.subgroup.size : index
+  %threads = index.mul %waves, %width : index
+  kernel.launch.config workgroups(%groups_n, %groups_m, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%m: index, %k: index, %n: index, %stride: offset, %tag: index, %input_half: i1, %input_packed: i1, %count: buffer, %input: buffer, %weight: buffer, %output: buffer, %grid: buffer, %signs: buffer) {
+  %tm = index.constant 64 : index
+  template.apply<@llm.portable.mma.macro.body>(%tm, %m, %k, %n, %stride, %tag, %input_half, %input_packed, %count, %input, %weight, %output, %grid, %signs) : (index, index, index, index, offset, index, i1, i1, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+// A small grid benefits from splitting the token tile to supply more
+// workgroups. Keep the larger, more reusable tile for well-populated grids.
+func.def pure inline @llm.portable.mma.use_macro64(%rows: index, %columns: index) -> (i1) {
+  %size = index.constant 64 : index
+  %tail = index.constant 63 : index
+  %padded_m = index.add %rows, %tail : index
+  %padded_n = index.add %columns, %tail : index
+  %tiles_m = index.div %padded_m, %size : index
+  %tiles_n = index.div %padded_n, %size : index
+  %grid = index.mul %tiles_m, %tiles_n : index
+  %minimum_grid = index.constant 16 : index
+  %populated = index.cmp uge, %grid, %minimum_grid : index
+  %large = index.cmp uge, %rows, %size : index
+  %use_large = scalar.andi %large, %populated : i1
+  func.return %use_large : i1
+}
+
+template.decl @llm.portable.projection.codebooks(%tag: index, %weight: buffer) -> (buffer, buffer)
+
+template.decl @llm.portable.mma.macro_launch(%m: index, %k: index, %n: index, %tag: index, %stride: offset, %B: index, %packed: i1, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer)
+
+template.def<@llm.portable.mma.macro_launch> priority(10) @llm_portable_mma_macro_dispatch(%m: index, %k: index, %n: index, %tag: index, %stride: offset, %B: index, %packed: i1, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer) where [range(%m, 32, 512), range(%n, 64, 262208)] {
+  %grid, %signs = template.apply<@llm.portable.projection.codebooks>(%tag, %count) : (index, buffer) -> (buffer, buffer)
+  %wide = func.call pure @llm.portable.mma.use_macro64(%m, %n) : (index, index) -> (i1)
+  %half = scalar.constant false : i1
+  scf.if %wide {
+    kernel.launch @llm.portable.mma.macro64[%m, %n, %tag](%m, %k, %n, %stride, %tag, %half, %packed, %count, %input, %weight, %output, %grid, %signs) : [index, index, index](index, index, index, offset, index, i1, i1, buffer, buffer, view<[%B]xi8>, buffer, buffer, buffer)
+  } else {
+    kernel.launch @llm.portable.mma.macro32[%m, %n, %tag](%m, %k, %n, %stride, %tag, %half, %packed, %count, %input, %weight, %output, %grid, %signs) : [index, index, index](index, index, index, offset, index, i1, i1, buffer, buffer, view<[%B]xi8>, buffer, buffer, buffer)
+  }
+  template.return
+}
+
+template.decl @llm.portable.mma.launch(%m: index, %k: index, %n: index, %tag: index, %stride: offset, %B: index, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer)
+
+template.def<@llm.portable.mma.launch> priority(10) @llm_portable_mma_macro_launch(%m: index, %k: index, %n: index, %tag: index, %stride: offset, %B: index, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer) where [range(%m, 32, 512), range(%n, 64, 262208)] {
+  %packed = scalar.constant false : i1
+  template.apply<@llm.portable.mma.macro_launch>(%m, %k, %n, %tag, %stride, %B, %packed, %count, %input, %weight, %output) : (index, index, index, index, offset, index, i1, buffer, buffer, view<[%B]xi8>, buffer)
+  template.return
+}

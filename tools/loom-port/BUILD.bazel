@@ -28,6 +28,7 @@ cc_binary(
         "@hrx_system//loom/binding/c:loomc",
         "@hrx_system//loom/src/loom/util:digest",
         "@hrx_system//loom/binding/c/target/amdgpu",
+        "@hrx_system//loom/binding/c/target/configured",
         "@hrx_system//runtime/src/iree/base/tooling:flags",
     ],
 )

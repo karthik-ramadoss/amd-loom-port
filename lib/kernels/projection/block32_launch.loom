@@ -162,10 +162,10 @@ template.decl @llm.projection.block32_pair_dot(%partial: i1, %tag: index, %width
 
 template.def<@llm.projection.block32_pair_dot> device @llm_projection_block32_pair_dot(%partial: i1, %tag: index, %width: index, %packed: buffer, %left_weight: buffer, %right_weight: buffer, %w0: offset, %w1: offset) -> (f32, f32) {
   %K = scf.if %partial -> (index) {
-    %tail_width = index.assume %width [range(%width, 512, 32768), multiple_of(%width, 32)] : index
+    %tail_width = index.assume %width [range(%width, 128, 32768), multiple_of(%width, 32)] : index
     scf.yield %tail_width : index
   } else {
-    %aligned_width = index.assume %width [range(%width, 512, 32768), multiple_of(%width, 128)] : index
+    %aligned_width = index.assume %width [range(%width, 128, 32768), multiple_of(%width, 128)] : index
     scf.yield %aligned_width : index
   }
   %c0 = index.constant 0 : index

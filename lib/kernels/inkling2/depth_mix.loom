@@ -1,5 +1,7 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
+func.decl pure @llm.arithmetic.mul_add(%a: f32, %b: f32, %c: f32) -> (f32)
+
 // Candidates and learned queries are contiguous E2304 rows. Mixing normalizes
 // both scoring keys and values; it does not apply a learned RMS gamma.
 func.decl @llm.experts.active(%rows: index, %multiplier: index, %row: index, %count: buffer) -> (i1)
@@ -40,7 +42,7 @@ kernel.def @llm.inkling2.depth_mix(%tokens: index, %candidates: index, %queries:
       %local_energy = scf.for %c = [%thread to %width step %step](%sum = %zero_f32 : f32) -> (f32) {
         %column = index.assume %c [range(%c, 0, 2303)] : index
         %v = view.load %source[%candidate, %token, %column] : view<[%candidates]x[%tokens]x2304xf32> -> f32
-        %next = scalar.fmaf %v, %v, %sum : f32
+        %next = func.call pure @llm.arithmetic.mul_add(%v, %v, %sum) : (f32, f32, f32) -> (f32)
         scf.yield %next : f32
       }
       %energy = kernel.workgroup.reduce<addf> %local_energy : f32
@@ -52,7 +54,7 @@ kernel.def @llm.inkling2.depth_mix(%tokens: index, %candidates: index, %queries:
         %v = view.load %source[%candidate, %token, %column] : view<[%candidates]x[%tokens]x2304xf32> -> f32
         %w = view.load %learned[%q, %column] : view<[%queries]x2304xf32> -> f32
         %normalized = scalar.mulf %v, %inverse : f32
-        %next = scalar.fmaf %normalized, %w, %sum : f32
+        %next = func.call pure @llm.arithmetic.mul_add(%normalized, %w, %sum) : (f32, f32, f32) -> (f32)
         scf.yield %next : f32
       }
       %dot = kernel.workgroup.reduce<addf> %local_score : f32
@@ -96,7 +98,7 @@ kernel.def @llm.inkling2.depth_mix(%tokens: index, %candidates: index, %queries:
         %inverse = view.load %metadata[%candidate, 0] : view<5x3xf32> -> f32
         %weight = view.load %metadata[%candidate, 2] : view<5x3xf32> -> f32
         %normalized = scalar.mulf %v, %inverse : f32
-        %next = scalar.fmaf %normalized, %weight, %acc : f32
+        %next = func.call pure @llm.arithmetic.mul_add(%normalized, %weight, %acc) : (f32, f32, f32) -> (f32)
         scf.yield %next : f32
       }
       view.store %combined, %destination[%q, %token, %column] : f32, view<[%queries]x[%tokens]x2304xf32>

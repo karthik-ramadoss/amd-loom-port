@@ -1,7 +1,7 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
-// Proposals borrow the target embedding and head. They can only write the
-// reserved verifier input suffix. Target acceptance owns outward publication.
+// Proposals borrow the target embedding and head. They can compact the
+// private verifier packet. Target acceptance owns outward publication.
 
 config.decl @loom_port.dflash.span_capacity : index
 
@@ -14,6 +14,14 @@ config.decl @loom_port.dflash.vocabulary : index
 config.decl @loom_port.dflash.selector_rank : index
 
 config.decl @loom_port.dflash.selector_top_k : index
+
+// Zero preserves the existing proposal policy. Positive values set the
+// minimum cumulative shortlist confidence in thousandths.
+config.decl @loom_port.dflash.confidence_floor_milli : %value: index where [range(%value, 0, 1000)]
+
+config.decl @loom_port.dflash.mixed_inputs : index
+
+config.decl @qwen38.packet_capacity : index
 
 config.decl @loom_port.dflash.selector_hidden.weight.tag : index
 
@@ -47,6 +55,8 @@ kernel.decl @qwen38_dflash_selection_rows(%blocks: index) launch(%blocks_value: 
 
 kernel.decl @qwen38_dflash_proposal_publish() launch(%draft: buffer, %origins: buffer, %proposals: buffer, %target_tokens: buffer)
 
+kernel.decl @loom_port.dflash.publish_compacted() launch(%capacity: index, %slots: index, %drafts: index, %top: index, %floor: f32, %epoch: buffer, %tokens: buffer, %scores: buffer, %ids: buffer, %proposals: buffer)
+
 kernel.decl @qwen38_dflash_topk_partial(%rows: index) launch(%rows_value: index, %control: buffer, %logits: buffer, %scores: buffer, %ids: buffer)
 
 kernel.decl @qwen38_dflash_topk_merge(%rows: index) launch(%rows_value: index, %control: buffer, %partial_scores: buffer, %partial_ids: buffer, %scores: buffer, %ids: buffer)
@@ -55,10 +65,70 @@ kernel.decl @qwen38_dflash_select(%blocks: index) launch(%blocks_value: index, %
 
 kernel.decl @qwen38_greedy_argmax_rows_f32(%rows: index, %columns: index) launch(%rows_value: index, %columns_value: index, %logits: buffer, %token_ids: buffer)
 
-command.def @loom_port.dflash.candidates(%spans: index, %rows: index) launch(%target: buffer, %draft: buffer, %control: buffer, %anchors: buffer, %activation: buffer, %proposals: buffer) {
+template.decl @loom_port.dflash.select_candidates(%rank: index, %rows: index, %spans: index, %hidden: index, %vocab: index, %draft: buffer, %control: buffer, %anchors: buffer, %activation: buffer, %logits: buffer, %proposals: buffer, %origins: buffer, %epoch: buffer, %tokens: buffer, %weights: buffer)
+
+template.def<@loom_port.dflash.select_candidates> @loom_port_dflash_greedy_candidates(%rank: index, %rows: index, %spans: index, %hidden: index, %vocab: index, %draft: buffer, %control: buffer, %anchors: buffer, %activation: buffer, %logits: buffer, %proposals: buffer, %origins: buffer, %epoch: buffer, %tokens: buffer, %weights: buffer) where [eq(%rank, 0)] {
+  kernel.launch @qwen38_greedy_argmax_rows_f32[%rows, %vocab](%rows, %vocab, %logits, %proposals) : [index, index](index, index, buffer, buffer)
+  kernel.launch @qwen38_dflash_proposal_publish(%draft, %origins, %proposals, %tokens) : (buffer, buffer, buffer, buffer)
+  template.return
+}
+
+template.def<@loom_port.dflash.select_candidates> @loom_port_dflash_chain_candidates(%rank: index, %rows: index, %spans: index, %hidden: index, %vocab: index, %draft: buffer, %control: buffer, %anchors: buffer, %activation: buffer, %logits: buffer, %proposals: buffer, %origins: buffer, %epoch: buffer, %tokens: buffer, %weights: buffer) where [range(%rank, 1, 65536)] {
+  %matrix = index.constant 1 : index
+  %word = index.constant 4 : offset
+  %top_k = config.get @loom_port.dflash.selector_top_k : index
+  %tile = index.constant 4096 : index
+  %padding = index.constant 4095 : index
+  %padded = index.add %vocab, %padding : index
+  %partitions = index.div %padded, %tile : index
+  %candidates_count = index.mul %rows, %top_k : index
+  %partial_count = index.mul %candidates_count, %partitions : index
+  %partial_bytes = index.scale %partial_count, %word : index, offset -> offset
+  %candidate_bytes = index.scale %candidates_count, %word : index, offset -> offset
+  %physical = func.call pure @llm.projection.matrix_output_rows(%rows) : (index) -> (index)
+  %hidden_count = index.mul %physical, %rank : index
+  %hidden_bytes = index.scale %hidden_count, %word : index, offset -> offset
+  %partial_scores = buffer.alloca<global> align(256) %partial_bytes : buffer
+  %partial_ids = buffer.alloca<global> align(256) %partial_bytes : buffer
+  %scores = buffer.alloca<global> align(256) %candidate_bytes : buffer
+  %ids = buffer.alloca<global> align(256) %candidate_bytes : buffer
+  %features = buffer.alloca<global> align(256) %hidden_bytes : buffer
+  %selector_tag = config.get @loom_port.dflash.selector_hidden.weight.tag : index
+  %selector_bytes = config.get @loom_port.dflash.selector_hidden.weight.bytes : index
+  %previous_bytes = config.get @loom_port.dflash.selector_predecessor.weight.bytes : index
+  %next_bytes = config.get @loom_port.dflash.selector_successor.weight.bytes : index
+  %selector = command.parameter %weights, "selector_hidden.weight" : view<[%selector_bytes]xi8>
+  %previous = command.parameter %weights, "selector_predecessor.weight" : view<[%previous_bytes]xi8>
+  %next = command.parameter %weights, "selector_successor.weight" : view<[%next_bytes]xi8>
+  template.apply<@llm.projection.dense>(%matrix, %rows, %hidden, %rank, %selector_tag, %selector_bytes, %control, %activation, %selector, %features) : (index, index, index, index, index, index, buffer, buffer, view<[%selector_bytes]xi8>, buffer)
+  kernel.launch @qwen38_dflash_topk_partial[%rows](%rows, %control, %logits, %partial_scores, %partial_ids) : [index](index, buffer, buffer, buffer, buffer)
+  kernel.launch @qwen38_dflash_topk_merge[%rows](%rows, %control, %partial_scores, %partial_ids, %scores, %ids) : [index](index, buffer, buffer, buffer, buffer, buffer)
+  kernel.launch @qwen38_dflash_select[%spans](%spans, %control, %anchors, %ids, %scores, %features, %previous, %next, %proposals) : [index](index, buffer, buffer, buffer, buffer, buffer, view<[%previous_bytes]xi8>, view<[%next_bytes]xi8>, buffer)
+  %zero = index.constant 0 : index
+  %floor_milli = config.get @loom_port.dflash.confidence_floor_milli : index
+  %mixed = config.get @loom_port.dflash.mixed_inputs : index
+  %positive = index.cmp ugt, %floor_milli, %zero : index
+  %plain = index.cmp eq, %mixed, %zero : index
+  %compact = scalar.andi %positive, %plain : i1
+  scf.if %compact {
+    %packet = config.get @qwen38.packet_capacity : index
+    %block = config.get @loom_port.dflash.block_rows : index
+    %one = index.constant 1 : index
+    %drafts = index.sub %block, %one : index
+    %floor_word = index.cast %floor_milli : index to i32
+    %floor_float = scalar.uitofp %floor_word : i32 to f32
+    %unit = scalar.constant 1000.0 : f32
+    %floor = scalar.divf %floor_float, %unit : f32
+    kernel.launch @loom_port.dflash.publish_compacted(%packet, %spans, %drafts, %top_k, %floor, %epoch, %tokens, %scores, %ids, %proposals) : (index, index, index, index, f32, buffer, buffer, buffer, buffer, buffer)
+  } else {
+    kernel.launch @qwen38_dflash_proposal_publish(%draft, %origins, %proposals, %tokens) : (buffer, buffer, buffer, buffer)
+  }
+  template.return
+}
+
+command.def @loom_port.dflash.candidates(%spans: index, %rows: index) launch(%target: buffer, %draft: buffer, %draft_epoch: buffer, %control: buffer, %anchors: buffer, %activation: buffer, %proposals: buffer, %origins: buffer, %epoch: buffer, %tokens: buffer) {
   %zero = index.constant 0 : index
   %canonical = index.constant 0 : index
-  %matrix = index.constant 1 : index
   %word = index.constant 4 : offset
   %hidden = config.get @loom_port.dflash.hidden : index
   %vocab = config.get @loom_port.dflash.vocabulary : index
@@ -78,39 +148,7 @@ command.def @loom_port.dflash.candidates(%spans: index, %rows: index) launch(%ta
   %logits = buffer.alloca<global> align(256) %logit_bytes : buffer
   template.apply<@llm.projection.dense>(%canonical, %rows, %hidden, %vocab, %head_tag, %head_bytes, %control, %activation, %head, %logits) : (index, index, index, index, index, index, buffer, buffer, view<[%head_bytes]xi8>, buffer)
   %rank = config.get @loom_port.dflash.selector_rank : index
-  %chain = index.cmp ne, %rank, %zero : index
-  scf.if %chain {
-    %top_k = config.get @loom_port.dflash.selector_top_k : index
-    %tile = index.constant 4096 : index
-    %padding = index.constant 4095 : index
-    %padded = index.add %vocab, %padding : index
-    %partitions = index.div %padded, %tile : index
-    %candidates_count = index.mul %rows, %top_k : index
-    %partial_count = index.mul %candidates_count, %partitions : index
-    %partial_bytes = index.scale %partial_count, %word : index, offset -> offset
-    %candidate_bytes = index.scale %candidates_count, %word : index, offset -> offset
-    %physical = func.call pure @llm.projection.matrix_output_rows(%rows) : (index) -> (index)
-    %hidden_count = index.mul %physical, %rank : index
-    %hidden_bytes = index.scale %hidden_count, %word : index, offset -> offset
-    %partial_scores = buffer.alloca<global> align(256) %partial_bytes : buffer
-    %partial_ids = buffer.alloca<global> align(256) %partial_bytes : buffer
-    %scores = buffer.alloca<global> align(256) %candidate_bytes : buffer
-    %ids = buffer.alloca<global> align(256) %candidate_bytes : buffer
-    %features = buffer.alloca<global> align(256) %hidden_bytes : buffer
-    %selector_tag = config.get @loom_port.dflash.selector_hidden.weight.tag : index
-    %selector_bytes = config.get @loom_port.dflash.selector_hidden.weight.bytes : index
-    %previous_bytes = config.get @loom_port.dflash.selector_predecessor.weight.bytes : index
-    %next_bytes = config.get @loom_port.dflash.selector_successor.weight.bytes : index
-    %selector = command.parameter %draft, "selector_hidden.weight" : view<[%selector_bytes]xi8>
-    %previous = command.parameter %draft, "selector_predecessor.weight" : view<[%previous_bytes]xi8>
-    %next = command.parameter %draft, "selector_successor.weight" : view<[%next_bytes]xi8>
-    template.apply<@llm.projection.dense>(%matrix, %rows, %hidden, %rank, %selector_tag, %selector_bytes, %control, %activation, %selector, %features) : (index, index, index, index, index, index, buffer, buffer, view<[%selector_bytes]xi8>, buffer)
-    kernel.launch @qwen38_dflash_topk_partial[%rows](%rows, %control, %logits, %partial_scores, %partial_ids) : [index](index, buffer, buffer, buffer, buffer)
-    kernel.launch @qwen38_dflash_topk_merge[%rows](%rows, %control, %partial_scores, %partial_ids, %scores, %ids) : [index](index, buffer, buffer, buffer, buffer, buffer)
-    kernel.launch @qwen38_dflash_select[%spans](%spans, %control, %anchors, %ids, %scores, %features, %previous, %next, %proposals) : [index](index, buffer, buffer, buffer, buffer, buffer, view<[%previous_bytes]xi8>, view<[%next_bytes]xi8>, buffer)
-  } else {
-    kernel.launch @qwen38_greedy_argmax_rows_f32[%rows, %vocab](%rows, %vocab, %logits, %proposals) : [index, index](index, index, buffer, buffer)
-  }
+  template.apply<@loom_port.dflash.select_candidates>(%rank, %rows, %spans, %hidden, %vocab, %draft_epoch, %control, %anchors, %activation, %logits, %proposals, %origins, %epoch, %tokens, %draft) : (index, index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   command.return
 }
 
@@ -152,7 +190,6 @@ command.def public @loom_port.dflash.propose() launch(%target: buffer, %paramete
   template.apply<@llm.embedding.gather_f32>(%tokens, %hidden, %vocab, %embedding_tag, %embedding_bytes, %inputs, %embedding_weight, %embedding_view) : (index, index, index, index, index, buffer, view<[%embedding_bytes]xi8>, view<[%tokens]x[%hidden]xf32>)
   command.launch @loom_port.dflash.transform(%parameters, %draft, %rows, %cache, %embedding, %normalized) : (buffer, buffer, buffer, buffer, buffer, buffer)
   kernel.launch @qwen38_dflash_selection_rows[%spans](%spans, %draft, %normalized, %compact) : [index](index, buffer, buffer, buffer)
-  command.launch @loom_port.dflash.candidates[%spans, %selected](%target, %parameters, %selection, %anchors, %compact, %proposals) : [index, index](buffer, buffer, buffer, buffer, buffer, buffer)
-  kernel.launch @qwen38_dflash_proposal_publish(%draft, %mapping, %proposals, %target_tokens) : (buffer, buffer, buffer, buffer)
+  command.launch @loom_port.dflash.candidates[%spans, %selected](%target, %parameters, %draft, %selection, %anchors, %compact, %proposals, %mapping, %epoch, %target_tokens) : [index, index](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   command.return
 }

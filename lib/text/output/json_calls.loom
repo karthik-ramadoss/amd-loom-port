@@ -103,7 +103,8 @@ func.def public @output_json.find_close(%text: buffer, %start: offset, %close: b
     }
     scf.condition %go, %p, %quoted, %escaped : i1, offset, i1, i1
   } do(%p: offset, %quoted: i1, %escaped: i1) {
-    %byte = buffer.load.i8.u %text[%p]
+    %at = index.assume %p [lt(%p, %size)] : offset
+    %byte = buffer.load.i8.u %text[%at]
     %is_quote = scalar.cmpi eq, %byte, %quote : i32
     %is_slash = scalar.cmpi eq, %byte, %slash : i32
     %unescaped = scalar.cmpi eq, %escaped, %false : i1
@@ -889,6 +890,39 @@ func.def public @output_json.parse_fenced_calls(%schemas: buffer, %response: buf
       scf.yield %size, %prior, %has : offset, buffer, i1
     }
     scf.yield %next, %joined, %new_has : offset, buffer, i1
+  }
+  %result = func.call @output_json.append(%records, %list_close) : (buffer, buffer) -> (buffer)
+  func.return %result : buffer
+}
+
+// A sequence of marker-qualified calls with a raw name and one strict JSON
+// object each. Nested containers and marker bytes within strings are data.
+func.def public @output_json.parse_named_arguments(%schemas: buffer, %response: buffer, %prefix: buffer, %boundary: buffer) -> (buffer) {
+  %zero = index.constant 0 : offset
+  %size = buffer.length %response
+  %empty = global.load @output_json.empty : buffer
+  %list_open = global.load @output_json.list_open : buffer
+  %list_close = global.load @output_json.list_close : buffer
+  %comma = global.load @output_json.comma : buffer
+  %false = scalar.constant false : i1
+  %true = scalar.constant true : i1
+  %brace = buffer.constant utf8("{") : buffer
+  %end, %records, %any = scf.while(%p = %zero : offset, %records = %list_open : buffer, %any = %false : i1) -> (offset, buffer, i1) {
+    %start = func.call @output_schema.skip(%response, %p) : (buffer, offset) -> (offset)
+    %more = index.cmp ult, %start, %size : offset
+    scf.condition %more, %start, %records, %any : i1, offset, buffer, i1
+  } do(%start: offset, %records: buffer, %any: i1) {
+    %at = func.call @output_json.expect_like(%response, %start, %prefix) : (buffer, offset, buffer) -> (offset)
+    %name, %args, %schema, %known = func.call @output_json.notation_name(%schemas, %false, %response, %at, %boundary) : (buffer, i1, buffer, offset, buffer) -> (buffer, offset, buffer, i1)
+    func.call @text.output_check(%known) : (i1)
+    %begin = func.call @output_schema.skip(%response, %args) : (buffer, offset) -> (offset)
+    %object = func.call @text.at(%response, %begin, %brace) : (buffer, offset, buffer) -> (i1)
+    func.call @text.output_check(%object) : (i1)
+    %payload, %next = func.call @output_json.notation_container(%response, %begin) : (buffer, offset) -> (buffer, offset)
+    %call = func.call @output_json.call_record(%name, %payload) : (buffer, buffer) -> (buffer)
+    %separator = scf.select %any, %comma, %empty : buffer
+    %joined = func.call @text.join8(%records, %separator, %call, %empty, %empty, %empty, %empty, %empty) : (buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer) -> (buffer)
+    scf.yield %next, %joined, %true : offset, buffer, i1
   }
   %result = func.call @output_json.append(%records, %list_close) : (buffer, buffer) -> (buffer)
   func.return %result : buffer

@@ -14,7 +14,9 @@ pack = fixtures.pack
 
 
 def attention(s, dims, route, pitch):
-    rows, context, head, _, qh, kh, window = dims
+    rows, context, key_width, value_width, qh, kh, window = dims
+    head = 128 if route in ("expanded_mla", "portable_expanded") else key_width
+    gated = route in ("portable_sigmoid", "softplus")
     pool, pages = fixtures.paged_geometry(context)
     pitch = pitch or head * kh
     qwidth = qh * head
@@ -26,7 +28,9 @@ def attention(s, dims, route, pitch):
     values = [0.0] * physical_plane
     for t in range(context):
         level = (t % 7 - 3) / 8
-        values[t * pitch : t * pitch + len(stripe)] = [v + level for v in stripe]
+        values[t * pitch : t * pitch + len(stripe)] = [
+            v + level if i % head < value_width else 0.0 for i, v in enumerate(stripe)
+        ]
     prefix = [0]
     for t in range(context):
         prefix.append(prefix[-1] + (t % 7 - 3))
@@ -39,8 +43,11 @@ def attention(s, dims, route, pitch):
             k = q // (qh // kh)
             # The sink adds a zero logit and no value to the denominator.
             weight = count / (count + 1) if route == "sink" else 1.0
+            if gated:
+                weight *= math.log(2) if route == "softplus" else 0.5
             output.extend(
-                (v + mean) * weight for v in stripe[k * head : (k + 1) * head]
+                (v + mean) * weight if i < value_width else 0.0
+                for i, v in enumerate(stripe[k * head : (k + 1) * head])
             )
     s.constants_of(
         C=rows,
@@ -57,9 +64,11 @@ def attention(s, dims, route, pitch):
         value_origin=2 * physical_plane,
         layer=0,
         layers=1,
+        key_width=key_width,
+        value_width=value_width,
     )
     s.constants_of("offset", origin=0)
-    s.constants_of("f32", scale=1 / math.sqrt(head))
+    s.constants_of("f32", scale=1 / math.sqrt(key_width))
     if route == "sink":
         s.constants_of("offset", stride=2 * pitch, value_plane=2 * physical_plane)
         views, types = s.views(sinks="view<[%QH]xf32>")
@@ -84,8 +93,43 @@ def attention(s, dims, route, pitch):
             ],
             ["f32", *["offset"] * 7, *["buffer"] * 4, *types, "buffer"],
         )
+    elif route.startswith("portable"):
+        s.constants_of("offset", stride=2 * pitch, value_plane=2 * physical_plane)
+        s.constants_of("f32", cap=0.0)
+        s.constants_of("i1", strict=1, gated=int(gated))
+        s.template(
+            "llm.portable.attention.evaluate",
+            "H C QH KH capacity window pool".split(),
+            "scale cap stride origin value_plane origin origin origin origin epoch map query cache product strict gated origin".split()
+            + ["gate" if gated else "query"],
+            [
+                "f32",
+                "f32",
+                *["offset"] * 7,
+                *["buffer"] * 5,
+                "i1",
+                "i1",
+                "offset",
+                "buffer",
+            ],
+        )
+    elif route == "softplus":
+        s.constants_of(gate_kind=1)
+        s.template(
+            "llm.attention.decode_gated_rows",
+            "gate_kind H C QH KH layer layers capacity window pool".split(),
+            "scale origin origin origin epoch map query gate cache product".split(),
+            ["f32", *["offset"] * 3, *["buffer"] * 6],
+        )
     elif route == "padded":
         s.padded_attention()
+    elif route == "expanded_mla":
+        s.template(
+            "llm.attention.decode_padded_h128",
+            "key_width value_width C QH KH layer layers capacity pool".split(),
+            "scale origin origin origin epoch map query cache product".split(),
+            ["f32", "offset", "offset", "offset", *["buffer"] * 5],
+        )
     else:
         s.decoder_attention(
             head, decode=route != "ordinary_prefill", windowed=route == "window"
@@ -97,6 +141,7 @@ def attention(s, dims, route, pitch):
             ("cache", "i8", 4 * physical_plane, -113),
             ("product", "f32", len(output), -123.0),
             *([("sinks", "f32", qh, 0.0)] if route == "sink" else []),
+            *([("gate", "f32", rows * qh, 0.0)] if gated else []),
         ],
         {
             **fixtures.paged_inputs(rows, base, range(pages)),
@@ -218,14 +263,39 @@ def shortconv(s, dims, base):
             0.25 * sum(x * w for x, w in zip((*hist, next_value), coefficients))
         )
         hist = [hist[1], next_value]
-    s.constants_of(C=rows, E=width)
+    s.constants_of(C=rows, E=width, B=width * 3)
     s.constants_of("offset", history=0, origin=0)
+    weights, types = s.views(weight="view<[%B]xf32>")
     s.call(
-        "command",
-        "llm.convolution.shortconv3",
-        "C E history origin".split(),
-        "count epoch bcx weight state product".split(),
-        ["buffer"] * 6,
+        "template",
+        "llm.platform.recurrent.shortconv3",
+        (),
+        [
+            "C",
+            "E",
+            "B",
+            "history",
+            "origin",
+            "count",
+            "epoch",
+            "bcx",
+            *weights,
+            "state",
+            "product",
+        ],
+        [
+            "index",
+            "index",
+            "index",
+            "offset",
+            "offset",
+            "buffer",
+            "buffer",
+            "buffer",
+            *types,
+            "buffer",
+            "buffer",
+        ],
     )
     return s.emit(
         [
@@ -271,14 +341,41 @@ def mamba(s, dims, base):
         "mamba_heads": heads,
         "mamba_head_width": inner // heads,
     }
-    s.constants_of(C=rows, W=inner, D=state_width)
-    s.constants_of("offset", zero=0)
+    s.constants_of(C=rows, W=inner, D=state_width, H=heads)
+    s.constants_of("offset", zero=0, origin=0)
+    weights, types = s.views(
+        decay="view<[%H]xf32>", skip="view<[%H]xf32>", dt_bias="view<[%H]xf32>"
+    )
     s.call(
-        "kernel",
-        "nemotron.mamba_scan",
-        "C W D".split(),
-        "C W D zero count projected convolved decay skip dt_bias state product".split(),
-        ["index", "index", "index", "offset", *["buffer"] * 8],
+        "template",
+        "llm.platform.recurrent.mamba_scan",
+        (),
+        [
+            "C",
+            "W",
+            "D",
+            "H",
+            "zero",
+            "count",
+            "projected",
+            "convolved",
+            *weights,
+            "state",
+            "product",
+        ],
+        [
+            "index",
+            "index",
+            "index",
+            "index",
+            "offset",
+            "buffer",
+            "buffer",
+            "buffer",
+            *types,
+            "buffer",
+            "buffer",
+        ],
     )
     return "".join(
         f"config.def @nemotron.model.{key} = {v} : index\n" for key, v in facts.items()
@@ -319,10 +416,13 @@ def experts(s, dims, route, top, tags, sizes):
     )
     s.constants_of("offset", origin=0)
     banks = dict(gate="view<[%gb]xi8>", up="view<[%ub]xi8>", down="view<[%db]xi8>")
+    # 0x7f encodes a normal MXFP4 exponent and paired -6/+6 codes.
+    # Constant activations retain the bias-only oracle and time normal decode.
+    weight_fill = 127 if route == "mxfp4" else 0
     buffers = [
         ("active", "i32", 3, -77),
         ("input", "f32", rows * hidden, 0.125),
-        *[(name, "i8", size, 0) for name, size in zip(banks, sizes)],
+        *[(name, "i8", size, weight_fill) for name, size in zip(banks, sizes)],
     ]
     inputs = {"active": pack((rows, 0, 0), "i")}
     if route != "shared":
@@ -342,6 +442,21 @@ def experts(s, dims, route, top, tags, sizes):
             "C D F X T gt ut dt gb ub db".split(),
             ["active", "input", "ids", "weights", *views, "product"],
             [*["buffer"] * 4, *types, "buffer"],
+        )
+    elif route == "bucketed":
+        product_size *= top
+        views, types = s.views(
+            active="view<3xi32>",
+            ids="view<[%C]x[%T]xi32>",
+            input="view<[%C]x[%D]xf32>",
+            **banks,
+            product="view<[%C]x[%T]x[%D]xf32>",
+        )
+        s.template(
+            "llm.ffn.grouped_generic.swiglu",
+            "C D F X T gt ut dt gb ub db".split(),
+            views,
+            types,
         )
     elif route == "shared":
         from fixture_config import fixture_config
@@ -618,6 +733,51 @@ def gdn(s, dims, key_heads, value_heads, width, head, base):
     )
 
 
+def gdn_bf16(s, dims, key_heads, value_heads, width, head, _base):
+    rows, _, _ = dims
+    qkv = 2 * key_heads * head + width
+    state_bytes = 4 * width * head
+    state_words = state_bytes // 4 + 3 * qkv // 2
+    s.constants_of(C=rows, spans=1)
+    s.constants_of("offset", convolution=state_bytes, origin=0)
+    s.template(
+        "llm.platform.recurrent.gdn_bf16",
+        "C spans".split(),
+        "epoch origins convolution origin qkv weight state convolved norm alpha beta a bias product".split(),
+        ["buffer", "buffer", "offset", "offset", *["buffer"] * 10],
+    )
+    # A fresh span must clear stale history and matrix state. Zero Q/K/V keep
+    # both zero after the update. Check output and state, initially poisoned.
+    return (
+        f"config.def @loom_port.model.token_capacity = {rows} : index\n"
+        f"config.def @qwen4exp.model.ssm_value_heads = {value_heads} : index\n"
+        + s.emit(
+            [
+                ("epoch", "i32", 9, -77),
+                ("origins", "i32", 10, 0),
+                ("qkv", "f16", rows * qkv, 0.0),
+                ("weight", "f32", 4 * qkv, 0.125),
+                ("state", "f32", state_words, 0.125),
+                ("convolved", "f16", rows * qkv, -123.0),
+                ("norm", "f32", rows * 2 * key_heads, -123.0),
+                ("alpha", "f32", rows * value_heads, 0.0),
+                ("beta", "f32", rows * value_heads, 0.0),
+                ("a", "f32", value_heads, -0.125),
+                ("bias", "f32", value_heads, 0.0),
+                ("product", "f16", rows * width, -123.0),
+            ],
+            {"epoch": pack((rows, 1, 0, rows, 0, 0, 0, 0, 0), "i")},
+            {
+                "state": bytes(4 * state_words),
+                "convolved": bytes(2 * rows * qkv),
+                "norm": pack([1000.0]) * (rows * 2 * key_heads),
+                "product": bytes(2 * rows * width),
+            },
+            (("norm", (0.001, 0.00001)),),
+        )
+    )
+
+
 def render(root, name, mode, dims, *facts):
     subject = fixtures.Subject(name, fixtures.fixture_scenario(root))
     renderer = {
@@ -629,6 +789,7 @@ def render(root, name, mode, dims, *facts):
         "moe": experts,
         "shared_ffn": experts,
         "gdn": gdn,
+        "gdn_bf16": gdn_bf16,
         "moe_router": moe_router,
     }[mode]
     return renderer(subject, dims, *facts)

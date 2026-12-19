@@ -1,0 +1,229 @@
+# Copyright 2026 AMD ROCm™ Software
+# SPDX-License-Identifier: MIT
+
+load("@rules_python//python:defs.bzl", "py_test")
+load("//build_tools:loom_merge.bzl", "loom_merge")
+
+package(default_visibility = ["//visibility:private"])
+
+exports_files(
+    ["fixture.py"],
+    visibility = ["//lib/platforms/portable/experts/testing:__pkg__"],
+)
+
+genrule(
+    name = "fixture",
+    testonly = True,
+    srcs = ["fixture.py"],
+    outs = ["portable_attention_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location fixture.py) $@",
+)
+
+_PROVIDERS = [
+    "//lib/platforms/portable/attention:implementation",
+    "//lib/platforms/portable/attention:shared",
+]
+
+_MMA = "//lib/platforms/portable/attention:mma_prefill"
+
+_ORDINARY = "//lib/platforms/portable/attention:ordinary_rope"
+
+_AMD = "//lib/platforms/portable/attention:targets_amdgpu.loom"
+
+_SPIRV = "//lib/platforms/portable/attention:targets_spirv"
+
+_TOOLS = [
+    "@hrx_system//loom/src/loom/tools/loom-link",
+    "@hrx_system//loom/src/loom/tools/loom-compile",
+    "//lib/loom_port:reflect_parameters",
+    "@@hrx++http_archive+spirv_tools//:spirv-val",
+    "@@hrx++http_archive+spirv_tools//:spirv-dis",
+]
+
+py_test(
+    name = "offline_test",
+    srcs = ["offline_test.py"],
+    args = ["$(rootpath %s)" % label for label in _TOOLS + [
+        ":fixture",
+        _AMD,
+        _SPIRV,
+        _PROVIDERS[0],
+        "ordinary.loom",
+        _ORDINARY,
+        ":fast_quick_fixture",
+        ":fast_variants_quick_fixture",
+        _MMA,
+        ":latent_prefill_fixture",
+        ":latent_decode_fixture",
+        ":latent_provider",
+        ":combined_fixture",
+        ":combined_provider",
+    ]] + [
+        "$(rootpaths %s)" % _PROVIDERS[1],
+    ],
+    data = _TOOLS + _PROVIDERS + [
+        ":fixture",
+        _AMD,
+        _SPIRV,
+        "ordinary.loom",
+        _ORDINARY,
+        ":fast_quick_fixture",
+        ":fast_variants_quick_fixture",
+        _MMA,
+        ":latent_decode_fixture",
+        ":latent_prefill_fixture",
+        ":latent_provider",
+        ":combined_fixture",
+        ":combined_provider",
+    ],
+    shard_count = 4,
+    target_compatible_with = select({
+        "@hrx_system//loom/config/arch:spirv": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = ["//lib/platforms/portable/testing:offline_shards"],
+)
+
+[loom_merge(
+    name = "goldens_" + form,
+    testonly = True,
+    srcs = _PROVIDERS + [
+        ":fixture",
+        _AMD,
+    ],
+    output_format = form,
+) for form in [
+    "text",
+    "bc",
+]]
+
+[genrule(
+    name = "fast_" + mode + "_fixture",
+    testonly = True,
+    srcs = [
+        "fast_fixture.py",
+        "fixture.py",
+    ],
+    outs = ["portable_fast_" + mode + "_checks.loom"],
+    cmd = "PYTHONDONTWRITEBYTECODE=1 $(LOOM_PORT_PYTHON) $(location fast_fixture.py) " + mode + " $@",
+) for mode in [
+    "decode",
+    "prefill",
+    "quick",
+    "variants",
+    "variants_quick",
+]]
+
+[loom_merge(
+    name = "fast_" + mode + "_" + form,
+    testonly = True,
+    srcs = _PROVIDERS + [
+        ":fast_" + mode + "_fixture",
+        _SPIRV,
+    ] + ([_MMA] if mode in [
+        "prefill",
+        "variants",
+    ] else []),
+    output_format = form,
+    target_compatible_with = select({
+        "@hrx_system//loom/config/arch:spirv": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+) for mode in [
+    "decode",
+    "prefill",
+    "variants",
+] for form in [
+    "bc",
+    "text",
+]]
+
+[genrule(
+    name = "latent_" + mode + "_fixture",
+    testonly = True,
+    srcs = [
+        "//lib/kernels/attention/testing/latent_prefix:fixtures.py",
+        "//lib/programs/ffn/testing/routed:real_weight_generator",
+    ],
+    outs = ["portable_latent_" + mode + "_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location //lib/kernels/attention/testing/latent_prefix:fixtures.py) $(locations //lib/programs/ffn/testing/routed:real_weight_generator) " + mode + " $@",
+) for mode in [
+    "decode",
+    "prefill",
+]]
+
+loom_merge(
+    name = "latent_provider",
+    srcs = _PROVIDERS + [
+        "//lib/platforms/portable/attention:latent_prefix.loom",
+        "//lib/programs/attention:latent_prefix.loom",
+    ],
+)
+
+[loom_merge(
+    name = "latent_" + mode + "_" + form,
+    testonly = True,
+    srcs = [
+        ":latent_provider",
+        ":latent_" + mode + "_fixture",
+        _SPIRV,
+    ] + ([_MMA] if mode == "prefill" else []),
+    output_format = form,
+) for mode in [
+    "decode",
+    "prefill",
+] for form in [
+    "bc",
+    "text",
+]]
+
+genrule(
+    name = "combined_fixture",
+    testonly = True,
+    srcs = [
+        "combined_fixture.py",
+        "//lib/kernels/attention/testing/latent_prefix:fixtures.py",
+        "//lib/programs/ffn/testing/routed:real_weight_generator",
+    ],
+    outs = ["portable_combined_checks.loom"],
+    cmd = "PYTHONDONTWRITEBYTECODE=1 $(LOOM_PORT_PYTHON) $(location combined_fixture.py) $(location //lib/kernels/attention/testing/latent_prefix:fixtures.py) $(locations //lib/programs/ffn/testing/routed:real_weight_generator) $@",
+)
+
+loom_merge(
+    name = "combined_provider",
+    srcs = [
+        ":latent_provider",
+        "//lib/platforms/portable/attention:minicpm3_latent.loom",
+        "//lib/platforms/portable:projection",
+        "//lib/programs/projection:matrix",
+        "//lib/programs/projection:packed",
+        "//lib/programs/projection:prepared_rows",
+    ],
+)
+
+loom_merge(
+    name = "combined_goldens",
+    testonly = True,
+    srcs = [
+        ":combined_provider",
+        ":combined_fixture",
+        _MMA,
+        _SPIRV,
+    ],
+)
+
+[genrule(
+    name = "fused_" + family + "_fixture",
+    testonly = True,
+    srcs = [
+        "fixture.py",
+        "fused_fixture.py",
+    ],
+    outs = ["fused_" + family + "_checks.loom"],
+    cmd = "PYTHONDONTWRITEBYTECODE=1 $(LOOM_PORT_PYTHON) $(location fused_fixture.py) " + family + " $@",
+    visibility = ["//lib/platforms/portable/testing:__pkg__"],
+) for family in [
+    "llama",
+    "gemma3",
+    "qwen35",
+]]

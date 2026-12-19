@@ -259,36 +259,89 @@ TEST(Inkling2Configuration, LegacyAndMixedAttentionKeepEncodedBindings) {
   }
 }
 
-TEST(Inkling2Configuration, LongContextKeepsPoolGeometryAndRejectsOverflow) {
+TEST(Inkling2Configuration, LongContextsKeepLoopAndPoolGeometry) {
+  for (const auto &catalog : {model::testing::Inkling2Catalog(),
+                              model::testing::LegacyInkling2Catalog()}) {
+    SCOPED_TRACE(catalog.architecture);
+    model::ModelDescriptor descriptor;
+    std::string error;
+    ASSERT_TRUE(model::LoadModelDescriptor(catalog, &descriptor, &error))
+        << error;
+    EXPECT_EQ(descriptor.family, "inkling2_loop");
+    EXPECT_EQ(descriptor.training_context, 1048576u);
+    for (const uint64_t capacity :
+         {32768u, 40960u, 65536u, 262144u, 524288u, 1048576u}) {
+      SCOPED_TRACE(capacity);
+      ConfigurationSettings settings{512, capacity};
+      settings.runtime_pool_keys = {"loom_port.attention.pool_capacity"};
+      ConfigurationFacts facts;
+      ASSERT_TRUE(
+          DeriveConfiguration(descriptor, "fixture", settings, &facts, &error))
+          << error;
+      EXPECT_TRUE(facts.pool_geometry_valid);
+      ASSERT_EQ(facts.runtime_pool_defaults.size(), 1u);
+      EXPECT_EQ(facts.runtime_pool_defaults.front().first,
+                "loom_port.attention.pool_capacity");
+      EXPECT_EQ(facts.runtime_pool_defaults.front().second,
+                std::to_string(capacity));
+      EXPECT_NE(facts.source.find("@loom_port.attention.cache_capacity = " +
+                                  std::to_string(capacity) + " : index"),
+                std::string::npos);
+      EXPECT_NE(
+          facts.source.find("@loom_port.serving.layer_count = 48 : index"),
+          std::string::npos);
+      EXPECT_NE(facts.source.find("@loom_port.serving.kv_size = 1024 : index"),
+                std::string::npos);
+      EXPECT_NE(facts.source.find(
+                    "@loom_port.serving.recurrent_bytes = 3833856 : index"),
+                std::string::npos);
+    }
+  }
+}
+
+TEST(Inkling2Configuration,
+     CapacityDiagnosticIncludesRequestedAndAllowedBounds) {
   model::ModelDescriptor descriptor;
   std::string error;
   ASSERT_TRUE(model::LoadModelDescriptor(model::testing::Inkling2Catalog(),
                                          &descriptor, &error))
       << error;
-  EXPECT_EQ(descriptor.training_context, 1048576u);
-  ConfigurationSettings settings{512, 32768};
-  settings.runtime_pool_keys = {"loom_port.attention.pool_capacity"};
-  ConfigurationFacts facts;
-  ASSERT_TRUE(
-      DeriveConfiguration(descriptor, "fixture", settings, &facts, &error))
-      << error;
-  EXPECT_TRUE(facts.pool_geometry_valid);
-  ASSERT_EQ(facts.runtime_pool_defaults.size(), 1u);
-  EXPECT_EQ(facts.runtime_pool_defaults.front().first,
-            "loom_port.attention.pool_capacity");
-  EXPECT_EQ(facts.runtime_pool_defaults.front().second, "32768");
-  EXPECT_NE(facts.source.find("@loom_port.attention.cache_capacity = 32768"),
-            std::string::npos);
-  EXPECT_NE(facts.source.find("@loom_port.serving.layer_count = 48"),
-            std::string::npos);
-  EXPECT_NE(facts.source.find("@loom_port.serving.kv_size = 1024"),
-            std::string::npos);
-  const auto source = facts.source;
-  for (const auto context : {uint64_t{32769}, uint64_t{UINT64_MAX}}) {
-    settings.context_capacity = context;
+  for (const auto &settings :
+       {ConfigurationSettings{512, 40961}, ConfigurationSettings{513, 65536},
+        ConfigurationSettings{512, 1048640}, ConfigurationSettings{512, 511},
+        ConfigurationSettings{0, 65536},
+        ConfigurationSettings{512, UINT64_MAX}}) {
+    SCOPED_TRACE(settings.context_capacity);
+    ConfigurationFacts facts;
+    facts.source = "untouched";
     EXPECT_FALSE(
         DeriveConfiguration(descriptor, "fixture", settings, &facts, &error));
-    EXPECT_EQ(facts.source, source);
+    EXPECT_EQ(error,
+              "unsupported configuration token/context capacities for "
+              "inkling2_loop: requested token=" +
+                  std::to_string(settings.token_capacity) +
+                  ", context=" + std::to_string(settings.context_capacity) +
+                  "; allowed token=1..512, context=1..1048576 with context >= "
+                  "token and context aligned to 64 tokens (kernel maximum "
+                  "4194304, training context 1048576)");
+    EXPECT_EQ(facts.source, "untouched");
+  }
+}
+
+TEST(Inkling2Configuration, RejectsContextBeyondPageMapIndexRange) {
+  model::ModelDescriptor descriptor;
+  std::string error;
+  ASSERT_TRUE(model::LoadModelDescriptor(model::testing::Inkling2Catalog(),
+                                         &descriptor, &error))
+      << error;
+  descriptor.training_context = UINT64_MAX;
+  for (const auto capacity : {uint64_t{4194368}, UINT64_MAX}) {
+    ConfigurationFacts facts;
+    EXPECT_FALSE(DeriveConfiguration(descriptor, "fixture", {512, capacity},
+                                     &facts, &error));
+    EXPECT_NE(error.find("context=" + std::to_string(capacity)),
+              std::string::npos);
+    EXPECT_NE(error.find("kernel maximum 4194304"), std::string::npos);
   }
 }
 
@@ -340,7 +393,7 @@ TEST(Inkling2Configuration,
       settings.token_capacity = 513;
       break;
     case 12:
-      settings.context_capacity = 32769;
+      settings.context_capacity = 1048640;
       break;
     case 13:
       settings.context_capacity = 127;
@@ -357,7 +410,7 @@ TEST(Inkling2Configuration,
     }
     ConfigurationFacts result;
     result.source = "untouched";
-    EXPECT_FALSE(EmitArchitecture(m, "synthetic", settings, &result, &error))
+    EXPECT_FALSE(DeriveConfiguration(m, "synthetic", settings, &result, &error))
         << mutation;
     EXPECT_FALSE(error.empty()) << mutation;
     EXPECT_EQ(result.source, "untouched") << mutation;

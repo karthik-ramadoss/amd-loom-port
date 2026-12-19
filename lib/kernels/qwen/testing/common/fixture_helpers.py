@@ -87,7 +87,7 @@ def input_body(rows, width, whole=False):
 
 # These deliberately different byte patterns test scale/min correction, Q5 high
 # bits and Q6 signed per-16 scales. They are not random quantized weights.
-def weight_body(tag, width, profile, buffer, label):
+def weight_body(tag, width, profile, buffer, label, *, scalar_stores=False):
     block = {12: 144, 13: 176, 14: 210}[tag]
     factor = "%inverse_channel" if profile == "up" else "%channel_factor"
     divisor = {"proj": 32, "gate": 4096, "up": 8192, "down": 4096}[profile]
@@ -118,7 +118,14 @@ def weight_body(tag, width, profile, buffer, label):
         text += f"""    %lo_{label}{n} = index.constant {begin} : index
     %hi_{label}{n} = index.constant {end} : index
     %byte_{label}{n} = scalar.constant {value} : i8
-    %fill_begin_{label}{n} = index.constant {begin} : offset
+"""
+        if scalar_stores:
+            text += f"""    scf.for %i_{label}{n} = [%lo_{label}{n} to %hi_{label}{n} step %one] {{
+      view.store %byte_{label}{n}, %bytes_{label}[%i_{label}{n}] : i8, view<{block}xi8>
+    }}
+"""
+        else:
+            text += f"""    %fill_begin_{label}{n} = index.constant {begin} : offset
     %fill_count_{label}{n} = index.constant {end-begin} : offset
     %fill_at_{label}{n} = index.add %o_{label}, %fill_begin_{label}{n} : offset
     buffer.fill %byte_{label}{n}, %{buffer}[%fill_at_{label}{n}], %fill_count_{label}{n} : i8

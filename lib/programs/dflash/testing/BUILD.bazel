@@ -1,0 +1,49 @@
+# Copyright 2026 AMD ROCm™ Software
+# SPDX-License-Identifier: MIT
+
+load("@hrx_system//loom/build_tools/bazel:defs.bzl", "loom_test")
+load("@hrx_system//loom/target/vm:execution_profiles.bzl", "VM_REFERENCE_PROFILE")
+load("//build_tools:loom_merge.bzl", "loom_merge")
+load("//build_tools:loom_testing.bzl", "AMD_GPU_HARDWARE_PROFILE", "loom_checks")
+
+genrule(
+    name = "transaction_fixtures",
+    testonly = True,
+    srcs = ["transaction_fixtures.py"],
+    outs = ["transaction_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location transaction_fixtures.py) $@",
+)
+
+[loom_merge(
+    name = "transaction_" + form,
+    testonly = True,
+    srcs = [
+        ":transaction_fixtures",
+        "//lib/kernels/qwen/speculation:accept.loom",
+        "//lib/programs/dflash:transaction.loom",
+        "//lib/serving:qwen_speculative_input.loom",
+        "//lib/serving:qwen_speculative_packet.loom",
+    ],
+    output_format = form,
+) for form in [
+    "text",
+    "bc",
+]]
+
+loom_test(
+    name = "transaction_cpu_test",
+    srcs = [":transaction_bc"],
+    benchmark_smoke = False,
+    case = "@dflash_compact_cpu",
+    execution_profiles = [VM_REFERENCE_PROFILE],
+)
+
+loom_checks(
+    name = "transaction_gpu",
+    args = ["--sanitizer=access"],
+    case = "@dflash_compact_gpu",
+    checks = [],
+    execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
+    parity = True,
+    provider_name = "transaction",
+)

@@ -294,6 +294,7 @@ loom_provider_checks(
     provider_name = "qwen4exp_embedding_provider",
     provider_srcs = [
         "//lib/kernels/epoch:recurrent_counts.loom",
+        "//lib/kernels/elementwise:portable_arithmetic.loom",
         "//lib/kernels/projection:bf16_q8.loom",
         "//lib/kernels/projection:q8_values.loom",
         "//lib/kernels/qwen:bf16_model_io.loom",

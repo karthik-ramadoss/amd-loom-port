@@ -1,0 +1,7 @@
+# Copyright 2026 AMD ROCm™ Software
+# SPDX-License-Identifier: MIT
+
+exports_files(
+    ["oracle.py"],
+    visibility = ["//lib/programs/mistral5/testing:__pkg__"],
+)

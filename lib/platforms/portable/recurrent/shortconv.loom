@@ -1,0 +1,386 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+target.decl @llm.platform.target.wave32
+
+// Process adjacent channels as one packet. The window stays in registers
+// across the active token rows; only the final history crosses global memory.
+func.def inline @llm.portable.shortconv_coefficients(%width: index, %taps: index, %channel: index, %tap: index, %weights: view<[%width]x[%taps]xf32>) -> (vector<4xf32>) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %four = index.constant 4 : index
+  %empty = vector.splatf 0.0 : vector<4xf32>
+  %packet = scf.for %i = [%zero to %four step %one](%initial = %empty : vector<4xf32>) -> (vector<4xf32>) unroll {
+    %lane = index.add %channel, %i : index
+    %w = view.load %weights[%lane, %tap] : view<[%width]x[%taps]xf32> -> f32
+    %next = vector.insert %w into %initial[%i] : f32, vector<4xf32>
+    scf.yield %next : vector<4xf32>
+  }
+  func.return %packet : vector<4xf32>
+}
+
+func.def inline @llm.portable.shortconv3_packet(%rows: index, %width: index, %active: index, %channel: index, %fresh: i1, %history_origin: offset, %input: buffer, %weight: buffer, %state: buffer, %output: buffer) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %taps = index.constant 3 : index
+  %origin = index.constant 0 : offset
+  %empty = vector.splatf 0.0 : vector<4xf32>
+  %history = buffer.view %state[%history_origin] : buffer -> view<2x[%width]xf32>
+  %weights = buffer.view %weight[%origin] : buffer -> view<[%width]x[%taps]xf32>
+  %bcx = buffer.view %input[%origin] : buffer -> view<[%rows]x3x[%width]xf32>
+  %out = buffer.view %output[%origin] : buffer -> view<[%rows]x[%width]xf32>
+  %yes = scalar.constant true : i1
+  %resume = scalar.xori %fresh, %yes : i1
+  %has_rows = index.cmp ugt, %active, %zero : index
+  %read = scalar.andi %has_rows, %resume : i1
+  %old0 = scf.if %read -> (vector<4xf32>) {
+    %packet = vector.load %history[0, %channel] : view<2x[%width]xf32> -> vector<4xf32>
+    scf.yield %packet : vector<4xf32>
+  } else {
+    scf.yield %empty : vector<4xf32>
+  }
+  %old1 = scf.if %read -> (vector<4xf32>) {
+    %packet = vector.load %history[1, %channel] : view<2x[%width]xf32> -> vector<4xf32>
+    scf.yield %packet : vector<4xf32>
+  } else {
+    scf.yield %empty : vector<4xf32>
+  }
+  %tap0 = index.constant 0 : index
+  %w0 = func.call @llm.portable.shortconv_coefficients(%width, %taps, %channel, %tap0, %weights) : (index, index, index, index, view<[%width]x[%taps]xf32>) -> (vector<4xf32>)
+  %tap1 = index.constant 1 : index
+  %w1 = func.call @llm.portable.shortconv_coefficients(%width, %taps, %channel, %tap1, %weights) : (index, index, index, index, view<[%width]x[%taps]xf32>) -> (vector<4xf32>)
+  %tap2 = index.constant 2 : index
+  %w2 = func.call @llm.portable.shortconv_coefficients(%width, %taps, %channel, %tap2, %weights) : (index, index, index, index, view<[%width]x[%taps]xf32>) -> (vector<4xf32>)
+  %final0, %final1 = scf.for %row0 = [%zero to %active step %one](%a0 = %old0 : vector<4xf32>, %a1 = %old1 : vector<4xf32>) -> (vector<4xf32>, vector<4xf32>) {
+    %row = index.assume %row0 [lt(%row0, %rows)] : index
+    %b = vector.load %bcx[%row, 0, %channel] : view<[%rows]x3x[%width]xf32> -> vector<4xf32>
+    %c = vector.load %bcx[%row, 1, %channel] : view<[%rows]x3x[%width]xf32> -> vector<4xf32>
+    %x = vector.load %bcx[%row, 2, %channel] : view<[%rows]x3x[%width]xf32> -> vector<4xf32>
+    %a2 = vector.mulf %b, %x : vector<4xf32>
+    %product0 = vector.mulf %w0, %a0 : vector<4xf32>
+    %sum0 = vector.addf %empty, %product0 : vector<4xf32>
+    %product1 = vector.mulf %w1, %a1 : vector<4xf32>
+    %sum1 = vector.addf %sum0, %product1 : vector<4xf32>
+    %product2 = vector.mulf %w2, %a2 : vector<4xf32>
+    %sum2 = vector.addf %sum1, %product2 : vector<4xf32>
+    %y = vector.mulf %c, %sum2 : vector<4xf32>
+    vector.store %y, %out[%row, %channel] : vector<4xf32>, view<[%rows]x[%width]xf32>
+    scf.yield %a1, %a2 : vector<4xf32>, vector<4xf32>
+  }
+  scf.for %row0 = [%active to %rows step %one] {
+    %row = index.assume %row0 [range(%row0, 0, 511), lt(%row0, %rows)] : index
+    vector.store %empty, %out[%row, %channel] : vector<4xf32>, view<[%rows]x[%width]xf32>
+  }
+  scf.if %has_rows {
+    vector.store %final0, %history[0, %channel] : vector<4xf32>, view<2x[%width]xf32>
+    vector.store %final1, %history[1, %channel] : vector<4xf32>, view<2x[%width]xf32>
+  }
+  func.return
+}
+
+func.def inline @llm.portable.shortconv7_packet(%rows: index, %width: index, %active: index, %channel: index, %fresh: i1, %history_origin: offset, %input: buffer, %weight: buffer, %state: buffer, %output: buffer) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %taps = index.constant 7 : index
+  %origin = index.constant 0 : offset
+  %empty = vector.splatf 0.0 : vector<4xf32>
+  %history = buffer.view %state[%history_origin] : buffer -> view<6x[%width]xf32>
+  %weights = buffer.view %weight[%origin] : buffer -> view<[%width]x[%taps]xf32>
+  %bcx = buffer.view %input[%origin] : buffer -> view<[%rows]x3x[%width]xf32>
+  %out = buffer.view %output[%origin] : buffer -> view<[%rows]x[%width]xf32>
+  %yes = scalar.constant true : i1
+  %resume = scalar.xori %fresh, %yes : i1
+  %has_rows = index.cmp ugt, %active, %zero : index
+  %read = scalar.andi %has_rows, %resume : i1
+  %old0 = scf.if %read -> (vector<4xf32>) {
+    %packet = vector.load %history[0, %channel] : view<6x[%width]xf32> -> vector<4xf32>
+    scf.yield %packet : vector<4xf32>
+  } else {
+    scf.yield %empty : vector<4xf32>
+  }
+  %old1 = scf.if %read -> (vector<4xf32>) {
+    %packet = vector.load %history[1, %channel] : view<6x[%width]xf32> -> vector<4xf32>
+    scf.yield %packet : vector<4xf32>
+  } else {
+    scf.yield %empty : vector<4xf32>
+  }
+  %old2 = scf.if %read -> (vector<4xf32>) {
+    %packet = vector.load %history[2, %channel] : view<6x[%width]xf32> -> vector<4xf32>
+    scf.yield %packet : vector<4xf32>
+  } else {
+    scf.yield %empty : vector<4xf32>
+  }
+  %old3 = scf.if %read -> (vector<4xf32>) {
+    %packet = vector.load %history[3, %channel] : view<6x[%width]xf32> -> vector<4xf32>
+    scf.yield %packet : vector<4xf32>
+  } else {
+    scf.yield %empty : vector<4xf32>
+  }
+  %old4 = scf.if %read -> (vector<4xf32>) {
+    %packet = vector.load %history[4, %channel] : view<6x[%width]xf32> -> vector<4xf32>
+    scf.yield %packet : vector<4xf32>
+  } else {
+    scf.yield %empty : vector<4xf32>
+  }
+  %old5 = scf.if %read -> (vector<4xf32>) {
+    %packet = vector.load %history[5, %channel] : view<6x[%width]xf32> -> vector<4xf32>
+    scf.yield %packet : vector<4xf32>
+  } else {
+    scf.yield %empty : vector<4xf32>
+  }
+  %tap0 = index.constant 0 : index
+  %w0 = func.call @llm.portable.shortconv_coefficients(%width, %taps, %channel, %tap0, %weights) : (index, index, index, index, view<[%width]x[%taps]xf32>) -> (vector<4xf32>)
+  %tap1 = index.constant 1 : index
+  %w1 = func.call @llm.portable.shortconv_coefficients(%width, %taps, %channel, %tap1, %weights) : (index, index, index, index, view<[%width]x[%taps]xf32>) -> (vector<4xf32>)
+  %tap2 = index.constant 2 : index
+  %w2 = func.call @llm.portable.shortconv_coefficients(%width, %taps, %channel, %tap2, %weights) : (index, index, index, index, view<[%width]x[%taps]xf32>) -> (vector<4xf32>)
+  %tap3 = index.constant 3 : index
+  %w3 = func.call @llm.portable.shortconv_coefficients(%width, %taps, %channel, %tap3, %weights) : (index, index, index, index, view<[%width]x[%taps]xf32>) -> (vector<4xf32>)
+  %tap4 = index.constant 4 : index
+  %w4 = func.call @llm.portable.shortconv_coefficients(%width, %taps, %channel, %tap4, %weights) : (index, index, index, index, view<[%width]x[%taps]xf32>) -> (vector<4xf32>)
+  %tap5 = index.constant 5 : index
+  %w5 = func.call @llm.portable.shortconv_coefficients(%width, %taps, %channel, %tap5, %weights) : (index, index, index, index, view<[%width]x[%taps]xf32>) -> (vector<4xf32>)
+  %tap6 = index.constant 6 : index
+  %w6 = func.call @llm.portable.shortconv_coefficients(%width, %taps, %channel, %tap6, %weights) : (index, index, index, index, view<[%width]x[%taps]xf32>) -> (vector<4xf32>)
+  %final0, %final1, %final2, %final3, %final4, %final5 = scf.for %row0 = [%zero to %active step %one](%a0 = %old0 : vector<4xf32>, %a1 = %old1 : vector<4xf32>, %a2 = %old2 : vector<4xf32>, %a3 = %old3 : vector<4xf32>, %a4 = %old4 : vector<4xf32>, %a5 = %old5 : vector<4xf32>) -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) {
+    %row = index.assume %row0 [lt(%row0, %rows)] : index
+    %b = vector.load %bcx[%row, 0, %channel] : view<[%rows]x3x[%width]xf32> -> vector<4xf32>
+    %c = vector.load %bcx[%row, 1, %channel] : view<[%rows]x3x[%width]xf32> -> vector<4xf32>
+    %x = vector.load %bcx[%row, 2, %channel] : view<[%rows]x3x[%width]xf32> -> vector<4xf32>
+    %a6 = vector.mulf %b, %x : vector<4xf32>
+    %product0 = vector.mulf %w0, %a0 : vector<4xf32>
+    %sum0 = vector.addf %empty, %product0 : vector<4xf32>
+    %product1 = vector.mulf %w1, %a1 : vector<4xf32>
+    %sum1 = vector.addf %sum0, %product1 : vector<4xf32>
+    %product2 = vector.mulf %w2, %a2 : vector<4xf32>
+    %sum2 = vector.addf %sum1, %product2 : vector<4xf32>
+    %product3 = vector.mulf %w3, %a3 : vector<4xf32>
+    %sum3 = vector.addf %sum2, %product3 : vector<4xf32>
+    %product4 = vector.mulf %w4, %a4 : vector<4xf32>
+    %sum4 = vector.addf %sum3, %product4 : vector<4xf32>
+    %product5 = vector.mulf %w5, %a5 : vector<4xf32>
+    %sum5 = vector.addf %sum4, %product5 : vector<4xf32>
+    %product6 = vector.mulf %w6, %a6 : vector<4xf32>
+    %sum6 = vector.addf %sum5, %product6 : vector<4xf32>
+    %y = vector.mulf %c, %sum6 : vector<4xf32>
+    vector.store %y, %out[%row, %channel] : vector<4xf32>, view<[%rows]x[%width]xf32>
+    scf.yield %a1, %a2, %a3, %a4, %a5, %a6 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
+  }
+  scf.for %row0 = [%active to %rows step %one] {
+    %row = index.assume %row0 [range(%row0, 0, 511), lt(%row0, %rows)] : index
+    vector.store %empty, %out[%row, %channel] : vector<4xf32>, view<[%rows]x[%width]xf32>
+  }
+  scf.if %has_rows {
+    vector.store %final0, %history[0, %channel] : vector<4xf32>, view<6x[%width]xf32>
+    vector.store %final1, %history[1, %channel] : vector<4xf32>, view<6x[%width]xf32>
+    vector.store %final2, %history[2, %channel] : vector<4xf32>, view<6x[%width]xf32>
+    vector.store %final3, %history[3, %channel] : vector<4xf32>, view<6x[%width]xf32>
+    vector.store %final4, %history[4, %channel] : vector<4xf32>, view<6x[%width]xf32>
+    vector.store %final5, %history[5, %channel] : vector<4xf32>, view<6x[%width]xf32>
+  }
+  func.return
+}
+
+func.def inline @llm.portable.shortconv_control(%rows: index, %strict: i1, %control_origin: offset, %count: buffer, %epoch: buffer) -> (index, i1) {
+  %zero = index.constant 0 : index
+  %origin = index.constant 0 : offset
+  %zero_word = scalar.constant 0 : i32
+  %counts = buffer.view %count[%origin] : buffer -> view<3xi32>
+  %descriptor = buffer.view %epoch[%control_origin] : buffer -> view<5xi32>
+  %count_word = view.load %counts[0] : view<3xi32> -> i32
+  %position = view.load %descriptor[1] : view<5xi32> -> i32
+  %fresh = scalar.cmpi eq, %position, %zero_word : i32
+  %n = index.cast %count_word : i32 to index
+  %positive = scalar.cmpi sgt, %count_word, %zero_word : i32
+  %fits = index.cmp ule, %n, %rows : index
+  %valid_count = scalar.andi %positive, %fits : i1
+  %valid = scf.if %strict -> (i1) {
+    %epoch_count = view.load %descriptor[0] : view<5xi32> -> i32
+    %same = scalar.cmpi eq, %count_word, %epoch_count : i32
+    %nonnegative = scalar.cmpi sge, %position, %zero_word : i32
+    %well_formed = scalar.andi %same, %nonnegative : i1
+    %ok = scalar.andi %valid_count, %well_formed : i1
+    scf.yield %ok : i1
+  } else {
+    scf.yield %valid_count : i1
+  }
+  %active = scf.select %valid, %n, %zero : index
+  func.return %active, %fresh : index, i1
+}
+
+kernel.def target(@llm.platform.target.wave32) @llm.portable.shortconv(%width: index) {
+  %threads = target.subgroup.size : index
+  %packet = index.constant 4 : index
+  %channels = index.mul %threads, %packet : index
+  %one = index.constant 1 : index
+  %groups = index.div %width, %channels : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%rows_arg: index, %width_arg: index, %tap_arg: index, %strict: i1, %history_origin: offset, %control_origin: offset, %count: buffer, %epoch: buffer, %input: buffer, %weight: buffer, %state: buffer, %output: buffer) {
+  %rows = index.assume %rows_arg [range(%rows_arg, 1, 512)] : index
+  %width = index.assume %width_arg [range(%width_arg, 256, 32768), multiple_of(%width_arg, 256)] : index
+  %taps = index.assume %tap_arg [range(%tap_arg, 3, 7)] : index
+  %group = kernel.workgroup.id<x> : index
+  %lane = kernel.workitem.id<x> : index
+  %threads = target.subgroup.size : index
+  %packet = index.constant 4 : index
+  %tile = index.madd %group, %threads, %lane : index
+  %base = index.mul %tile, %packet : index
+  %last = index.sub %width, %packet : index
+  %channel = index.assume %base [le(%base, %last), multiple_of(%base, 4)] : index
+  %active, %fresh = func.call @llm.portable.shortconv_control(%rows, %strict, %control_origin, %count, %epoch) : (index, i1, offset, buffer, buffer) -> (index, i1)
+  %three = index.constant 3 : index
+  %is_three = index.cmp eq, %taps, %three : index
+  scf.if %is_three {
+    func.call @llm.portable.shortconv3_packet(%rows, %width, %active, %channel, %fresh, %history_origin, %input, %weight, %state, %output) : (index, index, index, index, i1, offset, buffer, buffer, buffer, buffer)
+  } else {
+    func.call @llm.portable.shortconv7_packet(%rows, %width, %active, %channel, %fresh, %history_origin, %input, %weight, %state, %output) : (index, index, index, index, i1, offset, buffer, buffer, buffer, buffer)
+  }
+  kernel.return
+}
+
+// A logical sample indexes old history followed by the active input rows.
+func.def inline @llm.portable.shortconv_packet_sample(%rows: index, %width: index, %history_rows: index, %channel: index, %sample: index, %fresh: i1, %history: view<[%history_rows]x[%width]xf32>, %input: view<[%rows]x3x[%width]xf32>) -> (vector<4xf32>) {
+  %prefix = index.cmp ult, %sample, %history_rows : index
+  %value = scf.if %prefix -> (vector<4xf32>) {
+    %old = scf.if %fresh -> (vector<4xf32>) {
+      %empty = vector.splatf 0.0 : vector<4xf32>
+      scf.yield %empty : vector<4xf32>
+    } else {
+      %word = vector.load %history[%sample, %channel] : view<[%history_rows]x[%width]xf32> -> vector<4xf32>
+      scf.yield %word : vector<4xf32>
+    }
+    scf.yield %old : vector<4xf32>
+  } else {
+    %input_row = index.sub %sample, %history_rows : index
+    %row = index.assume %input_row [range(%input_row, 0, 511), lt(%input_row, %rows)] : index
+    %b = vector.load %input[%row, 0, %channel] : view<[%rows]x3x[%width]xf32> -> vector<4xf32>
+    %x = vector.load %input[%row, 2, %channel] : view<[%rows]x3x[%width]xf32> -> vector<4xf32>
+    %bx = vector.mulf %b, %x : vector<4xf32>
+    scf.yield %bx : vector<4xf32>
+  }
+  func.return %value : vector<4xf32>
+}
+
+// Stage four output rows and their shared left halo. History is read-only
+// here because different time tiles can execute in any order.
+kernel.def target(@llm.platform.target.wave32) @llm.portable.shortconv_prefill(%width: index, %rows: index) {
+  %one = index.constant 1 : index
+  %four = index.constant 4 : index
+  %three = index.constant 3 : index
+  %wave = target.subgroup.size : index
+  %columns = index.mul %wave, %four : index
+  %x = index.div %width, %columns : index
+  %rounded = index.add %rows, %three : index
+  %y = index.div %rounded, %four : index
+  kernel.launch.config workgroups(%x, %y, %one) workgroup_size(%wave, %four, %one) : index
+} launch(%rows_arg: index, %width_arg: index, %tap_arg: index, %strict: i1, %history_origin: offset, %control_origin: offset, %count: buffer, %epoch: buffer, %input: buffer, %weight: buffer, %state: buffer, %output: buffer) {
+  %rows = index.assume %rows_arg [range(%rows_arg, 1, 512)] : index
+  %width = index.assume %width_arg [range(%width_arg, 256, 32768), multiple_of(%width_arg, 256)] : index
+  %taps = index.assume %tap_arg [range(%tap_arg, 3, 7)] : index
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %four = index.constant 4 : index
+  %origin = index.constant 0 : offset
+  %packet_bytes = index.constant 4 : offset
+  %wave = target.subgroup.size : index
+  %wg_x = kernel.workgroup.id<x> : index
+  %wg_y = kernel.workgroup.id<y> : index
+  %lane = kernel.workitem.id<x> : index
+  %tile_lane = kernel.workitem.id<y> : index
+  %columns = index.mul %wave, %four : index
+  %left = index.mul %wg_y, %four : index
+  %local = index.mul %lane, %four : index
+  %column0 = index.madd %wg_x, %columns, %local : index
+  %last = index.sub %width, %four : index
+  %channel = index.assume %column0 [le(%column0, %last), multiple_of(%column0, 4)] : index
+  %tile_last = index.sub %columns, %four : index
+  %local_channel = index.assume %local [le(%local, %tile_last), multiple_of(%local, 4)] : index
+  %history_rows = index.sub %taps, %one : index
+  %slots = index.add %history_rows, %four : index
+  %cells = index.mul %slots, %columns : index
+  %bytes = index.scale %cells, %packet_bytes : index, offset -> offset
+  %bank = buffer.alloca<workgroup> align(16) %bytes : buffer
+  %tile = buffer.view %bank[%origin] : buffer -> view<[%slots]x[%columns]xf32>
+  %history = buffer.view %state[%history_origin] : buffer -> view<[%history_rows]x[%width]xf32>
+  %bcx = buffer.view %input[%origin] : buffer -> view<[%rows]x3x[%width]xf32>
+  %weights = buffer.view %weight[%origin] : buffer -> view<[%width]x[%taps]xf32>
+  %out = buffer.view %output[%origin] : buffer -> view<[%rows]x[%width]xf32>
+  %active, %fresh = func.call @llm.portable.shortconv_control(%rows, %strict, %control_origin, %count, %epoch) : (index, i1, offset, buffer, buffer) -> (index, i1)
+  %limit = index.add %active, %history_rows : index
+  %has_rows = index.cmp ugt, %active, %zero : index
+  %empty = vector.splatf 0.0 : vector<4xf32>
+  scf.for %slot = [%tile_lane to %slots step %four] {
+    %sample = index.add %left, %slot : index
+    %available = index.cmp ult, %sample, %limit : index
+    %valid = scalar.andi %has_rows, %available : i1
+    %values = scf.if %valid -> (vector<4xf32>) {
+      %value = func.call @llm.portable.shortconv_packet_sample(%rows, %width, %history_rows, %channel, %sample, %fresh, %history, %bcx) : (index, index, index, index, index, i1, view<[%history_rows]x[%width]xf32>, view<[%rows]x3x[%width]xf32>) -> (vector<4xf32>)
+      scf.yield %value : vector<4xf32>
+    } else {
+      scf.yield %empty : vector<4xf32>
+    }
+    vector.store %values, %tile[%slot, %local_channel] : vector<4xf32>, view<[%slots]x[%columns]xf32>
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %row = index.add %left, %tile_lane : index
+  %inside = index.cmp ult, %row, %rows : index
+  scf.if %inside {
+    %live = index.cmp ult, %row, %active : index
+    %y = scf.if %live -> (vector<4xf32>) {
+      %sum = scf.for %tap = [%zero to %taps step %one](%acc = %empty : vector<4xf32>) -> (vector<4xf32>) {
+        %w = func.call @llm.portable.shortconv_coefficients(%width, %taps, %channel, %tap, %weights) : (index, index, index, index, view<[%width]x[%taps]xf32>) -> (vector<4xf32>)
+        %sample = index.add %tile_lane, %tap : index
+        %slot = index.assume %sample [lt(%sample, %slots)] : index
+        %value = vector.load %tile[%slot, %local_channel] : view<[%slots]x[%columns]xf32> -> vector<4xf32>
+        %product = vector.mulf %w, %value : vector<4xf32>
+        %next = vector.addf %acc, %product : vector<4xf32>
+        scf.yield %next : vector<4xf32>
+      }
+      %c = vector.load %bcx[%row, 1, %channel] : view<[%rows]x3x[%width]xf32> -> vector<4xf32>
+      %gated = vector.mulf %sum, %c : vector<4xf32>
+      scf.yield %gated : vector<4xf32>
+    } else {
+      scf.yield %empty : vector<4xf32>
+    }
+    vector.store %y, %out[%row, %channel] : vector<4xf32>, view<[%rows]x[%width]xf32>
+  }
+  kernel.return
+}
+
+kernel.def target(@llm.platform.target.wave32) @llm.portable.shortconv_publish(%width: index) {
+  %one = index.constant 1 : index
+  %four = index.constant 4 : index
+  %wave = target.subgroup.size : index
+  %columns = index.mul %wave, %four : index
+  %groups = index.div %width, %columns : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%wave, %one, %one) : index
+} launch(%rows_arg: index, %width_arg: index, %tap_arg: index, %strict: i1, %history_origin: offset, %control_origin: offset, %count: buffer, %epoch: buffer, %input: buffer, %state: buffer) {
+  %rows = index.assume %rows_arg [range(%rows_arg, 1, 512)] : index
+  %width = index.assume %width_arg [range(%width_arg, 256, 32768), multiple_of(%width_arg, 256)] : index
+  %taps = index.assume %tap_arg [range(%tap_arg, 3, 7)] : index
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %four = index.constant 4 : index
+  %origin = index.constant 0 : offset
+  %group = kernel.workgroup.id<x> : index
+  %lane = kernel.workitem.id<x> : index
+  %wave = target.subgroup.size : index
+  %cell = index.madd %group, %wave, %lane : index
+  %column = index.mul %cell, %four : index
+  %last = index.sub %width, %four : index
+  %channel = index.assume %column [le(%column, %last), multiple_of(%column, 4)] : index
+  %history_rows = index.sub %taps, %one : index
+  %active, %fresh = func.call @llm.portable.shortconv_control(%rows, %strict, %control_origin, %count, %epoch) : (index, i1, offset, buffer, buffer) -> (index, i1)
+  %history = buffer.view %state[%history_origin] : buffer -> view<[%history_rows]x[%width]xf32>
+  %bcx = buffer.view %input[%origin] : buffer -> view<[%rows]x3x[%width]xf32>
+  %live = index.cmp ugt, %active, %zero : index
+  scf.if %live {
+    // Old samples that survive the append are ahead of their destination.
+    scf.for %slot = [%zero to %history_rows step %one] {
+      %sample = index.add %active, %slot : index
+      %value = func.call @llm.portable.shortconv_packet_sample(%rows, %width, %history_rows, %channel, %sample, %fresh, %history, %bcx) : (index, index, index, index, index, i1, view<[%history_rows]x[%width]xf32>, view<[%rows]x3x[%width]xf32>) -> (vector<4xf32>)
+      vector.store %value, %history[%slot, %channel] : vector<4xf32>, view<[%history_rows]x[%width]xf32>
+    }
+  }
+  kernel.return
+}

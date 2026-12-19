@@ -346,8 +346,10 @@ def native_context(gguf):
 
 
 def context_capacity(requested, native):
-    """REQUESTED tokens, or the native context capped at DEFAULT_CONTEXT_CAP, as a multiple of 64."""
-    if requested:
+    """Choose the publication default; the exporter validates architecture bounds."""
+    # Explicit requests are passed through so exporter diagnostics retain the
+    # actual request. Only default publication sizes are capped and rounded.
+    if requested is not None:
         return int(requested)
     tokens = min(native or 4096, DEFAULT_CONTEXT_CAP)
     return max(64, tokens // 64 * 64)

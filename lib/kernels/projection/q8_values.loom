@@ -36,3 +36,35 @@ func.def public inline @ggml.q8_0.values32(%weight: buffer, %row_origin: offset,
   %result = vector.mulf %values, %scales : vector<32xf32>
   func.return %result : vector<32xf32>
 }
+
+// A complete panel contains sixteen unchanged Q8_0 blocks. Keep the scale and
+// code offsets separate so consumers retain their existing accumulator math.
+func.def public pure inline @ggml.q8_0.panel16_offsets(%row: offset, %block: index) -> (offset, offset) {
+  %sixteen = index.constant 16 : index
+  %panel_stride = index.constant 544 : offset
+  %scale_stride = index.constant 2 : offset
+  %code_stride = index.constant 32 : offset
+  %panel = index.div %block, %sixteen : index
+  %slot = index.rem %block, %sixteen : index
+  %panel_delta = index.scale %panel, %panel_stride : index, offset -> offset
+  %base = index.add %row, %panel_delta : offset
+  %scale_delta = index.scale %slot, %scale_stride : index, offset -> offset
+  %code_delta = index.scale %slot, %code_stride : index, offset -> offset
+  %payload = index.add %base, %code_stride : offset
+  %scale = index.add %base, %scale_delta : offset
+  %codes = index.add %payload, %code_delta : offset
+  func.return %scale, %codes : offset, offset
+}
+
+// The preparation contract guarantees a 32-byte aligned buffer and row.
+func.def public inline @ggml.q8_0.panel16_codes32(%weight: buffer, %row: offset, %block: index) -> (vector<32xi8>, f16) {
+  %aligned_weight = buffer.assume.alignment %weight {minimum_alignment = 32} : buffer
+  %aligned_row = index.assume %row [multiple_of(%row, 32)] : offset
+  %scale_origin, %code_origin0 = func.call pure @ggml.q8_0.panel16_offsets(%aligned_row, %block) : (offset, index) -> (offset, offset)
+  %code_origin = index.assume %code_origin0 [multiple_of(%code_origin0, 32)] : offset
+  %scales = buffer.view %aligned_weight[%scale_origin] : buffer -> view<1xf16>
+  %values = buffer.view %aligned_weight[%code_origin] : buffer -> view<32xi8>
+  %scale = view.load %scales[0] : view<1xf16> -> f16
+  %codes = vector.load %values[0] : view<32xi8> -> vector<32xi8>
+  func.return %codes, %scale : vector<32xi8>, f16
+}

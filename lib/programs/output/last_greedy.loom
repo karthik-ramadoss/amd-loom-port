@@ -27,6 +27,16 @@ template.def<@llm.output.transform_logits> @llm_output_identity_logits(%vocab: i
   template.return
 }
 
+// Providers can omit full logits only when the caller needs an identity top-1.
+template.decl @llm.output.greedy_needs_logits() -> (i1)
+
+template.def<@llm.output.greedy_needs_logits> @llm_output_greedy_identity() -> (i1) {
+  %no = scalar.constant false : i1
+  template.return %no : i1
+}
+
+template.decl @llm.platform.output.wide_head(%K: index, %N: index, %tag: index, %B: index, %greedy: i1, %input: buffer, %weight: view<[%B]xi8>, %output: buffer) -> (i1)
+
 template.decl @llm.output.last_greedy(%capacity: index, %begin: index, %origin: offset, %hidden: index, %vocab: index, %weight_bytes: index, %policy: index, %weight_tag: index, %input: buffer, %control: buffer, %gamma: view<[%hidden]xf32>, %weight: view<[%weight_bytes]xi8>, %token: buffer)
 
 template.def<@llm.output.last_greedy> @llm_output_last_greedy(%capacity: index, %begin: index, %origin: offset, %hidden: index, %vocab: index, %weight_bytes: index, %policy: index, %weight_tag: index, %input: buffer, %control: buffer, %gamma: view<[%hidden]xf32>, %weight: view<[%weight_bytes]xi8>, %token: buffer) {
@@ -46,32 +56,50 @@ template.decl @llm.output.logits_f32(%hidden: index, %vocab: index, %weight_byte
 template.decl @llm.output.select_logits_f32(%vocab: index, %logits: buffer, %token: buffer)
 
 template.def<@llm.output.greedy_f32> @llm_output_greedy_f32(%hidden: index, %vocab: index, %weight_bytes: index, %policy: index, %weight_tag: index, %control: buffer, %normalized: buffer, %weight: view<[%weight_bytes]xi8>, %token: buffer) {
-  %logits = template.apply<@llm.output.logits_f32>(%hidden, %vocab, %weight_bytes, %policy, %weight_tag, %control, %normalized, %weight) : (index, index, index, index, index, buffer, buffer, view<[%weight_bytes]xi8>) -> (buffer)
-  template.apply<@llm.output.select_logits_f32>(%vocab, %logits, %token) : (index, buffer, buffer)
+  %needs_logits = template.apply<@llm.output.greedy_needs_logits>() : () -> (i1)
+  %no = scalar.constant false : i1
+  %eligible = scalar.cmpi eq, %needs_logits, %no : i1
+  %fused = scf.if %eligible -> (i1) {
+    %greedy = scalar.constant true : i1
+    %selected = template.apply<@llm.platform.output.wide_head>(%hidden, %vocab, %weight_tag, %weight_bytes, %greedy, %normalized, %weight, %token) : (index, index, index, index, i1, buffer, view<[%weight_bytes]xi8>, buffer) -> (i1)
+    scf.yield %selected : i1
+  } else {
+    scf.yield %no : i1
+  }
+  %fallback = scalar.cmpi eq, %fused, %no : i1
+  scf.if %fallback {
+    %logits = template.apply<@llm.output.logits_f32>(%hidden, %vocab, %weight_bytes, %policy, %weight_tag, %control, %normalized, %weight) : (index, index, index, index, index, buffer, buffer, view<[%weight_bytes]xi8>) -> (buffer)
+    template.apply<@llm.output.select_logits_f32>(%vocab, %logits, %token) : (index, buffer, buffer)
+  }
   template.return
 }
 
 template.def<@llm.output.logits_f32> @llm_output_logits_f32(%hidden: index, %vocab: index, %weight_bytes: index, %policy: index, %weight_tag: index, %control: buffer, %normalized: buffer, %weight: view<[%weight_bytes]xi8>) -> (buffer) {
-  %one = index.constant 1 : index
-  %zero = index.constant 0 : index
-  %origin0 = index.constant 0 : offset
-  %one32 = scalar.constant 1 : i32
   %word = index.constant 4 : offset
-  %packed_group_bytes = index.constant 144 : offset
-  %groups = func.call pure @ggml.q8_1_x4.groups_per_row(%hidden) : (index) -> (index)
-  %q8_bytes = index.scale %groups, %packed_group_bytes : index, offset -> offset
   %logit_bytes = index.scale %vocab, %word : index, offset -> offset
   %logits = buffer.alloca<global> align(256) %logit_bytes : buffer
-  %raw_policy = index.constant 2 : index
-  %raw = index.cmp eq, %policy, %raw_policy : index
-  %packed = scf.if %raw -> (buffer) {
-    scf.yield %normalized : buffer
-  } else {
-    %storage = buffer.alloca<global> align(256) %q8_bytes : buffer
-    template.apply<@llm.projection.pack_input>(%policy, %one, %one, %hidden, %zero, %one32, %origin0, %normalized, %normalized, %storage) : (index, index, index, index, index, i32, offset, buffer, buffer, buffer)
-    scf.yield %storage : buffer
+  %no = scalar.constant false : i1
+  %selected = template.apply<@llm.platform.output.wide_head>(%hidden, %vocab, %weight_tag, %weight_bytes, %no, %normalized, %weight, %logits) : (index, index, index, index, i1, buffer, view<[%weight_bytes]xi8>, buffer) -> (i1)
+  %fallback = scalar.cmpi eq, %selected, %no : i1
+  scf.if %fallback {
+    %one = index.constant 1 : index
+    %zero = index.constant 0 : index
+    %origin0 = index.constant 0 : offset
+    %one32 = scalar.constant 1 : i32
+    %packed_group_bytes = index.constant 144 : offset
+    %groups = func.call pure @ggml.q8_1_x4.groups_per_row(%hidden) : (index) -> (index)
+    %q8_bytes = index.scale %groups, %packed_group_bytes : index, offset -> offset
+    %raw_policy = index.constant 2 : index
+    %raw = index.cmp eq, %policy, %raw_policy : index
+    %packed = scf.if %raw -> (buffer) {
+      scf.yield %normalized : buffer
+    } else {
+      %storage = buffer.alloca<global> align(256) %q8_bytes : buffer
+      template.apply<@llm.projection.pack_input>(%policy, %one, %one, %hidden, %zero, %one32, %origin0, %normalized, %normalized, %storage) : (index, index, index, index, index, i32, offset, buffer, buffer, buffer)
+      scf.yield %storage : buffer
+    }
+    template.apply<@llm.projection.project_prepared>(%policy, %one, %one, %hidden, %vocab, %weight_tag, %weight_bytes, %one32, %origin0, %control, %normalized, %packed, %weight, %logits) : (index, index, index, index, index, index, index, i32, offset, buffer, buffer, buffer, view<[%weight_bytes]xi8>, buffer)
   }
-  template.apply<@llm.projection.project_prepared>(%policy, %one, %one, %hidden, %vocab, %weight_tag, %weight_bytes, %one32, %origin0, %control, %normalized, %packed, %weight, %logits) : (index, index, index, index, index, index, index, i32, offset, buffer, buffer, buffer, view<[%weight_bytes]xi8>, buffer)
   template.return %logits : buffer
 }
 

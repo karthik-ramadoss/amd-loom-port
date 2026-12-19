@@ -165,7 +165,6 @@ func.def inline @llm.platform.attention.padded_tiled_body(%group_heads: index, %
     %per_kv = index.assume %per_kv0 [range(%per_kv0, 1, 128)] : index
     %kv_head0 = index.div %head, %per_kv : index
     %kv_head = index.assume %kv_head0 [range(%kv_head0, 0, 127), lt(%kv_head0, %kh)] : index
-    %paged = index.cmp ne, %pool, %c0 : index
     %half_bytes = index.constant 2 : offset
     %c24 = index.constant 24 : index
     %kstride = index.add %H, %c8 : index
@@ -222,6 +221,12 @@ func.def inline @llm.platform.attention.padded_tiled_body(%group_heads: index, %
     %st_seg = index.div %wi, %c16 : index
     %final_m, %final_l, %final_a0, %final_a1, %final_a2, %final_a3, %final_a4, %final_a5, %final_a6, %final_a7 = scf.for %kt = [%first_key_tile to %key_tiles step %c1](%m = %neg : f32, %l = %zero : f32, %a0 = %init : vector<8xf32>, %a1 = %init : vector<8xf32>, %a2 = %init : vector<8xf32>, %a3 = %init : vector<8xf32>, %a4 = %init : vector<8xf32>, %a5 = %init : vector<8xf32>, %a6 = %init : vector<8xf32>, %a7 = %init : vector<8xf32>) -> (f32, f32, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
       %key_first = index.mul %kt, %c16 : index
+      // A 16-row aligned tile cannot cross a 64-row page. Its first row
+      // precedes the last live query and names the same page as retained keys.
+      %first_key = index.assume %key_first [range(%key_first, 0, 262143), lt(%key_first, %capacity)] : index
+      %physical_first = func.call @qwen38_kv_position(%capacity, %map, %mo, %first_key, %pool) : (index, buffer, offset, index, index) -> (index)
+      %physical = index.add %physical_first, %st_key : index
+      %row_bytes = index.scale %physical, %stride : index, offset -> offset
       %logical = index.add %key_first, %st_key : index
       %key_below_end = index.cmp ule, %logical, %last_position : index
       %key_retained = index.cmp uge, %logical, %key_begin : index
@@ -236,15 +241,6 @@ func.def inline @llm.platform.attention.padded_tiled_body(%group_heads: index, %
         %dim0 = index.mul %seg, %c16 : index
         %dim = index.assume %dim0 [range(%dim0, 0, 496), multiple_of(%dim0, 16), lt(%dim0, %H)] : index
         %kval, %vval = scf.if %key_live -> (vector<16xf16>, vector<16xf16>) {
-          // key_live bounds this logical row before any page-map/cache access.
-          %live_logical = index.assume %logical [range(%logical, 0, 262143), lt(%logical, %capacity)] : index
-          %physical = scf.if %paged -> (index) {
-            %mapped = func.call @qwen38_kv_position(%capacity, %map, %mo, %live_logical, %pool) : (index, buffer, offset, index, index) -> (index)
-            scf.yield %mapped : index
-          } else {
-            scf.yield %live_logical : index
-          }
-          %row_bytes = index.scale %physical, %stride : index, offset -> offset
           %key_at = index.add %ko, %row_bytes : offset
           %value_at = index.add %vo, %row_bytes : offset
           %kr = buffer.view %cache[%key_at] : buffer -> view<[%kh]x[%H]xf16>

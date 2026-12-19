@@ -18,6 +18,7 @@ import tempfile
 from tools.bench.core_suite import SUITES, select_cases
 from tools.bench.exact_fixtures import generate_fixture, plan_fixture
 from tools.bench.gguf_hotspots import operation_histogram, parse_report
+from tools.bench.prebuilt_tools import Snapshot, SnapshotError, TARGETS, add_tools_dir
 
 DEFAULT_PEAKS = {"gfx1151": (24.6, 256.0)}
 BENCHMARK_OVERLAY = (
@@ -65,11 +66,28 @@ class Result:
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(prog="loom-bench")
     parser.add_argument(
-        "--device", default="amdgpu:gfx1151", help="compiler family and target"
+        "--platform", help="provider profile, e.g. amdgpu:gfx1100 or spirv"
     )
     parser.add_argument(
-        "--runtime-device", help="HAL device URI, for example amdgpu://0"
+        "--device", help="HAL device selector, e.g. amdgpu://0 or vulkan"
     )
+    parser.add_argument("--runtime-device", help="legacy spelling for the HAL device")
+    parser.add_argument("--target", help="explicit native compiler target override")
+    parser.add_argument("--tier", choices=("primitives", "ops", "layer", "model"))
+    parser.add_argument("--arch", help="shape pack ID or GGUF architecture")
+    parser.add_argument(
+        "--provider",
+        action="append",
+        default=[],
+        metavar="OPERATION=FILE",
+        help="use an external Loom provider for a generated operation",
+    )
+    parser.add_argument("--manifest", type=Path)
+    parser.add_argument("--list", action="store_true")
+    parser.add_argument("--sweep-bindings", metavar="GROUP_OR_FLAG", action="append")
+    parser.add_argument("--iterations", type=int, help="bounded benchmark sample count")
+    parser.add_argument("--model-bench", type=Path, help="Tier 4 runner executable")
+    parser.add_argument("model_args", nargs=argparse.REMAINDER)
     parser.add_argument("--suite", choices=tuple(SUITES), default="core")
     parser.add_argument("--filter", default="")
     parser.add_argument(
@@ -93,8 +111,10 @@ def parse_args(argv=None):
         "--output-base", type=Path, default=os.getenv("LOOM_BAZEL_OUTPUT_BASE")
     )
     parser.add_argument("--bazel", default=os.getenv("LOOM_BAZEL", "bazel"))
+    add_tools_dir(parser)
     parser.add_argument("--loom-benchmark", type=Path)
     parser.add_argument("--loom-test", type=Path)
+    parser.add_argument("--iree-profile", type=Path, help="raw dispatch profile reader")
     parser.add_argument("--peak-tflops", type=float)
     parser.add_argument("--peak-gbps", type=float)
     parser.add_argument("--reference-root", type=Path, help=argparse.SUPPRESS)
@@ -103,6 +123,20 @@ def parse_args(argv=None):
         args.output_base = args.output_base.resolve()
     if args.compare_ref and not args.dry_run and not args.output_base:
         parser.error("--compare-ref requires --output-base")
+    if args.iterations is not None and args.iterations < 1:
+        parser.error("--iterations must be positive")
+    if args.model_args and args.tier != "model":
+        parser.error("arguments after -- are for --tier=model")
+    if args.arch and args.tier not in ("ops", "layer", "model"):
+        parser.error("--arch requires --tier=ops, layer or model")
+    if args.sweep_bindings and (
+        args.compare_ref or args.tier in ("model", "layer") or args.from_gguf_header
+    ):
+        parser.error("--sweep-bindings requires local primitive, core or op cases")
+    if args.tier and (args.compare_ref or args.from_gguf_header or args.baseline):
+        parser.error(
+            "legacy comparison, header and baseline options cannot be combined with --tier"
+        )
     return args
 
 
@@ -111,6 +145,40 @@ def target_parts(device):
     selector = target.rsplit(":", 1)[-1]
     runtime = "amdgpu" if target.startswith("amdgpu:") else target.split(":", 1)[0]
     return runtime, target, selector
+
+
+def execution_target(args):
+    device = args.runtime_device or args.device
+    platform = args.platform
+    if (
+        args.device
+        and not args.platform
+        and (args.device.startswith("gfx") or args.device.startswith("amdgpu:gfx"))
+    ):
+        # Keep existing scripts that used --device as a compiler selector.
+        _, platform, _ = target_parts(args.device)
+        device = args.runtime_device
+    vulkan = device == "vulkan" or (device or "").startswith("vulkan://")
+    platform = platform or ("spirv" if vulkan else "amdgpu:gfx1151")
+    device = device or ("vulkan" if platform.split(":")[0] == "spirv" else "amdgpu")
+    vulkan = device.split(":")[0] == "vulkan"
+    if vulkan != (platform.split(":")[0] == "spirv"):
+        raise ValueError("Vulkan devices require a SPIR-V platform, and vice versa")
+    target = args.target or (None if vulkan else platform)
+    if target and target.split(":")[0] != platform.split(":")[0]:
+        raise ValueError("--target and --platform must use the same compiler family")
+    return platform, device, target
+
+
+def device_flags(runtime, target, *, check=False):
+    flags = ["--device=" + runtime]
+    if target:
+        flags.append("--target=" + target)
+    if runtime.split(":")[0] == "vulkan":
+        flags.append("--vulkan_validation_layers=false")
+    elif check:
+        flags.append("--sanitizer=access")
+    return flags
 
 
 def cache_modes(mode):
@@ -191,21 +259,20 @@ def parse_jsonl(path):
 
 
 class Resolver:
-    def __init__(self, root, bazel, output_base):
+    def __init__(self, root, bazel, output_base, platform=None, tools_dir=None):
         self.root = Path(root)
         self.bazel = bazel
         self.output_base = Path(output_base) if output_base else None
+        self.platform = platform
+        self.tools = Snapshot.discover(tools_dir)
         self._paths = {}
         self._execution_root = None
 
-    @staticmethod
-    def _configuration():
-        return (
-            "-c",
-            "opt",
-            "--features=-thin_lto",
-            "--define=LOOM_PORT_PYTHON=" + sys.executable,
-        )
+    def _configuration(self):
+        python = "--define=LOOM_PORT_PYTHON=" + sys.executable
+        if self.platform and self.platform.split(":")[0] == "spirv":
+            return ("--config=spirv-opt", python)
+        return ("-c", "opt", "--features=-thin_lto", python)
 
     def _bazel(self, *args, capture=False):
         command = [self.bazel]
@@ -221,13 +288,18 @@ class Resolver:
         )
 
     def build(self, targets):
-        self._bazel(
-            "build",
-            *self._configuration(),
-            *sorted(set(targets)),
-        )
+        labels = set(targets)
+        if self.tools:
+            native = labels & TARGETS.keys()
+            for label in sorted(native):
+                self.resolve(label)
+            labels -= native
+        if labels:
+            self._bazel("build", *self._configuration(), *sorted(labels))
 
     def resolve(self, target):
+        if self.tools and target in TARGETS:
+            return self.tools.resolve(TARGETS[target])
         if target not in self._paths:
             result = self._bazel(
                 "cquery",
@@ -245,7 +317,17 @@ class Resolver:
                 None,
             )
             if not relative:
-                raise RuntimeError(f"Bazel returned no output file for {target}")
+                source_files = [
+                    self.root / line
+                    for line in result.stdout.splitlines()
+                    if line and (self.root / line).is_file()
+                ]
+                if len(source_files) != 1:
+                    raise RuntimeError(
+                        f"Bazel returned no single output file for {target}"
+                    )
+                self._paths[target] = source_files[0]
+                return source_files[0]
             if self._execution_root is None:
                 self._execution_root = Path(
                     self._bazel("info", "execution_root", capture=True).stdout.strip()
@@ -277,31 +359,52 @@ def check_trials(output, scenario):
     return len(trials)
 
 
+def native_environment(run_under):
+    if run_under and Path(run_under).name == "gpu-lease-run-under.sh":
+        return {
+            **os.environ,
+            "TEST_TARGET": "loom_bench_amd_gpu_hardware_test",
+            "LOOMIFY_GPU_LEASE_EXCLUSIVE": "1",
+        }
+    return None
+
+
 def run_check(tool, module, case, runtime, target, configs=(), run_under=None):
     command = [
         str(tool),
         str(module),
         "--case=@" + case.scenario,
-        "--device=" + runtime,
-        "--target=" + target,
-        "--sanitizer=access",
+        *device_flags(runtime, target, check=True),
     ]
     command.extend("--config=" + config for config in configs)
     if run_under:
         command.insert(0, str(run_under))
-    result = subprocess.run(command, stdout=subprocess.PIPE, text=True)
+    result = subprocess.run(
+        command, stdout=subprocess.PIPE, text=True, env=native_environment(run_under)
+    )
     if result.returncode:
         print(result.stdout, file=sys.stderr)
         result.check_returncode()
     trials = check_trials(result.stdout, case.scenario)
     print(
-        f"{case.name}: {Path(module).suffix} access sanitizer passed ({trials} trials)",
+        f"{case.name}: {Path(module).suffix} correctness passed ({trials} trials)",
         file=sys.stderr,
     )
 
 
 def run_benchmark(
-    tool, module, case, mode, runtime, target, dry_run=False, configs=(), run_under=None
+    tool,
+    module,
+    case,
+    mode,
+    runtime,
+    target,
+    dry_run=False,
+    configs=(),
+    run_under=None,
+    iterations=None,
+    profile_dir=None,
+    profile=True,
 ):
     with tempfile.NamedTemporaryFile(suffix=".jsonl", delete=False) as output:
         output_path = Path(output.name)
@@ -309,21 +412,34 @@ def run_benchmark(
         str(tool),
         str(module),
         "--benchmark=@" + case.benchmark,
-        "--target=" + target,
         "--output-format=jsonl",
         "--output=" + str(output_path),
     ]
     command.extend("--config=" + config for config in configs)
     if dry_run:
         command.append("--dry-run")
+        if target:
+            command.append("--target=" + target)
     else:
         command.extend(
             (
-                "--device=" + runtime,
+                *device_flags(runtime, target),
                 "--scenario-correctness=true",
-                "--profile-final-batch=true",
+                "--profile-final-batch=" + ("true" if profile else "false"),
             )
         )
+        if profile_dir is not None:
+            command.append("--profile-artifacts-dir=" + str(profile_dir))
+        if iterations is not None:
+            command.extend(
+                (
+                    f"--iterations={iterations}",
+                    "--warmup-iterations=1",
+                    "--warmup-time-ms=0",
+                    "--min-time-ms=0",
+                    f"--max-batches={iterations}",
+                )
+            )
         if mode == "hot":
             command.append("--input-ring-count=1")
         else:
@@ -331,7 +447,12 @@ def run_benchmark(
     if run_under and not dry_run:
         command.insert(0, str(run_under))
     try:
-        subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(
+            command,
+            check=True,
+            stdout=subprocess.DEVNULL,
+            env=native_environment(run_under if not dry_run else None),
+        )
         return parse_jsonl(output_path)
     finally:
         output_path.unlink(missing_ok=True)
@@ -652,11 +773,14 @@ def materialize_reference_modules(args, root, cases, stack):
 
 def main(argv=None):
     args = parse_args(argv)
-    root = Path.cwd()
-    runtime, target, selector = target_parts(args.device)
-    runtime = args.runtime_device or runtime
-    peaks = peak_rates(selector, args.peak_tflops, args.peak_gbps)
-    resolver = Resolver(root, args.bazel, args.output_base)
+    root = Path(os.getenv("BUILD_WORKSPACE_DIRECTORY") or Path.cwd()).resolve()
+    platform, runtime, target = execution_target(args)
+    peaks = peak_rates(platform.rsplit(":", 1)[-1], args.peak_tflops, args.peak_gbps)
+    resolver = Resolver(root, args.bazel, args.output_base, platform, args.tools_dir)
+    if args.tier or args.sweep_bindings:
+        from tools.bench.bringup import run
+
+        return run(args, root, resolver, platform, runtime, target, peaks)
     if args.from_gguf_header:
         if args.compare_ref or args.baseline:
             raise SystemExit(
@@ -666,6 +790,10 @@ def main(argv=None):
     cases = select_cases(args.filter or None, suite=args.suite)
     if not cases:
         raise SystemExit(f"no {args.suite} cases matched --filter")
+    if args.list:
+        for case in cases:
+            print(case.name)
+        return 0
     targets = [case.module_text for case in cases]
     if args.check and not args.dry_run:
         targets.extend(case.module_bc for case in cases)
@@ -754,4 +882,7 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except SnapshotError as error:
+        raise SystemExit(f"loom-bench: {error}") from None

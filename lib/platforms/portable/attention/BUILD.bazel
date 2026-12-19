@@ -1,0 +1,56 @@
+# Copyright 2026 AMD ROCm™ Software
+# SPDX-License-Identifier: MIT
+
+load("//build_tools:loom_merge.bzl", "loom_merge")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "latent_prefix.loom",
+    "minicpm3_latent.loom",
+    "targets_amdgpu.loom",
+])
+
+# The default formatter and compiler configurations omit the SPIR-V dialect.
+genrule(
+    name = "targets_spirv",
+    srcs = ["targets_spirv.loom.in"],
+    outs = ["targets_spirv.loom"],
+    cmd = "cp $(location targets_spirv.loom.in) $@",
+)
+
+loom_merge(
+    name = "implementation",
+    srcs = [
+        "adapters.loom",
+        "qwen.loom",
+        "rope.loom",
+        "rows.loom",
+        "split_decode.loom",
+    ],
+)
+
+filegroup(
+    name = "shared",
+    srcs = [
+        "//lib/kernels/attention:core.loom",
+        "//lib/kernels/attention:descriptor.loom",
+        "//lib/kernels/attention:kv_position.loom",
+        "//lib/kernels/attention:rotary.loom",
+        "//lib/kernels/qwen:spans",
+    ],
+)
+
+# Select alongside implementation for the full-width ordinary NeoX
+# Q/K normalization policy.
+loom_merge(
+    name = "ordinary_rope",
+    srcs = ["ordinary_rope.loom"],
+)
+
+# This override is selected only for profiles admitting the live 16x16x16
+# F16 x F16 -> F32 subgroup cooperative matrix row.
+loom_merge(
+    name = "mma_prefill",
+    srcs = ["mma_prefill.loom"],
+)

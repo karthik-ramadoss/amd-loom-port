@@ -3,6 +3,8 @@
 // One component/selection binding for every compatible storage codec and tile.
 target.decl @llm.platform.target.wave32
 
+target.decl @llm.platform.target.tuned_wave32
+
 template.decl @llm.platform.projection.scaled_f16.product_store(%reject_invalid: index, %tag: index, %depth: index, %factor: index, %accumulation: index, %tile_rows: index, %tile_columns: index, %logical_capacity: index, %rows: index, %width: index, %columns: index, %row_bytes: offset, %count: buffer, %input: buffer, %scales: buffer, %weight: buffer, %output: buffer)
 
 template.decl @ggml.qk.row_bytes(%tag: index, %width: index) -> (offset)
@@ -103,5 +105,238 @@ kernel.def target(@llm.platform.target.wave32) @llm.platform.q6k_scaled_f16_add_
 
 template.def<@llm.platform.logical_residual> @llm_platform_q6k_logical_residual(%tag: index, %capacity: index, %rows: index, %k: index, %n: index, %bytes: index, %count: buffer, %x: buffer, %scales: buffer, %w: view<[%bytes]xi8>, %residual: buffer) where [eq(%tag, 14)] {
   kernel.launch @llm.platform.q6k_scaled_f16_add_logical_residual[%capacity, %rows, %k, %n](%capacity, %rows, %k, %n, %count, %x, %scales, %w, %residual) : [index, index, index, index](index, index, index, index, buffer, buffer, buffer, view<[%bytes]xi8>, buffer)
+  template.return
+}
+
+template.decl @ggml.qk.f16_fma16(%tag: index, %weight: buffer, %row_origin: offset, %column: index) -> (vector<16xf16>)
+
+template.decl @llm.platform.gfx11.mma_f16_16x32x64(%L: index, %W: index, %depth: index, %factor: index, %lhs: view<16x[%L]xf16>, %rhs: view<32x[%W]xf16>, %a: vector<8xf32>, %b: vector<8xf32>) -> (vector<8xf32>, vector<8xf32>)
+
+template.decl @llm.platform.projection.short_f16_stage(%tag: index, %rows: index, %width: index, %row: index, %local: index, %part: index, %k0: index, %x: buffer, %weight: buffer, %w_origin: offset, %x_lds: view<128x72xf16>, %w_lds: view<64x72xf16>)
+
+template.def<@llm.platform.projection.short_f16_stage> device @llm_short_f16_stage(%tag: index, %rows: index, %width: index, %row: index, %local: index, %part: index, %k0: index, %x: buffer, %weight: buffer, %w_origin: offset, %x_lds: view<128x72xf16>, %w_lds: view<64x72xf16>) {
+  %origin = index.constant 0 : offset
+  %c64 = index.constant 64 : index
+  %packet_width = index.constant 16 : index
+  %last = index.sub %width, %packet_width : index
+  %k_raw = index.add %k0, %part : index
+  %k = index.assume %k_raw [le(%k_raw, %last), multiple_of(%k_raw, 16)] : index
+  %live_row = index.assume %row [lt(%row, %rows)] : index
+  %x_view = buffer.view %x[%origin] : buffer -> view<[%rows]x[%width]xf16>
+  %x0 = vector.load %x_view[%live_row, %k] : view<[%rows]x[%width]xf16> -> vector<16xf16>
+  %w0 = template.apply<@ggml.qk.f16_fma16>(%tag, %weight, %w_origin, %k) : (index, buffer, offset, index) -> (vector<16xf16>)
+  vector.store %x0, %x_lds[%local, %part] : vector<16xf16>, view<128x72xf16>
+  vector.store %w0, %w_lds[%local, %part] : vector<16xf16>, view<64x72xf16>
+  %row1_raw = index.add %row, %c64 : index
+  %row1 = index.assume %row1_raw [lt(%row1_raw, %rows)] : index
+  %local1 = index.add %local, %c64 : index
+  %x1 = vector.load %x_view[%row1, %k] : view<[%rows]x[%width]xf16> -> vector<16xf16>
+  vector.store %x1, %x_lds[%local1, %part] : vector<16xf16>, view<128x72xf16>
+  template.return
+}
+
+template.decl @llm.platform.projection.short_f16_store(%layout: encoding<layout>, %inv_view: view<128x16xf32>, %out: view<128x64xf32, %layout>, %wr: index, %wc: index, %wc1: index, %a: vector<8xf32>, %b: vector<8xf32>)
+
+template.def<@llm.platform.projection.short_f16_store> device @llm_short_f16_store(%layout: encoding<layout>, %inv_view: view<128x16xf32>, %out: view<128x64xf32, %layout>, %wr: index, %wc: index, %wc1: index, %a: vector<8xf32>, %b: vector<8xf32>) {
+  %c0 = index.constant 0 : index
+  %c16 = index.constant 16 : index
+  %zero = vector.splatf 0.0 : vector<8xf32>
+  %inv = vector.fragment.load<result> %inv_view[%wr, %c0] shape [%c16, %c16] : view<128x16xf32> -> vector<8xf32>
+  %live = vector.cmpf ogt, %inv, %zero : vector<8xf32> -> vector<8xi1>
+  %p0 = vector.mulf %a, %inv : vector<8xf32>
+  %p1 = vector.mulf %b, %inv : vector<8xf32>
+  %s0 = vector.select %live, %p0, %zero : vector<8xf32>
+  %s1 = vector.select %live, %p1, %zero : vector<8xf32>
+  vector.fragment.store<result> %s0, %out[%wr, %wc] shape [%c16, %c16] : vector<8xf32>, view<128x64xf32, %layout>
+  vector.fragment.store<result> %s1, %out[%wr, %wc1] shape [%c16, %c16] : vector<8xf32>, view<128x64xf32, %layout>
+  template.return
+}
+
+// The second bank stages K+64 before the current WMMA. One barrier
+// publishes the next bank and retires all readers of the current bank.
+template.decl @llm.platform.projection.short_f16_panel_body(%rows: index, %width: index, %columns: index, %tag: index, %count: buffer, %x: buffer, %scales: buffer, %w: buffer, %y: buffer)
+
+template.def<@llm.platform.projection.short_f16_panel_body> device @llm_short_f16_panel_body(%rows: index, %width: index, %columns: index, %tag: index, %count: buffer, %x: buffer, %scales: buffer, %w: buffer, %y: buffer) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c64 = index.constant 64 : index
+  %stride = index.constant 72 : index
+  %origin = index.constant 0 : offset
+  %counts = buffer.view %count[%origin] : buffer -> view<3xi32>
+  %count32 = view.load %counts[%c0] : view<3xi32> -> i32
+  %active = index.cast %count32 : i32 to index
+  %valid = index.cmp ule, %active, %rows : index
+  scf.if %valid {
+    %row_bytes = index.constant 144 : offset
+    %tile = index.constant 128 : index
+    %row_group = kernel.workgroup.id<y> : index
+    %col_group = kernel.workgroup.id<x> : index
+    %row_origin = index.mul %row_group, %tile : index
+    %out_origin = index.mul %col_group, %c64 : index
+    %tid_raw = kernel.workitem.id<x> : index
+    %tid = index.assume %tid_raw [range(%tid_raw, 0, 255)] : index
+    %local = index.div %tid, %c4 : index
+    %row = index.add %row_origin, %local : index
+    %weight_row = index.add %out_origin, %local : index
+    %quarter = index.rem %tid, %c4 : index
+    %part = index.mul %quarter, %c16 : index
+    %weight_stride = template.apply<@ggml.qk.row_bytes>(%tag, %width) : (index, index) -> (offset)
+    %w_origin = index.scale %weight_row, %weight_stride : index, offset -> offset
+    %x_bytes = index.scale %tile, %row_bytes : index, offset -> offset
+    %w_bytes = index.scale %c64, %row_bytes : index, offset -> offset
+    %alloc_x = index.add %x_bytes, %x_bytes : offset
+    %alloc_w = index.add %w_bytes, %w_bytes : offset
+    %x_stage = buffer.alloca<workgroup> align(16) %alloc_x : buffer
+    %w_stage = buffer.alloca<workgroup> align(16) %alloc_w : buffer
+    %x_first = buffer.view %x_stage[%origin] : buffer -> view<128x72xf16>
+    %w_first = buffer.view %w_stage[%origin] : buffer -> view<64x72xf16>
+    template.apply<@llm.platform.projection.short_f16_stage>(%tag, %rows, %width, %row, %local, %part, %c0, %x, %w, %w_origin, %x_first, %w_first) : (index, index, index, index, index, index, index, buffer, buffer, offset, view<128x72xf16>, view<64x72xf16>)
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %wave0 = kernel.subgroup.id : index
+    %wave = index.assume %wave0 [range(%wave0, 0, 7)] : index
+    %wave_r = index.div %wave, %c2 : index
+    %wave_c = index.rem %wave, %c2 : index
+    %wr = index.mul %wave_r, %c16 : index
+    %wc = index.mul %wave_c, %c32 : index
+    %wr1 = index.add %wr, %c64 : index
+    %wc1 = index.add %wc, %c16 : index
+    %lhs_off = index.scale %wr, %row_bytes : index, offset -> offset
+    %lhs_off1 = index.scale %wr1, %row_bytes : index, offset -> offset
+    %rhs_off = index.scale %wc, %row_bytes : index, offset -> offset
+    %steps = index.div %width, %c64 : index
+    %zero = vector.splatf 0.0 : vector<8xf32>
+    %init = vector.fragment<init> %zero shape [%c16, %c16] : vector<8xf32>
+    %a, %b, %c, %d = scf.for %step = [%c0 to %steps step %c1](%a0 = %init : vector<8xf32>, %b0 = %init : vector<8xf32>, %c0acc = %init : vector<8xf32>, %d0 = %init : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
+      %odd0 = index.rem %step, %c2 : index
+      %odd = index.cmp ne, %odd0, %c0 : index
+      %next = index.add %step, %c1 : index
+      %more = index.cmp ult, %next, %steps : index
+      scf.if %more {
+        %write_x = scf.select %odd, %origin, %x_bytes : offset
+        %write_w = scf.select %odd, %origin, %w_bytes : offset
+        %next_x = buffer.view %x_stage[%write_x] : buffer -> view<128x72xf16>
+        %next_w = buffer.view %w_stage[%write_w] : buffer -> view<64x72xf16>
+        %next_k = index.mul %next, %c64 : index
+        template.apply<@llm.platform.projection.short_f16_stage>(%tag, %rows, %width, %row, %local, %part, %next_k, %x, %w, %w_origin, %next_x, %next_w) : (index, index, index, index, index, index, index, buffer, buffer, offset, view<128x72xf16>, view<64x72xf16>)
+      }
+      %read_x = scf.select %odd, %x_bytes, %origin : offset
+      %read_w = scf.select %odd, %w_bytes, %origin : offset
+      %xo = index.add %read_x, %lhs_off : offset
+      %wo = index.add %read_w, %rhs_off : offset
+      %lhs = buffer.view %x_stage[%xo] : buffer -> view<16x72xf16>
+      %rhs = buffer.view %w_stage[%wo] : buffer -> view<32x72xf16>
+      %a1, %b1 = template.apply<@llm.platform.gfx11.mma_f16_16x32x64>(%stride, %stride, %c1, %c4, %lhs, %rhs, %a0, %b0) : (index, index, index, index, view<16x72xf16>, view<32x72xf16>, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>, vector<8xf32>)
+      %xo1 = index.add %read_x, %lhs_off1 : offset
+      %lhs1 = buffer.view %x_stage[%xo1] : buffer -> view<16x72xf16>
+      %c1acc, %d1 = template.apply<@llm.platform.gfx11.mma_f16_16x32x64>(%stride, %stride, %c1, %c4, %lhs1, %rhs, %c0acc, %d0) : (index, index, index, index, view<16x72xf16>, view<32x72xf16>, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>, vector<8xf32>)
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      scf.yield %a1, %b1, %c1acc, %d1 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+    }
+    %scale_view = buffer.view %scales[%origin] : buffer -> view<[%rows]x2xf32>
+    %inv_view = buffer.view %x_stage[%origin] : buffer -> view<128x16xf32>
+    %stage_inv = index.cmp ult, %tid, %tile : index
+    scf.if %stage_inv {
+      %scale_row_raw = index.add %row_origin, %tid : index
+      %scale_row = index.assume %scale_row_raw [lt(%scale_row_raw, %rows)] : index
+      %inv_row = index.assume %tid [lt(%tid, %tile)] : index
+      %is_live = index.cmp ult, %scale_row, %active : index
+      %factor = view.load %scale_view[%scale_row, %c1] : view<[%rows]x2xf32> -> f32
+      %zero_f32 = scalar.constant 0.0 : f32
+      %inv = scf.select %is_live, %factor, %zero_f32 : f32
+      %packet = vector.splat %inv : vector<16xf32>
+      vector.store %packet, %inv_view[%inv_row, %c0] : vector<16xf32>, view<128x16xf32>
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %layout = encoding.layout.strided [%columns, %c1] : encoding<layout>
+    %start = index.madd %row_origin, %columns, %out_origin : index
+    %word = index.constant 4 : offset
+    %delta = index.scale %start, %word : index, offset -> offset
+    %out = buffer.view %y[%delta] : buffer -> view<128x64xf32, %layout>
+    template.apply<@llm.platform.projection.short_f16_store>(%layout, %inv_view, %out, %wr, %wc, %wc1, %a, %b) : (encoding<layout>, view<128x16xf32>, view<128x64xf32, %layout>, index, index, index, vector<8xf32>, vector<8xf32>)
+    template.apply<@llm.platform.projection.short_f16_store>(%layout, %inv_view, %out, %wr1, %wc, %wc1, %c, %d) : (encoding<layout>, view<128x16xf32>, view<128x64xf32, %layout>, index, index, index, vector<8xf32>, vector<8xf32>)
+  }
+  template.return
+}
+
+// Bind the codec in the kernel entry before materializing the shared panel.
+template.decl @llm.platform.projection.short_f16_launch(%tag: index, %P: index, %K: index, %N: index, %B: index, %count: buffer, %input: buffer, %scales: buffer, %weight: view<[%B]xi8>, %output: buffer)
+
+kernel.def target(@llm.platform.target.tuned_wave32) @llm.platform.projection.short_f16_panel_2(%m: index, %n: index) {
+  %one = index.constant 1 : index
+  %c64 = index.constant 64 : index
+  %threads = index.constant 256 : index
+  %x = index.div %n, %c64 : index
+  %tile = index.constant 128 : index
+  %y = index.div %m, %tile : index
+  kernel.launch.config workgroups(%x, %y, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%rows: index, %width: index, %columns: index, %count: buffer, %x: buffer, %scales: buffer, %w: buffer, %y: buffer) {
+  %tag = index.constant 2 : index
+  template.apply<@llm.platform.projection.short_f16_panel_body>(%rows, %width, %columns, %tag, %count, %x, %scales, %w, %y) : (index, index, index, index, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+template.def<@llm.platform.projection.short_f16_launch> @llm_short_f16_launch_2(%tag: index, %P: index, %K: index, %N: index, %B: index, %count: buffer, %input: buffer, %scales: buffer, %weight: view<[%B]xi8>, %output: buffer) where [eq(%tag, 2)] {
+  kernel.launch @llm.platform.projection.short_f16_panel_2[%P, %N](%P, %K, %N, %count, %input, %scales, %weight, %output) : [index, index](index, index, index, buffer, buffer, buffer, view<[%B]xi8>, buffer)
+  template.return
+}
+
+kernel.def target(@llm.platform.target.tuned_wave32) @llm.platform.projection.short_f16_panel_8(%m: index, %n: index) {
+  %one = index.constant 1 : index
+  %c64 = index.constant 64 : index
+  %threads = index.constant 256 : index
+  %x = index.div %n, %c64 : index
+  %tile = index.constant 128 : index
+  %y = index.div %m, %tile : index
+  kernel.launch.config workgroups(%x, %y, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%rows: index, %width: index, %columns: index, %count: buffer, %x: buffer, %scales: buffer, %w: buffer, %y: buffer) {
+  %tag = index.constant 8 : index
+  template.apply<@llm.platform.projection.short_f16_panel_body>(%rows, %width, %columns, %tag, %count, %x, %scales, %w, %y) : (index, index, index, index, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+template.def<@llm.platform.projection.short_f16_launch> @llm_short_f16_launch_8(%tag: index, %P: index, %K: index, %N: index, %B: index, %count: buffer, %input: buffer, %scales: buffer, %weight: view<[%B]xi8>, %output: buffer) where [eq(%tag, 8)] {
+  kernel.launch @llm.platform.projection.short_f16_panel_8[%P, %N](%P, %K, %N, %count, %input, %scales, %weight, %output) : [index, index](index, index, index, buffer, buffer, buffer, view<[%B]xi8>, buffer)
+  template.return
+}
+
+kernel.def target(@llm.platform.target.tuned_wave32) @llm.platform.projection.short_f16_panel_12(%m: index, %n: index) {
+  %one = index.constant 1 : index
+  %c64 = index.constant 64 : index
+  %threads = index.constant 256 : index
+  %x = index.div %n, %c64 : index
+  %tile = index.constant 128 : index
+  %y = index.div %m, %tile : index
+  kernel.launch.config workgroups(%x, %y, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%rows: index, %width: index, %columns: index, %count: buffer, %x: buffer, %scales: buffer, %w: buffer, %y: buffer) {
+  %tag = index.constant 12 : index
+  template.apply<@llm.platform.projection.short_f16_panel_body>(%rows, %width, %columns, %tag, %count, %x, %scales, %w, %y) : (index, index, index, index, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+template.def<@llm.platform.projection.short_f16_launch> @llm_short_f16_launch_12(%tag: index, %P: index, %K: index, %N: index, %B: index, %count: buffer, %input: buffer, %scales: buffer, %weight: view<[%B]xi8>, %output: buffer) where [eq(%tag, 12)] {
+  kernel.launch @llm.platform.projection.short_f16_panel_12[%P, %N](%P, %K, %N, %count, %input, %scales, %weight, %output) : [index, index](index, index, index, buffer, buffer, buffer, view<[%B]xi8>, buffer)
+  template.return
+}
+
+kernel.def target(@llm.platform.target.tuned_wave32) @llm.platform.projection.short_f16_panel_13(%m: index, %n: index) {
+  %one = index.constant 1 : index
+  %c64 = index.constant 64 : index
+  %threads = index.constant 256 : index
+  %x = index.div %n, %c64 : index
+  %tile = index.constant 128 : index
+  %y = index.div %m, %tile : index
+  kernel.launch.config workgroups(%x, %y, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%rows: index, %width: index, %columns: index, %count: buffer, %x: buffer, %scales: buffer, %w: buffer, %y: buffer) {
+  %tag = index.constant 13 : index
+  template.apply<@llm.platform.projection.short_f16_panel_body>(%rows, %width, %columns, %tag, %count, %x, %scales, %w, %y) : (index, index, index, index, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+template.def<@llm.platform.projection.short_f16_launch> @llm_short_f16_launch_13(%tag: index, %P: index, %K: index, %N: index, %B: index, %count: buffer, %input: buffer, %scales: buffer, %weight: view<[%B]xi8>, %output: buffer) where [eq(%tag, 13)] {
+  kernel.launch @llm.platform.projection.short_f16_panel_13[%P, %N](%P, %K, %N, %count, %input, %scales, %weight, %output) : [index, index](index, index, index, buffer, buffer, buffer, view<[%B]xi8>, buffer)
   template.return
 }

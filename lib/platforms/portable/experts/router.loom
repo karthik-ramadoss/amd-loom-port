@@ -1,0 +1,113 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+target.decl @llm.platform.target.wave32
+
+func.decl @llm.experts.active(%rows: index, %multiplier: index, %row: index, %count: buffer) -> (i1)
+
+func.decl @llm.routing.sigmoid_select(%tokens: index, %token: index, %experts: index, %topk: index, %scale: f32, %biased: i1, %lg: buffer, %bias: buffer, %ids: buffer, %wts: buffer)
+
+func.decl @llm.routing.clear_route_row(%tokens: index, %token: index, %topk: index, %ids: buffer, %wts: buffer)
+
+template.decl @llm.routing.select_softmax_topk(%tokens: index, %token: index, %cE: index, %topk: index, %lg: buffer, %bias: buffer, %corrected: i1, %ids: buffer, %wts: buffer)
+
+// Score rows across workgroups, then run the model's selection policy in
+// one group. A command boundary publishes every logit before selection.
+kernel.def target(@llm.platform.target.wave32) @llm.portable.experts.decode_scores(%X: index) {
+  %one = index.constant 1 : index
+  %four = index.constant 4 : index
+  %wave = target.subgroup.size : index
+  %threads = index.mul %wave, %four : index
+  %three = index.constant 3 : index
+  %rounded = index.add %X, %three : index
+  %groups = index.div %rounded, %four : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%D: index, %X: index, %count: buffer, %input: buffer, %router: buffer, %scores: buffer) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %four = index.constant 4 : index
+  %origin = index.constant 0 : offset
+  %row = kernel.subgroup.id : index
+  %group = kernel.workgroup.id<x> : index
+  %i = index.madd %group, %four, %row : index
+  %inside = index.cmp ult, %i, %X : index
+  %active = func.call @llm.experts.active(%one, %one, %zero, %count) : (index, index, index, buffer) -> (i1)
+  %run = scalar.andi %active, %inside : i1
+  scf.if %run {
+    %expert = index.assume %i [lt(%i, %X)] : index
+    %y = buffer.view %scores[%origin] : buffer -> view<[%X]xf32>
+    %x = buffer.view %input[%origin] : buffer -> view<[%D]xf32>
+    %w = buffer.view %router[%origin] : buffer -> view<[%X]x[%D]xf32>
+    %lane = kernel.subgroup.lane.id : index
+    %first = index.cmp eq, %lane, %zero : index
+    %wave = target.subgroup.size : index
+    %begin = index.mul %lane, %four : index
+    %step = index.mul %wave, %four : index
+    %last = index.sub %D, %four : index
+    %empty = vector.splatf 0.0 : vector<4xf32>
+    %z = scalar.constant 0.0 : f32
+    %partial = scf.for %k = [%begin to %D step %step](%sum = %empty : vector<4xf32>) -> (vector<4xf32>) {
+      %at = index.assume %k [le(%k, %last)] : index
+      %input = vector.load %x[%at] : view<[%D]xf32> -> vector<4xf32>
+      %weight = vector.load %w[%expert, %at] : view<[%X]x[%D]xf32> -> vector<4xf32>
+      %products = vector.mulf %weight, %input : vector<4xf32>
+      %next = vector.addf %sum, %products : vector<4xf32>
+      scf.yield %next : vector<4xf32>
+    }
+    %sum = vector.reduce<addf> %partial, %z : vector<4xf32>, f32
+    %logit = kernel.subgroup.reduce<addf> %sum : f32
+    scf.if %first {
+      view.store %logit, %y[%expert] : f32, view<[%X]xf32>
+    }
+  }
+  kernel.return
+}
+
+kernel.def target(@llm.platform.target.wave32) @llm.portable.experts.decode_select() {
+  %one = index.constant 1 : index
+  %eight = index.constant 8 : index
+  %wave = target.subgroup.size : index
+  %threads = index.mul %wave, %eight : index
+  kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%X: index, %T: index, %softmax: i1, %biased: i1, %count: buffer, %scores: buffer, %bias: buffer, %ids: buffer, %weights: buffer) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %active = func.call @llm.experts.active(%one, %one, %zero, %count) : (index, index, index, buffer) -> (i1)
+  scf.if %active {
+    scf.if %softmax {
+      template.apply<@llm.routing.select_softmax_topk>(%one, %zero, %X, %T, %scores, %bias, %biased, %ids, %weights) : (index, index, index, index, buffer, buffer, i1, buffer, buffer)
+    } else {
+      %scale = scalar.constant 1.0 : f32
+      func.call @llm.routing.sigmoid_select(%one, %zero, %X, %T, %scale, %biased, %scores, %bias, %ids, %weights) : (index, index, index, index, f32, i1, buffer, buffer, buffer, buffer)
+    }
+  } else {
+    func.call @llm.routing.clear_route_row(%one, %zero, %T, %ids, %weights) : (index, index, index, buffer, buffer)
+  }
+  kernel.return
+}
+
+template.decl @llm.ffn.route_softmax(%C: index, %D: index, %F: index, %X: index, %T: index, %count: buffer, %input: buffer, %router: view<[%X]x[%D]xf32>, %ids: buffer, %weights: buffer)
+
+template.def<@llm.ffn.route_softmax> priority(20) @llm_portable_route_softmax(%C: index, %D: index, %F: index, %X: index, %T: index, %count: buffer, %input: buffer, %router: view<[%X]x[%D]xf32>, %ids: buffer, %weights: buffer) where [eq(%C, 1), range(%D, 512, 8192), multiple_of(%D, 32), range(%X, 1, 256), range(%T, 1, 16), le(%T, %X)] {
+  %word = index.constant 4 : offset
+  %bytes = index.scale %X, %word : index, offset -> offset
+  %scores = buffer.alloca<global> align(16) %bytes : buffer
+  %yes = scalar.constant true : i1
+  %no = scalar.constant false : i1
+  kernel.launch @llm.portable.experts.decode_scores[%X](%D, %X, %count, %input, %router, %scores) : [index](index, index, buffer, buffer, view<[%X]x[%D]xf32>, buffer)
+  kernel.launch @llm.portable.experts.decode_select(%X, %T, %yes, %no, %count, %scores, %router, %ids, %weights) : (index, index, i1, i1, buffer, buffer, view<[%X]x[%D]xf32>, buffer, buffer)
+  template.return
+}
+
+template.decl @llm.routing.sigmoid_bias_top4(%C: index, %D: index, %X: index, %T: index, %count: view<3xi32>, %input: view<[%C]x[%D]xf32>, %router: view<[%X]x[%D]xf32>, %bias: view<[%X]xf32>, %ids: view<[%C]x[%T]xi32>, %weights: view<[%C]x[%T]xf32>)
+
+template.def<@llm.routing.sigmoid_bias_top4> priority(20) @llm_portable_route_sigmoid(%C: index, %D: index, %X: index, %T: index, %count: view<3xi32>, %input: view<[%C]x[%D]xf32>, %router: view<[%X]x[%D]xf32>, %bias: view<[%X]xf32>, %ids: view<[%C]x[%T]xi32>, %weights: view<[%C]x[%T]xf32>) where [eq(%C, 1), range(%D, 512, 8192), multiple_of(%D, 32), range(%X, 32, 256), multiple_of(%X, 32), range(%T, 4, 8), multiple_of(%T, 2)] {
+  %word = index.constant 4 : offset
+  %bytes = index.scale %X, %word : index, offset -> offset
+  %scores = buffer.alloca<global> align(16) %bytes : buffer
+  %yes = scalar.constant true : i1
+  %no = scalar.constant false : i1
+  kernel.launch @llm.portable.experts.decode_scores[%X](%D, %X, %count, %input, %router, %scores) : [index](index, index, view<3xi32>, view<[%C]x[%D]xf32>, view<[%X]x[%D]xf32>, buffer)
+  kernel.launch @llm.portable.experts.decode_select(%X, %T, %no, %yes, %count, %scores, %bias, %ids, %weights) : (index, index, i1, i1, view<3xi32>, buffer, view<[%X]xf32>, view<[%C]x[%T]xi32>, view<[%C]x[%T]xf32>)
+  template.return
+}

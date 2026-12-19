@@ -129,14 +129,28 @@ func.def public inline @llm.experts.mxfp4_decode_dot(%aligned: i1, %weight: buff
   %normal = scalar.andi %low_ok, %high_ok : i1
   %zero = scalar.constant 0.0 : f32
   %value = scf.if %normal -> (f32) {
-    %dot = vector.dotf<reassoc|contract> %codes, %input, %zero : vector<32xf32>, vector<32xf32>, f32
+    %dot = template.apply<@llm.experts.mxfp4_dot32>(%codes, %input, %zero) : (vector<32xf32>, vector<32xf32>, f32) -> (f32)
     %scaled = scalar.mulf %dot, %scale : f32
     scf.yield %scaled : f32
   } else {
     %scale_v = vector.splat %scale : vector<32xf32>
     %weights = vector.mulf %codes, %scale_v : vector<32xf32>
-    %dot = vector.dotf<reassoc|contract> %weights, %input, %zero : vector<32xf32>, vector<32xf32>, f32
+    %dot = template.apply<@llm.experts.mxfp4_dot32>(%weights, %input, %zero) : (vector<32xf32>, vector<32xf32>, f32) -> (f32)
     scf.yield %dot : f32
   }
   func.return %value : f32
+}
+
+template.decl @llm.experts.mxfp4_dot32(%lhs: vector<32xf32>, %rhs: vector<32xf32>, %init: f32) -> (f32)
+
+template.def<@llm.experts.mxfp4_dot32> device @llm_mxfp4_dot32(%lhs: vector<32xf32>, %rhs: vector<32xf32>, %init: f32) -> (f32) {
+  %dot = vector.dotf<reassoc|contract> %lhs, %rhs, %init : vector<32xf32>, vector<32xf32>, f32
+  template.return %dot : f32
+}
+
+template.decl @llm.experts.mxfp4_block_f32(%weight: buffer, %origin: offset) -> (vector<32xf32>)
+
+template.def<@llm.experts.mxfp4_block_f32> device @llm_mxfp4_block_f32(%weight: buffer, %origin: offset) -> (vector<32xf32>) {
+  %values = func.call @llm.experts.mxfp4_values(%weight, %origin) : (buffer, offset) -> (vector<32xf32>)
+  template.return %values : vector<32xf32>
 }

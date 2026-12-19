@@ -23,11 +23,12 @@ inline void Tensor(model::GgufCatalog &c, const std::string &name, uint64_t a,
   t.absolute_offset = 64 + c.tensors.size() * uint64_t(1 << 20);
   c.tensors.push_back(t);
 }
-inline model::GgufCatalog Catalog() {
+inline model::GgufCatalog Catalog(uint32_t layers = 6,
+                                  uint64_t vocabulary = 256) {
   model::GgufCatalog c;
   c.architecture = "gemma3";
   for (auto p : std::vector<std::pair<const char *, uint64_t>>{
-           {"block_count", 6},
+           {"block_count", layers},
            {"embedding_length", 1152},
            {"context_length", 32768},
            {"feed_forward_length", 6912},
@@ -35,14 +36,14 @@ inline model::GgufCatalog Catalog() {
            {"attention.head_count_kv", 1},
            {"attention.key_length", 256},
            {"attention.value_length", 256},
-           {"vocab_size", 256},
+           {"vocab_size", vocabulary},
            {"attention.sliding_window", 512}})
     Integer(c, p.first, p.second);
   Real(c, "attention.layer_norm_rms_epsilon", 1e-6);
   Real(c, "rope.freq_base", 1e6);
-  Tensor(c, "token_embd.weight", 1152, 256, 8);
+  Tensor(c, "token_embd.weight", 1152, vocabulary, 8);
   Tensor(c, "output_norm.weight", 1152, 1, 0);
-  for (int i = 0; i < 6; ++i) {
+  for (uint32_t i = 0; i < layers; ++i) {
     const auto p = "blk." + std::to_string(i) + ".";
     for (auto n : {"attn_norm.weight", "post_attention_norm.weight",
                    "ffn_norm.weight", "post_ffw_norm.weight"})

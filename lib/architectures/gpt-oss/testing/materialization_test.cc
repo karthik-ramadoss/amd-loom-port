@@ -135,8 +135,13 @@ TEST(GptOssMaterialization, FullRootConsumesBiasedAttentionAndExperts) {
         EXPECT_NE(weighted, std::string::npos);
       std::vector<const char *> small_route;
       if (rows == 1) {
-        small_route = {"llm.routing.softmax_selected_topk",
-                       "llm.experts.mxfp4_gate_up_decode",
+        EXPECT_NE(
+            text.find("kernel.launch @llm.routing.singleton_expert_logits["),
+            std::string::npos);
+        EXPECT_NE(
+            text.find("kernel.launch @llm.routing.singleton_select_logits("),
+            std::string::npos);
+        small_route = {"llm.experts.mxfp4_gate_up_decode",
                        "llm.experts.mxfp4_down_residual"};
       } else if (rows == 8) {
         small_route = {"llm.routing.softmax_selected_top4_pairs",

@@ -53,7 +53,7 @@ def command(
     return text
 
 
-def emit():
+def emit(*, m256=False):
     # Declarations come from maintained interfaces; expected execution remains
     # the separately retained exact row provider, not a captured candidate.
     packed = "template.decl @llm.projection.project_packed(%policy:index,%tag:index,%rows:index,%capacity:index,%K:index,%N:index,%B:index,%begin:index,%fixed:i32,%origin:offset,%count:buffer,%packed:buffer,%weight:view<[%B]xi8>,%output:buffer)"
@@ -65,6 +65,7 @@ def emit():
         "template.decl @llm.projection.pack_input(%P:index,%R:index,%C:index,%K:index,%begin:index,%fixed:i32,%origin:offset,%count:buffer,%input:buffer,%packed:buffer)\n",
         "kernel.decl @llm.projection.prepare_f32_prefix(%R:index,%K:index) launch(%R:index,%K:index,%count:buffer,%input:buffer,%output:buffer)\n",
     ]
+    max_elements = 256 * 1024 if m256 else 32768
     text.append("""kernel.def @q8_bulk_equal_bits(%length:index) {
   %threads=index.constant 256:index
   %one=index.constant 1:index
@@ -73,7 +74,7 @@ def emit():
   %groups=index.div %rounded,%threads:index
   kernel.launch.config workgroups(%groups,%one,%one) workgroup_size(%threads,%one,%one):index
 } launch(%length0:index,%lhs:buffer,%rhs:buffer,%flags:buffer) {
-  %length=index.assume %length0 [range(%length0,1,32768)]:index
+  %length=index.assume %length0 [range(%length0,1,MAX_ELEMENTS)]:index
   %group=kernel.workgroup.id<x>:index
   %lane=kernel.workitem.id<x>:index
   %threads=index.constant 256:index
@@ -94,7 +95,7 @@ def emit():
   }
   kernel.return
 }
-""")
+""".replace("MAX_ELEMENTS", str(max_elements)))
     cases = [
         (r, a, 256, 13, 0, -1, 0)
         for r, a in [
@@ -119,8 +120,12 @@ def emit():
         (17, 3, 256, 13, 0, 3, 0),
         (17, 3, 256, 13, 0, -1, 4),
     ]
-    for policy in (0, 1):
-        for tag in (12, 14):
+    if m256:
+        # Same physical tile with full and partial counts must select exactly
+        # one writer. Check all output bits and the surrounding guard bands.
+        cases = [(256, active, 512, 1024, 0, -1, 0) for active in (255, 256)]
+    for policy in (1,) if m256 else (0, 1):
+        for tag in (12,) if m256 else (12, 14):
             for rows, active, width, columns, begin, fixed, origin in cases:
                 name = (
                     f"q8_bulk_p{policy}_q{tag}_r{rows}_a"
@@ -283,4 +288,5 @@ def emit_benchmarks():
 
 
 if __name__ == "__main__":
-    Path(sys.argv[1]).write_text(emit() + emit_benchmarks())
+    m256 = "--m256" in sys.argv[2:]
+    Path(sys.argv[1]).write_text(emit(m256=m256) + ("" if m256 else emit_benchmarks()))

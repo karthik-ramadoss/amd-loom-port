@@ -1,5 +1,9 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
+template.decl @llm.platform.projection.gated_decode_plan(%rows: index, %K: index, %N: index, %gt: index, %ut: index, %GB: index, %UB: index) -> (i1, index, index)
+
+template.decl @llm.platform.projection.try_gated_decode(%rows: index, %K: index, %N: index, %gt: index, %ut: index, %GB: index, %UB: index, %activation: index, %cap: f32, %strict: i1, %count: buffer, %input: buffer, %gate: view<[%GB]xi8>, %up: view<[%UB]xi8>, %output: buffer) -> (i1)
+
 template.decl @llm.projection.pack_input(%policy: index, %launch_rows: index, %row_capacity: index, %input_width: index, %row_origin: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %input: buffer, %packed: buffer)
 
 template.decl @llm.projection.project_packed(%policy: index, %weight_tag: index, %launch_rows: index, %row_capacity: index, %input_width: index, %output_width: index, %weight_bytes: index, %row_origin: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %packed: buffer, %weight: view<[%weight_bytes]xi8>, %output: buffer)
@@ -204,11 +208,11 @@ kernel.decl @llm.decoder.residual(%rows: index, %width$171: index) launch(%width
 
 template.decl @loom_port.ffn.admit(%hidden: index, %ffn: index, %profile: index)
 
-template.def<@loom_port.ffn.admit> @loom_port_ffn_independent_admit(%hidden: index, %ffn: index, %profile: index) where [range(%hidden, 128, 32768), multiple_of(%hidden, 64), range(%ffn, 256, 32768), multiple_of(%ffn, 128), range(%profile, 0, 1)] {
+template.def<@loom_port.ffn.admit> @loom_port_ffn_shared_input_admit(%hidden: index, %ffn: index, %profile: index) where [range(%hidden, 128, 32768), multiple_of(%hidden, 64), range(%ffn, 256, 32768), multiple_of(%ffn, 128), eq(%profile, 1)] {
   template.return
 }
 
-template.def<@loom_port.ffn.admit> @loom_port_ffn_independent_admit_288(%hidden: index, %ffn: index, %profile: index) where [eq(%hidden, 288), eq(%ffn, 768), eq(%profile, 0)] {
+template.def<@loom_port.ffn.admit> @loom_port_ffn_independent_admit(%hidden: index, %ffn: index, %profile: index) where [range(%hidden, 128, 32768), multiple_of(%hidden, 32), range(%ffn, 256, 32768), multiple_of(%ffn, 128), eq(%profile, 0)] {
   template.return
 }
 
@@ -268,7 +272,13 @@ template.def<@loom_port.ffn.with_input> @loom_port_ffn_independent_with_input(%i
     template.apply<@loom_port.ffn.decode_rows>(%rows) : (index)
   }
   %retained = func.call pure @loom_port.ffn.retained_projection(%hidden, %ffn, %rows, %profile, %gate_tag, %up_tag, %down_tag, %gate_bytes, %up_bytes) : (index, index, index, index, index, index, index, index, index) -> (i1)
-  scf.if %retained {
+  %eligible, %gate_stride, %up_stride = template.apply<@llm.platform.projection.gated_decode_plan>(%rows, %hidden, %ffn, %gate_tag, %up_tag, %gate_bytes, %up_bytes) : (index, index, index, index, index, index, index) -> (i1, index, index)
+  %raw_input = index.cmp ule, %input_kind, %one : index
+  %portable_decode = scalar.andi %eligible, %raw_input : i1
+  %yes = scalar.constant true : i1
+  %unfused = scalar.xori %portable_decode, %yes : i1
+  %use_retained = scalar.andi %retained, %unfused : i1
+  scf.if %use_retained {
     template.apply<@loom_port.ffn.matched_input>(%input_kind, %input, %hidden, %ffn, %rows, %phase, %profile, %epsilon, %gate_tag, %down_tag, %gate_bytes, %up_bytes, %down_bytes, %residual, %count, %gamma, %gate, %up, %down) : (index, buffer, index, index, index, index, index, f32, index, index, index, index, index, buffer, buffer, view<[%hidden]xf32>, view<[%gate_bytes]xi8>, view<[%up_bytes]xi8>, view<[%down_bytes]xi8>)
   } else {
     %word = index.constant 4 : offset
@@ -287,8 +297,6 @@ template.def<@loom_port.ffn.with_input> @loom_port_ffn_independent_with_input(%i
     %hidden_bytes = index.scale %hidden_elements, %word : index, offset -> offset
     %ffn_elements = index.mul %physical_rows, %ffn : index
     %ffn_bytes = index.scale %ffn_elements, %word : index, offset -> offset
-    %gate_values = buffer.alloca<global> align(256) %ffn_bytes : buffer
-    %up_values = buffer.alloca<global> align(256) %ffn_bytes : buffer
     %activated = buffer.alloca<global> align(256) %ffn_bytes : buffer
     %projected = buffer.alloca<global> align(256) %hidden_bytes : buffer
     %original_input = index.constant 0 : index
@@ -300,13 +308,21 @@ template.def<@loom_port.ffn.with_input> @loom_port_ffn_independent_with_input(%i
       template.apply<@loom_port.ffn.normalize>(%hidden, %rows, %phase, %epsilon, %residual, %count, %gamma, %norm_storage) : (index, index, index, f32, buffer, buffer, view<[%hidden]xf32>, buffer)
       scf.yield %norm_storage : buffer
     }
-    scf.if %regular_pair {
-      %arithmetic = index.constant 1 : index
-      template.apply<@llm.projection.gated_dense>(%arithmetic, %rows, %hidden, %ffn, %gate_tag, %up_tag, %gate_bytes, %up_bytes, %count, %normalized, %gate, %up, %activated) : (index, index, index, index, index, index, index, index, buffer, buffer, view<[%gate_bytes]xi8>, view<[%up_bytes]xi8>, buffer)
+    scf.if %portable_decode {
+      %cap = scalar.constant 0.0 : f32
+      %strict = scalar.constant false : i1
+      %fused_gate_up = template.apply<@llm.platform.projection.try_gated_decode>(%rows, %hidden, %ffn, %gate_tag, %up_tag, %gate_bytes, %up_bytes, %zero, %cap, %strict, %count, %normalized, %gate, %up, %activated) : (index, index, index, index, index, index, index, index, f32, i1, buffer, buffer, view<[%gate_bytes]xi8>, view<[%up_bytes]xi8>, buffer) -> (i1)
     } else {
-      template.apply<@llm.projection.policy_rows>(%profile, %rows, %hidden, %ffn, %gate_tag, %gate_bytes, %count, %normalized, %gate, %gate_values) : (index, index, index, index, index, index, buffer, buffer, view<[%gate_bytes]xi8>, buffer)
-      template.apply<@llm.projection.policy_rows>(%profile, %rows, %hidden, %ffn, %up_tag, %up_bytes, %count, %normalized, %up, %up_values) : (index, index, index, index, index, index, buffer, buffer, view<[%up_bytes]xi8>, buffer)
-      kernel.launch @llm.projection.active_swiglu[%rows, %ffn](%rows, %ffn, %count, %gate_values, %up_values, %activated) : [index, index](index, index, buffer, buffer, buffer, buffer)
+      scf.if %regular_pair {
+        %arithmetic = index.constant 1 : index
+        template.apply<@llm.projection.gated_dense>(%arithmetic, %rows, %hidden, %ffn, %gate_tag, %up_tag, %gate_bytes, %up_bytes, %count, %normalized, %gate, %up, %activated) : (index, index, index, index, index, index, index, index, buffer, buffer, view<[%gate_bytes]xi8>, view<[%up_bytes]xi8>, buffer)
+      } else {
+        %gate_values = buffer.alloca<global> align(256) %ffn_bytes : buffer
+        %up_values = buffer.alloca<global> align(256) %ffn_bytes : buffer
+        template.apply<@llm.projection.policy_rows>(%profile, %rows, %hidden, %ffn, %gate_tag, %gate_bytes, %count, %normalized, %gate, %gate_values) : (index, index, index, index, index, index, buffer, buffer, view<[%gate_bytes]xi8>, buffer)
+        template.apply<@llm.projection.policy_rows>(%profile, %rows, %hidden, %ffn, %up_tag, %up_bytes, %count, %normalized, %up, %up_values) : (index, index, index, index, index, index, buffer, buffer, view<[%up_bytes]xi8>, buffer)
+        kernel.launch @llm.projection.active_swiglu[%rows, %ffn](%rows, %ffn, %count, %gate_values, %up_values, %activated) : [index, index](index, index, buffer, buffer, buffer, buffer)
+      }
     }
     template.apply<@llm.ffn.down_rows>(%profile, %phase, %rows, %ffn, %hidden, %down_tag, %down_bytes, %count, %activated, %down, %projected) : (index, index, index, index, index, index, index, buffer, buffer, view<[%down_bytes]xi8>, buffer)
     kernel.launch @llm.decoder.residual[%rows, %hidden](%hidden, %count, %projected, %residual) : [index, index](index, buffer, buffer, buffer)

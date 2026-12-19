@@ -13,14 +13,18 @@ template.decl @llm.embedding.ordinary_f32(%rows: index, %hidden: index, %vocabul
 
 template.decl @llm.output.last_greedy(%capacity: index, %begin: index, %origin: offset, %hidden: index, %vocab: index, %weight_bytes: index, %policy: index, %weight_tag: index, %input: buffer, %control: buffer, %gamma: view<[%hidden]xf32>, %weight: view<[%weight_bytes]xi8>, %token: buffer)
 
-command.def @loom_port.model.execute(%rows: index) launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %map: buffer, %cache: buffer, %input_ids: buffer, %selected_ids: buffer) {
+template.decl @loom_port.qwen.capture_features(%enabled: index, %tokens: index, %layer: index, %epoch: buffer, %residual: buffer)
+
+template.def<@loom_port.qwen.capture_features> @muse_glimmer_no_feature_capture(%enabled: index, %tokens: index, %layer: index, %epoch: buffer, %residual: buffer) where [eq(%enabled, 0)] {
+  template.return
+}
+
+command.def @muse_glimmer.model_body(%rows: index, %capture: index) launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %map: buffer, %cache: buffer, %input_ids: buffer, %count: buffer) {
   %phase = index.constant 0 : index
   %descriptor_origin = index.constant 12 : offset
   %zero = index.constant 0 : index
   %one = index.constant 1 : index
   %zero_offset = index.constant 0 : offset
-  %count_bytes = index.constant 12 : offset
-  %count = buffer.alloca<global> align(256) %count_bytes : buffer
   kernel.launch @llm.epoch.snapshot_count(%phase, %descriptor_origin, %epoch, %count) : (index, offset, buffer, buffer)
   %embedding_bytes = config.get @loom_port.model.embedding_weight_bytes : index
   %embedding = command.parameter %parameters, "token_embd.weight" : view<[%embedding_bytes]xi8>
@@ -37,8 +41,15 @@ command.def @loom_port.model.execute(%rows: index) launch(%parameters: buffer, %
   kernel.launch @muse_glimmer.embedding_norm[%rows, %embedding_width](%rows, %embedding_width, %epsilon, %count, %raw, %residual) : [index, index](index, index, f32, buffer, buffer, buffer)
   %layers = config.get @loom_port.model.layer_count : index
   scf.for %layer = [%zero to %layers step %one] unroll {
+    template.apply<@loom_port.qwen.capture_features>(%capture, %rows, %layer, %epoch, %residual) : (index, index, index, buffer, buffer)
     command.launch @loom_port.decoder.layer[%layer, %phase, %rows, %descriptor_origin](%parameters, %residual, %epoch, %map, %cache, %count) : [index, index, index, offset](buffer, buffer, buffer, buffer, buffer, buffer)
   }
+  command.return
+}
+
+command.def @muse_glimmer.output(%rows: index) launch(%parameters: buffer, %residual: buffer, %count: buffer, %selected_ids: buffer) {
+  %zero = index.constant 0 : index
+  %zero_offset = index.constant 0 : offset
   %hidden = config.get @loom_port.model.hidden_size : index
   %vocab = config.get @loom_port.model.vocabulary_size : index
   %output_bytes = config.get @loom_port.model.output_weight_bytes : index
@@ -55,6 +66,15 @@ command.def @loom_port.model.execute(%rows: index) launch(%parameters: buffer, %
   %head_tag = config.get @loom_port.model.output_tag : index
   %head_policy = func.call pure @loom_port.model.output_policy() : () -> (index)
   template.apply<@llm.output.last_greedy>(%rows, %zero, %zero_offset, %hidden, %vocab, %output_bytes, %head_policy, %head_tag, %residual, %count, %gamma, %weight, %selected_ids) : (index, index, offset, index, index, index, index, index, buffer, buffer, view<[%hidden]xf32>, view<[%output_bytes]xi8>, buffer)
+  command.return
+}
+
+command.def @loom_port.model.execute(%rows: index) launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %map: buffer, %cache: buffer, %input_ids: buffer, %selected_ids: buffer) {
+  %ordinary = index.constant 0 : index
+  %count_bytes = index.constant 12 : offset
+  %count = buffer.alloca<global> align(256) %count_bytes : buffer
+  command.launch @muse_glimmer.model_body[%rows, %ordinary](%parameters, %residual, %epoch, %map, %cache, %input_ids, %count) : [index, index](buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.launch @muse_glimmer.output[%rows](%parameters, %residual, %count, %selected_ids) : [index](buffer, buffer, buffer, buffer)
   command.return
 }
 

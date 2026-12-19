@@ -1,0 +1,462 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+target.decl @llm.platform.target.wave32
+
+config.decl @loom_port.model.token_capacity : %value: index where [range(%value, 1, 32768)]
+
+config.decl @qwen4exp.model.ssm_value_heads : index
+
+func.decl pure @llm.portable.recurrent.decode_bf16x4(%stored: vector<4xi16>) -> (vector<4xf32>)
+
+func.decl @llm.portable.recurrent.conv4_silu_bf16x4(%x0: vector<4xf32>, %x1: vector<4xf32>, %x2: vector<4xf32>, %x3: vector<4xf32>, %w0: vector<4xf32>, %w1: vector<4xf32>, %w2: vector<4xf32>, %w3: vector<4xf32>) -> (vector<4xi16>)
+
+func.decl readonly @llm.epoch.recurrent_span_count(%epoch: buffer) -> (index)
+
+func.decl @qwen4exp_span_state(%epoch: buffer, %rows: buffer, %span: index, %layer_origin: offset, %capacity: index) -> (index, index, i1, offset, offset)
+
+func.decl readonly @qwen4exp_prefix_state(%epoch: buffer, %rows: buffer, %span: index, %layer_origin: offset) -> (i1, offset)
+
+func.decl @llm.portable.recurrent.decode_bf16(%stored: i16) -> (f32)
+
+func.decl @llm.portable.recurrent.encode_bf16(%value: f32) -> (i16)
+
+kernel.def target(@llm.platform.target.wave32) @llm.portable.gdn_convolve(%active_spans: index) {
+  %value_heads = config.get @qwen4exp.model.ssm_value_heads : index
+  %query_key_heads = index.constant 32 : index
+  %heads = index.add %query_key_heads, %value_heads : index
+  %budget = index.constant 16 : index
+  %spans = index.min %active_spans, %budget : index
+  %threads = target.subgroup.size : index
+  %one = index.constant 1 : index
+  kernel.launch.config workgroups(%heads, %spans, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%capacity_arg: index, %packet: buffer, %origins: buffer, %layer_origin: offset, %input: buffer, %weight: buffer, %history: buffer, %convolved: buffer, %norm: buffer) {
+  %capacity = index.assume %capacity_arg [range(%capacity_arg, 1, 32768)] : index
+  %value_heads = config.get @qwen4exp.model.ssm_value_heads : index
+  %query_key_heads = index.constant 32 : index
+  %heads = index.add %query_key_heads, %value_heads : index
+  %head_width = index.constant 128 : index
+  %head_raw = kernel.workgroup.id<x> : index
+  %head = index.assume %head_raw [lt(%head_raw, %heads)] : index
+  %lane = kernel.workitem.id<x> : index
+  %width = index.mul %heads, %head_width : index
+  %four = index.constant 4 : index
+  %local = index.mul %lane, %four : index
+  %channel_raw = index.madd %head, %head_width, %local : index
+  %last_channel = index.sub %width, %four : index
+  %channel = index.assume %channel_raw [le(%channel_raw, %last_channel), multiple_of(%channel_raw, 4)] : index
+  %first_span = kernel.workgroup.id<y> : index
+  %span_stride = kernel.workgroup.count<y> : index
+  %spans = func.call readonly @llm.epoch.recurrent_span_count(%packet) : (buffer) -> (index)
+  %zero = index.constant 0 : offset
+  %zero_index = index.constant 0 : index
+  %one = index.constant 1 : index
+  %zero_word = vector.splati 0 : vector<4xi16>
+  %zero_f = scalar.constant 0.0 : f32
+  %epsilon = scalar.constant 9.9999999999999995e-07 : f32
+  %is_qk = index.cmp ult, %head, %query_key_heads : index
+  %leader = index.cmp eq, %lane, %zero_index : index
+  %weights = buffer.view %weight[%zero] : buffer -> view<[%width]x4xf32>
+  %qkv = buffer.view %input[%zero] : buffer -> view<[%capacity]x[%width]xi16>
+  %out = buffer.view %convolved[%zero] : buffer -> view<[%capacity]x[%width]xi16>
+  %norms = buffer.view %norm[%zero] : buffer -> view<[%capacity]x32xf32>
+  %empty = vector.splatf 0.0 : vector<4xf32>
+  %w0, %w1, %w2, %w3 = scf.for %i = [%zero_index to %four step %one](%a0 = %empty : vector<4xf32>, %a1 = %empty : vector<4xf32>, %a2 = %empty : vector<4xf32>, %a3 = %empty : vector<4xf32>) -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) unroll {
+    %c = index.add %channel, %i : index
+    %taps = vector.load %weights[%c, 0] : view<[%width]x4xf32> -> vector<4xf32>
+    %weight0 = vector.extract %taps[0] : vector<4xf32> -> f32
+    %next0 = vector.insert %weight0 into %a0[%i] : f32, vector<4xf32>
+    %weight1 = vector.extract %taps[1] : vector<4xf32> -> f32
+    %next1 = vector.insert %weight1 into %a1[%i] : f32, vector<4xf32>
+    %weight2 = vector.extract %taps[2] : vector<4xf32> -> f32
+    %next2 = vector.insert %weight2 into %a2[%i] : f32, vector<4xf32>
+    %weight3 = vector.extract %taps[3] : vector<4xf32> -> f32
+    %next3 = vector.insert %weight3 into %a3[%i] : f32, vector<4xf32>
+    scf.yield %next0, %next1, %next2, %next3 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
+  }
+  scf.for %span = [%first_span to %spans step %span_stride] {
+    %begin, %end, %fresh, %reader, %writer = func.call @qwen4exp_span_state(%packet, %origins, %span, %layer_origin, %capacity) : (buffer, buffer, index, offset, index) -> (index, index, i1, offset, offset)
+    %capture, %prefix = func.call readonly @qwen4exp_prefix_state(%packet, %origins, %span, %layer_origin) : (buffer, buffer, index, offset) -> (i1, offset)
+    %initial0, %initial1, %initial2 = scf.if %fresh -> (vector<4xi16>, vector<4xi16>, vector<4xi16>) {
+      scf.yield %zero_word, %zero_word, %zero_word : vector<4xi16>, vector<4xi16>, vector<4xi16>
+    } else {
+      %old = buffer.view %history[%reader] : buffer -> view<3x[%width]xi16>
+      %h0 = vector.load %old[0, %channel] : view<3x[%width]xi16> -> vector<4xi16>
+      %h1 = vector.load %old[1, %channel] : view<3x[%width]xi16> -> vector<4xi16>
+      %h2 = vector.load %old[2, %channel] : view<3x[%width]xi16> -> vector<4xi16>
+      scf.yield %h0, %h1, %h2 : vector<4xi16>, vector<4xi16>, vector<4xi16>
+    }
+    %final0, %final1, %final2 = scf.for %token_raw = [%begin to %end step %one](%history0 = %initial0 : vector<4xi16>, %history1 = %initial1 : vector<4xi16>, %history2 = %initial2 : vector<4xi16>) -> (vector<4xi16>, vector<4xi16>, vector<4xi16>) {
+      %token = index.assume %token_raw [lt(%token_raw, %capacity)] : index
+      %stored = vector.load %qkv[%token, %channel] : view<[%capacity]x[%width]xi16> -> vector<4xi16>
+      %x0 = func.call pure @llm.portable.recurrent.decode_bf16x4(%history0) : (vector<4xi16>) -> (vector<4xf32>)
+      %x1 = func.call pure @llm.portable.recurrent.decode_bf16x4(%history1) : (vector<4xi16>) -> (vector<4xf32>)
+      %x2 = func.call pure @llm.portable.recurrent.decode_bf16x4(%history2) : (vector<4xi16>) -> (vector<4xf32>)
+      %x3 = func.call pure @llm.portable.recurrent.decode_bf16x4(%stored) : (vector<4xi16>) -> (vector<4xf32>)
+      %packed = func.call @llm.portable.recurrent.conv4_silu_bf16x4(%x0, %x1, %x2, %x3, %w0, %w1, %w2, %w3) : (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> (vector<4xi16>)
+      vector.store %packed, %out[%token, %channel] : vector<4xi16>, view<[%capacity]x[%width]xi16>
+      scf.if %is_qk {
+        %value = func.call pure @llm.portable.recurrent.decode_bf16x4(%packed) : (vector<4xi16>) -> (vector<4xf32>)
+        %squares = vector.mulf %value, %value : vector<4xf32>
+        %sum = vector.reduce<addf> %squares, %zero_f : vector<4xf32>, f32
+        %length2 = kernel.subgroup.reduce<addf> %sum : f32
+        scf.if %leader {
+          %head_index = index.assume %head [lt(%head, %query_key_heads)] : index
+          %biased = scalar.addf %length2, %epsilon : f32
+          %inverse = scalar.rsqrtf<afn> %biased : f32
+          view.store %inverse, %norms[%token, %head_index] : f32, view<[%capacity]x32xf32>
+        }
+      }
+      %first_token = index.cmp eq, %token, %begin : index
+      %save = scalar.andi %capture, %first_token : i1
+      scf.if %save {
+        %saved = buffer.view %history[%prefix] : buffer -> view<3x[%width]xi16>
+        vector.store %history1, %saved[0, %channel] : vector<4xi16>, view<3x[%width]xi16>
+        vector.store %history2, %saved[1, %channel] : vector<4xi16>, view<3x[%width]xi16>
+        vector.store %stored, %saved[2, %channel] : vector<4xi16>, view<3x[%width]xi16>
+      }
+      scf.yield %history1, %history2, %stored : vector<4xi16>, vector<4xi16>, vector<4xi16>
+    }
+    %written = buffer.view %history[%writer] : buffer -> view<3x[%width]xi16>
+    vector.store %final0, %written[0, %channel] : vector<4xi16>, view<3x[%width]xi16>
+    vector.store %final1, %written[1, %channel] : vector<4xi16>, view<3x[%width]xi16>
+    vector.store %final2, %written[2, %channel] : vector<4xi16>, view<3x[%width]xi16>
+  }
+  kernel.return
+}
+
+// Use the same small-argument decay polynomial as the stock recurrence.
+func.def inline @llm.portable.gdn_decay(%log_decay: f32) -> (f32) {
+  %one = scalar.constant 1.0 : f32
+  %magnitude = scalar.absf %log_decay : f32
+  %radius = scalar.constant 0.0625 : f32
+  %near_zero = scalar.cmpf ole, %magnitude, %radius : f32
+  %decay = scf.if %near_zero -> (f32) {
+    %half = scalar.constant 0.5 : f32
+    %sixth = scalar.constant 0.16666666666666666 : f32
+    %twenty_fourth = scalar.constant 0.041666666666666664 : f32
+    %one_hundred_twentieth = scalar.constant 0.0083333333333333332 : f32
+    %m4 = scalar.mulf %log_decay, %one_hundred_twentieth : f32
+    %p4 = scalar.addf %m4, %twenty_fourth : f32
+    %m3 = scalar.mulf %log_decay, %p4 : f32
+    %p3 = scalar.addf %m3, %sixth : f32
+    %m2 = scalar.mulf %log_decay, %p3 : f32
+    %p2 = scalar.addf %m2, %half : f32
+    %m1 = scalar.mulf %log_decay, %p2 : f32
+    %p1 = scalar.addf %m1, %one : f32
+    %m0 = scalar.mulf %log_decay, %p1 : f32
+    %value = scalar.addf %m0, %one : f32
+    scf.yield %value : f32
+  } else {
+    %value = scalar.expf<afn> %log_decay : f32
+    scf.yield %value : f32
+  }
+  func.return %decay : f32
+}
+
+config.decl @qwen.model.gdn_head_size : index
+
+config.decl @qwen.model.gdn_key_heads : index
+
+config.decl @qwen.model.gdn_value_heads : index
+
+func.decl @qwen38_gdn_key_head_for_value_head(%value_head: index) -> (index)
+
+func.decl @qwen38_span_active(%epoch: buffer, %span: index) -> (i1)
+
+func.decl @qwen38_span_binding(%epoch: buffer, %span: index) -> (offset, index, index)
+
+func.decl @qwen38_row_gdn_binding(%epoch: buffer, %control_origin: offset, %rows: buffer, %row: index, %layer_origin: offset) -> (offset, offset, i1)
+
+func.def inline @llm.portable.gdn_load4(%packed: i1, %rows: index, %width: index, %token: index, %at: index, %input: buffer) -> (vector<4xf32>) {
+  %zero = index.constant 0 : offset
+  %value = scf.if %packed -> (vector<4xf32>) {
+    %data = buffer.view %input[%zero] : buffer -> view<[%rows]x[%width]xi16>
+    %bits = vector.load %data[%token, %at] : view<[%rows]x[%width]xi16> -> vector<4xi16>
+    %wide = vector.extui %bits : vector<4xi16> to vector<4xi32>
+    %shift = vector.splati 16 : vector<4xi32>
+    %high = vector.shli %wide, %shift : vector<4xi32>
+    %decoded = vector.bitcast %high : vector<4xi32> to vector<4xf32>
+    scf.yield %decoded : vector<4xf32>
+  } else {
+    %data = buffer.view %input[%zero] : buffer -> view<[%rows]x[%width]xf32>
+    %raw = vector.load %data[%token, %at] : view<[%rows]x[%width]xf32> -> vector<4xf32>
+    scf.yield %raw : vector<4xf32>
+  }
+  func.return %value : vector<4xf32>
+}
+
+func.def inline @llm.portable.gdn_dot4(%a: vector<4xf32>, %b: vector<4xf32>) -> (f32) {
+  %prod = vector.mulf %a, %b : vector<4xf32>
+  %zero = scalar.constant 0.0 : f32
+  %partial = vector.reduce<addf> %prod, %zero : vector<4xf32>, f32
+  %sum = kernel.subgroup.reduce<addf> %partial : f32
+  func.return %sum : f32
+}
+
+func.def inline @llm.portable.gdn_qk(%packed: i1, %fused: i1, %epsilon: f32, %in_head: i1, %rows: index, %width: index, %norm_width: index, %t: index, %qi0: index, %ki0: index, %q_norm: index, %k_norm: index, %q_scale: f32, %input: buffer, %norm_view: view<[%rows]x[%norm_width]xf32>) -> (vector<4xf32>, vector<4xf32>) {
+  %zero_v = vector.splatf 0.0 : vector<4xf32>
+  %qr, %kr = scf.if %in_head -> (vector<4xf32>, vector<4xf32>) {
+    %qi = index.assume %qi0 [lt(%qi0, %width), multiple_of(%qi0, 4)] : index
+    %ki = index.assume %ki0 [lt(%ki0, %width), multiple_of(%ki0, 4)] : index
+    %qv = func.call @llm.portable.gdn_load4(%packed, %rows, %width, %t, %qi, %input) : (i1, index, index, index, index, buffer) -> (vector<4xf32>)
+    %kv = func.call @llm.portable.gdn_load4(%packed, %rows, %width, %t, %ki, %input) : (i1, index, index, index, index, buffer) -> (vector<4xf32>)
+    scf.yield %qv, %kv : vector<4xf32>, vector<4xf32>
+  } else {
+    scf.yield %zero_v, %zero_v : vector<4xf32>, vector<4xf32>
+  }
+  %qn, %kn = scf.if %fused -> (f32, f32) {
+    %q2 = func.call @llm.portable.gdn_dot4(%qr, %qr) : (vector<4xf32>, vector<4xf32>) -> (f32)
+    %k2 = func.call @llm.portable.gdn_dot4(%kr, %kr) : (vector<4xf32>, vector<4xf32>) -> (f32)
+    %q_safe = scalar.maxnumf %q2, %epsilon : f32
+    %k_safe = scalar.maxnumf %k2, %epsilon : f32
+    %q_inv = scalar.rsqrtf<afn> %q_safe : f32
+    %k_inv = scalar.rsqrtf<afn> %k_safe : f32
+    scf.yield %q_inv, %k_inv : f32, f32
+  } else {
+    %qnidx = index.assume %q_norm [lt(%q_norm, %norm_width)] : index
+    %knidx = index.assume %k_norm [lt(%k_norm, %norm_width)] : index
+    %q_inv = view.load %norm_view[%t, %qnidx] : view<[%rows]x[%norm_width]xf32> -> f32
+    %k_inv = view.load %norm_view[%t, %knidx] : view<[%rows]x[%norm_width]xf32> -> f32
+    scf.yield %q_inv, %k_inv : f32, f32
+  }
+  %qf = scalar.mulf %qn, %q_scale : f32
+  %q4 = vector.splat %qf : vector<4xf32>
+  %k4 = vector.splat %kn : vector<4xf32>
+  %qv = vector.mulf %qr, %q4 : vector<4xf32>
+  %kv = vector.mulf %kr, %k4 : vector<4xf32>
+  func.return %qv, %kv : vector<4xf32>, vector<4xf32>
+}
+
+func.def inline @llm.portable.gdn_value(%packed: i1, %rows: index, %width: index, %t: index, %vi: index, %input: buffer) -> (f32) {
+  %first = index.constant 0 : offset
+  %value = scf.if %packed -> (f32) {
+    %x = buffer.view %input[%first] : buffer -> view<[%rows]x[%width]xi16>
+    %at = index.assume %vi [lt(%vi, %width)] : index
+    %bits = view.load %x[%t, %at] : view<[%rows]x[%width]xi16> -> i16
+    %v = func.call @llm.portable.recurrent.decode_bf16(%bits) : (i16) -> (f32)
+    scf.yield %v : f32
+  } else {
+    %x = buffer.view %input[%first] : buffer -> view<[%rows]x[%width]xf32>
+    %at = index.assume %vi [lt(%vi, %width)] : index
+    %v = view.load %x[%t, %at] : view<[%rows]x[%width]xf32> -> f32
+    scf.yield %v : f32
+  }
+  func.return %value : f32
+}
+
+func.def inline @llm.portable.gdn_coeff(%rows: index, %VH: index, %t: index, %head: index, %av: f32, %bv: f32, %alpha_view: view<[%rows]x[%VH]xf32>, %beta_view: view<[%rows]x[%VH]xf32>) -> (f32, f32) {
+  %at = view.load %alpha_view[%t, %head] : view<[%rows]x[%VH]xf32> -> f32
+  %bt = view.load %beta_view[%t, %head] : view<[%rows]x[%VH]xf32> -> f32
+  %biased = scalar.addf %at, %bv : f32
+  %positive = scalar.softplusf<afn> %biased : f32
+  %log_decay = scalar.mulf %av, %positive : f32
+  %decay = func.call @llm.portable.gdn_decay(%log_decay) : (f32) -> (f32)
+  %gate = scalar.logisticf<afn> %bt : f32
+  func.return %decay, %gate : f32, f32
+}
+
+func.def inline @llm.portable.gdn_output(%packed: i1, %rows: index, %v_width: index, %t: index, %vc: index, %value_out: f32, %output: buffer) {
+  %first = index.constant 0 : offset
+  scf.if %packed {
+    %out = buffer.view %output[%first] : buffer -> view<[%rows]x[%v_width]xi16>
+    %bits = func.call @llm.portable.recurrent.encode_bf16(%value_out) : (f32) -> (i16)
+    view.store %bits, %out[%t, %vc] : i16, view<[%rows]x[%v_width]xi16>
+  } else {
+    %out = buffer.view %output[%first] : buffer -> view<[%rows]x[%v_width]xf32>
+    view.store %value_out, %out[%t, %vc] : f32, view<[%rows]x[%v_width]xf32>
+  }
+  func.return
+}
+
+// Each subgroup owns one value column. Keep its four-key state packets
+// in registers across tokens, with subgroup reductions for the two dots.
+template.decl @llm.portable.gdn_scan(%packed: i1, %fused: i1, %epsilon: f32, %rows: index, %H: index, %KH: index, %VH: index, %head: index, %key_head: index, %begin: index, %end: index, %fresh: i1, %capture: i1, %reader: offset, %writer: offset, %prefix: offset, %input: buffer, %norm: buffer, %alpha: buffer, %beta: buffer, %a: buffer, %bias: buffer, %state: buffer, %output: buffer)
+
+template.def<@llm.portable.gdn_scan> device @llm_portable_gdn_scan(%packed: i1, %fused: i1, %epsilon: f32, %rows: index, %H: index, %KH: index, %VH: index, %head: index, %key_head: index, %begin: index, %end: index, %fresh: i1, %capture: i1, %reader: offset, %writer: offset, %prefix: offset, %input: buffer, %norm: buffer, %alpha: buffer, %beta: buffer, %a: buffer, %bias: buffer, %state: buffer, %output: buffer) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %four = index.constant 4 : index
+  %first = index.constant 0 : offset
+  %zero_v = vector.splatf 0.0 : vector<4xf32>
+  %lane = kernel.subgroup.lane.id : index
+  %wave_raw = kernel.subgroup.id : index
+  %wave = index.assume %wave_raw [range(%wave_raw, 0, 3)] : index
+  %thread_column = kernel.workgroup.id<y> : index
+  %column_raw = index.madd %thread_column, %four, %wave : index
+  %column = index.assume %column_raw [lt(%column_raw, %H)] : index
+  %leader = index.cmp eq, %lane, %zero : index
+  %d0 = index.mul %lane, %four : index
+  %d = index.assume %d0 [range(%d0, 0, 124), multiple_of(%d0, 4)] : index
+  %in_head = index.cmp ult, %d, %H : index
+  %qk_width = index.mul %KH, %H : index
+  %v_width = index.mul %VH, %H : index
+  %v_begin = index.mul %qk_width, %two : index
+  %width = index.add %v_begin, %v_width : index
+  %q_base = index.mul %key_head, %H : index
+  %k_base = index.add %qk_width, %q_base : index
+  %qi0 = index.add %q_base, %d : index
+  %ki0 = index.add %k_base, %d : index
+  %vc0 = index.madd %head, %H, %column : index
+  %vc = index.assume %vc0 [lt(%vc0, %v_width)] : index
+  %vi = index.add %v_begin, %vc : index
+  %norm_width = index.mul %KH, %two : index
+  %pair = index.mul %key_head, %two : index
+  %packed_k = index.add %key_head, %KH : index
+  %interleaved_k = index.add %pair, %one : index
+  %q_norm = scf.select %packed, %key_head, %pair : index
+  %k_norm = scf.select %packed, %packed_k, %interleaved_k : index
+  %norm_view = buffer.view %norm[%first] : buffer -> view<[%rows]x[%norm_width]xf32>
+  %alpha_view = buffer.view %alpha[%first] : buffer -> view<[%rows]x[%VH]xf32>
+  %beta_view = buffer.view %beta[%first] : buffer -> view<[%rows]x[%VH]xf32>
+  %a_view = buffer.view %a[%first] : buffer -> view<[%VH]xf32>
+  %bias_view = buffer.view %bias[%first] : buffer -> view<[%VH]xf32>
+  %av = view.load %a_view[%head] : view<[%VH]xf32> -> f32
+  %bv = view.load %bias_view[%head] : view<[%VH]xf32> -> f32
+  %H_float = index.cast %H : index to i32
+  %width_float = scalar.uitofp %H_float : i32 to f32
+  %q_scale = scalar.rsqrtf<afn> %width_float : f32
+  %read = buffer.view %state[%reader] : buffer -> view<[%VH]x[%H]x[%H]xf32>
+  %true = scalar.constant true : i1
+  %continue = scalar.xori %fresh, %true : i1
+  %load = scalar.andi %in_head, %continue : i1
+  %initial = scf.if %load -> (vector<4xf32>) {
+    %key = index.assume %d [lt(%d, %H)] : index
+    %old = vector.load %read[%head, %column, %key] : view<[%VH]x[%H]x[%H]xf32> -> vector<4xf32>
+    scf.yield %old : vector<4xf32>
+  } else {
+    scf.yield %zero_v : vector<4xf32>
+  }
+  %final = scf.for %token = [%begin to %end step %one](%prior = %initial : vector<4xf32>) -> (vector<4xf32>) {
+    %t = index.assume %token [range(%token, 0, 511), lt(%token, %rows)] : index
+    %qv, %kv = func.call @llm.portable.gdn_qk(%packed, %fused, %epsilon, %in_head, %rows, %width, %norm_width, %t, %qi0, %ki0, %q_norm, %k_norm, %q_scale, %input, %norm_view) : (i1, i1, f32, i1, index, index, index, index, index, index, index, index, f32, buffer, view<[%rows]x[%norm_width]xf32>) -> (vector<4xf32>, vector<4xf32>)
+    %decay, %gate = func.call @llm.portable.gdn_coeff(%rows, %VH, %t, %head, %av, %bv, %alpha_view, %beta_view) : (index, index, index, index, f32, f32, view<[%rows]x[%VH]xf32>, view<[%rows]x[%VH]xf32>) -> (f32, f32)
+    %g4 = vector.splat %decay : vector<4xf32>
+    %decayed = vector.mulf %prior, %g4 : vector<4xf32>
+    %prediction = func.call @llm.portable.gdn_dot4(%decayed, %kv) : (vector<4xf32>, vector<4xf32>) -> (f32)
+    %value = func.call @llm.portable.gdn_value(%packed, %rows, %width, %t, %vi, %input) : (i1, index, index, index, index, buffer) -> (f32)
+    %residual = scalar.subf %value, %prediction : f32
+    %delta = scalar.mulf %residual, %gate : f32
+    %d4 = vector.splat %delta : vector<4xf32>
+    %correction = vector.mulf %kv, %d4 : vector<4xf32>
+    %updated = vector.addf %decayed, %correction : vector<4xf32>
+    %value_out = func.call @llm.portable.gdn_dot4(%updated, %qv) : (vector<4xf32>, vector<4xf32>) -> (f32)
+    scf.if %leader {
+      func.call @llm.portable.gdn_output(%packed, %rows, %v_width, %t, %vc, %value_out, %output) : (i1, index, index, index, index, f32, buffer)
+    }
+    %first_token = index.cmp eq, %token, %begin : index
+    %prefix_live = scalar.andi %capture, %first_token : i1
+    %save = scalar.andi %prefix_live, %in_head : i1
+    scf.if %save {
+      %key = index.assume %d [lt(%d, %H)] : index
+      %snap = buffer.view %state[%prefix] : buffer -> view<[%VH]x[%H]x[%H]xf32>
+      vector.store %updated, %snap[%head, %column, %key] : vector<4xf32>, view<[%VH]x[%H]x[%H]xf32>
+    }
+    scf.yield %updated : vector<4xf32>
+  }
+  scf.if %in_head {
+    %key = index.assume %d [lt(%d, %H)] : index
+    %write = buffer.view %state[%writer] : buffer -> view<[%VH]x[%H]x[%H]xf32>
+    vector.store %final, %write[%head, %column, %key] : vector<4xf32>, view<[%VH]x[%H]x[%H]xf32>
+  }
+  template.return
+}
+
+kernel.def target(@llm.platform.target.wave32) @llm.portable.gdn_recur(%active_spans: index) {
+  %heads = config.get @qwen4exp.model.ssm_value_heads : index
+  %columns = index.constant 32 : index
+  %width = target.subgroup.size : index
+  %four = index.constant 4 : index
+  %threads = index.mul %width, %four : index
+  %one = index.constant 1 : index
+  kernel.launch.config workgroups(%heads, %columns, %active_spans) workgroup_size(%threads, %one, %one) : index
+} launch(%packet: buffer, %origins: buffer, %layer_origin: offset, %input: buffer, %norm: buffer, %alpha: buffer, %beta: buffer, %a: buffer, %bias: buffer, %state: buffer, %output: buffer) {
+  %capacity = config.get @loom_port.model.token_capacity : index
+  %heads = config.get @qwen4exp.model.ssm_value_heads : index
+  %head0 = kernel.workgroup.id<x> : index
+  %head = index.assume %head0 [lt(%head0, %heads)] : index
+  %span = kernel.workgroup.id<z> : index
+  %spans = func.call readonly @llm.epoch.recurrent_span_count(%packet) : (buffer) -> (index)
+  %active = index.cmp ult, %span, %spans : index
+  scf.if %active {
+    %H = index.constant 128 : index
+    %KH = index.constant 16 : index
+    %key_head = index.rem %head, %KH : index
+    %begin, %end, %fresh, %reader, %writer = func.call @qwen4exp_span_state(%packet, %origins, %span, %layer_origin, %capacity) : (buffer, buffer, index, offset, index) -> (index, index, i1, offset, offset)
+    %capture, %prefix = func.call readonly @qwen4exp_prefix_state(%packet, %origins, %span, %layer_origin) : (buffer, buffer, index, offset) -> (i1, offset)
+    %packed = scalar.constant true : i1
+    %fused = scalar.constant false : i1
+    %epsilon = scalar.constant 9.9999999999999995e-07 : f32
+    template.apply<@llm.portable.gdn_scan>(%packed, %fused, %epsilon, %capacity, %H, %KH, %heads, %head, %key_head, %begin, %end, %fresh, %capture, %reader, %writer, %prefix, %input, %norm, %alpha, %beta, %a, %bias, %state, %output) : (i1, i1, f32, index, index, index, index, index, index, index, index, i1, i1, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  }
+  kernel.return
+}
+
+kernel.def target(@llm.platform.target.wave32) @llm.portable.gdn_recur_f32(%active_spans: index) {
+  %H = config.get @qwen.model.gdn_head_size : index
+  %heads = config.get @qwen.model.gdn_value_heads : index
+  %width = target.subgroup.size : index
+  %four = index.constant 4 : index
+  %threads = index.mul %width, %four : index
+  %columns = index.div %H, %four : index
+  %one = index.constant 1 : index
+  kernel.launch.config workgroups(%heads, %columns, %active_spans) workgroup_size(%threads, %one, %one) : index
+} launch(%capacity: index, %epsilon: f32, %fused: i1, %packet: buffer, %origins: buffer, %layer_origin: offset, %input: buffer, %norm: buffer, %alpha: buffer, %beta: buffer, %a: buffer, %bias: buffer, %state: buffer, %output: buffer) {
+  %H = config.get @qwen.model.gdn_head_size : index
+  %heads = config.get @qwen.model.gdn_value_heads : index
+  %KH = config.get @qwen.model.gdn_key_heads : index
+  %head0 = kernel.workgroup.id<x> : index
+  %head = index.assume %head0 [lt(%head0, %heads)] : index
+  %span = kernel.workgroup.id<z> : index
+  %active = func.call @qwen38_span_active(%packet, %span) : (buffer, index) -> (i1)
+  scf.if %active {
+    %key_head = func.call @qwen38_gdn_key_head_for_value_head(%head) : (index) -> (index)
+    %control, %begin, %row = func.call @qwen38_span_binding(%packet, %span) : (buffer, index) -> (offset, index, index)
+    %reader0, %writer, %first = func.call @qwen38_row_gdn_binding(%packet, %control, %origins, %row, %layer_origin) : (buffer, offset, buffer, index, offset) -> (offset, offset, i1)
+    %reader = scf.select %first, %reader0, %writer : offset
+    %meta = buffer.assume.memory_space<constant> %packet : buffer
+    %descriptor = buffer.view %meta[%control] : buffer -> view<5xi32>
+    %count_word = view.load %descriptor[0] : view<5xi32> -> i32
+    %position = view.load %descriptor[1] : view<5xi32> -> i32
+    %zero32 = scalar.constant 0 : i32
+    %fresh = scalar.cmpi eq, %position, %zero32 : i32
+    %count0 = index.cast %count_word : i32 to index
+    %count = index.assume %count0 [range(%count0, 1, 512)] : index
+    %end0 = index.add %begin, %count : index
+    %end = index.assume %end0 [range(%end0, 1, %capacity)] : index
+    %prefix = index.constant 0 : offset
+    %no = scalar.constant false : i1
+    %eps2 = scalar.mulf %epsilon, %epsilon : f32
+    template.apply<@llm.portable.gdn_scan>(%no, %fused, %eps2, %capacity, %H, %KH, %heads, %head, %key_head, %begin, %end, %fresh, %no, %reader, %writer, %prefix, %input, %norm, %alpha, %beta, %a, %bias, %state, %output) : (i1, i1, f32, index, index, index, index, index, index, index, index, i1, i1, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  }
+  kernel.return
+}
+
+// Fused Q/K normalization is selected as a producer/consumer pair. Ordinary
+// chunk geometry and publication are unchanged in the shared convolution body.
+template.decl @qwen38.gdn_conv_prepare_tile_mode.body(%capacity: index, %tiled: i1, %skip_inverse: i1, %tile: index, %publish_history: i1, %head: index, %thread: index, %token_count_data: buffer, %l2_epsilon: f32, %qkv_input: buffer, %conv_weight: buffer, %conv_history: buffer, %qkv_silu: buffer, %qk_inverse_norm: buffer, %control_origin: offset, %token_begin: index, %history_origin: offset, %next_history_origin: offset)
+
+kernel.def target(@llm.platform.target.wave32) @llm.portable.gdn_convolve_f32_fused(%span_capacity: index) {
+  %heads = config.get @qwen.model.gdn_key_heads : index
+  %threads = index.constant 256 : index
+  %one = index.constant 1 : index
+  kernel.launch.config workgroups(%heads, %span_capacity, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%capacity: index, %epoch: buffer, %rows: buffer, %layer_origin: offset, %epsilon: f32, %qkv: buffer, %weight: buffer, %state: buffer, %output: buffer, %inverse_norm: buffer) {
+  %span = kernel.workgroup.id<y> : index
+  %active = func.call @qwen38_span_active(%epoch, %span) : (buffer, index) -> (i1)
+  scf.if %active {
+    %heads = config.get @qwen.model.gdn_key_heads : index
+    %head0 = kernel.workgroup.id<x> : index
+    %head = index.assume %head0 [lt(%head0, %heads)] : index
+    %thread = kernel.workitem.id<x> : index
+    %control, %begin, %row = func.call @qwen38_span_binding(%epoch, %span) : (buffer, index) -> (offset, index, index)
+    %anchor, %writer, %first = func.call @qwen38_row_gdn_binding(%epoch, %control, %rows, %row, %layer_origin) : (buffer, offset, buffer, index, offset) -> (offset, offset, i1)
+    %reader = scf.select %first, %anchor, %writer : offset
+    %tiled = scalar.constant false : i1
+    %yes = scalar.constant true : i1
+    %tile = index.constant 0 : index
+    template.apply<@qwen38.gdn_conv_prepare_tile_mode.body>(%capacity, %tiled, %yes, %tile, %yes, %head, %thread, %epoch, %epsilon, %qkv, %weight, %state, %output, %inverse_norm, %control, %begin, %reader, %writer) : (index, i1, i1, index, i1, index, index, buffer, f32, buffer, buffer, buffer, buffer, buffer, offset, index, offset, offset)
+  }
+  kernel.return
+}

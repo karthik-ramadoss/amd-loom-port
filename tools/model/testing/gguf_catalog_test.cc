@@ -93,12 +93,32 @@ TEST(GgufCatalog, UnknownEncodingReportsTensorNameAndType) {
             std::string::npos);
 }
 
+TEST(GgufCatalog, CatalogsI64TensorWithExactByteExtent) {
+  auto bytes = Fixture(1, 4, 1, true, false, 0, "", 0, "ids.", "llama", 27);
+  GgufCatalog catalog;
+  std::string error;
+  ASSERT_TRUE(Inspect(bytes, &catalog, &error)) << error;
+  ASSERT_EQ(catalog.tensors.size(), 1u);
+  EXPECT_EQ(catalog.tensors.front().storage_name, "i64");
+  EXPECT_EQ(catalog.tensors.front().byte_size, 32u);
+  bytes.pop_back();
+  EXPECT_FALSE(Inspect(bytes, &catalog, &error));
+}
+
+TEST(GgufCatalog, InvalidRankReportsTensorNameAndRank) {
+  GgufCatalog catalog;
+  std::string error;
+  EXPECT_FALSE(Inspect(Fixture(1, 4, 5), &catalog, &error));
+  EXPECT_NE(error.find("invalid GGUF tensor rank 5: test.weight.0"),
+            std::string::npos);
+}
+
 // Context fixtures share the ordinary wire writer and all payload checks.
 std::string SplitFixture(uint64_t part = 1, uint64_t parts = 2,
                          uint64_t total = 2, bool architecture = false,
                          const std::string &arch = "llama",
-                         bool duplicate_name = false,
-                         bool array_index = false) {
+                         bool duplicate_name = false, bool array_index = false,
+                         uint32_t file_type = 0) {
   std::string extra;
   for (const auto &entry : std::vector<std::pair<std::string, uint64_t>>{
            {"split.no", part},
@@ -113,8 +133,13 @@ std::string SplitFixture(uint64_t part = 1, uint64_t parts = 2,
     }
     Number(extra, entry.second, 8);
   }
+  if (file_type) {
+    String(extra, "general.file_type");
+    Number(extra, 4, 4);
+    Number(extra, file_type, 4);
+  }
   return Fixture(
-      1, 4, 2, architecture, false, 0, extra, 3,
+      1, 4, 2, architecture, false, 0, extra, file_type ? 4 : 3,
       "part" + std::to_string(duplicate_name ? 0 : part) + ".weight.", arch);
 }
 bool InspectSet(const std::vector<std::string> &bytes, GgufCatalogSet *out,
@@ -131,6 +156,23 @@ bool InspectSet(const std::vector<std::string> &bytes, GgufCatalogSet *out,
   }
   return ReadGgufCatalogSet(files, out, error);
 }
+TEST(GgufCatalog, MixedShardFileTypesKeepPrimaryAndPerMemberFacts) {
+  GgufCatalogSet out;
+  std::string error;
+  ASSERT_TRUE(
+      InspectSet({SplitFixture(0, 2, 2, true, "llama", false, false, 7),
+                  SplitFixture(1, 2, 2, true, "llama", false, false, 25)},
+                 &out, &error))
+      << error;
+  const auto *primary = FindMetadata(out.merged, "general.file_type");
+  const auto *secondary = FindMetadata(out.members[1], "general.file_type");
+  ASSERT_TRUE(primary && secondary);
+  EXPECT_EQ(primary->scalar, MetadataScalar(uint64_t{7}));
+  EXPECT_EQ(secondary->scalar, MetadataScalar(uint64_t{25}));
+  ASSERT_EQ(out.merged.tensors.size(), 2u);
+  EXPECT_EQ(out.merged.tensors[1].source_member, 1u);
+}
+
 TEST(GgufCatalog, CompleteTwoAndThreeMemberSetsKeepLocalRangesAndPrimaryText) {
   for (unsigned count : {2u, 3u}) {
     std::vector<std::string> bytes;
@@ -422,6 +464,66 @@ TEST(GgufCatalog, Nvfp4ExpertStorageRequiresComplete64ValueBlocks) {
   EXPECT_EQ(catalog.name, "preserved");
   EXPECT_FALSE(InspectSparse(TensorHeader(40, {2303, 2304, 128}), data + bytes,
                              &catalog, &error));
+}
+
+TEST(GgufCatalog, AgentionTrellisGeometryRequiresVendorMetadata) {
+  std::string metadata;
+  for (const auto &[key, value] :
+       std::vector<std::pair<const char *, const char *>>{
+           {"general.quantized_by", "Agention"},
+           {"prism.hadamard.transform", "normalized-sylvester-walsh-hadamard"},
+           {"prism.hadamard.axis", "input-last-dimension"}}) {
+    String(metadata, key);
+    Number(metadata, 8, 4);
+    String(metadata, value);
+  }
+  for (const auto &[key, value] :
+       std::vector<std::pair<const char *, uint32_t>>{
+           {"prism.hadamard.version", 1}, {"prism.hadamard.block_size", 128}}) {
+    String(metadata, key);
+    Number(metadata, 4, 4);
+    Number(metadata, value, 4);
+  }
+  constexpr uint64_t offset = uint64_t{1} << 32;
+  constexpr uint64_t bytes = 2 * 2 * 2 * 50;
+  auto header = Fixture(1, 256, 3, true, false, offset, metadata, 5, "expert.",
+                        "qwen4exp", 148);
+  // Fixture appends 32 payload bytes after its aligned header.
+  const uint64_t data = header.size() - 32;
+  header.resize(data);
+  GgufCatalog catalog;
+  std::string error;
+  ASSERT_TRUE(InspectSparse(header, data + offset + bytes, &catalog, &error))
+      << error;
+  ASSERT_EQ(catalog.tensors.size(), 1u);
+  EXPECT_EQ(catalog.tensors[0].storage_type, 148u);
+  EXPECT_EQ(catalog.tensors[0].storage_name, "tqp6");
+  EXPECT_EQ(catalog.tensors[0].byte_size, bytes);
+  EXPECT_EQ(catalog.tensors[0].absolute_offset, data + offset);
+  EXPECT_FALSE(
+      InspectSparse(header, data + offset + bytes - 1, &catalog, &error));
+  EXPECT_NE(error.find("tensor range exceeds file size"), std::string::npos);
+  const auto misaligned = Fixture(1, 192, 3, true, false, offset, metadata, 5,
+                                  "expert.", "qwen4exp", 148);
+  EXPECT_FALSE(
+      InspectSparse(misaligned, data + offset + bytes, &catalog, &error));
+  EXPECT_NE(error.find("not divisible by encoding block"), std::string::npos);
+  const auto unknown = TensorHeader(148, {256, 2, 2}, offset);
+  EXPECT_FALSE(InspectSparse(unknown, data + offset + bytes, &catalog, &error));
+  EXPECT_NE(error.find("GGML type 148"), std::string::npos);
+  EXPECT_EQ(catalog.tensors[0].byte_size, bytes);
+  for (const auto &[tag, block_bytes] :
+       std::vector<std::pair<uint32_t, uint64_t>>{{147, 42}, {149, 58}}) {
+    const auto pair = Fixture(1, 256, 3, true, false, offset, metadata, 5,
+                              "expert.", "qwen4exp", tag);
+    ASSERT_TRUE(
+        InspectSparse(pair, data + offset + 8 * block_bytes, &catalog, &error))
+        << error;
+    EXPECT_EQ(catalog.tensors[0].storage_type, tag);
+    EXPECT_EQ(catalog.tensors[0].byte_size, 8 * block_bytes);
+  }
+  uint64_t unsupported_size = 0;
+  EXPECT_FALSE(EncodedTensorByteSize(148, 256, 4, &unsupported_size));
 }
 
 TEST(GgufCatalog, RawBFloatStorageChecksExtentsWithoutHalfReinterpretation) {

@@ -385,7 +385,7 @@ def _control(entry):
     source += "func.def public inline @loom_port_serving_native_token(%token: i32, %terminal: i32) -> (i32) {\n  %mapped = func.call pure @llm.publication.map_effective_stops(%token, %terminal) : (i32, i32) -> (i32)\n  func.return %mapped : i32\n}\n"
     return source + _shape_control(entry)
 
-def ordinary_products(entry, assemblies = []):
+def ordinary_products(entry, assemblies = [], extra_prepare_srcs = []):
     """Generate only the existing ordinary shell; preserve authored model order."""
     if not entry.ordinary or native.package_name() != entry.owning_package:
         fail("ordinary products must be declared in their owning architecture package")
@@ -414,7 +414,7 @@ def ordinary_products(entry, assemblies = []):
     declarations = "//lib/serving:model_config.loom" if entry.runtime_pool_keys == ["loom_port.attention.pool_capacity"] else None
     loom_merge(name = "implementation", srcs = srcs, declarations = declarations)
     loom_merge(name = "implementation_text", srcs = srcs, declarations = declarations, testonly = True, output_format = "text")
-    loom_merge(name = "prepare_library", srcs = [":ordinary_prepare_source", "//lib/serving:ordinary_prepare.loom"])
+    loom_merge(name = "prepare_library", srcs = [":ordinary_prepare_source", "//lib/serving:ordinary_prepare.loom"] + extra_prepare_srcs)
     control_srcs = [":ordinary_control_source", "//lib/serving:fixed_epoch_abi.loom", "//lib/serving:ordinary_control.loom", "//lib/serving:ordinary_plan.loom"]
     control_srcs.append("//lib/kernels/publication:two_stops.loom")
     loom_merge(name = "execution", srcs = control_srcs)

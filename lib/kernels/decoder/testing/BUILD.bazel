@@ -407,7 +407,8 @@ genrule(
         "//lib/kernels/attention:descriptor.loom",
         "//lib/platforms/amdgpu/gfx11:targets.loom",
         "//lib/platforms/amdgpu/gfx11:wmma_abi",
-        "//lib/platforms/amdgpu/gfx11:attention_h128_implementation" + ("_text" if form == "text" else ""),
+        # The focused attention fixtures do not link the Llama command adapters.
+        "//lib/platforms/amdgpu/gfx11:attention_h128_shared_sources",
     ],
     output_format = form,
 ) for form in [

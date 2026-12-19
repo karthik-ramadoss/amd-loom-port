@@ -13,7 +13,7 @@ int main(int argc, char **argv) {
   if (!hrx::loom_port::testing::LoadAlternatingQwenFixture(&descriptor, nullptr,
                                                            &error) ||
       !hrx::loom_port::DeriveConfiguration(descriptor, "independent.gguf",
-                                           {3, 65}, &facts, &error)) {
+                                           {3, 128}, &facts, &error)) {
     std::cerr << error << '\n';
     return 1;
   }

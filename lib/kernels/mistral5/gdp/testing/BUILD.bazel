@@ -1,0 +1,91 @@
+# Copyright 2026 AMD ROCm™ Software
+# SPDX-License-Identifier: MIT
+load("@rules_python//python:defs.bzl", "py_test")
+load("//build_tools:loom_merge.bzl", "loom_merge")
+
+genrule(
+    name = "fixture",
+    testonly = True,
+    srcs = [
+        "goldens.py",
+        "//lib/programs/mistral5:gdp.loom",
+    ],
+    outs = ["checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location goldens.py) $(location //lib/programs/mistral5:gdp.loom) $@",
+)
+
+[loom_merge(
+    name = "checks_" + form,
+    testonly = True,
+    srcs = [
+        ":fixture",
+        "//lib/programs/mistral5:gdp_sources",
+    ],
+    output_format = form,
+) for form in [
+    "text",
+    "bc",
+]]
+
+_CASES = [
+    ":checks_text",
+    ":checks_bc",
+]
+
+_TESTER = "@hrx_system//loom/src/loom/tools/loom-test"
+
+py_test(
+    name = "scalar_test",
+    srcs = ["verify.py"],
+    args = ["cpu"] + ["$(rootpath %s)" % label for label in [_TESTER] + _CASES],
+    data = [_TESTER] + _CASES,
+    main = "verify.py",
+    target_compatible_with = select({
+        "@hrx_system//loom/config/arch:x86": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+_OFFLINE_TOOLS = [
+    "@hrx_system//loom/src/loom/tools/loom-link",
+    "@hrx_system//loom/src/loom/tools/loom-compile",
+    "//lib/loom_port:reflect_parameters",
+    "@@hrx++http_archive+spirv_tools//:spirv-val",
+    "@@hrx++http_archive+spirv_tools//:spirv-dis",
+]
+
+py_test(
+    name = "offline_test",
+    srcs = ["verify.py"],
+    args = ["offline"] + ["$(rootpath %s)" % label for label in _OFFLINE_TOOLS + _CASES],
+    data = _OFFLINE_TOOLS + _CASES,
+    main = "verify.py",
+    target_compatible_with = select({
+        "@hrx_system//loom/config/arch:spirv": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+genrule(
+    name = "convolution_fixture",
+    testonly = True,
+    srcs = [
+        "convolution_cases.py",
+        "goldens.py",
+    ],
+    outs = ["convolution_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location convolution_cases.py) $@",
+)
+
+[loom_merge(
+    name = "convolution_" + form,
+    testonly = True,
+    srcs = [
+        ":convolution_fixture",
+        "//lib/programs/mistral5:gdp_sources",
+    ],
+    output_format = form,
+) for form in [
+    "text",
+    "bc",
+]]

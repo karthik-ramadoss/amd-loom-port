@@ -103,7 +103,15 @@ def data(rows, width, columns, kind):
 
 
 def emit_case(
-    rows, width, columns, kind, cohort=None, capacity=None, rows2=False, wave_tile=False
+    rows,
+    width,
+    columns,
+    kind,
+    cohort=None,
+    capacity=None,
+    rows2=False,
+    wave_tile=False,
+    half_wave=False,
 ):
     name = f"q1_contract_r{rows}_k{width}_n{columns}_{kind}"
     capacity = rows if capacity is None else capacity
@@ -115,6 +123,9 @@ def emit_case(
     if rows2 or wave_tile:
         assert rows == capacity == 1
         name += "_wave_tile" if wave_tile else "_rows2"
+    if half_wave:
+        assert rows == capacity == 1
+        name += "_half_wave"
     if capacity > rows:
         # Undispatched packet rows are deliberately invalid activation data.
         # Outputs outside the launch extent must retain their initialized bits.
@@ -149,7 +160,9 @@ def emit_case(
  }}
 """)
     out.append(" func.return\n}\n")
-    if rows2 or wave_tile:
+    if half_wave:
+        launch = "kernel.launch @llm.gfx11.projection.q1_0_half_wave[%N](%K,%N,%packed,%weight,%output) : [index](index,index,buffer,buffer,buffer)"
+    elif rows2 or wave_tile:
         if wave_tile:
             suffix = "_wide" if wave_tile == 16 else ""
             launch = f"kernel.launch @llm.projection.q1_0_rows2_wave_tile{suffix}[%K,%N](%K,%N,%packed,%weight,%output) : [index,index](index,index,buffer,buffer,buffer)"
@@ -281,6 +294,12 @@ if __name__ == "__main__":
     kernel.decl @llm.projection.q1_0_rows2_wave_tile_wide(%K:index,%N:index) launch(%width:index,%columns:index,%packed:buffer,%weight:buffer,%output:buffer)
     kernel.decl @llm.projection.q1_0_cohort(%cohort:index,%R:index,%K:index,%N:index) launch(%cohort:index,%capacity:index,%rows:index,%width:index,%columns:index,%packed:buffer,%weight:buffer,%output:buffer)
     """
+    if len(sys.argv) == 3 and sys.argv[2] == "half-wave":
+        text += "kernel.decl @llm.gfx11.projection.q1_0_half_wave(%N:index) launch(%width:index,%columns:index,%packed:buffer,%weight:buffer,%output:buffer)\n"
+        for width, columns, kind in [(512, 512, "exact"), (640, 515, "general")]:
+            text += emit_case(1, width, columns, kind, half_wave=True)
+        Path(sys.argv[1]).write_text(text)
+        sys.exit(0)
     # Cover subgroup channel tails and the actual K-loop maximum before outputs exist.
     for shape in [
         (1, 128, 1, "exact"),

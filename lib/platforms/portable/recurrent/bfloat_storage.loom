@@ -1,0 +1,33 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+func.def public inline @llm.portable.recurrent.decode_bf16(%stored: i16) -> (f32) {
+  %wide = scalar.extui %stored : i16 to i32
+  %shift = scalar.constant 16 : i32
+  %bits = scalar.shli %wide, %shift : i32
+  %value = scalar.bitcast %bits : i32 to f32
+  func.return %value : f32
+}
+
+// BF16 round-to-nearest-even. Preserve the NaN classification even when all
+// of the input NaN's payload bits are below the BF16 truncation boundary.
+func.def public inline @llm.portable.recurrent.encode_bf16(%value: f32) -> (i16) {
+  %bits = scalar.bitcast %value : f32 to i32
+  %shift = scalar.constant 16 : i32
+  %one = scalar.constant 1 : i32
+  %bias = scalar.constant 32767 : i32
+  %absolute_mask = scalar.constant 2147483647 : i32
+  %infinity = scalar.constant 2139095040 : i32
+  %quiet_bit = scalar.constant 64 : i32
+  %high = scalar.shrui %bits, %shift : i32
+  %tie = scalar.andi %high, %one : i32
+  %rounded = scalar.addi %bits, %bias : i32
+  %even = scalar.addi %rounded, %tie : i32
+  %finite_result = scalar.shrui %even, %shift : i32
+  %absolute = scalar.andi %bits, %absolute_mask : i32
+  %nan = scalar.cmpi ugt, %absolute, %infinity : i32
+  %quiet_nan = scalar.ori %high, %quiet_bit : i32
+  %packed = scf.select %nan, %quiet_nan, %finite_result : i32
+  %stored = scalar.trunci %packed : i32 to i16
+  func.return %stored : i16
+}

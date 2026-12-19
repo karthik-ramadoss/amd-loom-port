@@ -1,0 +1,5 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+spirv.target<vulkan1_3> @llm.platform.target.wave32 {abi = hal_kernel, subgroup_size = 32}
+spirv.target<vulkan1_3> @llm.platform.target.greedy {abi = hal_kernel, subgroup_size = 32}

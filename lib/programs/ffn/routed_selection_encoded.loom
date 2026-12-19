@@ -5,6 +5,10 @@ kernel.decl @llm.routing.sigmoid_topk(%tokens: index, %experts: index, %width: i
 
 kernel.decl @llm.routing.sigmoid_topk_from_logits(%tokens: index, %experts: index, %topk: index) launch(%tokens_arg: index, %experts_arg: index, %topk_arg: index, %logits: buffer, %count: buffer, %ids: buffer, %wts: buffer)
 
+func.decl pure @llm.projection.raw_decode_eligible(%rows: index, %K: index, %N: index) -> (i1)
+
+kernel.decl @llm.projection.raw_decode_rows(%rows: index, %N: index) launch(%tag: index, %rows_arg: index, %K: index, %columns: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %input: buffer, %weight: buffer, %output: buffer)
+
 kernel.decl @llm.projection.bf16_rows_kernel(%rows: index) launch(%K: index, %N: index, %fixed: i32, %origin: offset, %count: buffer, %input: buffer, %weight: buffer, %output: buffer)
 
 template.decl @llm.routing.encoded_extent(%actual: index, %expected: index)
@@ -26,16 +30,16 @@ template.def<@llm.routing.sigmoid_top6_encoded> @llm_routing_sigmoid_top6_encode
   template.return
 }
 
-kernel.decl @llm.routing.sigmoid_pair_2048() launch(%top: index, %scale: f32, %biased: i1, %input: buffer, %router: buffer, %count: buffer, %bias: buffer, %ids: buffer, %weights: buffer)
+kernel.decl @llm.routing.sigmoid_prefill_pair() launch(%width: index, %experts: index, %top: index, %scale: f32, %biased: i1, %input: buffer, %router: buffer, %count: buffer, %bias: buffer, %ids: buffer, %weights: buffer)
 
-template.def<@llm.routing.sigmoid_top6_encoded> priority(10) @llm_routing_sigmoid_top6_encoded_f32_pair(%C: index, %D: index, %X: index, %T: index, %tag: index, %bytes: index, %count: view<3xi32>, %input: view<[%C]x[%D]xf32>, %router: view<[%bytes]xi8>, %ids: view<[%C]x[%T]xi32>, %weights: view<[%C]x[%T]xf32>) where [eq(%C, 512), eq(%D, 2048), eq(%X, 256), range(%T, 4, 8), multiple_of(%T, 2), eq(%tag, 0)] {
+template.def<@llm.routing.sigmoid_top6_encoded> priority(10) @llm_routing_sigmoid_top6_encoded_f32_pair(%C: index, %D: index, %X: index, %T: index, %tag: index, %bytes: index, %count: view<3xi32>, %input: view<[%C]x[%D]xf32>, %router: view<[%bytes]xi8>, %ids: view<[%C]x[%T]xi32>, %weights: view<[%C]x[%T]xf32>) where [eq(%C, 512), range(%D, 2048, 2304), multiple_of(%D, 256), range(%X, 64, 256), multiple_of(%X, 64), range(%T, 4, 8), multiple_of(%T, 2), eq(%tag, 0)] {
   %word_bytes = index.constant 4 : index
   %entries = index.mul %D, %X : index
   %extent = index.mul %entries, %word_bytes : index
   template.apply<@llm.routing.encoded_extent>(%bytes, %extent) : (index, index)
   %scale = scalar.constant 1.0 : f32
   %biased = scalar.constant false : i1
-  kernel.launch @llm.routing.sigmoid_pair_2048(%T, %scale, %biased, %input, %router, %count, %router, %ids, %weights) : (index, f32, i1, view<[%C]x[%D]xf32>, view<[%bytes]xi8>, view<3xi32>, view<[%bytes]xi8>, view<[%C]x[%T]xi32>, view<[%C]x[%T]xf32>)
+  kernel.launch @llm.routing.sigmoid_prefill_pair(%D, %X, %T, %scale, %biased, %input, %router, %count, %router, %ids, %weights) : (index, index, index, f32, i1, view<[%C]x[%D]xf32>, view<[%bytes]xi8>, view<3xi32>, view<[%bytes]xi8>, view<[%C]x[%T]xi32>, view<[%C]x[%T]xf32>)
   template.return
 }
 
@@ -50,7 +54,12 @@ template.def<@llm.routing.sigmoid_top6_encoded> @llm_routing_sigmoid_top6_encode
   %logits = buffer.alloca<global> align(256) %storage : buffer
   %dynamic = scalar.constant -1 : i32
   %origin = index.constant 0 : offset
-  kernel.launch @llm.projection.bf16_rows_kernel[%C](%D, %X, %dynamic, %origin, %count, %input, %router, %logits) : [index](index, index, i32, offset, view<3xi32>, view<[%C]x[%D]xf32>, view<[%bytes]xi8>, buffer)
+  %parallel = func.call pure @llm.projection.raw_decode_eligible(%C, %D, %X) : (index, index, index) -> (i1)
+  scf.if %parallel {
+    kernel.launch @llm.projection.raw_decode_rows[%C, %X](%tag, %C, %D, %X, %dynamic, %origin, %count, %input, %router, %logits) : [index, index](index, index, index, index, i32, offset, view<3xi32>, view<[%C]x[%D]xf32>, view<[%bytes]xi8>, buffer)
+  } else {
+    kernel.launch @llm.projection.bf16_rows_kernel[%C](%D, %X, %dynamic, %origin, %count, %input, %router, %logits) : [index](index, index, i32, offset, view<3xi32>, view<[%C]x[%D]xf32>, view<[%bytes]xi8>, buffer)
+  }
   kernel.launch @llm.routing.sigmoid_topk_from_logits[%C, %X, %T](%C, %X, %T, %logits, %count, %ids, %weights) : [index, index, index](index, index, index, buffer, view<3xi32>, view<[%C]x[%T]xi32>, view<[%C]x[%T]xf32>)
   template.return
 }

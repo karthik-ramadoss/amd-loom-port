@@ -87,7 +87,7 @@ config.decl @ggml.linear_q1_0_q8_1_x4.output_capacity : %value: index where [ran
 
 target.decl @llm.platform.target.wave32
 
-func.def inline @ggml_q1_0_sign_word(%code: i8, %bit_base: index) -> (vector<4xi8>) {
+func.def public inline @ggml_q1_0_sign_word(%code: i8, %bit_base: index) -> (vector<4xi8>) {
   %nibble_mask = scalar.constant 15 : i32
   %spread_multiplier = scalar.constant 2113665 : i32
   %byte_lsb_mask = scalar.constant 16843009 : i32
@@ -327,43 +327,15 @@ func.def pure inline @ggml_q1_0_qkv_schedule(%query_width: index, %kv_width: ind
   func.return %wide_q, %wide_kv, %overlap, %total : i1, i1, index, index
 }
 
-// Each workgroup stages one canonical activation packet row. Interleaving
-// query and KV waves lets them reuse it while retaining each matvec schedule.
-kernel.def target(@llm.platform.target.wave32) @llm.projection.q1_0_qkv_decode(%width: index, %query_width: index, %kv_width: index) {
-  %one = index.constant 1 : index
-  %waves_per_group = index.constant 8 : index
-  %tail = index.constant 7 : index
-  %threads = index.constant 256 : index
-  %wide_q, %wide_kv, %overlap, %waves = func.call pure @ggml_q1_0_qkv_schedule(%query_width, %kv_width) : (index, index) -> (i1, i1, index, index)
-  %rounded = index.add %waves, %tail : index
-  %groups = index.div %rounded, %waves_per_group : index
-  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%threads, %one, %one) : index
-} launch(%width0: index, %query_width0: index, %kv_width0: index, %input: buffer, %qw: buffer, %kw: buffer, %vw: buffer, %query: buffer, %key: buffer, %value: buffer) {
-  %width = index.assume %width0 [range(%width0, 128, 32768), multiple_of(%width0, 128)] : index
-  %query_width = index.assume %query_width0 [range(%query_width0, 1, 262144)] : index
-  %kv_width = index.assume %kv_width0 [range(%kv_width0, 1, 262144)] : index
-  %wide_q, %wide_kv, %overlap, %waves = func.call pure @ggml_q1_0_qkv_schedule(%query_width, %kv_width) : (index, index) -> (i1, i1, index, index)
+config.def @llm.platform.projection.q1_qkv_direct_load = 0 : index
+
+func.def inline @ggml_q1_0_qkv_project(%width: index, %query_width: index, %kv_width: index, %wide_q: i1, %wide_kv: i1, %overlap: index, %waves: index, %input: buffer, %qw: buffer, %kw: buffer, %vw: buffer, %query: buffer, %key: buffer, %value: buffer) {
   %zero = index.constant 0 : index
   %two = index.constant 2 : index
   %four = index.constant 4 : index
   %waves_per_group = index.constant 8 : index
-  %threads = index.constant 256 : index
   %block_width = index.constant 128 : index
-  %vector_bytes = index.constant 16 : offset
-  %origin = index.constant 0 : offset
   %blocks = index.div %width, %block_width : index
-  %vectors_per_packet = index.constant 9 : index
-  %vectors = index.mul %blocks, %vectors_per_packet : index
-  %thread = kernel.workitem.id<x> : index
-  %bytes = index.scale %vectors, %vector_bytes : index, offset -> offset
-  %storage = buffer.alloca<workgroup> align(16) %bytes : buffer
-  %source = buffer.view %input[%origin] : buffer -> view<[%vectors]x4xi32>
-  %staged = buffer.view %storage[%origin] : buffer -> view<[%vectors]x4xi32>
-  scf.for %i = [%thread to %vectors step %threads] {
-    %loaded = vector.load %source[%i, %zero] : view<[%vectors]x4xi32> -> vector<4xi32>
-    vector.store %loaded, %staged[%i, %zero] : vector<4xi32>, view<[%vectors]x4xi32>
-  }
-  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
   %group = kernel.workgroup.id<x> : index
   %wave = kernel.subgroup.id : index
   %start = index.mul %group, %waves_per_group : index
@@ -390,25 +362,69 @@ kernel.def target(@llm.platform.target.wave32) @llm.projection.q1_0_qkv_decode(%
       scf.if %wide_q {
         %first = index.mul %channel, %two : index
         %bounded = index.assume %first [lt(%first, %query_width)] : index
-        func.call @ggml_q1_0_project_row_pair(%width, %query_width, %bounded, %storage, %qw, %query) : (index, index, index, buffer, buffer, buffer)
+        func.call @ggml_q1_0_project_row_pair(%width, %query_width, %bounded, %input, %qw, %query) : (index, index, index, buffer, buffer, buffer)
       } else {
         %single = scalar.constant false : i1
-        %part, %unused = template.apply<@ggml.q1_0.grouped_rows>(%single, %groups, %qw, %qw, %row, %storage) : (i1, index, buffer, buffer, offset, buffer) -> (f32, f32)
+        %part, %unused = template.apply<@ggml.q1_0.grouped_rows>(%single, %groups, %qw, %qw, %row, %input) : (i1, index, buffer, buffer, offset, buffer) -> (f32, f32)
         func.call @ggml_q1_0_qkv_store(%part, %query_width, %channel, %query) : (f32, index, index, buffer)
       }
     } else {
       %k, %v = scf.if %wide_kv -> (f32, f32) {
         %lane = kernel.subgroup.lane.id : index
-        %key, %value = func.call @ggml_q1_0_q8_1_x4_rows2_lane(%width, %kw, %vw, %row, %row, %storage, %lane) : (index, buffer, buffer, offset, offset, buffer, index) -> (f32, f32)
+        %key, %value = func.call @ggml_q1_0_q8_1_x4_rows2_lane(%width, %kw, %vw, %row, %row, %input, %lane) : (index, buffer, buffer, offset, offset, buffer, index) -> (f32, f32)
         scf.yield %key, %value : f32, f32
       } else {
         %pair = scalar.constant true : i1
-        %key, %value = template.apply<@ggml.q1_0.grouped_rows>(%pair, %groups, %kw, %vw, %row, %storage) : (i1, index, buffer, buffer, offset, buffer) -> (f32, f32)
+        %key, %value = template.apply<@ggml.q1_0.grouped_rows>(%pair, %groups, %kw, %vw, %row, %input) : (i1, index, buffer, buffer, offset, buffer) -> (f32, f32)
         scf.yield %key, %value : f32, f32
       }
       func.call @ggml_q1_0_qkv_store(%k, %kv_width, %channel, %key) : (f32, index, index, buffer)
       func.call @ggml_q1_0_qkv_store(%v, %kv_width, %channel, %value) : (f32, index, index, buffer)
     }
+  }
+  func.return
+}
+
+// Each workgroup stages one canonical activation packet row. Interleaving
+// query and KV waves lets them reuse it while retaining each matvec schedule.
+kernel.def target(@llm.platform.target.wave32) @llm.projection.q1_0_qkv_decode(%width: index, %query_width: index, %kv_width: index) {
+  %one = index.constant 1 : index
+  %waves_per_group = index.constant 8 : index
+  %tail = index.constant 7 : index
+  %threads = index.constant 256 : index
+  %wide_q, %wide_kv, %overlap, %waves = func.call pure @ggml_q1_0_qkv_schedule(%query_width, %kv_width) : (index, index) -> (i1, i1, index, index)
+  %rounded = index.add %waves, %tail : index
+  %groups = index.div %rounded, %waves_per_group : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%width0: index, %query_width0: index, %kv_width0: index, %input: buffer, %qw: buffer, %kw: buffer, %vw: buffer, %query: buffer, %key: buffer, %value: buffer) {
+  %width = index.assume %width0 [range(%width0, 128, 32768), multiple_of(%width0, 128)] : index
+  %query_width = index.assume %query_width0 [range(%query_width0, 1, 262144)] : index
+  %kv_width = index.assume %kv_width0 [range(%kv_width0, 1, 262144)] : index
+  %wide_q, %wide_kv, %overlap, %waves = func.call pure @ggml_q1_0_qkv_schedule(%query_width, %kv_width) : (index, index) -> (i1, i1, index, index)
+  %policy = config.get @llm.platform.projection.q1_qkv_direct_load : index
+  %zero = index.constant 0 : index
+  %direct = index.cmp ne, %policy, %zero : index
+  scf.if %direct {
+    func.call @ggml_q1_0_qkv_project(%width, %query_width, %kv_width, %wide_q, %wide_kv, %overlap, %waves, %input, %qw, %kw, %vw, %query, %key, %value) : (index, index, index, i1, i1, index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  } else {
+    %threads = index.constant 256 : index
+    %block_width = index.constant 128 : index
+    %vector_bytes = index.constant 16 : offset
+    %origin = index.constant 0 : offset
+    %blocks = index.div %width, %block_width : index
+    %vectors_per_packet = index.constant 9 : index
+    %vectors = index.mul %blocks, %vectors_per_packet : index
+    %thread = kernel.workitem.id<x> : index
+    %bytes = index.scale %vectors, %vector_bytes : index, offset -> offset
+    %storage = buffer.alloca<workgroup> align(16) %bytes : buffer
+    %source = buffer.view %input[%origin] : buffer -> view<[%vectors]x4xi32>
+    %staged = buffer.view %storage[%origin] : buffer -> view<[%vectors]x4xi32>
+    scf.for %i = [%thread to %vectors step %threads] {
+      %loaded = vector.load %source[%i, %zero] : view<[%vectors]x4xi32> -> vector<4xi32>
+      vector.store %loaded, %staged[%i, %zero] : vector<4xi32>, view<[%vectors]x4xi32>
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    func.call @ggml_q1_0_qkv_project(%width, %query_width, %kv_width, %wide_q, %wide_kv, %overlap, %waves, %storage, %qw, %kw, %vw, %query, %key, %value) : (index, index, index, i1, i1, index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   }
   kernel.return
 }

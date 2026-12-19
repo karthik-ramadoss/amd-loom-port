@@ -20,7 +20,7 @@ kernel.def @gdn_verify_fixture() {
   %c1 = index.constant 1 : index
   kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%c1, %c1, %c1) : index
 } launch(%width_value: index, %epoch: buffer, %known: buffer, %accepted: buffer, %replay: buffer, %dependent: buffer, %rows: buffer, %ordinary_rows: buffer) {
-  %width = index.assume %width_value [range(%width_value, 4, 8)] : index
+  %width = index.assume %width_value [range(%width_value, 4, 16)] : index
   %origin = index.constant 0 : offset
   %descriptor_origin = index.constant 12 : offset
   %options_origin = index.constant 3596 : offset
@@ -239,6 +239,59 @@ check.case public @gdn_accepted_publication_width8 {
   kernel.launch @qwen38_gdn_recurrent_spans[%spans](%dependent, %ordinary_rows, %origin, %convolved, %norm, %alpha, %beta, %a, %bias, %reference, %dependent_reference_output) : [index](tensor<771xi32>, tensor<16x4xi64>, offset, tensor<128x10240xf32>, tensor<128x32xf32>, tensor<128x48xf32>, tensor<128x48xf32>, tensor<48xf32>, tensor<48xf32>, tensor<16x817152xf32>, tensor<128x6144xf32>)
   check.expect.bitwise actual(%state) expected(%reference) : tensor<16x817152xf32>
   check.expect.bitwise actual(%dependent_output) expected(%dependent_reference_output) : tensor<128x6144xf32>
+  check.return
+}
+
+check.case public @gdn_accepted_publication_width16 {
+  %width = check.literal value(16) : index
+  %spans = check.literal value(16) : index
+  %capacity = check.literal value(256) : index
+  %origin = check.literal value(0) : offset
+  %history = check.literal value(3145728) : offset
+  %epsilon = check.literal value(9.9999999999999995e-07) : f32
+  %epoch = check.generate.fill value(-99) : tensor<3594xi32>
+  %known = check.generate.fill value(-99) : tensor<771xi32>
+  %accepted = check.generate.fill value(-99) : tensor<771xi32>
+  %replay = check.generate.fill value(-99) : tensor<771xi32>
+  %dependent = check.generate.fill value(-99) : tensor<771xi32>
+  %rows = check.generate.fill value(0) : tensor<16x5xi64>
+  %ordinary_rows = check.generate.fill value(0) : tensor<16x4xi64>
+  %qkv = check.generate.iota offset(-0.5) step(3.814697265625e-06) : tensor<256x10240xf32>
+  %alpha = check.generate.iota offset(-0.10000000000000001) step(6.103515625e-05) : tensor<256x48xf32>
+  %beta = check.generate.iota offset(0.10000000000000001) step(6.103515625e-05) : tensor<256x48xf32>
+  %weight = check.generate.fill value(0.125) : tensor<40960xf32>
+  %a = check.generate.fill value(-1.0) : tensor<48xf32>
+  %bias = check.generate.fill value(0.0) : tensor<48xf32>
+  %state = check.generate.iota offset(-0.01) step(3.7252902984619141e-09) : tensor<16x817152xf32>
+  %reference = check.generate.iota offset(-0.01) step(3.7252902984619141e-09) : tensor<16x817152xf32>
+  %convolved = check.generate.fill value(-9.0) : tensor<256x10240xf32>
+  %norm = check.generate.fill value(-9.0) : tensor<256x32xf32>
+  %output = check.generate.fill value(-9.0) : tensor<256x6144xf32>
+  %dependent_output = check.generate.fill value(-9.0) : tensor<256x6144xf32>
+  %dependent_reference_output = check.generate.fill value(-9.0) : tensor<256x6144xf32>
+  %capture = check.generate.fill value(-9.0) : tensor<2646016xf32>
+  %captured_qkv = check.tensor.view %capture offset(0) : tensor<2646016xf32> -> tensor<256x10240xf32>
+  %captured_alpha = check.tensor.view %capture offset(10485760) : tensor<2646016xf32> -> tensor<256x48xf32>
+  %captured_beta = check.tensor.view %capture offset(10534912) : tensor<2646016xf32> -> tensor<256x48xf32>
+  kernel.launch @gdn_verify_fixture(%width, %epoch, %known, %accepted, %replay, %dependent, %rows, %ordinary_rows) : (index, tensor<3594xi32>, tensor<771xi32>, tensor<771xi32>, tensor<771xi32>, tensor<771xi32>, tensor<16x5xi64>, tensor<16x4xi64>)
+  kernel.launch @qwen38_gdn_conv_verify_spans[%spans](%epoch, %rows, %history, %epsilon, %qkv, %weight, %state, %convolved, %norm) : [index](tensor<3594xi32>, tensor<16x5xi64>, offset, f32, tensor<256x10240xf32>, tensor<40960xf32>, tensor<16x817152xf32>, tensor<256x10240xf32>, tensor<256x32xf32>)
+  kernel.launch @qwen38_gdn_recurrent_verify_spans[%spans](%epoch, %rows, %origin, %convolved, %norm, %alpha, %beta, %a, %bias, %state, %output) : [index](tensor<3594xi32>, tensor<16x5xi64>, offset, tensor<256x10240xf32>, tensor<256x32xf32>, tensor<256x48xf32>, tensor<256x48xf32>, tensor<48xf32>, tensor<48xf32>, tensor<16x817152xf32>, tensor<256x6144xf32>)
+  kernel.launch @qwen38_gdn_conv_spans[%spans](%known, %ordinary_rows, %history, %epsilon, %qkv, %weight, %reference, %convolved, %norm) : [index](tensor<771xi32>, tensor<16x4xi64>, offset, f32, tensor<256x10240xf32>, tensor<40960xf32>, tensor<16x817152xf32>, tensor<256x10240xf32>, tensor<256x32xf32>)
+  kernel.launch @qwen38_gdn_recurrent_spans[%spans](%known, %ordinary_rows, %origin, %convolved, %norm, %alpha, %beta, %a, %bias, %reference, %output) : [index](tensor<771xi32>, tensor<16x4xi64>, offset, tensor<256x10240xf32>, tensor<256x32xf32>, tensor<256x48xf32>, tensor<256x48xf32>, tensor<48xf32>, tensor<48xf32>, tensor<16x817152xf32>, tensor<256x6144xf32>)
+  kernel.launch @qwen38_gdn_capture_spans[%spans, %width](%capacity, %width, %epoch, %qkv, %alpha, %beta, %capture, %origin) : [index, index](index, index, tensor<3594xi32>, tensor<256x10240xf32>, tensor<256x48xf32>, tensor<256x48xf32>, tensor<2646016xf32>, offset)
+  kernel.launch @qwen38_gdn_conv_commit_spans[%spans](%replay, %rows, %history, %epsilon, %captured_qkv, %weight, %state, %convolved, %norm) : [index](tensor<771xi32>, tensor<16x5xi64>, offset, f32, tensor<256x10240xf32>, tensor<40960xf32>, tensor<16x817152xf32>, tensor<256x10240xf32>, tensor<256x32xf32>)
+  kernel.launch @qwen38_gdn_recurrent_commit_spans[%spans](%replay, %rows, %origin, %convolved, %norm, %captured_alpha, %captured_beta, %a, %bias, %state, %output) : [index](tensor<771xi32>, tensor<16x5xi64>, offset, tensor<256x10240xf32>, tensor<256x32xf32>, tensor<256x48xf32>, tensor<256x48xf32>, tensor<48xf32>, tensor<48xf32>, tensor<16x817152xf32>, tensor<256x6144xf32>)
+  kernel.launch @qwen38_gdn_conv_spans[%spans](%accepted, %ordinary_rows, %history, %epsilon, %qkv, %weight, %reference, %convolved, %norm) : [index](tensor<771xi32>, tensor<16x4xi64>, offset, f32, tensor<256x10240xf32>, tensor<40960xf32>, tensor<16x817152xf32>, tensor<256x10240xf32>, tensor<256x32xf32>)
+  kernel.launch @qwen38_gdn_recurrent_spans[%spans](%accepted, %ordinary_rows, %origin, %convolved, %norm, %alpha, %beta, %a, %bias, %reference, %output) : [index](tensor<771xi32>, tensor<16x4xi64>, offset, tensor<256x10240xf32>, tensor<256x32xf32>, tensor<256x48xf32>, tensor<256x48xf32>, tensor<48xf32>, tensor<48xf32>, tensor<16x817152xf32>, tensor<256x6144xf32>)
+  check.expect.bitwise actual(%state) expected(%reference) : tensor<16x817152xf32>
+  // One dependent ordinary token must observe the same committed recurrent
+  // state after a partial speculative acceptance and accepted-prefix replay.
+  kernel.launch @qwen38_gdn_conv_spans[%spans](%dependent, %ordinary_rows, %history, %epsilon, %qkv, %weight, %state, %convolved, %norm) : [index](tensor<771xi32>, tensor<16x4xi64>, offset, f32, tensor<256x10240xf32>, tensor<40960xf32>, tensor<16x817152xf32>, tensor<256x10240xf32>, tensor<256x32xf32>)
+  kernel.launch @qwen38_gdn_recurrent_spans[%spans](%dependent, %ordinary_rows, %origin, %convolved, %norm, %alpha, %beta, %a, %bias, %state, %dependent_output) : [index](tensor<771xi32>, tensor<16x4xi64>, offset, tensor<256x10240xf32>, tensor<256x32xf32>, tensor<256x48xf32>, tensor<256x48xf32>, tensor<48xf32>, tensor<48xf32>, tensor<16x817152xf32>, tensor<256x6144xf32>)
+  kernel.launch @qwen38_gdn_conv_spans[%spans](%dependent, %ordinary_rows, %history, %epsilon, %qkv, %weight, %reference, %convolved, %norm) : [index](tensor<771xi32>, tensor<16x4xi64>, offset, f32, tensor<256x10240xf32>, tensor<40960xf32>, tensor<16x817152xf32>, tensor<256x10240xf32>, tensor<256x32xf32>)
+  kernel.launch @qwen38_gdn_recurrent_spans[%spans](%dependent, %ordinary_rows, %origin, %convolved, %norm, %alpha, %beta, %a, %bias, %reference, %dependent_reference_output) : [index](tensor<771xi32>, tensor<16x4xi64>, offset, tensor<256x10240xf32>, tensor<256x32xf32>, tensor<256x48xf32>, tensor<256x48xf32>, tensor<48xf32>, tensor<48xf32>, tensor<16x817152xf32>, tensor<256x6144xf32>)
+  check.expect.bitwise actual(%state) expected(%reference) : tensor<16x817152xf32>
+  check.expect.bitwise actual(%dependent_output) expected(%dependent_reference_output) : tensor<256x6144xf32>
   check.return
 }
 

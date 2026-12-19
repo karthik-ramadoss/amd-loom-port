@@ -79,6 +79,13 @@ void EmitDecoderRootFacts(Producer &p, const model::ModelDescriptor &m,
     p.Index("loom_port.model.rms_norm_groups", m.rms_norm_groups);
   p.Index("loom_port.model.embedding_tag", embedding.storage_tag);
   p.Index("loom_port.model.embedding_weight_bytes", embedding.weight_bytes);
+  const double embedding_scale =
+      spec.sqrt_embedding
+          ? std::sqrt(double(m.embedding_width))
+          : (m.decoder_scales ? m.decoder_scales->embedding : 1.0);
+  p.Real("loom_port.model.embedding_scale", float(embedding_scale));
+  p.Index("loom_port.model.initial_embedding_norm_fusion",
+          !spec.layout.learned_positions && !spec.mixer.repeated_stack);
   const auto &head = *Role(m.globals, "output");
   p.Index("loom_port.model.output_weight_bytes", head.byte_size);
   const auto tag = head.storage_type;
@@ -243,6 +250,19 @@ bool EmitDecoderBaseFacts(Producer &p, const model::ModelDescriptor &m,
       p.Index("loom_port.kda.width", kda.width);
       p.Index("loom_port.kda.taps", kda.taps);
       p.Real("loom_port.kda.lower_bound", kda.lower_bound);
+    }
+    if (s.dflash && m.family == "muse-glimmer") {
+      // DFlash uses the Qwen transaction header, including 512 history IDs
+      // and a progress record, even when the target has no recurrent layers.
+      base = std::max(base, uint64_t(256 + 2048 + 256));
+      const auto V = m.vocabulary_size;
+      p.Index("qwen.model.hidden_capacity_bytes", s.token_capacity * E * 4);
+      p.Real("qwen.model.hidden_divisor", float(E));
+      p.Index("qwen.model.hidden_q8_row_bytes", E / 128 * 144);
+      p.Index("qwen.model.logits_row_bytes", V * 4);
+      p.Index("qwen.model.argmax_partial_row_bytes", ((V + 4095) / 4096) * 4);
+      p.Index("qwen.model.target_kv_planes", na * 2);
+      p.Index("qwen.model.kv_plane_token_bytes", KV * 2);
     }
     EmitDecoderStateFacts(p, m, s, layout, na, KV, base, historybase,
                           historybytes, 0, absorbed ? 1 : 2);
@@ -589,10 +609,10 @@ bool ValidateAndBindGlobals(Producer &p, const model::ModelDescriptor &m,
   if (spec.layout.vocabulary_bias)
     global_roles.insert("vocabulary_bias");
   if (spec.layout.learned_positions) {
-    if (!m.training_context || s.context_capacity > m.training_context ||
-        m.training_context > 262144)
-      return Fail(p.error,
-                  "context capacity exceeds the learned position table");
+    if (!m.training_context)
+      return Fail(
+          p.error,
+          "learned position table requires a positive training context");
     global_roles.insert("position_embedding");
     if (!p.Tensor(m.globals, "position_embedding", m.embedding_width,
                   m.training_context, {0}, {}, 2))
@@ -783,7 +803,8 @@ bool BindAbsorbedAttention(Producer &p, const model::ModelDescriptor &m,
   CanonicalProjectionFacts qa{}, q{}, kv{}, out{};
   const auto per_head = [&](const char *role, uint64_t input, uint64_t output) {
     return p.TensorShape(l.tensors, role, {input, output, H},
-                         {0, 1, 2, 3, 6, 7, 8, 12, 13, 14, 20, 30}, l.index);
+                         {0, 1, 2, 3, 6, 7, 8, 12, 13, 14, 17, 20, 30},
+                         l.index);
   };
   if ((r.query_rank &&
        (!p.CanonicalProjection(l.tensors, "query_a", E, r.query_rank, l.index,
@@ -894,6 +915,10 @@ void EmitDecoderLookupsAndScalars(Producer &p, const model::ModelDescriptor &m,
     // Shared command policy: legacy, fused bias, fused norm, or temperature.
     const bool sectioned =
         spec.mixer.sequential_text_mrope && m.rope.sections[0];
+    const uint64_t bias_mode = spec.rotary == model::DecoderRotary::kPlain &&
+                                       m.rope.scaling_kind == "yarn"
+                                   ? 13
+                                   : 1;
     const uint64_t mode = sectioned    ? (spec.attention.qkv_bias ? 1 : 12)
                           : asymmetric ? 11
                           : spec.mixer.optional_neox_frequencies      ? 0
@@ -905,7 +930,7 @@ void EmitDecoderLookupsAndScalars(Producer &p, const model::ModelDescriptor &m,
                           : temperature                     ? 3
                           : spec.attention.post_rotary_norm ? 6
                           : spec.attention.head_norm        ? 2
-                          : spec.attention.qkv_bias         ? 1
+                          : spec.attention.qkv_bias         ? bias_mode
                                                             : 0;
     p.Index("loom_port.model.qk_prep_mode", mode);
     p.Index("loom_port.model.rope_adjacent", adjacent);
@@ -1047,8 +1072,6 @@ void EmitDecoderLookupsAndScalars(Producer &p, const model::ModelDescriptor &m,
       p.Real("loom_port.model.rope_log_step_local",
              float(-2 * std::log(m.rope.base) / H));
   }
-  if (spec.sqrt_embedding)
-    p.Real("loom_port.model.embedding_scale", float(std::sqrt(double(E))));
   if (local_bases) {
     const double rope_base =
         layers.local_rope_base ? layers.local_rope_base : m.rope.base;
@@ -1180,8 +1203,9 @@ bool ValidateDecoderGeometryAndRope(const model::ModelDescriptor &m,
        m.rope.scaling_factor != 1) ||
       (!longrope && m.rope.scaling_kind != "none" &&
        m.rope.scaling_kind != "linear" && !yarn) ||
-      (yarn && (spec.rotary == model::DecoderRotary::kPlain || adjacent ||
-                (H == 64 && spec.attention.head_norm))) ||
+      (yarn && ((spec.rotary == model::DecoderRotary::kPlain &&
+                 !model::SupportsPlainDecoderYarn(spec, m)) ||
+                adjacent || (H == 64 && spec.attention.head_norm))) ||
       !PositiveF32(m.rms_epsilon) || !PositiveF32(m.rope.base) ||
       m.rope.base < 1)
     return Fail(error, "unsupported decoder geometry or rotary policy");
@@ -1193,8 +1217,7 @@ bool ValidateDecoderGeometryAndRope(const model::ModelDescriptor &m,
        !m.low_rank_attention->kv_rank ||
        m.low_rank_attention->kv_rank > 32768 ||
        m.low_rank_attention->kv_rank % 32 || m.rope.original_context != 32768 ||
-       m.rope.scaling_kind != "linear" || m.rope.longrope_amplitude != 1 ||
-       m.training_context != 32768))
+       m.rope.scaling_kind != "linear" || m.rope.longrope_amplitude != 1))
     return Fail(error,
                 "unsupported expanded low-rank scalar or operand geometry");
   if (absorbed) {
@@ -1206,8 +1229,7 @@ bool ValidateDecoderGeometryAndRope(const model::ModelDescriptor &m,
           m.vector_decay->taps < 2 || m.vector_decay->taps > 16 ||
           !std::isfinite(m.vector_decay->lower_bound) ||
           m.vector_decay->lower_bound >= 0 ||
-          (m.vector_decay->width * heads) % 32 || r.kv_rank % 4 ||
-          m.rope.scaling_kind == "yarn")) ||
+          (m.vector_decay->width * heads) % 32 || r.kv_rank % 4)) ||
         !r.kv_rank || m.value_head_width != r.kv_rank ||
         H != r.kv_rank + m.rope.width || H > 1024 || H % 32 ||
         m.rope.width > 256 || r.query_head_width <= m.rope.width ||
@@ -1714,6 +1736,11 @@ bool EmitDecoder(const model::ModelDescriptor &m, const std::string &asset,
   p.error = error;
   OrdinaryEmbeddingFacts embedding;
   CanonicalProjectionFacts output;
+  if (m.mistral5) {
+    if (!EmitMistral5Facts(p, m, s, *spec))
+      return false;
+    return FinishDecoderFacts(p, out, error);
+  }
   if (spec->mixer.repeated_loop) {
     if (!m.inkling2)
       return Fail(error, "Inkling requires its loop descriptor");

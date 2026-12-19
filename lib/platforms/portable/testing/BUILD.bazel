@@ -1,0 +1,368 @@
+# Copyright 2026 AMD ROCm™ Software
+# SPDX-License-Identifier: MIT
+
+load("@rules_python//python:defs.bzl", "py_library", "py_test")
+load("//build_tools:loom_merge.bzl", "loom_merge")
+
+package(default_visibility = ["//visibility:private"])
+
+py_library(
+    name = "offline_shards",
+    testonly = True,
+    srcs = ["offline_shards.py"],
+    visibility = [
+        "//lib/platforms/portable/attention/testing:__pkg__",
+        "//lib/platforms/portable/recurrent/testing:__pkg__",
+    ],
+)
+
+genrule(
+    name = "fixture",
+    testonly = True,
+    srcs = ["fixture.py"],
+    outs = ["q4k_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location fixture.py) $@",
+)
+
+_PROVIDERS = [
+    "//lib/platforms/portable:projection",
+    "//lib/programs/projection:packed",
+    "//lib/programs/projection:prepared_rows",
+    "//lib/programs/projection:matrix",
+    "//lib/kernels/decoder:qkv_bias.loom",
+    "//lib/kernels/elementwise:swiglu_launches.loom",
+    "//lib/kernels/elementwise:swiglu_row.loom",
+    "//lib/platforms/portable/projection:gated_decode.loom",
+    "//lib/platforms/portable/projection:qkv_decode.loom",
+    "//lib/platforms/portable/projection:small_batch.loom",
+    "//lib/platforms/portable/projection:vec_decode.loom",
+]
+
+_FIXTURES = [
+    ":fixture",
+    "//lib/platforms/portable/projection:fixture",
+]
+
+_QWEN4_ARITHMETIC = [
+    "qwen4_arithmetic.loom",
+    "//lib/kernels/elementwise:portable_arithmetic.loom",
+    "//lib/kernels/attention/qsa:rotary.loom",
+]
+
+_LOWBIT_FIXTURE = "//lib/programs/projection/testing/matrix:lowbit_decode_fixtures"
+
+_Q1_DECODE_SOURCES = "//lib/kernels/projection/testing/q1:decode_sources"
+
+_TOOLS = [
+    "@hrx_system//loom/src/loom/tools/loom-link",
+    "@hrx_system//loom/src/loom/tools/loom-compile",
+    "//lib/loom_port:reflect_parameters",
+]
+
+_AMD_TARGET = "//lib/platforms/portable/projection:amd_test_target.loom"
+
+_SPIRV_TARGETS = "//lib/platforms/spirv:targets"
+
+_SPIRV_VAL = "@@hrx++http_archive+spirv_tools//:spirv-val"
+
+_SPIRV_DIS = "@@hrx++http_archive+spirv_tools//:spirv-dis"
+
+py_test(
+    name = "offline_test",
+    srcs = ["offline_test.py"],
+    args = ["$(rootpath %s)" % label for label in _TOOLS + _FIXTURES + [_LOWBIT_FIXTURE] + _QWEN4_ARITHMETIC + _PROVIDERS + [_AMD_TARGET]] + [
+        "--q1",
+        "$(rootpaths %s)" % _Q1_DECODE_SOURCES,
+    ] + select({
+        "@hrx_system//loom/config/arch:spirv": [
+            "--spirv",
+            "$(rootpath %s)" % _SPIRV_TARGETS,
+            "$(rootpath %s)" % _SPIRV_VAL,
+            "$(rootpath %s)" % _SPIRV_DIS,
+        ],
+        "//conditions:default": [],
+    }),
+    data = _TOOLS + _FIXTURES + [
+        _LOWBIT_FIXTURE,
+        _Q1_DECODE_SOURCES,
+    ] + _QWEN4_ARITHMETIC + _PROVIDERS + [_AMD_TARGET] + select({
+        "@hrx_system//loom/config/arch:spirv": [
+            _SPIRV_TARGETS,
+            _SPIRV_VAL,
+            _SPIRV_DIS,
+        ],
+        "//conditions:default": [],
+    }),
+    shard_count = 3,
+    deps = [":offline_shards"],
+)
+
+_LOOM_TEST = "@hrx_system//loom/src/loom/tools/loom-test"
+
+# Strict root selection is covered above. The runtime suite must also preserve
+# the authored SOURCE input, so pass each merged input directly to loom-test.
+[
+    loom_merge(
+        name = prefix + representation,
+        testonly = True,
+        srcs = _FIXTURES + _PROVIDERS + [target],
+        output_format = representation,
+    )
+    for prefix, target in [
+        ("projection_checks_", _AMD_TARGET),
+        ("projection_vulkan_checks_", _SPIRV_TARGETS),
+    ]
+    for representation in [
+        "text",
+        "bc",
+    ]
+]
+
+py_test(
+    name = "bookend_offline_test",
+    size = "medium",
+    srcs = ["bookend_offline_test.py"],
+    args = [
+        "$(rootpath @hrx_system//loom/src/loom/tools/loom-link)",
+        "$(rootpath @hrx_system//loom/src/loom/tools/loom-compile)",
+        "$(rootpath //lib/loom_port:reflect_parameters)",
+        "$(rootpath @@hrx++http_archive+spirv_tools//:spirv-val)",
+        "$(rootpath @@hrx++http_archive+spirv_tools//:spirv-dis)",
+        "$(rootpath :bookend_amd_text)",
+        "$(rootpath :bookend_vulkan_text)",
+        "$(rootpath :wide_head_amd_text)",
+        "$(rootpath :wide_head_vulkan_text)",
+    ],
+    data = [
+        ":bookend_amd_text",
+        ":bookend_vulkan_text",
+        ":wide_head_amd_text",
+        ":wide_head_vulkan_text",
+        "//lib/loom_port:reflect_parameters",
+        "@@hrx++http_archive+spirv_tools//:spirv-dis",
+        "@@hrx++http_archive+spirv_tools//:spirv-val",
+        "@hrx_system//loom/src/loom/tools/loom-compile",
+        "@hrx_system//loom/src/loom/tools/loom-link",
+    ],
+)
+
+[
+    py_test(
+        name = "q4k_projection_" + representation + "_test_execute_amd_gpu_hardware_test",
+        srcs = ["//lib/platforms/portable/projection:gpu_checks.py"],
+        args = [
+            "$(rootpath %s)" % _LOOM_TEST,
+            "$(rootpath :projection_checks_%s)" % representation,
+        ],
+        data = [
+            _LOOM_TEST,
+            ":projection_checks_" + representation,
+        ],
+        main = "//lib/platforms/portable/projection:gpu_checks.py",
+        tags = [
+            "amdgpu",
+            "gpu",
+            "resources:gpu:1",
+        ],
+    )
+    for representation in [
+        "text",
+        "bc",
+    ]
+]
+
+exports_files(
+    ["model_facts.cc"],
+    visibility = ["//lib/loom_port:__pkg__"],
+)
+
+_MODEL_TOOLS = _TOOLS + [
+    "//lib/loom_port:portable_model_facts",
+    "@@hrx++http_archive+spirv_tools//:spirv-val",
+    "@@hrx++http_archive+spirv_tools//:spirv-dis",
+]
+
+_MODEL_PRODUCTS = [
+    "//lib/platforms/portable:dense",
+    "//lib/platforms/portable/attention:targets_amdgpu.loom",
+    _SPIRV_TARGETS,
+    "//lib/platforms/portable/recurrent:implementation",
+    "//lib/architectures/llama:implementation",
+    "//lib/architectures/gemma3:implementation",
+    "//lib/architectures/qwen3:implementation",
+    "//lib/architectures/qwen35:implementation",
+]
+
+_RDNA4_PRODUCTS = [
+    "//lib/platforms/amdgpu/gfx12:targets_gfx1201",
+    "//lib/platforms/amdgpu/gfx12:wmma_abi",
+]
+
+_FUSED_FIXTURES = [
+    "//lib/platforms/portable/attention/testing:fused_" + family + "_fixture"
+    for family in [
+        "llama",
+        "gemma3",
+        "qwen35",
+    ]
+]
+
+py_test(
+    name = "model_offline_test",
+    size = "medium",
+    srcs = ["model_offline_test.py"],
+    args = ["$(rootpath %s)" % label for label in _MODEL_TOOLS + _MODEL_PRODUCTS + _FUSED_FIXTURES + _RDNA4_PRODUCTS],
+    data = _MODEL_TOOLS + _MODEL_PRODUCTS + _FUSED_FIXTURES + _RDNA4_PRODUCTS + ["//lib/serving:export_products"],
+    shard_count = 3,
+    target_compatible_with = select({
+        "@hrx_system//loom/config/arch:spirv": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [":offline_shards"],
+)
+
+_GFX1100_TOOLS = _TOOLS[1:] + ["//lib/loom_port:portable_model_facts"]
+
+[py_test(
+    name = "gfx1100_" + model + "_offline_test",
+    size = "medium",
+    srcs = ["model_offline_test.py"],
+    args = ["--gfx1100"] + ["$(rootpath %s)" % label for label in _GFX1100_TOOLS] + [family],
+    data = _GFX1100_TOOLS + ["//lib/serving:export_products"],
+    main = "model_offline_test.py",
+    deps = [":offline_shards"],
+) for model, family in [
+    ("tinystories", "llama"),
+    ("qwen35", "qwen35"),
+    ("gemma3", "gemma3"),
+    ("qwen3_4b", "qwen3"),
+    ("qwen3_30b_a3b", "qwen3moe"),
+]]
+
+_SCORECARD_TOOLS = ["//tools/loom-port:loom-port"] + _TOOLS + [
+    _SPIRV_VAL,
+    "@@hrx++http_archive+spirv_tools//:spirv-dis",
+]
+
+py_test(
+    name = "scorecard_offline_test",
+    size = "medium",
+    srcs = [
+        "matrix_fixtures.py",
+        "model_offline_test.py",
+        "scorecard_offline_test.py",
+    ],
+    args = ["$(rootpath %s)" % label for label in _SCORECARD_TOOLS],
+    data = _SCORECARD_TOOLS,
+    shard_count = 8,
+    target_compatible_with = select({
+        "@hrx_system//loom/config/arch:spirv": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":offline_shards",
+        "//tools/bench:bringup",
+    ],
+)
+
+genrule(
+    name = "normalization_fixture",
+    testonly = True,
+    srcs = ["normalization_fixtures.py"],
+    outs = ["normalization_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location normalization_fixtures.py) $@",
+)
+
+genrule(
+    name = "bookend_fixture",
+    testonly = True,
+    srcs = ["bookend_fixtures.py"],
+    outs = ["bookend_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location bookend_fixtures.py) $@",
+)
+
+_BOOKEND_PROVIDERS = [
+    ":bookend_fixture",
+    "//lib/platforms/portable:bookends_testing",
+    "//lib/kernels/selection:greedy_argmax.loom",
+]
+
+[
+    loom_merge(
+        name = "bookend_" + backend + "_" + representation,
+        testonly = True,
+        srcs = _BOOKEND_PROVIDERS + [target],
+        output_format = representation,
+    )
+    for backend, target in [
+        ("amd", "//lib/platforms/amdgpu/gfx11:targets"),
+        ("vulkan", _SPIRV_TARGETS),
+    ]
+    for representation in [
+        "text",
+        "bc",
+    ]
+]
+
+[
+    loom_merge(
+        name = "normalization_vulkan_" + representation,
+        testonly = True,
+        srcs = [
+            ":normalization_fixture",
+            "//lib/kernels/epoch:active_rows.loom",
+            "//lib/kernels/normalization:pack_q8.loom",
+            "//lib/kernels/normalization:post_add_f32_singleton.loom",
+            "//lib/kernels/normalization:rmsnorm_row.loom",
+            "//lib/kernels/projection:qk_mmvq_compat.loom",
+            "//lib/kernels/projection:scaled_f16_policy.loom",
+            "//lib/kernels/quantization:q8_1_x4.loom",
+            "//lib/platforms/portable:normalization.loom",
+            _SPIRV_TARGETS,
+        ],
+        output_format = representation,
+    )
+    for representation in [
+        "text",
+        "bc",
+    ]
+]
+
+_WIDE_HEAD_PROVIDERS = [
+    "//lib/platforms/portable:dense",
+    "//lib/platforms/portable/projection:wide_head_fixture",
+    "//lib/programs/output:last_greedy.loom",
+    "//lib/programs/projection:packed",
+    "//lib/programs/projection:prepared_rows",
+    "//lib/programs/projection:matrix",
+    "//lib/kernels/selection:greedy_argmax.loom",
+]
+
+[
+    loom_merge(
+        name = "wide_head_" + backend + "_" + representation,
+        testonly = True,
+        srcs = _WIDE_HEAD_PROVIDERS + [target],
+        output_format = representation,
+        visibility = ["//tools/bench:__pkg__"],
+    )
+    for backend, target in [
+        ("amd", "//lib/platforms/amdgpu/gfx11:targets"),
+        ("vulkan", _SPIRV_TARGETS),
+    ]
+    for representation in [
+        "text",
+        "bc",
+    ]
+]
+
+[loom_merge(
+    name = "lowbit_vulkan_" + form,
+    testonly = True,
+    srcs = [_LOWBIT_FIXTURE] + _PROVIDERS + [_SPIRV_TARGETS],
+    output_format = form,
+    visibility = ["//tools/bench:__pkg__"],
+) for form in [
+    "text",
+    "bc",
+]]

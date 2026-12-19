@@ -73,7 +73,7 @@ func.def public inline @llm.routing.softmax_select(%tokens: index, %token: index
   func.return
 }
 
-func.def inline @llm.routing.softmax_selected_topk_body(%tokens_arg: index, %experts_arg: index, %width_arg: index, %topk_arg: index, %biased: i1, %x: buffer, %w: buffer, %count: buffer, %bias: buffer, %ids: buffer, %wts: buffer) {
+func.def public inline @llm.routing.softmax_selected_topk_body(%tokens_arg: index, %experts_arg: index, %width_arg: index, %topk_arg: index, %biased: i1, %x: buffer, %w: buffer, %count: buffer, %bias: buffer, %ids: buffer, %wts: buffer) {
   %tokens = index.assume %tokens_arg [range(%tokens_arg, 1, 512)] : index
   %row = kernel.workgroup.id<x> : index
   %token = index.assume %row [lt(%row, %tokens)] : index

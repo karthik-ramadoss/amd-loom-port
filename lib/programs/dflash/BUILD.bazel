@@ -5,6 +5,8 @@ load("//build_tools:loom_merge.bzl", "loom_merge")
 
 package(default_visibility = ["//visibility:public"])
 
+exports_files(["transaction.loom"])
+
 filegroup(
     name = "sources",
     srcs = [
@@ -12,6 +14,7 @@ filegroup(
         "draft.loom",
         "gdn.loom",
         "proposal.loom",
+        "transaction.loom",
         "//lib/kernels/dflash:sources",
     ],
 )

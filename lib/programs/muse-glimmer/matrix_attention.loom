@@ -19,6 +19,8 @@ template.decl @llm.projection.matrix_qkv(%capacity: index, %input_width: index, 
 
 kernel.decl @llm.decoder.residual(%rows: index, %width$30: index) launch(%width$31: index, %count: buffer, %source: buffer, %residual: buffer)
 
+config.decl @loom_port.model.post_epsilon : f32
+
 func.decl pure @loom_port.config.layer_attention(%layer: index) -> (index, index, index, index, index, index, index, index)
 
 kernel.decl @llm.decoder.publish_kv_h128(%rows: index, %heads: index) launch(%layer: index, %layers: index, %capacity: index, %pool: index, %cache_base: offset, %control_origin: offset, %map_origin: offset, %epoch: buffer, %map: buffer, %key: buffer, %value: buffer, %cache: buffer)
@@ -27,13 +29,19 @@ template.decl @llm.decoder.prepare_qkv(%layer: index, %rows: index, %control_ori
 
 template.decl @muse-glimmer.matrix_attention(%layer: index, %rows: index, %control_origin: offset, %hidden: index, %qwidth: index, %kv: index, %qh: index, %kh: index, %layers: index, %capacity: index, %pool: index, %cache_base: offset, %map_origin: offset, %rope_step: f32, %epsilon: f32, %scale: f32, %parameters: buffer, %normalized: buffer, %residual: buffer, %count: buffer, %epoch: buffer, %map: buffer, %cache: buffer)
 
-template.decl @llm.platform.projection.m256_enabled() -> (i1)
+template.decl @llm.platform.projection.try_q8_m256_qkvg(%rows: index, %hidden: index, %qwidth: index, %kv: index, %qt: index, %kt: index, %vt: index, %gt: index, %qb: index, %kb: index, %vb: index, %gb: index, %count: buffer, %normalized: buffer, %qw: view<[%qb]xi8>, %kw: view<[%kb]xi8>, %vw: view<[%vb]xi8>, %gw: view<[%gb]xi8>, %q: buffer, %k: buffer, %v: buffer, %gate: buffer) -> (i1)
 
-kernel.decl @llm.platform.q8_scaled_m256(%rows: index, %n: index) launch(%rows_arg: index, %k_arg: index, %n_arg: index, %x: buffer, %scales: buffer, %w: buffer, %y: buffer)
+template.decl @llm.platform.projection.try_q8_m256(%rows: index, %qwidth: index, %hidden: index, %ot: index, %ob: index, %count: buffer, %attended: buffer, %ow: view<[%ob]xi8>, %projected: buffer) -> (i1)
 
-func.decl pure @llm.projection.q8_scaled_m256_shape(%rows: index, %k: index, %n: index, %tag: index, %bytes: index) -> (i1)
+template.def<@llm.platform.projection.try_q8_m256_qkvg> @llm_projection_no_try_q8_m256_qkvg(%rows: index, %hidden: index, %qwidth: index, %kv: index, %qt: index, %kt: index, %vt: index, %gt: index, %qb: index, %kb: index, %vb: index, %gb: index, %count: buffer, %normalized: buffer, %qw: view<[%qb]xi8>, %kw: view<[%kb]xi8>, %vw: view<[%vb]xi8>, %gw: view<[%gb]xi8>, %q: buffer, %k: buffer, %v: buffer, %gate: buffer) -> (i1) {
+  %no = scalar.constant false : i1
+  template.return %no : i1
+}
 
-template.decl @llm.projection.prepare_matrix_m256_scaled_f16(%rows: index, %width: index, %count: buffer, %input: buffer) -> (buffer, buffer)
+template.def<@llm.platform.projection.try_q8_m256> @llm_projection_no_try_q8_m256(%rows: index, %qwidth: index, %hidden: index, %ot: index, %ob: index, %count: buffer, %attended: buffer, %ow: view<[%ob]xi8>, %projected: buffer) -> (i1) {
+  %no = scalar.constant false : i1
+  template.return %no : i1
+}
 
 template.def<@muse-glimmer.matrix_attention> @muse_glimmer_matrix_attention(%layer: index, %rows: index, %control_origin: offset, %hidden: index, %qwidth: index, %kv: index, %qh: index, %kh: index, %layers: index, %capacity: index, %pool: index, %cache_base: offset, %map_origin: offset, %rope_step: f32, %epsilon: f32, %scale: f32, %parameters: buffer, %normalized: buffer, %residual: buffer, %count: buffer, %epoch: buffer, %map: buffer, %cache: buffer) where [range(%rows, 1, 512)] {
   %word = index.constant 4 : offset
@@ -55,23 +63,8 @@ template.def<@muse-glimmer.matrix_attention> @muse_glimmer_matrix_attention(%lay
   %gw = command.parameter %parameters, "blk.{}.attn_gate.weight"[%layer] : view<[%gb]xi8>
   %gate = buffer.alloca<global> align(256) %q_bytes : buffer
   %sigmoid = buffer.alloca<global> align(256) %query_bytes : buffer
-  %m256 = template.apply<@llm.platform.projection.m256_enabled>() : () -> (i1)
-  %q_tile = func.call pure @llm.projection.q8_scaled_m256_shape(%rows, %hidden, %qwidth, %qt, %qb) : (index, index, index, index, index) -> (i1)
-  %g_tile = func.call pure @llm.projection.q8_scaled_m256_shape(%rows, %hidden, %qwidth, %gt, %gb) : (index, index, index, index, index) -> (i1)
-  %k_tile = func.call pure @llm.projection.q8_scaled_m256_shape(%rows, %hidden, %kv, %kt, %kb) : (index, index, index, index, index) -> (i1)
-  %v_tile = func.call pure @llm.projection.q8_scaled_m256_shape(%rows, %hidden, %kv, %vt, %vb) : (index, index, index, index, index) -> (i1)
-  %qg_tiles = scalar.andi %q_tile, %g_tile : i1
-  %kv_tiles = scalar.andi %k_tile, %v_tile : i1
-  %tiles = scalar.andi %qg_tiles, %kv_tiles : i1
-  %bulk = scalar.andi %tiles, %m256 : i1
+  %bulk = template.apply<@llm.platform.projection.try_q8_m256_qkvg>(%rows, %hidden, %qwidth, %kv, %qt, %kt, %vt, %gt, %qb, %kb, %vb, %gb, %count, %normalized, %qw, %kw, %vw, %gw, %q, %k, %v, %gate) : (index, index, index, index, index, index, index, index, index, index, index, index, buffer, buffer, view<[%qb]xi8>, view<[%kb]xi8>, view<[%vb]xi8>, view<[%gb]xi8>, buffer, buffer, buffer, buffer) -> (i1)
   scf.if %bulk {
-    %prepared, %scales = template.apply<@llm.projection.prepare_matrix_m256_scaled_f16>(%rows, %hidden, %count, %normalized) : (index, index, buffer, buffer) -> (buffer, buffer)
-    command.concurrent {
-      kernel.launch @llm.platform.q8_scaled_m256[%rows, %qwidth](%rows, %hidden, %qwidth, %prepared, %scales, %qw, %q) : [index, index](index, index, index, buffer, buffer, view<[%qb]xi8>, buffer)
-      kernel.launch @llm.platform.q8_scaled_m256[%rows, %kv](%rows, %hidden, %kv, %prepared, %scales, %kw, %k) : [index, index](index, index, index, buffer, buffer, view<[%kb]xi8>, buffer)
-      kernel.launch @llm.platform.q8_scaled_m256[%rows, %kv](%rows, %hidden, %kv, %prepared, %scales, %vw, %v) : [index, index](index, index, index, buffer, buffer, view<[%vb]xi8>, buffer)
-      kernel.launch @llm.platform.q8_scaled_m256[%rows, %qwidth](%rows, %hidden, %qwidth, %prepared, %scales, %gw, %gate) : [index, index](index, index, index, buffer, buffer, view<[%gb]xi8>, buffer)
-    }
     kernel.launch @muse_glimmer.sigmoid[%rows, %qwidth](%rows, %qwidth, %count, %gate, %sigmoid) : [index, index](index, index, buffer, buffer, buffer)
   } else {
     template.apply<@llm.projection.matrix>(%rows, %hidden, %qwidth, %gt, %gb, %count, %normalized, %gw, %gate) : (index, index, index, index, index, buffer, buffer, view<[%gb]xi8>, buffer)
@@ -84,12 +77,10 @@ template.def<@muse-glimmer.matrix_attention> @muse_glimmer_matrix_attention(%lay
   %head = index.constant 128 : index
   %window, %local = func.call pure @loom_port.config.layer_window(%layer) : (index) -> (index, index)
   template.apply<@llm.attention.decode_gated_rows>(%kind, %head, %rows, %qh, %kh, %layer, %layers, %capacity, %window, %pool, %scale, %cache_base, %control_origin, %map_origin, %epoch, %map, %query, %sigmoid, %cache, %attended) : (index, index, index, index, index, index, index, index, index, index, f32, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer)
-  %out_tile = func.call pure @llm.projection.q8_scaled_m256_shape(%rows, %qwidth, %hidden, %ot, %ob) : (index, index, index, index, index) -> (i1)
-  %out_bulk = scalar.andi %out_tile, %m256 : i1
-  scf.if %out_bulk {
-    %prepared, %scales = template.apply<@llm.projection.prepare_matrix_m256_scaled_f16>(%rows, %qwidth, %count, %attended) : (index, index, buffer, buffer) -> (buffer, buffer)
-    kernel.launch @llm.platform.q8_scaled_m256[%rows, %hidden](%rows, %qwidth, %hidden, %prepared, %scales, %ow, %projected) : [index, index](index, index, index, buffer, buffer, view<[%ob]xi8>, buffer)
-  } else {
+  %out_bulk = template.apply<@llm.platform.projection.try_q8_m256>(%rows, %qwidth, %hidden, %ot, %ob, %count, %attended, %ow, %projected) : (index, index, index, index, index, buffer, buffer, view<[%ob]xi8>, buffer) -> (i1)
+  %no = scalar.constant false : i1
+  %project_fallback = scalar.cmpi eq, %out_bulk, %no : i1
+  scf.if %project_fallback {
     template.apply<@llm.projection.matrix>(%rows, %qwidth, %hidden, %ot, %ob, %count, %attended, %ow, %projected) : (index, index, index, index, index, buffer, buffer, view<[%ob]xi8>, buffer)
   }
   %postgamma = command.parameter %parameters, "blk.{}.post_attention_norm.weight"[%layer] : view<[%hidden]xf32>

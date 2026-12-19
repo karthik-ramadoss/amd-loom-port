@@ -117,8 +117,8 @@ kernel.def target(@llm.platform.target.tuned_wave32) @llm.projection.f32_bulk_ro
 
 template.decl @llm.projection.f32_view_rows(%rows: index, %input_width: index, %output_width: index, %count: view<3xi32>, %input: view<[%rows]x[%input_width]xf32>, %weight: view<[%output_width]x[%input_width]xf32>, %output: buffer)
 
-// Specialize only the measured wide prefill shape.
-template.def<@llm.projection.f32_view_rows> priority(20) @llm_platform_f32_bulk_rows(%rows: index, %input_width: index, %output_width: index, %count: view<3xi32>, %input: view<[%rows]x[%input_width]xf32>, %weight: view<[%output_width]x[%input_width]xf32>, %output: buffer) where [eq(%rows, 512), eq(%input_width, 4096), eq(%output_width, 288)] {
+// The staged provider uses complete 8x32 output tiles and 64-wide K panels.
+template.def<@llm.projection.f32_view_rows> priority(20) @llm_platform_f32_bulk_rows(%rows: index, %input_width: index, %output_width: index, %count: view<3xi32>, %input: view<[%rows]x[%input_width]xf32>, %weight: view<[%output_width]x[%input_width]xf32>, %output: buffer) where [range(%rows, 128, 512), multiple_of(%rows, 8), range(%input_width, 64, 8192), multiple_of(%input_width, 64), range(%output_width, 32, 512), multiple_of(%output_width, 32)] {
   kernel.launch @llm.projection.f32_bulk_rows[%rows, %output_width](%rows, %input_width, %output_width, %count, %input, %weight, %output) : [index, index](index, index, index, view<3xi32>, view<[%rows]x[%input_width]xf32>, view<[%output_width]x[%input_width]xf32>, buffer)
   template.return
 }

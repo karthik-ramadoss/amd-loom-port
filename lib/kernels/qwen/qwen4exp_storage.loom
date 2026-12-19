@@ -1,5 +1,8 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
+
+func.decl pure @llm.arithmetic.vector_mul_add_32(%a: vector<32xf32>, %b: vector<32xf32>, %c: vector<32xf32>) -> (vector<32xf32>)
+
 func.decl @ggml_ultralow_row_values(%tag: index, %weight: buffer, %row_origin: offset, %group32: index) -> (vector<32xf32>)
 
 // Storage adapters for the existing BF16 endpoint kernels. Decode in F32 so
@@ -235,7 +238,7 @@ template.def<@qwen4exp.storage_bf16_partial> device @qwen4exp_storage_bf16_parti
     %x = vector.load %view[%bounded, %zero] : view<[%groups]x32xbf16> -> vector<32xbf16>
     %values = vector.extf %x : vector<32xbf16> to vector<32xf32>
     %weights = template.apply<@qwen4exp.storage_values32>(%tag, %weight, %weight_origin, %bounded) : (index, buffer, offset, index) -> (vector<32xf32>)
-    %next = vector.fmaf %values, %weights, %acc : vector<32xf32>
+    %next = func.call pure @llm.arithmetic.vector_mul_add_32(%values, %weights, %acc) : (vector<32xf32>, vector<32xf32>, vector<32xf32>) -> (vector<32xf32>)
     scf.yield %next : vector<32xf32>
   }
   %zero_f32 = scalar.constant 0.0 : f32

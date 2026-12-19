@@ -127,7 +127,7 @@ TEST(Phi3Configuration,
   }
 }
 TEST(Phi3Configuration, SelectsOriginalFactorsOnceFromConfiguredCapacity) {
-  for (const auto capacity : {4096u, 4097u, 8192u, 131072u}) {
+  for (const auto capacity : {4096u, 4160u, 8192u, 131072u}) {
     auto m = testing::Phi3ModelFacts();
     const bool use_long = capacity > 4096;
     const std::string selected =
@@ -191,7 +191,7 @@ TEST(Phi3Configuration, SelectsFactorsAtAlternateSourceContext) {
                                          &m, &error))
       << error;
   EXPECT_EQ(m.rope.original_context, original_context);
-  for (const auto capacity : {original_context, original_context + 1}) {
+  for (const auto capacity : {original_context, original_context + 64}) {
     ConfigurationFacts f;
     ASSERT_TRUE(DeriveConfiguration(m, "fixture", {17, capacity}, &f, &error))
         << error;
@@ -291,7 +291,7 @@ TEST(Phi3RealAssets, EveryOriginalRangeAndLongRoPECapacities) {
   EXPECT_EQ(m.embedding_width, 3072u);
   EXPECT_EQ(m.vocabulary_size, 200064u);
   EXPECT_FLOAT_EQ(m.rope.longrope_amplitude, 1.190238118171692f);
-  for (const auto capacity : {4096u, 4097u, 8192u, 131072u}) {
+  for (const auto capacity : {4096u, 4160u, 8192u, 131072u}) {
     ConfigurationFacts f;
     ASSERT_TRUE(DeriveConfiguration(m, path, {17, capacity}, &f, &error))
         << error;

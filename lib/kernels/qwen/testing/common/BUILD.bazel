@@ -11,6 +11,18 @@ exports_files([
     "fixture_helpers.py",
 ])
 
+genrule(
+    name = "fixture_programs",
+    testonly = True,
+    srcs = [
+        "fixture_helpers.py",
+        "fixtures.py",
+    ],
+    outs = ["fixtures.loom"],
+    cmd = "PYTHONDONTWRITEBYTECODE=1 $(LOOM_PORT_PYTHON) $(location fixtures.py) --output $@ && $(execpath @hrx_system//loom/src/loom/tools/loom-format) --in-place $@",
+    tools = ["@hrx_system//loom/src/loom/tools/loom-format"],
+)
+
 _SOURCES = [
     "//lib/platforms/amdgpu/gfx11:targets.loom",
     "//lib/kernels/decoder:implementation_sources",

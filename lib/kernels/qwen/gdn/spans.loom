@@ -65,8 +65,7 @@ template.def<@qwen38.gdn_recurrent_span.body> device @qwen38_gdn_recurrent_span_
   %span = kernel.workgroup.id<z> : index
   %active = func.call @qwen38_span_active(%epoch, %span) : (buffer, index) -> (i1)
   scf.if %active {
-    %head_value = kernel.workgroup.id<x> : index
-    %head = index.assume %head_value [range(%head_value, 0, 47)] : index
+    %head = kernel.workgroup.id<x> : index
     %column_value = kernel.workgroup.id<y> : index
     %column = index.assume %column_value [range(%column_value, 0, 31)] : index
     %lane_value = kernel.workitem.id<x> : index

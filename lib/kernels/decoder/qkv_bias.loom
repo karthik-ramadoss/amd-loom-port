@@ -11,6 +11,10 @@ template.decl @llm.attention.rope_neox_value(%head_size: index, %half: index, %r
 
 template.decl @llm.attention.rope_neox_yarn_value(%head_size: index, %half: index, %rope_size: index, %log_step: f32, %position: i32, %lane: index, %factor: f32, %low: f32, %high: f32, %amplitude: f32, %head: buffer) -> (f32)
 
+template.decl @llm.attention.yarn_frequency_phase(%pair: index, %log_step: f32, %position: i32, %factor: f32, %low: f32, %high: f32) -> (f32, f32)
+
+template.decl @llm.attention.rope_phase_sincos(%phase: f32) -> (f32, f32)
+
 template.decl @llm.decoder.prepare_qk_bias_row(%head_size: index, %logical_capacity: index, %rope_log_step: f32, %yarn: i1, %factor: f32, %low: f32, %high: f32, %amplitude: f32, %control_origin: offset, %epoch: buffer, %projection: buffer, %bias: buffer, %output: buffer)
 
 template.def<@llm.decoder.prepare_qk_bias_row> device @llm_decoder_prepare_qk_bias_row(%head_size: index, %logical_capacity: index, %rope_log_step: f32, %yarn: i1, %factor: f32, %low: f32, %high: f32, %amplitude: f32, %control_origin: offset, %epoch: buffer, %projection: buffer, %bias: buffer, %output: buffer) {
@@ -156,17 +160,72 @@ kernel.def @llm.decoder.prepare_qk_bias_h128(%rows0: index, %heads0: index) {
   kernel.return
 }
 
-// Biased full-head H64 YaRN, without head normalization. The shared rotary
-// helper owns frequency interpolation and amplitude; caller supplies GGUF facts.
+// Biased full-head H64 YaRN, without head normalization. One lane owns both
+// halves of a rotary pair so phase/trig work is shared without an LDS round trip.
 kernel.def @llm.decoder.prepare_qk_bias_yarn_h64(%rows0: index, %heads0: index) {
   %rows = index.assume %rows0 [range(%rows0, 1, 512)] : index
   %heads = index.assume %heads0 [range(%heads0, 1, 128)] : index
-  %head_size = index.constant 64 : index
+  %threads = index.constant 256 : index
+  %heads_per_group = index.constant 8 : index
+  %round = index.constant 7 : index
+  %rounded = index.add %heads, %round : index
+  %head_groups = index.div %rounded, %heads_per_group : index
   %one = index.constant 1 : index
-  kernel.launch.config workgroups(%heads, %rows, %one) workgroup_size(%head_size, %one, %one) : index
-} launch(%capacity: index, %step: f32, %factor: f32, %low: f32, %high: f32, %amplitude: f32, %origin: offset, %epoch: buffer, %projection: buffer, %bias: buffer, %output: buffer) {
+  kernel.launch.config workgroups(%head_groups, %rows, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%rows_arg: index, %heads_arg: index, %capacity: index, %step: f32, %factor: f32, %low: f32, %high: f32, %amplitude: f32, %origin: offset, %epoch: buffer, %projection: buffer, %bias: buffer, %output: buffer) {
+  %rows = index.assume %rows_arg [range(%rows_arg, 1, 512)] : index
+  %heads = index.assume %heads_arg [range(%heads_arg, 1, 128)] : index
   %head_size = index.constant 64 : index
-  %yarn = scalar.constant true : i1
-  template.apply<@llm.decoder.prepare_qk_bias_row>(%head_size, %capacity, %step, %yarn, %factor, %low, %high, %amplitude, %origin, %epoch, %projection, %bias, %output) : (index, index, f32, i1, f32, f32, f32, f32, offset, buffer, buffer, buffer, buffer)
+  %half = index.constant 32 : index
+  %heads_per_group = index.constant 8 : index
+  %group = kernel.workgroup.id<x> : index
+  %row0 = kernel.workgroup.id<y> : index
+  %row = index.assume %row0 [range(%row0, 0, 511), lt(%row0, %rows)] : index
+  %tid0 = kernel.workitem.id<x> : index
+  %tid = index.assume %tid0 [range(%tid0, 0, 255)] : index
+  %local_head = index.div %tid, %half : index
+  %pair = index.rem %tid, %half : index
+  %head_base = index.mul %group, %heads_per_group : index
+  %head0 = index.add %head_base, %local_head : index
+  %head_live = index.cmp ult, %head0, %heads : index
+  %valid, %position = func.call @llm.decoder.position(%row, %rows, %capacity, %origin, %epoch) : (index, index, index, offset, buffer) -> (i1, index)
+  scf.if %head_live {
+    %head = index.assume %head0 [range(%head0, 0, 127), lt(%head0, %heads)] : index
+    %width = index.mul %heads, %head_size : index
+    %base = index.mul %head, %head_size : index
+    %lower0 = index.add %base, %pair : index
+    %lower = index.assume %lower0 [lt(%lower0, %width)] : index
+    %upper0 = index.add %lower, %half : index
+    %upper = index.assume %upper0 [lt(%upper0, %width)] : index
+    %buffer_origin = index.constant 0 : offset
+    %out = buffer.view %output[%buffer_origin] : buffer -> view<[%rows]x[%width]xf32>
+    scf.if %valid {
+      %input = buffer.view %projection[%buffer_origin] : buffer -> view<[%rows]x[%width]xf32>
+      %bias_view = buffer.view %bias[%buffer_origin] : buffer -> view<[%width]xf32>
+      %lower_raw = view.load %input[%row, %lower] : view<[%rows]x[%width]xf32> -> f32
+      %upper_raw = view.load %input[%row, %upper] : view<[%rows]x[%width]xf32> -> f32
+      %lower_bias = view.load %bias_view[%lower] : view<[%width]xf32> -> f32
+      %upper_bias = view.load %bias_view[%upper] : view<[%width]xf32> -> f32
+      %lower_value = scalar.addf %lower_raw, %lower_bias : f32
+      %upper_value = scalar.addf %upper_raw, %upper_bias : f32
+      %position32 = index.cast %position : index to i32
+      %frequency, %phase = template.apply<@llm.attention.yarn_frequency_phase>(%pair, %step, %position32, %factor, %low, %high) : (index, f32, i32, f32, f32, f32) -> (f32, f32)
+      %sine0, %cosine0 = template.apply<@llm.attention.rope_phase_sincos>(%phase) : (f32) -> (f32, f32)
+      %sine = scalar.mulf %sine0, %amplitude : f32
+      %cosine = scalar.mulf %cosine0, %amplitude : f32
+      %lower_cosine = scalar.mulf %lower_value, %cosine : f32
+      %upper_sine = scalar.mulf %upper_value, %sine : f32
+      %lower_rotated = scalar.subf %lower_cosine, %upper_sine : f32
+      %upper_cosine = scalar.mulf %upper_value, %cosine : f32
+      %lower_sine = scalar.mulf %lower_value, %sine : f32
+      %upper_rotated = scalar.addf %upper_cosine, %lower_sine : f32
+      view.store %lower_rotated, %out[%row, %lower] : f32, view<[%rows]x[%width]xf32>
+      view.store %upper_rotated, %out[%row, %upper] : f32, view<[%rows]x[%width]xf32>
+    } else {
+      %zero = scalar.constant 0.0 : f32
+      view.store %zero, %out[%row, %lower] : f32, view<[%rows]x[%width]xf32>
+      view.store %zero, %out[%row, %upper] : f32, view<[%rows]x[%width]xf32>
+    }
+  }
   kernel.return
 }

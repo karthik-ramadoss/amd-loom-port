@@ -1,30 +1,25 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
-// Finite K2112 block32 adapter over the common K64 MMA traversal. The owning
+// Block32 adapter over the common K64 MMA traversal. The owning
 // operation validates tag6/8 and the complete encoded extent before launch.
 target.decl @llm.platform.target.wave32
 
-template.decl @llm.platform.block32_scaled_f16_store(%tag: index, %rows: index, %row_tiles: index, %bytes: index, %count: buffer, %input: buffer, %scales: buffer, %weight: view<[%bytes]xi8>, %output: buffer)
+template.decl @llm.platform.block32_scaled_f16_store(%tag: index, %rows: index, %row_tiles: index, %width: index, %columns: index, %bytes: index, %count: buffer, %input: buffer, %scales: buffer, %weight: view<[%bytes]xi8>, %output: buffer)
 
 template.decl @llm.platform.projection.scaled_f16.product_store(%reject_invalid: index, %tag: index, %depth: index, %factor: index, %accumulation: index, %tile_rows: index, %tile_columns: index, %logical_capacity: index, %rows: index, %width: index, %columns: index, %row_bytes: offset, %count: buffer, %input: buffer, %scales: buffer, %weight: buffer, %output: buffer)
 
 template.decl @ggml.qk.row_bytes(%tag: index, %width: index) -> (offset)
 
-kernel.def target(@llm.platform.target.wave32) @llm.platform.q5_0_block32_scaled_f16_store(%rows: index, %row_tiles: index) {
+kernel.def target(@llm.platform.target.wave32) @llm.platform.q5_0_block32_scaled_f16_store(%rows: index, %row_tiles: index, %columns: index) {
   %one = index.constant 1 : index
-  %out_tiles = index.constant 44 : index
+  %tile_columns = index.constant 64 : index
+  %out_tiles = index.div %columns, %tile_columns : index
   %threads = index.constant 256 : index
   kernel.launch.config workgroups(%out_tiles, %row_tiles, %one) workgroup_size(%threads, %one, %one) : index
-} launch(%rows_arg: index, %count: buffer, %input: buffer, %scales: buffer, %weight: buffer, %output: buffer) {
+} launch(%rows_arg: index, %width: index, %columns: index, %count: buffer, %input: buffer, %scales: buffer, %weight: buffer, %output: buffer) {
   %rows = index.assume %rows_arg [range(%rows_arg, 64, 512), multiple_of(%rows_arg, 64)] : index
   %tag = index.constant 6 : index
-  %width = index.constant 2112 : index
-  %columns = index.constant 2816 : index
-  %q5 = index.constant 6 : index
-  %is_q5 = index.cmp eq, %tag, %q5 : index
-  %q5_row_bytes = index.constant 1452 : offset
-  %q8_row_bytes = index.constant 2244 : offset
-  %row_bytes = scf.select %is_q5, %q5_row_bytes, %q8_row_bytes : offset
+  %row_bytes = template.apply<@ggml.qk.row_bytes>(%tag, %width) : (index, index) -> (offset)
   %depth = index.constant 1 : index
   %factor = index.constant 4 : index
   %accumulation = index.constant 1 : index
@@ -34,26 +29,21 @@ kernel.def target(@llm.platform.target.wave32) @llm.platform.q5_0_block32_scaled
   kernel.return
 }
 
-template.def<@llm.platform.block32_scaled_f16_store> @llm_platform_q5_0_block32_scaled_f16_store(%tag: index, %rows: index, %row_tiles: index, %bytes: index, %count: buffer, %input: buffer, %scales: buffer, %weight: view<[%bytes]xi8>, %output: buffer) where [eq(%tag, 6)] {
-  kernel.launch @llm.platform.q5_0_block32_scaled_f16_store[%rows, %row_tiles](%rows, %count, %input, %scales, %weight, %output) : [index, index](index, buffer, buffer, buffer, view<[%bytes]xi8>, buffer)
+template.def<@llm.platform.block32_scaled_f16_store> @llm_platform_q5_0_block32_scaled_f16_store(%tag: index, %rows: index, %row_tiles: index, %width: index, %columns: index, %bytes: index, %count: buffer, %input: buffer, %scales: buffer, %weight: view<[%bytes]xi8>, %output: buffer) where [eq(%tag, 6)] {
+  kernel.launch @llm.platform.q5_0_block32_scaled_f16_store[%rows, %row_tiles, %columns](%rows, %width, %columns, %count, %input, %scales, %weight, %output) : [index, index, index](index, index, index, buffer, buffer, buffer, view<[%bytes]xi8>, buffer)
   template.return
 }
 
-kernel.def target(@llm.platform.target.wave32) @llm.platform.q8_0_block32_scaled_f16_store(%rows: index, %row_tiles: index) {
+kernel.def target(@llm.platform.target.wave32) @llm.platform.q8_0_block32_scaled_f16_store(%rows: index, %row_tiles: index, %columns: index) {
   %one = index.constant 1 : index
-  %out_tiles = index.constant 44 : index
+  %tile_columns = index.constant 64 : index
+  %out_tiles = index.div %columns, %tile_columns : index
   %threads = index.constant 256 : index
   kernel.launch.config workgroups(%out_tiles, %row_tiles, %one) workgroup_size(%threads, %one, %one) : index
-} launch(%rows_arg: index, %count: buffer, %input: buffer, %scales: buffer, %weight: buffer, %output: buffer) {
+} launch(%rows_arg: index, %width: index, %columns: index, %count: buffer, %input: buffer, %scales: buffer, %weight: buffer, %output: buffer) {
   %rows = index.assume %rows_arg [range(%rows_arg, 64, 512), multiple_of(%rows_arg, 64)] : index
   %tag = index.constant 8 : index
-  %width = index.constant 2112 : index
-  %columns = index.constant 2816 : index
-  %q5 = index.constant 6 : index
-  %is_q5 = index.cmp eq, %tag, %q5 : index
-  %q5_row_bytes = index.constant 1452 : offset
-  %q8_row_bytes = index.constant 2244 : offset
-  %row_bytes = scf.select %is_q5, %q5_row_bytes, %q8_row_bytes : offset
+  %row_bytes = template.apply<@ggml.qk.row_bytes>(%tag, %width) : (index, index) -> (offset)
   %depth = index.constant 1 : index
   %factor = index.constant 4 : index
   %accumulation = index.constant 1 : index
@@ -63,7 +53,7 @@ kernel.def target(@llm.platform.target.wave32) @llm.platform.q8_0_block32_scaled
   kernel.return
 }
 
-template.def<@llm.platform.block32_scaled_f16_store> @llm_platform_q8_0_block32_scaled_f16_store(%tag: index, %rows: index, %row_tiles: index, %bytes: index, %count: buffer, %input: buffer, %scales: buffer, %weight: view<[%bytes]xi8>, %output: buffer) where [eq(%tag, 8)] {
-  kernel.launch @llm.platform.q8_0_block32_scaled_f16_store[%rows, %row_tiles](%rows, %count, %input, %scales, %weight, %output) : [index, index](index, buffer, buffer, buffer, view<[%bytes]xi8>, buffer)
+template.def<@llm.platform.block32_scaled_f16_store> @llm_platform_q8_0_block32_scaled_f16_store(%tag: index, %rows: index, %row_tiles: index, %width: index, %columns: index, %bytes: index, %count: buffer, %input: buffer, %scales: buffer, %weight: view<[%bytes]xi8>, %output: buffer) where [eq(%tag, 8)] {
+  kernel.launch @llm.platform.q8_0_block32_scaled_f16_store[%rows, %row_tiles, %columns](%rows, %width, %columns, %count, %input, %scales, %weight, %output) : [index, index, index](index, index, index, buffer, buffer, buffer, view<[%bytes]xi8>, buffer)
   template.return
 }

@@ -1,6 +1,7 @@
 # Copyright 2026 AMD ROCm™ Software
 # SPDX-License-Identifier: MIT
 load("@hrx_system//build_tools/bazel:cc_test.bzl", "cc_test")
+load("@rules_python//python:defs.bzl", "py_test")
 load("//build_tools:loom_testing.bzl", "AMD_GPU_HARDWARE_PROFILE", "loom_provider_checks")
 
 _PROJECTION_PROVIDERS = [
@@ -97,6 +98,7 @@ loom_provider_checks(
         "sparse_config.loom",
         "//lib/architectures/qwen4exp:recurrent_packet.loom",
         "//lib/kernels/epoch:recurrent_counts.loom",
+        "//lib/kernels/elementwise:portable_arithmetic.loom",
         "//lib/kernels/attention/qsa:indexer.loom",
         "//lib/kernels/attention/qsa:packet.loom",
         "//lib/kernels/attention/qsa:rotary.loom",
@@ -154,6 +156,7 @@ loom_provider_checks(
     provider_srcs = [
         "//lib/architectures/qwen4exp:recurrent_packet.loom",
         "//lib/kernels/epoch:recurrent_counts.loom",
+        "//lib/kernels/elementwise:portable_arithmetic.loom",
         "//lib/kernels/projection:bf16_q8.loom",
         "//lib/programs/qwen4exp:endpoint_storage_sources",
         "//lib/kernels/projection:q8_values.loom",
@@ -172,6 +175,7 @@ loom_provider_checks(
     provider_srcs = [
         "//lib/architectures/qwen4exp:recurrent_packet.loom",
         "//lib/kernels/epoch:recurrent_counts.loom",
+        "//lib/kernels/elementwise:portable_arithmetic.loom",
         "//lib/kernels/projection:bf16_q8.loom",
         "//lib/programs/qwen4exp:endpoint_storage_sources",
         "//lib/kernels/projection:q8_values.loom",
@@ -215,6 +219,7 @@ loom_provider_checks(
     provider_srcs = [
         "//lib/architectures/qwen4exp:recurrent_packet.loom",
         "//lib/kernels/epoch:recurrent_counts.loom",
+        "//lib/kernels/elementwise:portable_arithmetic.loom",
         "//lib/kernels/projection:bf16_q8.loom",
         "//lib/programs/qwen4exp:endpoint_storage_sources",
         "//lib/kernels/projection:q8_values.loom",
@@ -244,6 +249,7 @@ loom_provider_checks(
     provider_name = "endpoint_codec_provider",
     provider_srcs = [
         "//lib/kernels/epoch:recurrent_counts.loom",
+        "//lib/kernels/elementwise:portable_arithmetic.loom",
         "//lib/kernels/projection:bf16_q8.loom",
         "//lib/kernels/projection:q8_values.loom",
         "//lib/kernels/qwen:bf16_model_io.loom",
@@ -277,6 +283,7 @@ loom_provider_checks(
         "//lib/kernels/projection:f32_rows.loom",
         "//lib/kernels/qwen/gdn:common.loom",
         "//lib/kernels/qwen/gdn:prefill.loom",
+        "//lib/platforms/amdgpu/gfx11/projection:wide_decode.loom",
         "//lib/platforms/amdgpu/gfx11:targets.loom",
         "//lib/programs/projection:contract.loom",
         "//lib/programs/projection:rows.loom",
@@ -284,6 +291,20 @@ loom_provider_checks(
         "//lib/programs/qwen35moe:shared_router.loom",
         "//lib/programs/qwen4exp:model_io_sources",
     ],
+)
+
+_TENSOR_ROLE_OFFLINE_INPUTS = [
+    "@hrx_system//loom/src/loom/tools/loom-compile",
+    "//lib/loom_port:reflect_parameters",
+    ":tensor_roles_text_test_module",
+    ":tensor_roles_bc_test_module",
+]
+
+py_test(
+    name = "tensor_roles_offline_test",
+    srcs = ["tensor_roles_offline_test.py"],
+    args = ["$(rootpath %s)" % label for label in _TENSOR_ROLE_OFFLINE_INPUTS],
+    data = _TENSOR_ROLE_OFFLINE_INPUTS,
 )
 
 genrule(
@@ -310,6 +331,7 @@ loom_provider_checks(
     provider_srcs = [
         "//lib/architectures/qwen4exp:recurrent_packet.loom",
         "//lib/kernels/epoch:recurrent_counts.loom",
+        "//lib/kernels/elementwise:portable_arithmetic.loom",
         "//lib/kernels/projection:bf16_q8.loom",
         "//lib/programs/qwen4exp:endpoint_storage_sources",
         "//lib/kernels/projection:q8_values.loom",

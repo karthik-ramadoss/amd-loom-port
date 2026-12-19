@@ -1,0 +1,183 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// These command adapters are selected by including the portable product.
+func.decl pure @llm.attention.descriptor_cache_plane_bytes(%capacity: index, %pool: index, %stride: offset) -> (offset)
+
+func.decl pure @llm.attention.kv_plane_origins(%layer: index, %plane_bytes: offset, %base: offset) -> (offset, offset)
+
+config.decl @loom_port.model.query_heads : index
+
+config.decl @loom_port.model.kv_heads : index
+
+config.decl @loom_port.model.head_size : index
+
+config.decl @loom_port.model.attention_scale : f32
+
+config.decl @loom_port.attention.cache_capacity : index
+
+config.decl @loom_port.attention.pool_capacity : index
+
+template.decl @llm.portable.attention.evaluate(%H: index, %C: index, %QH: index, %KH: index, %capacity: index, %window: index, %pool: index, %scale: f32, %cap: f32, %stride: offset, %ko: offset, %vo: offset, %mo: offset, %co: offset, %qo: offset, %oo: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %out: buffer, %strict_count: i1, %head_gate: i1, %gate_origin: offset, %gate: buffer)
+
+template.decl @llm.attention.decode_native_or_scalar(%H: index, %rows: index, %qh: index, %kh: index, %layer: index, %layers: index, %capacity: index, %pool: index, %scale: f32, %cache_base: offset, %control_origin: offset, %map_origin: offset, %epoch: buffer, %map: buffer, %query: buffer, %cache: buffer, %output: buffer)
+
+template.decl @loom_port.llama.attend_legacy_rows(%layer: index, %phase: index, %rows: index, %control_origin: offset, %cache_base: offset, %map_origin: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %attended: buffer)
+
+template.decl @llm.attention.decode_wide(%C: index, %H: index, %heads: index, %kh: index, %capacity: index, %window: index, %scale: f32, %pool: index, %stride: offset, %ko: offset, %vo: offset, %mo: offset, %co: offset, %qo: offset, %oo: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %output: buffer, %head_gate: i1, %gate_origin: offset, %gate: buffer) -> (index)
+
+template.decl @llm.attention.attend_h256(%C: index, %heads: index, %kh: index, %capacity: index, %window: index, %scale: f32, %pool: index, %stride: offset, %ko: offset, %vo: offset, %mo: offset, %co: offset, %qo: offset, %oo: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %output: buffer, %strict_count: i1, %head_gate: i1, %gate_origin: offset, %gate: buffer)
+
+template.decl @llm.attention.decode_window_rows(%H: index, %rows: index, %qh: index, %kh: index, %layer: index, %layers: index, %capacity: index, %window: index, %pool: index, %scale: f32, %cache_base: offset, %co: offset, %mo: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %out: buffer)
+
+template.decl @llm.attention.decode_gated_rows(%kind: index, %H: index, %rows: index, %qh: index, %kh: index, %layer: index, %layers: index, %capacity: index, %window: index, %pool: index, %scale: f32, %cache_base: offset, %co: offset, %mo: offset, %control: buffer, %map: buffer, %query: buffer, %gate: buffer, %cache: buffer, %out: buffer)
+
+func.decl @llm.attention.descriptor_position(%row: index, %rows: index, %capacity: index, %origin: offset, %epoch: buffer) -> (i1, index)
+
+// One workgroup computes the gate once and scales one channel tile.
+kernel.def @llm.portable.attention.softplus_gate(%rows: index, %heads: index, %head_width: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 128 : index
+  %tail = index.constant 127 : index
+  %rounded = index.add %head_width, %tail : index
+  %tiles = index.div %rounded, %threads : index
+  kernel.launch.config workgroups(%heads, %rows, %tiles) workgroup_size(%threads, %one, %one) : index
+} launch(%width: index, %capacity: index, %control_origin: offset, %gate_origin: offset, %control: buffer, %gate: buffer, %output: buffer) {
+  %zero = index.constant 0 : index
+  %word = index.constant 4 : offset
+  %origin = index.constant 0 : offset
+  %rows = kernel.workgroup.count<y> : index
+  %heads = kernel.workgroup.count<x> : index
+  %row0 = kernel.workgroup.id<y> : index
+  %head0 = kernel.workgroup.id<x> : index
+  %lane0 = kernel.workitem.id<x> : index
+  %row = index.assume %row0 [lt(%row0, %rows)] : index
+  %head = index.assume %head0 [lt(%head0, %heads)] : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 127)] : index
+  %valid, %unused_position = func.call @llm.attention.descriptor_position(%row, %rows, %capacity, %control_origin, %control) : (index, index, index, offset, buffer) -> (i1, index)
+  scf.if %valid {
+    %storage = buffer.alloca<workgroup> align(4) %word : buffer
+    %factor = buffer.view %storage[%origin] : buffer -> view<1xf32>
+    %leader = index.cmp eq, %lane, %zero : index
+    scf.if %leader {
+      %gate_row = index.assume %row [lt(%row, %rows)] : index
+      %gates = buffer.view %gate[%gate_origin] : buffer -> view<[%rows]x[%heads]xf32>
+      %logit = view.load %gates[%gate_row, %head] : view<[%rows]x[%heads]xf32> -> f32
+      %value = scalar.softplusf<afn> %logit : f32
+      view.store %value, %factor[%zero] : f32, view<1xf32>
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %scale = view.load %factor[%zero] : view<1xf32> -> f32
+    %tile = kernel.workgroup.id<z> : index
+    %tile_width = index.constant 128 : index
+    %channel = index.madd %tile, %tile_width, %lane : index
+    %inside = index.cmp ult, %channel, %width : index
+    scf.if %inside {
+      %column = index.assume %channel [lt(%channel, %width)] : index
+      %output_row = index.assume %row [lt(%row, %rows)] : index
+      %out = buffer.view %output[%origin] : buffer -> view<[%rows]x[%heads]x[%width]xf32>
+      %value = view.load %out[%output_row, %head, %column] : view<[%rows]x[%heads]x[%width]xf32> -> f32
+      %gated = scalar.mulf %value, %scale : f32
+      view.store %gated, %out[%output_row, %head, %column] : f32, view<[%rows]x[%heads]x[%width]xf32>
+    }
+  }
+  kernel.return
+}
+
+func.def pure inline @llm.portable.attention.packed_planes(%H: index, %kh: index, %layer: index, %capacity: index, %pool: index, %cache_base: offset) -> (offset, offset, offset) {
+  %half = index.constant 2 : offset
+  %kvwidth = index.mul %kh, %H : index
+  %stride = index.scale %kvwidth, %half : index, offset -> offset
+  %plane = func.call pure @llm.attention.descriptor_cache_plane_bytes(%capacity, %pool, %stride) : (index, index, offset) -> (offset)
+  %ko, %vo = func.call pure @llm.attention.kv_plane_origins(%layer, %plane, %cache_base) : (index, offset, offset) -> (offset, offset)
+  func.return %stride, %ko, %vo : offset, offset, offset
+}
+
+template.def<@llm.attention.decode_gated_rows> priority(50) @llm_portable_attention_softplus_rows(%kind: index, %H: index, %rows: index, %qh: index, %kh: index, %layer: index, %layers: index, %capacity: index, %window: index, %pool: index, %scale: f32, %cache_base: offset, %co: offset, %mo: offset, %control: buffer, %map: buffer, %query: buffer, %gate: buffer, %cache: buffer, %out: buffer) where [eq(%kind, 1), range(%H, 16, 512), multiple_of(%H, 16), range(%rows, 1, 512), range(%qh, 1, 128), range(%kh, 1, 64), multiple_of(%qh, %kh)] {
+  %zero = index.constant 0 : offset
+  %cap = scalar.constant 0.0 : f32
+  %strict = scalar.constant true : i1
+  %plain = scalar.constant false : i1
+  %stride, %ko, %vo = func.call pure @llm.portable.attention.packed_planes(%H, %kh, %layer, %capacity, %pool, %cache_base) : (index, index, index, index, index, offset) -> (offset, offset, offset)
+  template.apply<@llm.portable.attention.evaluate>(%H, %rows, %qh, %kh, %capacity, %window, %pool, %scale, %cap, %stride, %ko, %vo, %mo, %co, %zero, %zero, %control, %map, %query, %cache, %out, %strict, %plain, %zero, %gate) : (index, index, index, index, index, index, index, f32, f32, offset, offset, offset, offset, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, i1, i1, offset, buffer)
+  kernel.launch @llm.portable.attention.softplus_gate[%rows, %qh, %H](%H, %capacity, %co, %zero, %control, %gate, %out) : [index, index, index](index, index, offset, offset, buffer, buffer, buffer)
+  template.return
+}
+
+template.def<@llm.attention.decode_native_or_scalar> priority(10) @llm_portable_attention_ordinary(%H: index, %rows: index, %qh: index, %kh: index, %layer: index, %layers: index, %capacity: index, %pool: index, %scale: f32, %cache_base: offset, %control_origin: offset, %map_origin: offset, %epoch: buffer, %map: buffer, %query: buffer, %cache: buffer, %output: buffer) where [range(%H, 16, 512), multiple_of(%H, 16)] {
+  %window = index.constant 0 : index
+  template.apply<@llm.attention.decode_window_rows>(%H, %rows, %qh, %kh, %layer, %layers, %capacity, %window, %pool, %scale, %cache_base, %control_origin, %map_origin, %epoch, %map, %query, %cache, %output) : (index, index, index, index, index, index, index, index, index, f32, offset, offset, offset, buffer, buffer, buffer, buffer, buffer)
+  template.return
+}
+
+template.def<@llm.attention.decode_window_rows> priority(10) @llm_portable_attention_window(%H: index, %rows: index, %qh: index, %kh: index, %layer: index, %layers: index, %capacity: index, %window: index, %pool: index, %scale: f32, %cache_base: offset, %co: offset, %mo: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %out: buffer) where [range(%H, 16, 512), multiple_of(%H, 16)] {
+  %zero = index.constant 0 : offset
+  %cap = scalar.constant 0.0 : f32
+  %strict = scalar.constant true : i1
+  %plain = scalar.constant false : i1
+  %stride, %ko, %vo = func.call pure @llm.portable.attention.packed_planes(%H, %kh, %layer, %capacity, %pool, %cache_base) : (index, index, index, index, index, offset) -> (offset, offset, offset)
+  template.apply<@llm.portable.attention.evaluate>(%H, %rows, %qh, %kh, %capacity, %window, %pool, %scale, %cap, %stride, %ko, %vo, %mo, %co, %zero, %zero, %control, %map, %query, %cache, %out, %strict, %plain, %zero, %query) : (index, index, index, index, index, index, index, f32, f32, offset, offset, offset, offset, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, i1, i1, offset, buffer)
+  template.return
+}
+
+template.def<@loom_port.llama.attend_legacy_rows> priority(25) @llm_portable_attention_llama(%layer: index, %phase: index, %rows: index, %control_origin: offset, %cache_base: offset, %map_origin: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %attended: buffer) where [eq(%phase, 0)] {
+  %H = config.get @loom_port.model.head_size : index
+  %qh = config.get @loom_port.model.query_heads : index
+  %kh = config.get @loom_port.model.kv_heads : index
+  %capacity = config.get @loom_port.attention.cache_capacity : index
+  %pool = config.get @loom_port.attention.pool_capacity : index
+  %scale = config.get @loom_port.model.attention_scale : f32
+  %unused_layers = index.constant 1 : index
+  template.apply<@llm.attention.decode_native_or_scalar>(%H, %rows, %qh, %kh, %layer, %unused_layers, %capacity, %pool, %scale, %cache_base, %control_origin, %map_origin, %control, %map, %query, %cache, %attended) : (index, index, index, index, index, index, index, index, f32, offset, offset, offset, buffer, buffer, buffer, buffer, buffer)
+  template.return
+}
+
+template.def<@llm.attention.attend_h256> priority(10) @llm_portable_attention_h256(%C: index, %heads: index, %kh: index, %capacity: index, %window: index, %scale: f32, %pool: index, %stride: offset, %ko: offset, %vo: offset, %mo: offset, %co: offset, %qo: offset, %oo: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %output: buffer, %strict_count: i1, %head_gate: i1, %gate_origin: offset, %gate: buffer) {
+  %H = index.constant 256 : index
+  %cap = scalar.constant 0.0 : f32
+  template.apply<@llm.portable.attention.evaluate>(%H, %C, %heads, %kh, %capacity, %window, %pool, %scale, %cap, %stride, %ko, %vo, %mo, %co, %qo, %oo, %control, %map, %query, %cache, %output, %strict_count, %head_gate, %gate_origin, %gate) : (index, index, index, index, index, index, index, f32, f32, offset, offset, offset, offset, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, i1, i1, offset, buffer)
+  template.return
+}
+
+template.def<@llm.attention.decode_wide> priority(10) @llm_portable_attention_wide(%C: index, %H: index, %heads: index, %kh: index, %capacity: index, %window: index, %scale: f32, %pool: index, %stride: offset, %ko: offset, %vo: offset, %mo: offset, %co: offset, %qo: offset, %oo: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %output: buffer, %head_gate: i1, %gate_origin: offset, %gate: buffer) -> (index) where [range(%H, 256, 512), multiple_of(%H, 256)] {
+  %cap = scalar.constant 0.0 : f32
+  %strict = scalar.constant true : i1
+  template.apply<@llm.portable.attention.evaluate>(%H, %C, %heads, %kh, %capacity, %window, %pool, %scale, %cap, %stride, %ko, %vo, %mo, %co, %qo, %oo, %control, %map, %query, %cache, %output, %strict, %head_gate, %gate_origin, %gate) : (index, index, index, index, index, index, index, f32, f32, offset, offset, offset, offset, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, i1, i1, offset, buffer)
+  %remaining = index.constant 0 : index
+  template.return %remaining : index
+}
+
+template.decl @llm.portable.attention.evaluate_variant(%H: index, %C: index, %QH: index, %KH: index, %capacity: index, %window: index, %pool: index, %scale: f32, %cap: f32, %stride: offset, %ko: offset, %vo: offset, %mo: offset, %co: offset, %qo: offset, %oo: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %out: buffer, %strict_count: i1, %head_gate: i1, %gate_origin: offset, %gate: buffer, %with_sink: i1, %sinks: view<[%QH]xf32>, %element_gate: i1, %span_layout: i1)
+
+template.def<@llm.attention.decode_gated_rows> priority(40) @llm_portable_attention_prepared_gate(%kind: index, %H: index, %rows: index, %qh: index, %kh: index, %layer: index, %layers: index, %capacity: index, %window: index, %pool: index, %scale: f32, %cache_base: offset, %co: offset, %mo: offset, %control: buffer, %map: buffer, %query: buffer, %gate: buffer, %cache: buffer, %out: buffer) where [eq(%kind, 2), range(%H, 16, 512), multiple_of(%H, 16), range(%rows, 1, 512), range(%qh, 1, 128), range(%kh, 1, 64), multiple_of(%qh, %kh)] {
+  %origin = index.constant 0 : offset
+  %cap = scalar.constant 0.0 : f32
+  %no = scalar.constant false : i1
+  %yes = scalar.constant true : i1
+  %stride, %ko, %vo = func.call pure @llm.portable.attention.packed_planes(%H, %kh, %layer, %capacity, %pool, %cache_base) : (index, index, index, index, index, offset) -> (offset, offset, offset)
+  %unused_sinks = buffer.view %out[%origin] : buffer -> view<[%qh]xf32>
+  // This policy consumes the caller's F32 per-channel factors. The selected
+  // evaluator applies them after softmax and keeps paged KV and strict counts.
+  template.apply<@llm.portable.attention.evaluate_variant>(%H, %rows, %qh, %kh, %capacity, %window, %pool, %scale, %cap, %stride, %ko, %vo, %mo, %co, %origin, %origin, %control, %map, %query, %cache, %out, %yes, %no, %origin, %gate, %no, %unused_sinks, %yes, %no) : (index, index, index, index, index, index, index, f32, f32, offset, offset, offset, offset, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, i1, i1, offset, buffer, i1, view<[%qh]xf32>, i1, i1)
+  template.return
+}
+
+template.decl @llm.attention.decode_sink_rows(%H: index, %rows: index, %qh: index, %kh: index, %capacity: index, %window: index, %pool: index, %scale: f32, %stride: offset, %ko: offset, %vo: offset, %mo: offset, %co: offset, %qo: offset, %oo: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %sinks: view<[%qh]xf32>, %out: buffer)
+
+template.def<@llm.attention.decode_sink_rows> priority(40) @llm_portable_attention_sink_rows(%H: index, %rows: index, %qh: index, %kh: index, %capacity: index, %window: index, %pool: index, %scale: f32, %stride: offset, %ko: offset, %vo: offset, %mo: offset, %co: offset, %qo: offset, %oo: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %sinks: view<[%qh]xf32>, %out: buffer) where [range(%H, 64, 128), multiple_of(%H, 64), range(%rows, 1, 512), range(%qh, 1, 128), range(%kh, 1, 64), multiple_of(%qh, %kh), range(%capacity, 1, 262144), range(%window, 0, 262144), range(%pool, 0, 4194304), multiple_of(%pool, 64)] {
+  %cap = scalar.constant 0.0 : f32
+  %zero = index.constant 0 : offset
+  %no = scalar.constant false : i1
+  %yes = scalar.constant true : i1
+  template.apply<@llm.portable.attention.evaluate_variant>(%H, %rows, %qh, %kh, %capacity, %window, %pool, %scale, %cap, %stride, %ko, %vo, %mo, %co, %qo, %oo, %control, %map, %query, %cache, %out, %yes, %no, %zero, %query, %yes, %sinks, %no, %no) : (index, index, index, index, index, index, index, f32, f32, offset, offset, offset, offset, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, i1, i1, offset, buffer, i1, view<[%qh]xf32>, i1, i1)
+  template.return
+}
+
+template.decl @llm.attention.attend_gemma_rows(%h: index, %rows: index, %qh: index, %kh: index, %capacity: index, %window: index, %pool: index, %scale: f32, %cap: f32, %row_stride: offset, %key_origin: offset, %value_origin: offset, %map_origin: offset, %control_origin: offset, %origin: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %attended: buffer)
+
+template.def<@llm.attention.attend_gemma_rows> priority(10) @llm_portable_attention_gemma_rows(%h: index, %rows: index, %qh: index, %kh: index, %capacity: index, %window: index, %pool: index, %scale: f32, %cap: f32, %row_stride: offset, %key_origin: offset, %value_origin: offset, %map_origin: offset, %control_origin: offset, %origin: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %attended: buffer) where [range(%h, 16, 512), multiple_of(%h, 16), range(%rows, 1, 512), range(%qh, 1, 128), range(%kh, 1, 64), multiple_of(%qh, %kh), range(%capacity, 1, 262144), range(%window, 0, 262144), range(%pool, 0, 4194304), multiple_of(%pool, 64)] {
+  %no = scalar.constant false : i1
+  %sink_placeholder = buffer.view %attended[%origin] : buffer -> view<[%qh]xf32>
+  template.apply<@llm.portable.attention.evaluate_variant>(%h, %rows, %qh, %kh, %capacity, %window, %pool, %scale, %cap, %row_stride, %key_origin, %value_origin, %map_origin, %control_origin, %origin, %origin, %control, %map, %query, %cache, %attended, %no, %no, %origin, %query, %no, %sink_placeholder, %no, %no) : (index, index, index, index, index, index, index, f32, f32, offset, offset, offset, offset, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, i1, i1, offset, buffer, i1, view<[%qh]xf32>, i1, i1)
+  template.return
+}

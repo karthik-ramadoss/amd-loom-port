@@ -1,0 +1,168 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+target.decl @llm.platform.target.wave32
+
+func.decl @llm.decoder.active_row(%row: index, %rows: index, %count: buffer) -> (i1)
+
+func.decl @llm.routing.softmax_selected_topk_body(%tokens: index, %experts: index, %width: index, %topk: index, %biased: i1, %input: buffer, %router: buffer, %count: buffer, %bias: buffer, %ids: buffer, %weights: buffer)
+
+template.decl @llm.rmsnorm.row_inverse(%width: index, %divisor: f32, %rows: index, %row: index, %epsilon: f32, %input: view<[%rows]x[%width]xf32>) -> (f32)
+
+template.decl @llm.routing.rms_softmax_bias_topk(%C: index, %D: index, %X: index, %T: index, %epsilon: f32, %count: view<3xi32>, %input: buffer, %gamma: view<[%D]xf32>, %router: view<[%X]x[%D]xf32>, %bias: view<[%X]xf32>, %normalized: view<[%C]x[%D]xf32>, %ids: view<[%C]x[%T]xi32>, %weights: view<[%C]x[%T]xf32>)
+
+func.def inline @llm.routing.rms_router_row(%width: index, %epsilon: f32, %input: buffer, %gamma: buffer, %destination: buffer, %publish: i1, %normalized: buffer) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %origin = index.constant 0 : offset
+  %width_i32 = index.cast %width : index to i32
+  %divisor = scalar.uitofp %width_i32 : i32 to f32
+  %four = index.constant 4 : index
+  %threads = index.constant 256 : index
+  %groups = index.div %width, %four : index
+  %thread = kernel.workitem.id<x> : index
+  %x_row = buffer.view %input[%origin] : buffer -> view<1x[%width]xf32>
+  %inverse = template.apply<@llm.rmsnorm.row_inverse>(%width, %divisor, %one, %zero, %epsilon, %x_row) : (index, f32, index, index, f32, view<1x[%width]xf32>) -> (f32)
+  %scale = vector.splat %inverse : vector<4xf32>
+  %x = buffer.view %input[%origin] : buffer -> view<[%groups]x4xf32>
+  %gamma_view = buffer.view %gamma[%origin] : buffer -> view<[%groups]x4xf32>
+  %out = buffer.view %destination[%origin] : buffer -> view<[%groups]x4xf32>
+  %publication = buffer.view %normalized[%origin] : buffer -> view<[%groups]x4xf32>
+  scf.for %g = [%thread to %groups step %threads] {
+    %v = vector.load %x[%g, %zero] : view<[%groups]x4xf32> -> vector<4xf32>
+    %weight = vector.load %gamma_view[%g, %zero] : view<[%groups]x4xf32> -> vector<4xf32>
+    %norm = vector.mulf<nnan|ninf|nsz> %v, %scale : vector<4xf32>
+    %result = vector.mulf<nnan|ninf|nsz> %norm, %weight : vector<4xf32>
+    vector.store %result, %out[%g, %zero] : vector<4xf32>, view<[%groups]x4xf32>
+    scf.if %publish {
+      vector.store %result, %publication[%g, %zero] : vector<4xf32>, view<[%groups]x4xf32>
+    }
+  }
+  func.return
+}
+
+// The router and expert gate consume the same normalized row. Publish it
+// once to the gate's input buffer, then route within this workgroup.
+kernel.def target(@llm.platform.target.wave32) @llm.routing.rms_softmax_bias_singleton() {
+  %one = index.constant 1 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%width: index, %experts: index, %topk: index, %epsilon: f32, %count: buffer, %input: buffer, %gamma: buffer, %router: buffer, %bias: buffer, %normalized: buffer, %ids: buffer, %weights: buffer) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %origin = index.constant 0 : offset
+  %active = func.call @llm.decoder.active_row(%zero, %one, %count) : (index, index, buffer) -> (i1)
+  scf.if %active {
+    %no = scalar.constant false : i1
+    func.call @llm.routing.rms_router_row(%width, %epsilon, %input, %gamma, %normalized, %no, %normalized) : (index, f32, buffer, buffer, buffer, i1, buffer)
+  } else {
+    %thread = kernel.workitem.id<x> : index
+    %threads = index.constant 256 : index
+    %empty = scalar.constant 0.0 : f32
+    %destination = buffer.view %normalized[%origin] : buffer -> view<[%width]xf32>
+    scf.for %i = [%thread to %width step %threads] {
+      view.store %empty, %destination[%i] : f32, view<[%width]xf32>
+    }
+  }
+  kernel.barrier<global> scope(workgroup) ordering(acq_rel)
+  %biased = scalar.constant true : i1
+  func.call @llm.routing.softmax_selected_topk_body(%one, %experts, %width, %topk, %biased, %normalized, %router, %count, %bias, %ids, %weights) : (index, index, index, index, i1, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+template.def<@llm.routing.rms_softmax_bias_topk> priority(10) @llm_routing_rms_softmax_bias_singleton(%C: index, %D: index, %X: index, %T: index, %epsilon: f32, %count: view<3xi32>, %input: buffer, %gamma: view<[%D]xf32>, %router: view<[%X]x[%D]xf32>, %bias: view<[%X]xf32>, %normalized: view<[%C]x[%D]xf32>, %ids: view<[%C]x[%T]xi32>, %weights: view<[%C]x[%T]xf32>) where [eq(%C, 1), range(%D, 512, 8192), multiple_of(%D, 32), range(%X, 32, 256), multiple_of(%X, 32), range(%T, 4, 8), multiple_of(%T, 2)] {
+  kernel.launch @llm.routing.rms_softmax_bias_singleton(%D, %X, %T, %epsilon, %count, %input, %gamma, %router, %bias, %normalized, %ids, %weights) : (index, index, index, f32, view<3xi32>, buffer, view<[%D]xf32>, view<[%X]x[%D]xf32>, view<[%X]xf32>, view<[%C]x[%D]xf32>, view<[%C]x[%T]xi32>, view<[%C]x[%T]xf32>)
+  template.return
+}
+
+func.decl @llm.routing.project_f32_expert_wave(%tokens: index, %token: index, %experts: index, %expert: index, %groups: index, %input: buffer, %weights: buffer) -> (f32)
+
+func.decl @llm.routing.softmax_select(%tokens: index, %token: index, %experts: index, %topk: index, %biased: i1, %logits: buffer, %bias: buffer, %ids: buffer, %weights: buffer)
+
+// Each workgroup stages the same normalized row in LDS and contracts eight
+// independent router rows. Only group zero publishes the expert input.
+// The second dispatch reads the completed logits in expert-ID order.
+kernel.def target(@llm.platform.target.wave32) @llm.routing.singleton_expert_logits(%experts: index) {
+  %one = index.constant 1 : index
+  %eight = index.constant 8 : index
+  %threads = index.constant 256 : index
+  %groups = index.div %experts, %eight : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%width: index, %experts: index, %epsilon: f32, %count: buffer, %input: buffer, %gamma: buffer, %router: buffer, %normalized: buffer, %logits: buffer) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %active = func.call @llm.decoder.active_row(%zero, %one, %count) : (index, index, buffer) -> (i1)
+  scf.if %active {
+    %eight = index.constant 8 : index
+    %block = index.constant 32 : index
+    %origin = index.constant 0 : offset
+    %groups = index.div %width, %block : index
+    %tile = kernel.workgroup.id<x> : index
+    %wave = kernel.subgroup.id : index
+    %index = index.madd %tile, %eight, %wave : index
+    %expert = index.assume %index [range(%index, 0, 255), lt(%index, %experts)] : index
+    %f32_bytes = index.constant 4 : offset
+    %bytes = index.scale %width, %f32_bytes : index, offset -> offset
+    %local = buffer.alloca<workgroup> align(16) %bytes : buffer
+    %publish = index.cmp eq, %tile, %zero : index
+    func.call @llm.routing.rms_router_row(%width, %epsilon, %input, %gamma, %local, %publish, %normalized) : (index, f32, buffer, buffer, buffer, i1, buffer)
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %score = func.call @llm.routing.project_f32_expert_wave(%one, %zero, %experts, %expert, %groups, %local, %router) : (index, index, index, index, index, buffer, buffer) -> (f32)
+    %lane = kernel.subgroup.lane.id : index
+    %first = index.cmp eq, %lane, %zero : index
+    scf.if %first {
+      %out = buffer.view %logits[%origin] : buffer -> view<[%experts]xf32>
+      view.store %score, %out[%expert] : f32, view<[%experts]xf32>
+    }
+  } else {
+    %group = kernel.workgroup.id<x> : index
+    %publish = index.cmp eq, %group, %zero : index
+    scf.if %publish {
+      %origin = index.constant 0 : offset
+      %thread = kernel.workitem.id<x> : index
+      %threads = index.constant 256 : index
+      %empty = scalar.constant 0.0 : f32
+      %out = buffer.view %normalized[%origin] : buffer -> view<[%width]xf32>
+      scf.for %i = [%thread to %width step %threads] {
+        view.store %empty, %out[%i] : f32, view<[%width]xf32>
+      }
+    }
+  }
+  kernel.return
+}
+
+kernel.def target(@llm.platform.target.wave32) @llm.routing.singleton_select_logits() {
+  %one = index.constant 1 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%experts: index, %topk: index, %count: buffer, %logits: buffer, %bias: buffer, %ids: buffer, %weights: buffer) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %active = func.call @llm.decoder.active_row(%zero, %one, %count) : (index, index, buffer) -> (i1)
+  scf.if %active {
+    %yes = scalar.constant true : i1
+    func.call @llm.routing.softmax_select(%one, %zero, %experts, %topk, %yes, %logits, %bias, %ids, %weights) : (index, index, index, index, i1, buffer, buffer, buffer, buffer)
+  } else {
+    %slot = kernel.workitem.id<x> : index
+    %writer = index.cmp ult, %slot, %topk : index
+    scf.if %writer {
+      %origin = index.constant 0 : offset
+      %i = scalar.constant 0 : i32
+      %w = scalar.constant 0.0 : f32
+      %id = buffer.view %ids[%origin] : buffer -> view<[%topk]xi32>
+      %weight = buffer.view %weights[%origin] : buffer -> view<[%topk]xf32>
+      view.store %i, %id[%slot] : i32, view<[%topk]xi32>
+      view.store %w, %weight[%slot] : f32, view<[%topk]xf32>
+    }
+  }
+  kernel.return
+}
+
+template.def<@llm.routing.rms_softmax_bias_topk> priority(20) @llm_routing_rms_softmax_bias_parallel(%C: index, %D: index, %X: index, %T: index, %epsilon: f32, %count: view<3xi32>, %input: buffer, %gamma: view<[%D]xf32>, %router: view<[%X]x[%D]xf32>, %bias: view<[%X]xf32>, %normalized: view<[%C]x[%D]xf32>, %ids: view<[%C]x[%T]xi32>, %weights: view<[%C]x[%T]xf32>) where [eq(%C, 1), range(%D, 2048, 8192), multiple_of(%D, 32), range(%X, 32, 256), multiple_of(%X, 32), range(%T, 4, 8), multiple_of(%T, 2)] {
+  %word = index.constant 4 : offset
+  %bytes = index.scale %X, %word : index, offset -> offset
+  %logits = buffer.alloca<global> align(16) %bytes : buffer
+  kernel.launch @llm.routing.singleton_expert_logits[%X](%D, %X, %epsilon, %count, %input, %gamma, %router, %normalized, %logits) : [index](index, index, f32, view<3xi32>, buffer, view<[%D]xf32>, view<[%X]x[%D]xf32>, view<[%C]x[%D]xf32>, buffer)
+  kernel.launch @llm.routing.singleton_select_logits(%X, %T, %count, %logits, %bias, %ids, %weights) : (index, index, view<3xi32>, buffer, view<[%X]xf32>, view<[%C]x[%T]xi32>, view<[%C]x[%T]xf32>)
+  template.return
+}

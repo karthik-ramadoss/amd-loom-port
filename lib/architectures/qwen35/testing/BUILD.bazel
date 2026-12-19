@@ -8,6 +8,11 @@ load("//build_tools:loom_testing.bzl", "AMD_GPU_HARDWARE_PROFILE", "loom_provide
 
 package(default_visibility = ["//visibility:public"])
 
+exports_files(
+    ["run_block_validation.py"],
+    visibility = ["//lib/loom_port/testing:__pkg__"],
+)
+
 [loom_merge(
     name = "model_test_implementation" + ("_text" if form == "text" else ""),
     testonly = True,

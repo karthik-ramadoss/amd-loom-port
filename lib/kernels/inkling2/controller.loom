@@ -1,5 +1,7 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
+func.decl pure @llm.arithmetic.vector_mul_add_4(%a: vector<4xf32>, %b: vector<4xf32>, %c: vector<4xf32>) -> (vector<4xf32>)
+
 func.decl @llm.experts.active(%rows: index, %multiplier: index, %row: index, %count: buffer) -> (i1)
 
 template.decl @llm.rmsnorm.unweighted_row(%width: index, %elements: f32, %rows: index, %row: index, %output_origin: offset, %half: i1, %epsilon: f32, %input: buffer, %output: buffer)
@@ -52,13 +54,21 @@ kernel.def @llm.inkling2.controller_prepare(%tokens: index) {
 // Exact controller shapes use coalesced vector4 weight/input reads.
 template.decl @ggml.block32.word(%tag: index, %weight: buffer, %row_origin: offset, %block: index, %word: index) -> (vector<4xi8>, f32, f32)
 
-kernel.def target(@llm.platform.target.wave32) @llm.inkling2.controller_project(%tokens: index, %width: index, %columns: index) {
-  %one = index.constant 1 : index
-  %sixteen = index.constant 16 : index
-  %threads = index.constant 128 : index
-  %groups = index.div %columns, %sixteen : index
-  kernel.launch.config workgroups(%groups, %tokens, %one) workgroup_size(%threads, %one, %one) : index
-} launch(%tokens_arg: index, %width_arg: index, %columns_arg: index, %tag: index, %count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+template.decl @inkling2.controller_reduce(%rows_per_group: index, %partial: f32) -> (f32)
+
+template.def<@inkling2.controller_reduce> device @inkling2_controller_reduce_clusters(%rows_per_group: index, %partial: f32) -> (f32) {
+  %sum = kernel.subgroup.reduce<addf> %partial {cluster_size = 8} : f32
+  template.return %sum : f32
+}
+
+template.def<@inkling2.controller_reduce> device priority(10) @inkling2_controller_reduce_wave(%rows_per_group: index, %partial: f32) -> (f32) where [eq(%rows_per_group, 1)] {
+  %sum = kernel.subgroup.reduce<addf> %partial : f32
+  template.return %sum : f32
+}
+
+template.decl @inkling2.controller_project_rows(%rows_per_group: index, %lanes_per_row: index, %tokens_arg: index, %width_arg: index, %columns_arg: index, %tag: index, %count: buffer, %input: buffer, %weight: buffer, %output: buffer)
+
+template.def<@inkling2.controller_project_rows> device @inkling2_controller_project_rows(%rows_per_group: index, %lanes_per_row: index, %tokens_arg: index, %width_arg: index, %columns_arg: index, %tag: index, %count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
   %tokens = index.assume %tokens_arg [range(%tokens_arg, 1, 512)] : index
   %width = index.assume %width_arg [range(%width_arg, 64, 4608), multiple_of(%width_arg, 32)] : index
   %columns = index.assume %columns_arg [range(%columns_arg, 64, 2304), multiple_of(%columns_arg, 16)] : index
@@ -70,12 +80,13 @@ kernel.def target(@llm.platform.target.wave32) @llm.inkling2.controller_project(
   %one = index.constant 1 : index
   %four = index.constant 4 : index
   %eight = index.constant 8 : index
-  %sixteen = index.constant 16 : index
   %step = index.constant 32 : index
-  %local_row = index.div %thread, %eight : index
-  %lane = index.rem %thread, %eight : index
-  %column0 = index.madd %group, %sixteen, %local_row : index
-  %column = index.assume %column0 [range(%column0, 0, 2303), lt(%column0, %columns)] : index
+  %local_row = index.div %thread, %lanes_per_row : index
+  %lane = index.rem %thread, %lanes_per_row : index
+  %column0 = index.madd %group, %rows_per_group, %local_row : index
+  %last_column = index.sub %columns, %one : index
+  %column1 = index.min %column0, %last_column : index
+  %column = index.assume %column1 [range(%column1, 0, 2303), lt(%column1, %columns)] : index
   %origin = index.constant 0 : offset
   %destination = buffer.view %output[%origin] : buffer -> view<[%tokens]x[%columns]xf32>
   %active = func.call @llm.experts.active(%tokens, %one, %token, %count) : (index, index, index, buffer) -> (i1)
@@ -91,11 +102,11 @@ kernel.def target(@llm.platform.target.wave32) @llm.inkling2.controller_project(
   %blocks = index.div %width, %step : index
   %row_bytes = index.scale %blocks, %block_bytes : index, offset -> offset
   %row_origin = index.scale %column, %row_bytes : index, offset -> offset
-  %value = scf.if %active -> (f32) {
+  scf.if %active {
     %groups = index.div %width, %four : index
     %source = buffer.view %input[%origin] : buffer -> view<[%tokens]x[%groups]x4xf32>
     %z = vector.splatf 0.0 : vector<4xf32>
-    %sum = scf.for %k0 = [%lane to %groups step %eight](%acc = %z : vector<4xf32>) -> (vector<4xf32>) {
+    %sum = scf.for %k0 = [%lane to %groups step %lanes_per_row](%acc = %z : vector<4xf32>) -> (vector<4xf32>) {
       %k = index.assume %k0 [range(%k0, 0, 1151), lt(%k0, %groups)] : index
       %x = vector.load %source[%token, %k, 0] : view<[%tokens]x[%groups]x4xf32> -> vector<4xf32>
       %w = scf.if %f32_weight -> (vector<4xf32>) {
@@ -117,20 +128,48 @@ kernel.def target(@llm.platform.target.wave32) @llm.inkling2.controller_project(
         %value = vector.mulf %f, %d4 : vector<4xf32>
         scf.yield %value : vector<4xf32>
       }
-      %next = vector.fmaf %x, %w, %acc : vector<4xf32>
+      %next = func.call pure @llm.arithmetic.vector_mul_add_4(%x, %w, %acc) : (vector<4xf32>, vector<4xf32>, vector<4xf32>) -> (vector<4xf32>)
       scf.yield %next : vector<4xf32>
     }
     %zero_f32 = scalar.constant 0.0 : f32
     %partial = vector.reduce<addf> %sum, %zero_f32 : vector<4xf32>, f32
-    %dot = kernel.subgroup.reduce<addf> %partial {cluster_size = 8} : f32
-    scf.yield %dot : f32
+    %dot = template.apply<@inkling2.controller_reduce>(%rows_per_group, %partial) : (index, f32) -> (f32)
+    scf.if %writer {
+      view.store %dot, %destination[%token, %column] : f32, view<[%tokens]x[%columns]xf32>
+    }
   } else {
-    %z = scalar.constant 0.0 : f32
-    scf.yield %z : f32
+    scf.if %writer {
+      %z = scalar.constant 0.0 : f32
+      view.store %z, %destination[%token, %column] : f32, view<[%tokens]x[%columns]xf32>
+    }
   }
-  scf.if %writer {
-    view.store %value, %destination[%token, %column] : f32, view<[%tokens]x[%columns]xf32>
-  }
+  template.return
+}
+
+kernel.def target(@llm.platform.target.wave32) @llm.inkling2.controller_project(%tokens: index, %width: index, %columns: index) {
+  %one = index.constant 1 : index
+  %rows = index.constant 16 : index
+  %threads = index.constant 128 : index
+  %groups = index.div %columns, %rows : index
+  kernel.launch.config workgroups(%groups, %tokens, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%tokens_arg: index, %width_arg: index, %columns_arg: index, %tag: index, %count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %rows = index.constant 16 : index
+  %lanes = index.constant 8 : index
+  template.apply<@inkling2.controller_project_rows>(%rows, %lanes, %tokens_arg, %width_arg, %columns_arg, %tag, %count, %input, %weight, %output) : (index, index, index, index, index, index, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+// Narrow singleton outputs expose every long reduction as a separate wave.
+kernel.def target(@llm.platform.target.wave32) @llm.inkling2.controller_project_wave(%tokens: index, %width: index, %columns: index) {
+  %one = index.constant 1 : index
+  %rows = index.constant 1 : index
+  %threads = index.constant 32 : index
+  %groups = index.div %columns, %rows : index
+  kernel.launch.config workgroups(%groups, %tokens, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%tokens_arg: index, %width_arg: index, %columns_arg: index, %tag: index, %count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %rows = index.constant 1 : index
+  %lanes = index.constant 32 : index
+  template.apply<@inkling2.controller_project_rows>(%rows, %lanes, %tokens_arg, %width_arg, %columns_arg, %tag, %count, %input, %weight, %output) : (index, index, index, index, index, index, buffer, buffer, buffer, buffer)
   kernel.return
 }
 

@@ -40,6 +40,7 @@ def main():
     h = load(paths["fixtures.py"], "nvfp4_helpers")
     raw = load(paths["real_weight_fixtures.py"], "nvfp4_rodata")
     out = h.Emit()
+    cpu = sys.argv[4:] == ["--cpu"]
     wire, expected = bytearray([99] * 19), []
     for block in range(4096):
         scales = [(block // 16 + 73 * s) & 255 for s in range(4)]
@@ -59,8 +60,26 @@ def main():
         [(0, struct.pack("<" + "I" * len(expected), *expected))],
     )
     out.add(
-        """func.decl @llm.experts.nvfp4_values(%wire:buffer,%origin:offset,%half:index) -> (vector<32xf32>)
-kernel.def @nvcodec.decode() {
+        "func.decl @llm.experts.nvfp4_row_values32(%wire:buffer,%origin:offset,%group:index) -> (vector<32xf32>)"
+    )
+    if cpu:
+        out.add("""func.def @nvcodec.actual(%wire:buffer,%output:buffer) {
+  %zero=index.constant 0:index
+  %groups=index.constant 8192:index
+  %one=index.constant 1:index
+  %base=index.constant 19:offset
+  %output_offset=index.constant 0:offset
+  %view=buffer.view %output[%output_offset]:buffer -> view<8192x32xi32>
+  scf.for %group = [%zero to %groups step %one] {
+    %values=func.call @llm.experts.nvfp4_row_values32(%wire,%base,%group):(buffer,offset,index) -> (vector<32xf32>)
+    %bits=vector.bitcast %values:vector<32xf32> to vector<32xi32>
+    vector.store %bits,%view[%group,0]:vector<32xi32>,view<8192x32xi32>
+    scf.yield
+  }
+  func.return
+}""")
+    else:
+        out.add("""kernel.def @nvcodec.decode() {
   %blocks=index.constant 4096:index
   %halves=index.constant 2:index
   %one=index.constant 1:index
@@ -70,18 +89,17 @@ kernel.def @nvcodec.decode() {
   %block=index.assume %block0 [range(%block0,0,4095)]:index
   %half0=kernel.workgroup.id<y>:index
   %half=index.assume %half0 [range(%half0,0,1)]:index
-  %stride=index.constant 36:offset
+  %two=index.constant 2:index
+  %group_base=index.mul %block,%two:index
+  %group=index.add %group_base,%half:index
   %base=index.constant 19:offset
-  %relative=index.scale %block,%stride:index,offset -> offset
-  %origin=index.add %base,%relative:offset
-  %values=func.call @llm.experts.nvfp4_values(%wire,%origin,%half):(buffer,offset,index) -> (vector<32xf32>)
+  %values=func.call @llm.experts.nvfp4_row_values32(%wire,%base,%group):(buffer,offset,index) -> (vector<32xf32>)
   %bits=vector.bitcast %values:vector<32xf32> to vector<32xi32>
   %zero=index.constant 0:offset
   %view=buffer.view %output[%zero]:buffer -> view<4096x2x32xi32>
   vector.store %bits,%view[%block,%half,0]:vector<32xi32>,view<4096x2x32xi32>
   kernel.return
-}"""
-    )
+}""")
     args = ["wire", "output"]
     out.func("nvcodec.init", args)
     out.add("  func.call @nvcodec.wire(%wire):(buffer)")
@@ -89,16 +107,21 @@ kernel.def @nvcodec.decode() {
     out.func("nvcodec.expected", args)
     out.add("  func.call @nvcodec.reference(%output):(buffer)")
     out.end()
-    out.command(
-        "nvcodec.actual",
-        args,
-        "  kernel.launch @nvcodec.decode[](%wire,%output):[](buffer,buffer)",
-    )
+    if not cpu:
+        out.command(
+            "nvcodec.actual",
+            args,
+            "  kernel.launch @nvcodec.decode[](%wire,%output):[](buffer,buffer)",
+        )
     out.scenario(
         "nvcodec",
         [("wire", len(wire), "i8", 99), ("output", len(expected), "i32", 173)],
         ["output"],
     )
+    if cpu:
+        Path(sys.argv[3]).write_text("".join(out.lines))
+        return
+
     pairs = [
         (-1000, 1000),
         (-80, -80),

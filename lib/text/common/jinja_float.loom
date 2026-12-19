@@ -275,9 +275,13 @@ func.def @jinja.float_scientific(%out: buffer, %position: offset, %digits: buffe
   %zero64 = scalar.constant 0 : i64
   %negative = scalar.cmpi slt, %exponent, %zero64 : i64
   %sign = scf.select %negative, %minus, %plus : i32
-  buffer.store.i8 %marker, %out[%end]
+  // The caller provides room for the binary64 significand and exponent.
+  %capacity = buffer.length %out
+  %marker_offset = index.assume %end [lt(%end, %capacity)] : offset
+  buffer.store.i8 %marker, %out[%marker_offset]
   %sign_pos = index.add %end, %one : offset
-  buffer.store.i8 %sign, %out[%sign_pos]
+  %sign_offset = index.assume %sign_pos [lt(%sign_pos, %capacity)] : offset
+  buffer.store.i8 %sign, %out[%sign_offset]
   %magnitude_start = index.add %end, %two : offset
   %absolute = scalar.subi %zero64, %exponent : i64
   %magnitude = scf.select %negative, %absolute, %exponent : i64
@@ -285,7 +289,8 @@ func.def @jinja.float_scientific(%out: buffer, %position: offset, %digits: buffe
   %size = buffer.length %scientific
   %single = index.cmp eq, %size, %one : offset
   %copy_start = scf.if %single -> (offset) {
-    buffer.store.i8 %ascii_zero, %out[%magnitude_start]
+    %padding_offset = index.assume %magnitude_start [lt(%magnitude_start, %capacity)] : offset
+    buffer.store.i8 %ascii_zero, %out[%padding_offset]
     %next = index.add %magnitude_start, %one : offset
     scf.yield %next : offset
   } else {

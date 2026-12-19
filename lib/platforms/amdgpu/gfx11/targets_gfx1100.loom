@@ -1,0 +1,9 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+amdgpu.target<gfx1100> @llm.platform.target.wave32 {subgroup_size = 32}
+
+amdgpu.target<gfx1100> @llm.platform.target.wave64 {subgroup_size = 64}
+
+amdgpu.target<gfx1100> @llm.platform.target.greedy {subgroup_size = 64}
+
+amdgpu.target<gfx1100> @llm.platform.target.tuned_wave32 {subgroup_size = 32}

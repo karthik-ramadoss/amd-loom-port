@@ -9,6 +9,7 @@ exports_files([
     "compressed_f32.loom",
     "situ_decode_rows.loom",
     "formats.loom",
+    "grouped_geometry.loom",
     "grouped_scaled_f16.loom",
     "indexed.loom",
     "mxfp4.loom",
@@ -51,6 +52,8 @@ filegroup(
     name = "bf16_row_sources",
     srcs = [
         "bf16_rows.loom",
+        "nvfp4.loom",
+        "//lib/kernels/elementwise:portable_arithmetic.loom",
         "//lib/kernels/projection:bf16_q8.loom",
     ],
 )

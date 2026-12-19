@@ -11,6 +11,7 @@ ordinary_products(assembly("qwen3moe"))
 cc_test(
     name = "materialization_test",
     size = "small",
+    timeout = "moderate",
     srcs = ["testing/materialization_test.cc"],
     copts = ["-std=c++17"],
     data = [

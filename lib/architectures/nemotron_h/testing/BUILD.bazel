@@ -4,13 +4,18 @@ load("//build_tools:loom_testing.bzl", "AMD_GPU_HARDWARE_PROFILE", "loom_provide
 
 package(default_visibility = ["//visibility:public"])
 
-genrule(
-    name = "mamba_checks",
+exports_files(["mamba_contracts.loom"])
+
+[genrule(
+    name = "mamba_checks" + suffix,
     testonly = True,
     srcs = ["mamba_fixtures.py"],
-    outs = ["mamba_checks.loom"],
-    cmd = "$(LOOM_PORT_PYTHON) $(location mamba_fixtures.py) $@",
-)
+    outs = ["mamba_checks" + suffix + ".loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location mamba_fixtures.py) $@" + flag,
+) for suffix, flag in [
+    ("", ""),
+    ("_gfx11", " --gfx11"),
+]]
 
 loom_provider_checks(
     name = "mamba",

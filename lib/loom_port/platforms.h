@@ -52,6 +52,7 @@ struct PlatformCapabilities {
 
   // Optional products added only when the workload qualifies.
   const char *indexed_experts_r8 = nullptr;
+  const char *grouped_experts = nullptr;
   const char *attention_h256_flash2 = nullptr;
   const char *chunked_gdn = nullptr;
   PlatformIsa required_isa;
@@ -71,6 +72,15 @@ struct PlatformProfile {
   PlatformTuning tuning;
 };
 
+// Wave32 dense numerical recipe with a caller-supplied physical target product.
+// The target must export wave32 and greedy (both with a 32-lane subgroup).
+PlatformProfile PortableDensePlatform(const char *selector, const char *backend,
+                                      const char *targets);
+
+// Bounds a serving epoch without changing the accepted logical prompt length.
+uint64_t ServingPrefillCapacity(const PlatformProfile &platform,
+                                std::string_view family, uint64_t requested,
+                                uint64_t context_capacity);
 const PlatformProfile *SelectPlatform(std::string_view selector);
 std::string MaintainedPlatforms();
 

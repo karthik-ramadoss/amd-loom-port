@@ -87,6 +87,7 @@ filegroup(
         "//lib/kernels/embedding:q6k_rows.loom",
         "//lib/kernels/projection:q6k.loom",
         "//lib/kernels/projection:q6k_canonical.loom",
+        "//lib/platforms/amdgpu/gfx11/projection:wide_decode.loom",
         "//lib/kernels/projection:residual.loom",
         "//lib/kernels/projection:q6k_compat.loom",
         "//lib/kernels/projection:q8_0.loom",
@@ -171,6 +172,7 @@ filegroup(
     srcs = [
         "counted_bf16_q8.loom",
         "//lib/kernels/epoch:recurrent_counts.loom",
+        "//lib/kernels/elementwise:portable_arithmetic.loom",
         "//lib/kernels/projection:bf16_q8.loom",
         "//lib/kernels/projection:bf16_q8_packing.loom",
         "//lib/kernels/projection:counted_bf16_q8.loom",

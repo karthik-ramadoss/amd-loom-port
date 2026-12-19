@@ -24,13 +24,22 @@ struct ChatTemplateSource {
 struct TextMetadata {
   std::optional<GgufStringArraySpan> vocabulary;
   std::optional<GgufStringArraySpan> merges;
-  std::optional<GgufInt32ArraySpan> token_types;
+  std::optional<GgufInt32ArraySpan> token_types, integer_scores;
+  std::optional<GgufFloat32ArraySpan> scores;
+  // Compact Tekken headers classify a contiguous prefix of added tokens.
+  std::optional<uint64_t> tekken_special_count;
   std::vector<TextMetadataIssue> token_type_issues;
   std::vector<TextMetadataIssue> vocabulary_issues;
   std::optional<std::string> tokenizer_model, pre_tokenizer;
   // A present but empty value marks a malformed embedded tokenizer field.
   std::optional<std::string> embedded_tokenizer_json;
   std::optional<bool> add_bos, add_eos;
+  std::optional<bool> add_space_prefix, clean_spaces;
+  std::optional<std::string> metaspace_prepend_scheme;
+  bool IsSentencePieceBpe() const {
+    return tokenizer_model == "llama" &&
+           (!pre_tokenizer || pre_tokenizer == "default");
+  }
   std::vector<TextMetadataIssue> reconstruction_issues;
   std::vector<DeclaredToken> tokens;
   std::map<uint64_t, std::string> token_pieces;

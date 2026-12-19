@@ -3,6 +3,7 @@
 #include "lib/loom_port/testing/platform_fixture.h"
 #include "lib/loom_port/configuration.h"
 #include "lib/loom_port/publication.h"
+#include "lib/loom_port/platforms.h"
 #include "tools/model/text_metadata.h"
 #include "lib/loom_port/testing/gptoss_fixture.h"
 #include "gtest/gtest.h"
@@ -39,6 +40,18 @@ void Preserved(const model::GgufCatalog &c, const ConfigurationFacts &f) {
   }
 }
 #ifndef LOOM_PORT_GPTOSS_REAL_ASSETS
+TEST(GptOssConfiguration, VulkanServingBoundsPrefillEpoch) {
+  const auto *vulkan = SelectPlatform("spirv:vulkan1.3+coopmat+coop-experts");
+  const auto *native = SelectPlatform("amdgpu:gfx1151");
+  ASSERT_NE(vulkan, nullptr);
+  ASSERT_NE(native, nullptr);
+  EXPECT_EQ(ServingPrefillCapacity(*vulkan, "gpt-oss", 512, 4096), 256u);
+  EXPECT_EQ(ServingPrefillCapacity(*vulkan, "gpt-oss", 128, 4096), 128u);
+  EXPECT_EQ(ServingPrefillCapacity(*vulkan, "gpt-oss", 512, 128), 512u);
+  EXPECT_EQ(ServingPrefillCapacity(*vulkan, "gpt-oss", 513, 4096), 513u);
+  EXPECT_EQ(ServingPrefillCapacity(*native, "gpt-oss", 512, 4096), 512u);
+  EXPECT_EQ(ServingPrefillCapacity(*vulkan, "llama", 512, 4096), 512u);
+}
 TEST(GptOssConfiguration, RoutedVocabularyFollowsSelectedOrdinaryGather) {
   for (const uint64_t vocabulary : {262144u, 262145u, 262207u, 262208u}) {
     SCOPED_TRACE(vocabulary);
@@ -99,7 +112,7 @@ TEST(GptOssConfiguration, CompleteLayerRolesAndDerivedFacts) {
   EXPECT_FLOAT_EQ(m.rope.yarn_low, 8);
   EXPECT_FLOAT_EQ(m.rope.yarn_high, 18);
   EXPECT_FLOAT_EQ(m.rope.yarn_amplitude, 1 + 0.1f * std::log(32.0f));
-  ASSERT_TRUE(DeriveConfiguration(m, "fixture.gguf", {17, 513}, &f, &error))
+  ASSERT_TRUE(DeriveConfiguration(m, "fixture.gguf", {17, 576}, &f, &error))
       << error;
   Preserved(c, f);
   EXPECT_NE(f.source.find("@loom_port.model.output_tag = 8"),
@@ -132,13 +145,13 @@ TEST(GptOssConfiguration, BiasedExpertBankAcceptsQ8AndRequiresOneCodec) {
         << error;
     ConfigurationFacts facts;
     if (mixed) {
-      EXPECT_FALSE(DeriveConfiguration(descriptor, "fixture", {17, 513}, &facts,
+      EXPECT_FALSE(DeriveConfiguration(descriptor, "fixture", {17, 576}, &facts,
                                        &error));
       EXPECT_NE(error.find("biased expert matrices must share a storage codec"),
                 std::string::npos);
     } else {
       ASSERT_TRUE(
-          DeriveConfiguration(descriptor, "fixture", {17, 513}, &facts, &error))
+          DeriveConfiguration(descriptor, "fixture", {17, 576}, &facts, &error))
           << error;
       Preserved(catalog, facts);
       EXPECT_NE(facts.source.find("@loom_port.config.layer_experts"),

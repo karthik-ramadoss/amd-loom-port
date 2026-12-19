@@ -142,3 +142,12 @@ command.def @shortconv.wide2048() launch(%count: buffer, %epoch: buffer, %input:
   kernel.launch @llm.convolution.shortconv7[%rows, %width](%rows, %width, %history_origin, %control_origin, %count, %epoch, %input, %weight, %state, %output) : [index, index](index, index, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer)
   command.return
 }
+
+command.def @shortconv.wide2048_p512() launch(%count: buffer, %epoch: buffer, %input: buffer, %weight: buffer, %state: buffer, %output: buffer) {
+  %rows = index.constant 512 : index
+  %width = index.constant 2048 : index
+  %history_origin = index.constant 16 : offset
+  %control_origin = index.constant 0 : offset
+  kernel.launch @llm.convolution.shortconv7[%rows, %width](%rows, %width, %history_origin, %control_origin, %count, %epoch, %input, %weight, %state, %output) : [index, index](index, index, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}

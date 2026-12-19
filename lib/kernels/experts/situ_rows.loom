@@ -1,5 +1,7 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
+func.decl pure @llm.arithmetic.mul_add(%a: f32, %b: f32, %c: f32) -> (f32)
+
 func.decl @llm.experts.situ(%gate: f32, %up: f32) -> (f32)
 
 kernel.def @llm.experts.situ_grouped(%rows: index) {
@@ -89,7 +91,7 @@ kernel.def @llm.experts.combine_grouped(%tokens: index, %rows: index) {
         %row = index.assume %row0 [range(%row0, 0, 6015), lt(%row0, %rows)] : index
         %weight = view.load %mixture[%token, %selected] : view<[%tokens]x8xf32> -> f32
         %projected = view.load %source[%row, %column] : view<[%rows]x2304xf32> -> f32
-        %updated = scalar.fmaf %weight, %projected, %acc : f32
+        %updated = func.call pure @llm.arithmetic.mul_add(%weight, %projected, %acc) : (f32, f32, f32) -> (f32)
         scf.yield %updated : f32
       } else {
         scf.yield %acc : f32

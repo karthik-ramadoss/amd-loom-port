@@ -1,0 +1,437 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+target.decl @llm.platform.target.wave32
+
+func.decl pure @llm_portable_projection_grid(%columns: index, %wave: index) -> (index)
+
+func.decl pure @ggml.qk.storage_geometry(%tag: index) -> (index, index)
+
+func.decl @llm.active_row(%row: index, %begin: index, %fixed_count: i32, %origin: offset, %count: buffer) -> (i1)
+
+template.decl @llm.portable.projection.weights16(%tag: index, %weight: buffer, %origin: offset, %column: index) -> (vector<16xf32>)
+
+template.decl @llm.portable.projection.gemv_weights16(%tag: index, %weight: buffer, %origin: offset, %column: index, %wide_load: i1) -> (vector<16xf32>)
+
+template.def<@llm.portable.projection.gemv_weights16> device @llm_portable_gemv_weights16(%tag: index, %weight: buffer, %origin: offset, %column: index, %wide_load: i1) -> (vector<16xf32>) {
+  %weights = template.apply<@llm.portable.projection.weights16>(%tag, %weight, %origin, %column) : (index, buffer, offset, index) -> (vector<16xf32>)
+  template.return %weights : vector<16xf32>
+}
+
+// Dense rows and the 16-element lane packet have a common 32-byte stride.
+func.def inline @llm_portable_half_words(%weight: buffer, %origin: offset, %column: index) -> (vector<4xi32>, vector<4xi32>) {
+  %two = index.constant 2 : offset
+  %relative = index.scale %column, %two : index, offset -> offset
+  %base = index.add %origin, %relative : offset
+  %aligned = buffer.assume.alignment %weight {minimum_alignment = 16} : buffer
+  %view = buffer.view %aligned[%base] : buffer -> view<8xi32>
+  %low = vector.load %view[0] : view<8xi32> -> vector<4xi32>
+  %high = vector.load %view[4] : view<8xi32> -> vector<4xi32>
+  func.return %low, %high : vector<4xi32>, vector<4xi32>
+}
+
+template.def<@llm.portable.projection.gemv_weights16> device priority(10) @llm_portable_gemv_f16_words(%tag: index, %weight: buffer, %origin: offset, %column: index, %wide_load: i1) -> (vector<16xf32>) where [eq(%tag, 1), eq(%wide_load, 1)] {
+  %low, %high = func.call @llm_portable_half_words(%weight, %origin, %column) : (buffer, offset, index) -> (vector<4xi32>, vector<4xi32>)
+  %lo = vector.bitcast %low : vector<4xi32> to vector<8xf16>
+  %hi = vector.bitcast %high : vector<4xi32> to vector<8xf16>
+  %packed = vector.concat<0> %lo, %hi : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+  %decoded = vector.extf %packed : vector<16xf16> to vector<16xf32>
+  template.return %decoded : vector<16xf32>
+}
+
+template.def<@llm.portable.projection.gemv_weights16> device priority(10) @llm_portable_gemv_bf16_words(%tag: index, %weight: buffer, %origin: offset, %column: index, %wide_load: i1) -> (vector<16xf32>) where [eq(%tag, 30), eq(%wide_load, 1)] {
+  %low, %high = func.call @llm_portable_half_words(%weight, %origin, %column) : (buffer, offset, index) -> (vector<4xi32>, vector<4xi32>)
+  %lo = vector.bitcast %low : vector<4xi32> to vector<8xi16>
+  %hi = vector.bitcast %high : vector<4xi32> to vector<8xi16>
+  %bits = vector.concat<0> %lo, %hi : vector<8xi16>, vector<8xi16> -> vector<16xi16>
+  %wide = vector.extui %bits : vector<16xi16> to vector<16xi32>
+  %shift = vector.splati 16 : vector<16xi32>
+  %aligned = vector.shli %wide, %shift : vector<16xi32>
+  %decoded = vector.bitcast %aligned : vector<16xi32> to vector<16xf32>
+  template.return %decoded : vector<16xf32>
+}
+
+// Q6_K blocks are 210 bytes, so a block can be only two-byte
+// aligned. Load each code plane as eight packed halfwords, then unpack
+// within the lane. Both loads stay inside the block on odd and even rows.
+template.def<@llm.portable.projection.gemv_weights16> device priority(10) @llm_portable_q6k_decode_values16(%tag: index, %weight: buffer, %origin: offset, %column: index, %wide_load: i1) -> (vector<16xf32>) where [eq(%tag, 14)] {
+  %two = index.constant 2 : index
+  %four = index.constant 4 : index
+  %packet = index.constant 16 : index
+  %group_size = index.constant 32 : index
+  %half_size = index.constant 64 : index
+  %block_size = index.constant 256 : index
+  %block_bytes = index.constant 210 : offset
+  %high_bytes = index.constant 128 : offset
+  %scale_bytes = index.constant 192 : offset
+  %step_bytes = index.constant 208 : offset
+  %block = index.div %column, %block_size : index
+  %within = index.rem %column, %block_size : index
+  %group = index.div %within, %group_size : index
+  %packet_in_group = index.rem %within, %group_size : index
+  %half = index.div %group, %four : index
+  %side = index.rem %group, %four : index
+  %low_side = index.rem %side, %two : index
+  %low_origin = index.mul %half, %half_size : index
+  %low_group = index.madd %low_side, %group_size, %low_origin : index
+  %low_packet = index.add %low_group, %packet_in_group : index
+  %high_packet = index.madd %half, %group_size, %packet_in_group : index
+  %block_offset = index.scale %block, %block_bytes : index, offset -> offset
+  %base = index.add %origin, %block_offset : offset
+  %low_add = index.cast %low_packet : index to offset
+  %low_base = index.add %base, %low_add : offset
+  %high_add = index.cast %high_packet : index to offset
+  %high_plane = index.add %base, %high_bytes : offset
+  %high_base = index.add %high_plane, %high_add : offset
+  %scales_base = index.add %base, %scale_bytes : offset
+  %step_base = index.add %base, %step_bytes : offset
+  %low_view = buffer.view %weight[%low_base] : buffer -> view<8xi16>
+  %high_view = buffer.view %weight[%high_base] : buffer -> view<8xi16>
+  %scales = buffer.view %weight[%scales_base] : buffer -> view<16xi8>
+  %steps = buffer.view %weight[%step_base] : buffer -> view<1xf16>
+  %low_words = vector.load %low_view[0] : view<8xi16> -> vector<8xi16>
+  %low_codes = vector.bitcast %low_words : vector<8xi16> to vector<16xi8>
+  %high_words = vector.load %high_view[0] : view<8xi16> -> vector<8xi16>
+  %high_codes = vector.bitcast %high_words : vector<8xi16> to vector<16xi8>
+  %upper = index.div %side, %two : index
+  %low_bits = index.mul %upper, %four : index
+  %high_bits = index.mul %side, %two : index
+  %low_i8 = index.cast %low_bits : index to i8
+  %high_i8 = index.cast %high_bits : index to i8
+  %low_shift = vector.splat %low_i8 : vector<16xi8>
+  %high_shift = vector.splat %high_i8 : vector<16xi8>
+  %fifteen = vector.splati 15 : vector<16xi8>
+  %three = vector.splati 3 : vector<16xi8>
+  %four_bits = vector.splati 4 : vector<16xi8>
+  %low_shifted = vector.shrui %low_codes, %low_shift : vector<16xi8>
+  %low = vector.andi %low_shifted, %fifteen : vector<16xi8>
+  %high_shifted = vector.shrui %high_codes, %high_shift : vector<16xi8>
+  %high = vector.andi %high_shifted, %three : vector<16xi8>
+  %top = vector.shli %high, %four_bits : vector<16xi8>
+  %codes = vector.ori %low, %top : vector<16xi8>
+  %unbiased = vector.uitofp %codes : vector<16xi8> to vector<16xf32>
+  %midpoint = vector.splatf 32.0 : vector<16xf32>
+  %signed = vector.subf %unbiased, %midpoint : vector<16xf32>
+  %scale_index = index.div %within, %packet : index
+  %scale_byte = view.load %scales[%scale_index] : view<16xi8> -> i8
+  %step_half = view.load %steps[0] : view<1xf16> -> f16
+  %scale = scalar.sitofp %scale_byte : i8 to f32
+  %step = scalar.extf %step_half : f16 to f32
+  %combined = scalar.mulf %scale, %step : f32
+  %coefficient = vector.splat %combined : vector<16xf32>
+  %result = vector.mulf %signed, %coefficient : vector<16xf32>
+  template.return %result : vector<16xf32>
+}
+
+template.decl @llm.portable.projection.gemv_dot(%tag: index, %rows: index, %width: index, %row: index, %origin: offset, %input: buffer, %weight: buffer, %wide_load: i1) -> (f32)
+
+template.def<@llm.portable.projection.gemv_dot> device @llm_portable_gemv_dot(%tag: index, %rows: index, %width: index, %row: index, %origin: offset, %input: buffer, %weight: buffer, %wide_load: i1) -> (f32) {
+  %packet = index.constant 16 : index
+  %base = index.constant 0 : offset
+  %lane = kernel.subgroup.lane.id : index
+  %wave = target.subgroup.size : index
+  %initial = index.mul %lane, %packet : index
+  %stride = index.mul %wave, %packet : index
+  %x = buffer.view %input[%base] : buffer -> view<[%rows]x[%width]xf32>
+  %zeros = vector.splatf 0.0 : vector<16xf32>
+  %products = scf.for %k = [%initial to %width step %stride](%acc = %zeros : vector<16xf32>) -> (vector<16xf32>) {
+    %last = index.sub %width, %packet : index
+    %depth = index.assume %k [le(%k, %last), multiple_of(%k, 16)] : index
+    %activations = vector.load %x[%row, %depth] : view<[%rows]x[%width]xf32> -> vector<16xf32>
+    %weights = template.apply<@llm.portable.projection.gemv_weights16>(%tag, %weight, %origin, %depth, %wide_load) : (index, buffer, offset, index, i1) -> (vector<16xf32>)
+    %product = vector.mulf %activations, %weights : vector<16xf32>
+    %next = vector.addf %acc, %product : vector<16xf32>
+    scf.yield %next : vector<16xf32>
+  }
+  %sum = func.call pure @llm_portable_gemv_sum16(%products) : (vector<16xf32>) -> (f32)
+  template.return %sum : f32
+}
+
+func.def pure inline @llm_portable_gemv_sum16(%products: vector<16xf32>) -> (f32) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %packet = index.constant 16 : index
+  %z = scalar.constant 0.0 : f32
+  %sum = scf.for %i = [%zero to %packet step %one](%acc = %z : f32) -> (f32) unroll {
+    %product = vector.extract %products[%i] : vector<16xf32> -> f32
+    %next = scalar.addf %acc, %product : f32
+    scf.yield %next : f32
+  }
+  func.return %sum : f32
+}
+
+// Q4_0 stores both 16-element halves in the same 16 payload bytes.
+func.def inline @llm_portable_q4_0_block(%weight: buffer, %origin: offset) -> (vector<16xi8>, f32) {
+  %header_bytes = index.constant 2 : offset
+  %payload_origin = index.add %origin, %header_bytes : offset
+  %header = buffer.view %weight[%origin] : buffer -> view<1xf16>
+  %payload = buffer.view %weight[%payload_origin] : buffer -> view<16xi8>
+  %half = view.load %header[0] : view<1xf16> -> f16
+  %codes = vector.load %payload[0] : view<16xi8> -> vector<16xi8>
+  %scale = scalar.extf %half : f16 to f32
+  func.return %codes, %scale : vector<16xi8>, f32
+}
+
+func.decl @ggml.q8_0.codes16(%weight: buffer, %origin: offset, %column: index) -> (vector<16xi8>, f16)
+
+func.def inline @llm_portable_block_gemv(%q4: i1, %rows: index, %width: index, %row: index, %origin: offset, %input: buffer, %weight: buffer) -> (f32) {
+  %zero = index.constant 0 : offset
+  %half = index.constant 16 : index
+  %block = index.constant 32 : index
+  %q4_bytes = index.constant 18 : offset
+  %lane = kernel.subgroup.lane.id : index
+  %wave = target.subgroup.size : index
+  %blocks = index.div %width, %block : index
+  %x = buffer.view %input[%zero] : buffer -> view<[%rows]x[%blocks]x32xf32>
+  %empty = vector.splatf 0.0 : vector<16xf32>
+  %products = scf.for %b = [%lane to %blocks step %wave](%acc = %empty : vector<16xf32>) -> (vector<16xf32>) {
+    %block_index = index.assume %b [lt(%b, %blocks)] : index
+    %x0 = vector.load %x[%row, %block_index, 0] : view<[%rows]x[%blocks]x32xf32> -> vector<16xf32>
+    %x1 = vector.load %x[%row, %block_index, 16] : view<[%rows]x[%blocks]x32xf32> -> vector<16xf32>
+    %w0, %w1, %scale = scf.if %q4 -> (vector<16xi8>, vector<16xi8>, f32) {
+      %relative = index.scale %block_index, %q4_bytes : index, offset -> offset
+      %base = index.add %origin, %relative : offset
+      %codes, %scale4 = func.call @llm_portable_q4_0_block(%weight, %base) : (buffer, offset) -> (vector<16xi8>, f32)
+      %mask = vector.splati 15 : vector<16xi8>
+      %shift = vector.splati 4 : vector<16xi8>
+      %midpoint = vector.splati 8 : vector<16xi8>
+      %n0 = vector.andi %codes, %mask : vector<16xi8>
+      %n1 = vector.shrui %codes, %shift : vector<16xi8>
+      %s0 = vector.subi %n0, %midpoint : vector<16xi8>
+      %s1 = vector.subi %n1, %midpoint : vector<16xi8>
+      scf.yield %s0, %s1, %scale4 : vector<16xi8>, vector<16xi8>, f32
+    } else {
+      %low = index.mul %block_index, %block : index
+      %high = index.add %low, %half : index
+      %q0, %d = func.call @ggml.q8_0.codes16(%weight, %origin, %low) : (buffer, offset, index) -> (vector<16xi8>, f16)
+      %q1, %unused = func.call @ggml.q8_0.codes16(%weight, %origin, %high) : (buffer, offset, index) -> (vector<16xi8>, f16)
+      %scale8 = scalar.extf %d : f16 to f32
+      scf.yield %q0, %q1, %scale8 : vector<16xi8>, vector<16xi8>, f32
+    }
+    %v0 = vector.sitofp %w0 : vector<16xi8> to vector<16xf32>
+    %v1 = vector.sitofp %w1 : vector<16xi8> to vector<16xf32>
+    %d0 = vector.mulf %x0, %v0 : vector<16xf32>
+    %d1 = vector.mulf %x1, %v1 : vector<16xf32>
+    %pair = vector.addf %d0, %d1 : vector<16xf32>
+    %scales = vector.splat %scale : vector<16xf32>
+    %scaled = vector.mulf %pair, %scales : vector<16xf32>
+    %total = vector.addf %acc, %scaled : vector<16xf32>
+    scf.yield %total : vector<16xf32>
+  }
+  %initial_sum = scalar.constant 0.0 : f32
+  %sum = vector.reduce<addf> %products, %initial_sum : vector<16xf32>, f32
+  func.return %sum : f32
+}
+
+template.def<@llm.portable.projection.gemv_dot> device priority(10) @llm_portable_gemv_q4_0(%tag: index, %rows: index, %width: index, %row: index, %origin: offset, %input: buffer, %weight: buffer, %wide_load: i1) -> (f32) where [eq(%tag, 2)] {
+  %choice = scalar.constant true : i1
+  %dot = func.call @llm_portable_block_gemv(%choice, %rows, %width, %row, %origin, %input, %weight) : (i1, index, index, index, offset, buffer, buffer) -> (f32)
+  template.return %dot : f32
+}
+
+template.def<@llm.portable.projection.gemv_dot> device priority(10) @llm_portable_gemv_q8_0(%tag: index, %rows: index, %width: index, %row: index, %origin: offset, %input: buffer, %weight: buffer, %wide_load: i1) -> (f32) where [eq(%tag, 8)] {
+  %choice = scalar.constant false : i1
+  %dot = func.call @llm_portable_block_gemv(%choice, %rows, %width, %row, %origin, %input, %weight) : (i1, index, index, index, offset, buffer, buffer) -> (f32)
+  template.return %dot : f32
+}
+
+func.def inline @llm_portable_gemv_row(%rows: index, %width: index, %columns: index, %tag: index, %bytes: index, %subgroups: index, %count: buffer) -> (i1, index, index, offset) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %base = index.constant 0 : offset
+  %dynamic = scalar.constant -1 : i32
+  %group = kernel.workgroup.id<x> : index
+  %row = kernel.workgroup.id<y> : index
+  %subgroup = kernel.subgroup.id : index
+  %column = index.madd %group, %subgroups, %subgroup : index
+  %row_ok = index.cmp ult, %row, %rows : index
+  %column_ok = index.cmp ult, %column, %columns : index
+  %inside = scalar.andi %column_ok, %row_ok : i1
+  %block, %stride = func.call pure @ggml.qk.storage_geometry(%tag) : (index) -> (index, index)
+  %known = index.cmp ne, %block, %zero : index
+  %nonzero = scf.select %known, %block, %one : index
+  %divisor = index.assume %nonzero [range(%nonzero, 1, 256)] : index
+  %remainder = index.rem %width, %divisor : index
+  %aligned = index.cmp eq, %remainder, %zero : index
+  %blocks = index.div %width, %divisor : index
+  %row_bytes = index.mul %blocks, %stride : index
+  %required = index.mul %columns, %row_bytes : index
+  %extent = index.cmp eq, %bytes, %required : index
+  %geometry = scalar.andi %aligned, %extent : i1
+  %valid = scalar.andi %known, %geometry : i1
+  %inside_valid = scalar.andi %valid, %inside : i1
+  %active, %offset = scf.if %inside_valid -> (i1, offset) {
+    %active_row = func.call @llm.active_row(%row, %zero, %dynamic, %base, %count) : (index, index, i32, offset, buffer) -> (i1)
+    %checked_bytes = index.assume %row_bytes [range(%row_bytes, 1, 262144)] : index
+    %stride_bytes = index.cast %checked_bytes : index to offset
+    %origin = index.scale %column, %stride_bytes : index, offset -> offset
+    scf.yield %active_row, %origin : i1, offset
+  } else {
+    %inactive = scalar.constant false : i1
+    scf.yield %inactive, %base : i1, offset
+  }
+  func.return %active, %row, %column, %offset : i1, index, index, offset
+}
+
+func.def inline @llm_portable_gemv_store(%rows: index, %columns: index, %row: index, %column: index, %partial: f32, %output: buffer) {
+  %zero = index.constant 0 : index
+  %base = index.constant 0 : offset
+  %sum = kernel.subgroup.reduce<addf> %partial : f32
+  %lane = kernel.subgroup.lane.id : index
+  %first = index.cmp eq, %lane, %zero : index
+  scf.if %first {
+    %y = buffer.view %output[%base] : buffer -> view<[%rows]x[%columns]xf32>
+    %r = index.assume %row [lt(%row, %rows)] : index
+    %c = index.assume %column [lt(%column, %columns)] : index
+    view.store %sum, %y[%r, %c] : f32, view<[%rows]x[%columns]xf32>
+  }
+  func.return
+}
+
+template.decl @llm.portable.projection.singleton(%tag: index, %width: index, %columns: index, %bytes: index, %subgroups: index, %count: buffer, %input: buffer, %weight: buffer, %output: buffer, %wide_load: i1)
+
+template.def<@llm.portable.projection.singleton> device @llm_portable_gemv_singleton(%tag: index, %width_arg: index, %columns: index, %bytes: index, %subgroups: index, %count: buffer, %input: buffer, %weight: buffer, %output: buffer, %wide_load: i1) {
+  %width = index.assume %width_arg [range(%width_arg, 16, 65536), multiple_of(%width_arg, 16)] : index
+  %rows = index.constant 1 : index
+  %active, %row, %column, %origin = func.call @llm_portable_gemv_row(%rows, %width, %columns, %tag, %bytes, %subgroups, %count) : (index, index, index, index, index, index, buffer) -> (i1, index, index, offset)
+  scf.if %active {
+    %dot = template.apply<@llm.portable.projection.gemv_dot>(%tag, %rows, %width, %row, %origin, %input, %weight, %wide_load) : (index, index, index, index, offset, buffer, buffer, i1) -> (f32)
+    func.call @llm_portable_gemv_store(%rows, %columns, %row, %column, %dot, %output) : (index, index, index, index, f32, buffer)
+  }
+  template.return
+}
+
+// Each subgroup contracts one output channel. Four independent channels share
+// a workgroup, and each lane loads consecutive elements of the reduction.
+kernel.def target(@llm.platform.target.wave32) @llm.portable.gemv(%tokens: index, %columns: index) {
+  %one = index.constant 1 : index
+  %subgroups = index.constant 4 : index
+  %wave = target.subgroup.size : index
+  %threads = index.mul %wave, %subgroups : index
+  %groups = func.call pure @llm_portable_projection_grid(%columns, %subgroups) : (index, index) -> (index)
+  kernel.launch.config workgroups(%groups, %tokens, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%rows: index, %width: index, %columns: index, %tag: index, %bytes: index, %count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %subgroups = index.constant 4 : index
+  %active, %row, %column, %origin = func.call @llm_portable_gemv_row(%rows, %width, %columns, %tag, %bytes, %subgroups, %count) : (index, index, index, index, index, index, buffer) -> (i1, index, index, offset)
+  scf.if %active {
+    %wide_load = scalar.constant false : i1
+    %partial, %supported = scf.switch %tag -> (f32, i1) {
+      case 1 {
+        %codec = index.constant 1 : index
+        %dot = template.apply<@llm.portable.projection.gemv_dot>(%codec, %rows, %width, %row, %origin, %input, %weight, %wide_load) : (index, index, index, index, offset, buffer, buffer, i1) -> (f32)
+        %yes = scalar.constant true : i1
+        scf.yield %dot, %yes : f32, i1
+      }
+      case 2 {
+        %codec = index.constant 2 : index
+        %dot = template.apply<@llm.portable.projection.gemv_dot>(%codec, %rows, %width, %row, %origin, %input, %weight, %wide_load) : (index, index, index, index, offset, buffer, buffer, i1) -> (f32)
+        %yes = scalar.constant true : i1
+        scf.yield %dot, %yes : f32, i1
+      }
+      case 3 {
+        %codec = index.constant 3 : index
+        %dot = template.apply<@llm.portable.projection.gemv_dot>(%codec, %rows, %width, %row, %origin, %input, %weight, %wide_load) : (index, index, index, index, offset, buffer, buffer, i1) -> (f32)
+        %yes = scalar.constant true : i1
+        scf.yield %dot, %yes : f32, i1
+      }
+      case 6 {
+        %codec = index.constant 6 : index
+        %dot = template.apply<@llm.portable.projection.gemv_dot>(%codec, %rows, %width, %row, %origin, %input, %weight, %wide_load) : (index, index, index, index, offset, buffer, buffer, i1) -> (f32)
+        %yes = scalar.constant true : i1
+        scf.yield %dot, %yes : f32, i1
+      }
+      case 7 {
+        %codec = index.constant 7 : index
+        %dot = template.apply<@llm.portable.projection.gemv_dot>(%codec, %rows, %width, %row, %origin, %input, %weight, %wide_load) : (index, index, index, index, offset, buffer, buffer, i1) -> (f32)
+        %yes = scalar.constant true : i1
+        scf.yield %dot, %yes : f32, i1
+      }
+      case 8 {
+        %codec = index.constant 8 : index
+        %dot = template.apply<@llm.portable.projection.gemv_dot>(%codec, %rows, %width, %row, %origin, %input, %weight, %wide_load) : (index, index, index, index, offset, buffer, buffer, i1) -> (f32)
+        %yes = scalar.constant true : i1
+        scf.yield %dot, %yes : f32, i1
+      }
+      case 12 {
+        %codec = index.constant 12 : index
+        %dot = template.apply<@llm.portable.projection.gemv_dot>(%codec, %rows, %width, %row, %origin, %input, %weight, %wide_load) : (index, index, index, index, offset, buffer, buffer, i1) -> (f32)
+        %yes = scalar.constant true : i1
+        scf.yield %dot, %yes : f32, i1
+      }
+      case 13 {
+        %codec = index.constant 13 : index
+        %dot = template.apply<@llm.portable.projection.gemv_dot>(%codec, %rows, %width, %row, %origin, %input, %weight, %wide_load) : (index, index, index, index, offset, buffer, buffer, i1) -> (f32)
+        %yes = scalar.constant true : i1
+        scf.yield %dot, %yes : f32, i1
+      }
+      case 14 {
+        %codec = index.constant 14 : index
+        %dot = template.apply<@llm.portable.projection.gemv_dot>(%codec, %rows, %width, %row, %origin, %input, %weight, %wide_load) : (index, index, index, index, offset, buffer, buffer, i1) -> (f32)
+        %yes = scalar.constant true : i1
+        scf.yield %dot, %yes : f32, i1
+      }
+      case 30 {
+        %codec = index.constant 30 : index
+        %dot = template.apply<@llm.portable.projection.gemv_dot>(%codec, %rows, %width, %row, %origin, %input, %weight, %wide_load) : (index, index, index, index, offset, buffer, buffer, i1) -> (f32)
+        %yes = scalar.constant true : i1
+        scf.yield %dot, %yes : f32, i1
+      }
+      default {
+        %value = scalar.constant 0.0 : f32
+        %no = scalar.constant false : i1
+        scf.yield %value, %no : f32, i1
+      }
+    }
+    scf.if %supported {
+      func.call @llm_portable_gemv_store(%rows, %columns, %row, %column, %partial, %output) : (index, index, index, index, f32, buffer)
+    }
+  }
+  kernel.return
+}
+
+template.decl @llm.projection.matrix(%rows: index, %K: index, %N: index, %tag: index, %B: index, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer)
+
+template.def<@llm.projection.matrix> priority(50) @llm_portable_matrix_gemv(%rows: index, %K: index, %N: index, %tag: index, %B: index, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer) where [range(%rows, 1, 16), range(%K, 16, 65536), multiple_of(%K, 16), range(%N, 1, 262208)] {
+  kernel.launch @llm.portable.gemv[%rows, %N](%rows, %K, %N, %tag, %B, %count, %input, %weight, %output) : [index, index](index, index, index, index, index, buffer, buffer, view<[%B]xi8>, buffer)
+  template.return
+}
+
+kernel.def target(@llm.platform.target.wave32) @llm.portable.gemv_q4_0(%columns: index) {
+  %one = index.constant 1 : index
+  %subgroups = index.constant 4 : index
+  %wave = target.subgroup.size : index
+  %threads = index.mul %wave, %subgroups : index
+  %groups = func.call pure @llm_portable_projection_grid(%columns, %subgroups) : (index, index) -> (index)
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%width: index, %columns: index, %bytes: index, %count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %subgroups = index.constant 4 : index
+  %tag = index.constant 2 : index
+  %wide_load = scalar.constant false : i1
+  template.apply<@llm.portable.projection.singleton>(%tag, %width, %columns, %bytes, %subgroups, %count, %input, %weight, %output, %wide_load) : (index, index, index, index, index, buffer, buffer, buffer, buffer, i1)
+  kernel.return
+}
+
+template.def<@llm.projection.matrix> priority(60) @llm_portable_matrix_gemv_q4_0(%rows: index, %K: index, %N: index, %tag: index, %B: index, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer) where [eq(%rows, 1), eq(%tag, 2), range(%K, 32, 65536), multiple_of(%K, 32), range(%N, 1, 262208)] {
+  kernel.launch @llm.portable.gemv_q4_0[%N](%K, %N, %B, %count, %input, %weight, %output) : [index](index, index, index, buffer, buffer, view<[%B]xi8>, buffer)
+  template.return
+}
+
+kernel.def target(@llm.platform.target.wave32) @llm.portable.gemv_q8_0(%columns: index) {
+  %one = index.constant 1 : index
+  %subgroups = index.constant 4 : index
+  %wave = target.subgroup.size : index
+  %threads = index.mul %wave, %subgroups : index
+  %groups = func.call pure @llm_portable_projection_grid(%columns, %subgroups) : (index, index) -> (index)
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%width: index, %columns: index, %bytes: index, %count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %subgroups = index.constant 4 : index
+  %tag = index.constant 8 : index
+  %wide_load = scalar.constant false : i1
+  template.apply<@llm.portable.projection.singleton>(%tag, %width, %columns, %bytes, %subgroups, %count, %input, %weight, %output, %wide_load) : (index, index, index, index, index, buffer, buffer, buffer, buffer, i1)
+  kernel.return
+}
+
+template.def<@llm.projection.matrix> priority(60) @llm_portable_matrix_gemv_q8_0(%rows: index, %K: index, %N: index, %tag: index, %B: index, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer) where [eq(%rows, 1), eq(%tag, 8), range(%K, 32, 65536), multiple_of(%K, 32), range(%N, 1, 262208)] {
+  kernel.launch @llm.portable.gemv_q8_0[%N](%K, %N, %B, %count, %input, %weight, %output) : [index](index, index, index, buffer, buffer, view<[%B]xi8>, buffer)
+  template.return
+}

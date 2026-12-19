@@ -1,0 +1,16 @@
+# Copyright 2026 AMD ROCm™ Software
+# SPDX-License-Identifier: MIT
+
+load("//build_tools:loom_merge.bzl", "loom_merge")
+
+package(default_visibility = ["//visibility:public"])
+
+loom_merge(
+    name = "targets_gfx1201",
+    srcs = ["targets_gfx1201.loom"],
+)
+
+loom_merge(
+    name = "wmma_abi",
+    srcs = ["wmma_abi.loom"],
+)

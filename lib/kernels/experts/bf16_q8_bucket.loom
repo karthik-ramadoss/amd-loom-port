@@ -1,8 +1,10 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
+
+func.decl pure @llm.arithmetic.bf16_dot_pairs_32(%a: vector<32xbf16>, %b: vector<32xbf16>, %c: vector<16xf32>) -> (vector<16xf32>)
+
 // Reuse each weight block across up to four assignments for the same expert.
 // Keep the per-token K32 dot, lane order and BF16 boundary of bf16_project.
-
 target.decl @llm.platform.target.wave32
 
 config.decl @llm.experts.bf16.hidden_size : index
@@ -53,7 +55,7 @@ func.def inline @llm.experts.bf16_q8_bucket_partial(%width: index, %weight_row: 
         %input_offset = index.add %input_base, %input_delta : offset
         %view = buffer.view %input[%input_offset] : buffer -> view<32xbf16>
         %values = vector.load %view[%zero] : view<32xbf16> -> vector<32xbf16>
-        %pairs = vector.dot2f %bf16, %values, %dot_seed : vector<32xbf16>, vector<32xbf16>, vector<16xf32>
+        %pairs = func.call pure @llm.arithmetic.bf16_dot_pairs_32(%bf16, %values, %dot_seed) : (vector<32xbf16>, vector<32xbf16>, vector<16xf32>) -> (vector<16xf32>)
         %dot = vector.reduce<addf> %pairs, %zero_f : vector<16xf32>, f32
         %scaled = scalar.mulf %dot, %scale : f32
         %prior = vector.extract %results[%slot] : vector<4xf32> -> f32

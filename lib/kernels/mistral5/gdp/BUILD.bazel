@@ -1,0 +1,8 @@
+# Copyright 2026 AMD ROCm™ Software
+# SPDX-License-Identifier: MIT
+package(default_visibility = ["//visibility:public"])
+
+filegroup(
+    name = "sources",
+    srcs = glob(["*.loom"]) + ["//lib/platforms/portable/recurrent:conv4.loom"],
+)

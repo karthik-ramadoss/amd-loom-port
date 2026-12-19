@@ -6,7 +6,7 @@ target.decl @llm.platform.target.wave32
 func.def inline @llm_kda_sigmoid(%x: f32) -> (f32) {
   %one = scalar.constant 1.0 : f32
   %negative = scalar.negf %x : f32
-  %exp = scalar.expf %negative : f32
+  %exp = scalar.expf<afn> %negative : f32
   %denominator = scalar.addf %one, %exp : f32
   %result = scalar.divf %one, %denominator : f32
   func.return %result : f32
@@ -52,6 +52,49 @@ func.def inline @llm_kda_convolve(%heads: index, %width: index, %taps: index, %h
 
 // A workgroup owns one head. Each live lane owns a state row [value, key].
 // Q/K normalization and feature-wise decay are shared across the state rows.
+template.decl @llm.platform.recurrent.kda_state(%pitch: index, %width: index, %channel: index, %reset: i1, %v: f32, %beta: f32, %states: view<[%width]x[%pitch]xf32>, %q: view<[%width]xf32>, %k: view<[%width]xf32>, %decay: view<[%width]xf32>) -> (f32)
+
+template.def<@llm.platform.recurrent.kda_state> device @llm_kda_scalar_state(%pitch: index, %width: index, %channel: index, %reset: i1, %v: f32, %beta: f32, %states: view<[%width]x[%pitch]xf32>, %q: view<[%width]xf32>, %k: view<[%width]xf32>, %decay: view<[%width]xf32>) -> (f32) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %empty = scalar.constant 0.0 : f32
+  %prediction = scf.if %reset -> (f32) {
+    scf.yield %empty : f32
+  } else {
+    %predicted = scf.for %j = [%zero to %width step %one](%sum = %empty : f32) -> (f32) {
+      %old = view.load %states[%channel, %j] : view<[%width]x[%pitch]xf32> -> f32
+      %d = view.load %decay[%j] : view<[%width]xf32> -> f32
+      %key = view.load %k[%j] : view<[%width]xf32> -> f32
+      %decayed = scalar.mulf %old, %d : f32
+      %product = scalar.mulf %decayed, %key : f32
+      %next = scalar.addf %sum, %product : f32
+      scf.yield %next : f32
+    }
+    scf.yield %predicted : f32
+  }
+  %residual = scalar.subf %v, %prediction : f32
+  %delta = scalar.mulf %beta, %residual : f32
+  %answer = scf.for %j = [%zero to %width step %one](%sum = %empty : f32) -> (f32) {
+    %prior = scf.if %reset -> (f32) {
+      scf.yield %empty : f32
+    } else {
+      %old = view.load %states[%channel, %j] : view<[%width]x[%pitch]xf32> -> f32
+      %d = view.load %decay[%j] : view<[%width]xf32> -> f32
+      %decayed = scalar.mulf %old, %d : f32
+      scf.yield %decayed : f32
+    }
+    %key = view.load %k[%j] : view<[%width]xf32> -> f32
+    %query = view.load %q[%j] : view<[%width]xf32> -> f32
+    %correction = scalar.mulf %key, %delta : f32
+    %updated = scalar.addf %prior, %correction : f32
+    view.store %updated, %states[%channel, %j] : f32, view<[%width]x[%pitch]xf32>
+    %product = scalar.mulf %updated, %query : f32
+    %next = scalar.addf %sum, %product : f32
+    scf.yield %next : f32
+  }
+  template.return %answer : f32
+}
+
 func.def inline @llm_kda_run(%pitch: index, %rows: index, %heads: index, %width: index, %taps: index, %epsilon: f32, %lower: f32, %control: buffer, %q_input: buffer, %k_input: buffer, %v_input: buffer, %decay_input: buffer, %beta_input: buffer, %gate_input: buffer, %conv_q: buffer, %conv_k: buffer, %conv_v: buffer, %conv_k_origin: offset, %conv_v_origin: offset, %control_origin: offset, %history_origin: offset, %decay_scale: buffer, %decay_bias: buffer, %norm: buffer, %history: buffer, %states: view<[%width]x[%pitch]xf32>, %output: buffer) {
   %zero = index.constant 0 : index
   %one = index.constant 1 : index
@@ -66,7 +109,7 @@ func.def inline @llm_kda_run(%pitch: index, %rows: index, %heads: index, %width:
   %live = index.cmp ult, %lane, %width : index
   %width32 = index.cast %width : index to i32
   %widthf = scalar.uitofp %width32 : i32 to f32
-  %query_scale = scalar.rsqrtf %widthf : f32
+  %query_scale = scalar.rsqrtf<afn> %widthf : f32
   %bytes = index.scale %width, %word : index, offset -> offset
   %shared_q = buffer.alloca<workgroup> align(16) %bytes : buffer
   %shared_k = buffer.alloca<workgroup> align(16) %bytes : buffer
@@ -112,7 +155,7 @@ func.def inline @llm_kda_run(%pitch: index, %rows: index, %heads: index, %width:
         %logit = scalar.mulf %biased, %scale : f32
         %gate = func.call @llm_kda_sigmoid(%logit) : (f32) -> (f32)
         %log_decay = scalar.mulf %lower, %gate : f32
-        %d = scalar.expf %log_decay : f32
+        %d = scalar.expf<afn> %log_decay : f32
         view.store %d, %decay[%channel] : f32, view<[%width]xf32>
         scf.yield %qc, %kc, %vc : f32, f32, f32
       } else {
@@ -124,8 +167,8 @@ func.def inline @llm_kda_run(%pitch: index, %rows: index, %heads: index, %width:
       %ksum = kernel.workgroup.reduce<addf> %k2 : f32
       %qepsilon = scalar.addf %qsum, %epsilon : f32
       %kepsilon = scalar.addf %ksum, %epsilon : f32
-      %qinverse = scalar.rsqrtf %qepsilon : f32
-      %kinverse = scalar.rsqrtf %kepsilon : f32
+      %qinverse = scalar.rsqrtf<afn> %qepsilon : f32
+      %kinverse = scalar.rsqrtf<afn> %kepsilon : f32
       scf.if %live {
         %channel = index.assume %lane [lt(%lane, %width)] : index
         %qn = scalar.mulf %raw_q, %qinverse : f32
@@ -139,40 +182,7 @@ func.def inline @llm_kda_run(%pitch: index, %rows: index, %heads: index, %width:
         %betas = buffer.view %beta_input[%origin] : buffer -> view<[%rows]x[%heads]xf32>
         %beta_logit = view.load %betas[%row, %head] : view<[%rows]x[%heads]xf32> -> f32
         %beta = func.call @llm_kda_sigmoid(%beta_logit) : (f32) -> (f32)
-        %prediction = scf.if %reset -> (f32) {
-          scf.yield %empty : f32
-        } else {
-          %predicted = scf.for %j = [%zero to %width step %one](%sum = %empty : f32) -> (f32) {
-            %old = view.load %states[%channel, %j] : view<[%width]x[%pitch]xf32> -> f32
-            %d = view.load %decay[%j] : view<[%width]xf32> -> f32
-            %key = view.load %k[%j] : view<[%width]xf32> -> f32
-            %decayed = scalar.mulf %old, %d : f32
-            %product = scalar.mulf %decayed, %key : f32
-            %next = scalar.addf %sum, %product : f32
-            scf.yield %next : f32
-          }
-          scf.yield %predicted : f32
-        }
-        %residual = scalar.subf %v, %prediction : f32
-        %delta = scalar.mulf %beta, %residual : f32
-        %answer = scf.for %j = [%zero to %width step %one](%sum = %empty : f32) -> (f32) {
-          %prior = scf.if %reset -> (f32) {
-            scf.yield %empty : f32
-          } else {
-            %old = view.load %states[%channel, %j] : view<[%width]x[%pitch]xf32> -> f32
-            %d = view.load %decay[%j] : view<[%width]xf32> -> f32
-            %decayed = scalar.mulf %old, %d : f32
-            scf.yield %decayed : f32
-          }
-          %key = view.load %k[%j] : view<[%width]xf32> -> f32
-          %query = view.load %q[%j] : view<[%width]xf32> -> f32
-          %correction = scalar.mulf %key, %delta : f32
-          %updated = scalar.addf %prior, %correction : f32
-          view.store %updated, %states[%channel, %j] : f32, view<[%width]x[%pitch]xf32>
-          %product = scalar.mulf %updated, %query : f32
-          %next = scalar.addf %sum, %product : f32
-          scf.yield %next : f32
-        }
+        %answer = template.apply<@llm.platform.recurrent.kda_state>(%pitch, %width, %channel, %reset, %v, %beta, %states, %q, %k, %decay) : (index, index, index, i1, f32, f32, view<[%width]x[%pitch]xf32>, view<[%width]xf32>, view<[%width]xf32>, view<[%width]xf32>) -> (f32)
         %scaled_answer = scalar.mulf %answer, %query_scale : f32
         scf.yield %scaled_answer : f32
       } else {
@@ -182,7 +192,7 @@ func.def inline @llm_kda_run(%pitch: index, %rows: index, %heads: index, %width:
       %sum = kernel.workgroup.reduce<addf> %raw2 : f32
       %mean = scalar.divf %sum, %widthf : f32
       %regularized = scalar.addf %mean, %epsilon : f32
-      %inverse = scalar.rsqrtf %regularized : f32
+      %inverse = scalar.rsqrtf<afn> %regularized : f32
       scf.if %live {
         %channel = index.assume %lane [lt(%lane, %width)] : index
         %gates = buffer.view %gate_input[%origin] : buffer -> view<[%rows]x[%heads]x[%width]xf32>

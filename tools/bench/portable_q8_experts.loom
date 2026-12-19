@@ -1,0 +1,12 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// Benchmark the existing scalar Q8_0 body on profiles without cooperative MMA.
+kernel.decl @llm.portable.experts.grouped(%tag$0: index, %up_tag$1: index, %kind$2: index, %G$3: index, %N$4: index) launch(%tag$5: index, %up_tag$6: index, %kind$7: index, %G$8: index, %M: index, %K: index, %N$11: index, %X: index, %T: index, %tiles: buffer, %map: buffer, %input: buffer, %factors: buffer, %gate: buffer, %up: buffer, %output: buffer, %activation_limit: f32)
+
+template.decl @llm.ffn.grouped_generic.launch_large(%G: index, %M: index, %K: index, %N: index, %X: index, %T: index, %Q: index, %R: index, %GB: index, %UB: index, %tag: index, %up_tag: index, %kind: index, %minimum: index, %selection_count: view<3xi32>, %clip: i1, %occupied: view<1xi32>, %tiles: view<[%Q]xi32>, %map: view<[%G]xi32>, %input: view<[%R]x[%K]xf16>, %factors: view<[%R]x2xf32>, %gate: view<[%GB]xi8>, %up: view<[%UB]xi8>, %output: view<[%G]x[%N]xf32>, %activation_limit: f32)
+
+template.def<@llm.ffn.grouped_generic.launch_large> @loom_bench.portable_grouped_q8(%G: index, %M: index, %K: index, %N: index, %X: index, %T: index, %Q: index, %R: index, %GB: index, %UB: index, %tag: index, %up_tag: index, %kind: index, %minimum: index, %selection_count: view<3xi32>, %clip: i1, %occupied: view<1xi32>, %tiles: view<[%Q]xi32>, %map: view<[%G]xi32>, %input: view<[%R]x[%K]xf16>, %factors: view<[%R]x2xf32>, %gate: view<[%GB]xi8>, %up: view<[%UB]xi8>, %output: view<[%G]x[%N]xf32>, %activation_limit: f32) where [eq(%tag, 8), eq(%up_tag, 8), multiple_of(%K, 256), range(%kind, 0, 4), multiple_of(%kind, 4)] {
+  kernel.launch @llm.portable.experts.grouped[%tag, %up_tag, %kind, %G, %N](%tag, %up_tag, %kind, %G, %M, %K, %N, %X, %T, %tiles, %map, %input, %factors, %gate, %up, %output, %activation_limit) : [index, index, index, index, index](index, index, index, index, index, index, index, index, index, view<[%Q]xi32>, view<[%G]xi32>, view<[%R]x[%K]xf16>, view<[%R]x2xf32>, view<[%GB]xi8>, view<[%UB]xi8>, view<[%G]x[%N]xf32>, f32)
+  template.return
+}

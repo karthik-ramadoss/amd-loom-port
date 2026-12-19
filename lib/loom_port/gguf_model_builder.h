@@ -23,6 +23,7 @@ struct GgufBuildOptions {
   std::string platform = "amdgpu:gfx11-generic";
   // Disable for custom provider fixtures that need the full platform list.
   bool selective_platform_products = true;
+  bool prepare_q8_panel16 = false;
   // Optional immutable GGUF draft for the speculative serving profile.
   std::string dflash_sidecar;
   // When provided, resolves logical product names from this immutable archive.
@@ -77,6 +78,7 @@ public:
   GgufConfiguration &operator=(const GgufConfiguration &) = delete;
   const std::string &configuration_source() const;
   const std::string &platform() const;
+  uint64_t prefill_capacity() const;
   // Complete owned serving supplement, exactly as later consumed by LINK.
   const std::string &package_data_source() const;
   bool has_package_configuration() const;

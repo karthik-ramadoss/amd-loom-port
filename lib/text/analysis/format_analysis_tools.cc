@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 #include "lib/text/analysis/format_analysis_internal.h"
 
+#include "lib/jinja/analysis.h"
 #include "lib/jinja/source_template.h"
 
 #include <algorithm>
@@ -17,6 +18,7 @@ struct TaggedStep {
   std::string literal;
   std::vector<TaggedStep> body;
   TextValueCodec codec;
+  const Expr *arguments = nullptr;
 };
 
 } // namespace
@@ -825,6 +827,8 @@ static bool JsonLikeSteps(const Parts &parts,
                part.capture == TextCapture::ArgumentValue) {
       TaggedStep step{part.capture, part.literal, {}};
       std::string error;
+      if (part.capture == TextCapture::Arguments)
+        step.arguments = &part.value_expression;
       if (part.capture != TextCapture::Literal &&
           part.capture != TextCapture::Arguments &&
           !ClassifyTextValueCodec(part, analysis, &step.codec, &error))
@@ -1039,6 +1043,72 @@ bool DescribeNamedJson(TextToolFormat *tools,
   return true;
 }
 
+// The JSON object is self-delimiting. Qualify only invariant, distinct marker
+// pairs and one direct name/JSON mapping capture per generated call.
+bool DescribeNamedArguments(TextToolFormat *tools,
+                            const TextFormatAnalysis &analysis) {
+  const auto marker = [](std::string_view text) {
+    return text.size() > 2 && text.front() == '[' && text.back() == ']' &&
+           std::all_of(text.begin() + 1, text.end() - 1, [](unsigned char c) {
+             return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                    (c >= '0' && c <= '9') || c == '_';
+           });
+  };
+  const auto projected = [&](auto &&self,
+                             const Expr &expression) -> const Expr * {
+    if (expression.kind != Expr::Kind::Conditional ||
+        expression.args.size() != 3)
+      return &expression;
+    const auto arm = JsonLikePredicate(expression.args[0], analysis,
+                                       JsonLikeArguments::Mapping, {}, {});
+    return arm ? self(self, expression.args[*arm ? 1 : 2]) : nullptr;
+  };
+  const auto serializes_object = [&](const Expr *value) {
+    if (!value)
+      return false;
+    value = projected(projected, *value);
+    if (value && value->kind == Expr::Kind::Filter && value->text == "safe" &&
+        value->args.size() == 1)
+      value = &value->args[0];
+    int64_t indent;
+    if (!value || value->kind != Expr::Kind::Filter ||
+        value->text != "tojson" || value->args.empty() ||
+        !jinja::internal::ToJsonIndent(*value, &indent))
+      return false;
+    const auto &subject = value->args[0];
+    const auto found = analysis.predicate_bindings.find(subject.text);
+    return subject.kind == Expr::Kind::Name &&
+           found != analysis.predicate_bindings.end() &&
+           found->second == TextCapture::Arguments;
+  };
+  std::vector<TaggedStep> steps;
+  for (const bool first : {false, true}) {
+    for (const bool last : {false, true}) {
+      bool rejected = false;
+      std::vector<TaggedStep> call;
+      if (!JsonLikeSteps(tools->call_body, analysis, JsonLikeArguments::Mapping,
+                         first, last, &call, &rejected) ||
+          rejected || call.size() != 4 ||
+          call[0].capture != TextCapture::Literal || !marker(call[0].literal) ||
+          call[1].capture != TextCapture::FunctionName ||
+          call[1].codec.wire != TextValueWire::RawScalar ||
+          call[1].codec.trim || call[2].capture != TextCapture::Literal ||
+          !marker(call[2].literal) || call[0].literal == call[2].literal ||
+          call[3].capture != TextCapture::Arguments ||
+          !serializes_object(call[3].arguments))
+        return false;
+      if (steps.empty())
+        steps = std::move(call);
+      else if (!SameTaggedSteps(steps, call))
+        return false;
+    }
+  }
+  tools->kind = TextToolKind::NamedArguments;
+  tools->open = steps[0].literal;
+  tools->name_boundary = steps[2].literal;
+  return true;
+}
+
 // Prove a bounded raw-name/JSON-object wire whose Markdown fence encloses
 // exactly one direct arguments capture. Outer framing may depend on ordinal.
 bool DescribeFencedJson(TextToolFormat *tools,
@@ -1113,6 +1183,96 @@ bool DescribeFencedJson(TextToolFormat *tools,
   return true;
 }
 
+// Only consider a top-level self-default with exactly one binding target in
+// the entire source. This keeps the known-zero fact valid in nested loops
+// without treating arbitrary mutable state or macro parameters as options.
+DefaultOutputLimits FindDefaultOutputLimits(const std::vector<Node> &nodes,
+                                            const TextFormatBindings &globals) {
+  const auto named = [](const Expr &e, std::string_view name) {
+    return e.kind == Expr::Kind::Name && e.text == name;
+  };
+  const auto zero = [](const Expr &e) {
+    return e.kind == Expr::Kind::Integer && e.text == "0";
+  };
+  std::map<std::string, const Node *> definitions;
+  for (const auto &node : nodes) {
+    const auto &expr = node.expression;
+    if (node.kind != Node::Kind::Set ||
+        node.text.find('.') != std::string::npos ||
+        globals.strings.count(node.text) || node.text == "messages" ||
+        node.text == "tools" || node.text == "model_options" ||
+        node.text == "add_generation_prompt" || node.text == "loop" ||
+        expr.kind != Expr::Kind::Conditional || expr.args.size() != 3)
+      continue;
+    const auto &guard = expr.args[0];
+    if (guard.kind == Expr::Kind::Test && guard.text == "defined" &&
+        guard.args.size() == 1 && named(guard.args[0], node.text) &&
+        named(expr.args[1], node.text) && zero(expr.args[2]))
+      definitions.emplace(node.text, &node);
+  }
+  if (definitions.empty())
+    return {};
+  jinja::VisitSyntax(
+      nodes,
+      [&](const Node &node) {
+        jinja::VisitBindingTargets(node, [&](std::string_view name) {
+          const auto it = definitions.find(std::string(name));
+          if (it != definitions.end() && it->second != &node)
+            definitions.erase(it);
+        });
+      },
+      [](const Expr &) {});
+  DefaultOutputLimits result;
+  const auto find_guards = [&](auto &&self,
+                               const std::vector<Node> &body) -> void {
+    for (const auto &node : body) {
+      if (node.kind == Node::Kind::Macro)
+        continue;
+      const auto &guard = node.expression;
+      if (node.kind == Node::Kind::If && IsBinary(guard, "and")) {
+        const auto &positive = guard.args[0];
+        const auto &comparison = guard.args[1];
+        // The positive test is first so the source skips the length check
+        // when the cap is zero, including any failures in the skipped arm.
+        if (IsBinary(positive, ">") &&
+            positive.args[0].kind == Expr::Kind::Name &&
+            zero(positive.args[1]) && IsBinary(comparison, ">")) {
+          const auto &name = positive.args[0].text;
+          const auto definition = definitions.find(name);
+          const auto &length = comparison.args[0];
+          if (definition != definitions.end() &&
+              definition->second->end <= node.offset &&
+              named(comparison.args[1], name) &&
+              length.kind == Expr::Kind::Filter && length.text == "length" &&
+              length.args.size() == 1) {
+            // Require a prefix slice of the same value in the active arm.
+            // The decoration around that slice is never itself inverted.
+            bool clips_value = false;
+            for (const auto &output : node.body) {
+              if (output.kind != Node::Kind::Output)
+                continue;
+              jinja::VisitSyntax(output.expression, [&](const Expr &e) {
+                clips_value |=
+                    e.kind == Expr::Kind::Slice && e.args.size() == 4 &&
+                    e.args[1].kind == Expr::Kind::None &&
+                    named(e.args[2], name) &&
+                    e.args[3].kind == Expr::Kind::None &&
+                    SameExpressionIgnoringLocations(e.args[0], length.args[0]);
+              });
+            }
+            if (clips_value)
+              result.emplace(guard.offset, name);
+          }
+        }
+      }
+      self(self, node.body);
+      self(self, node.otherwise);
+    }
+  };
+  find_guards(find_guards, nodes);
+  return result;
+}
+
 namespace {
 
 // This is a finite encoding classifier, not an expression evaluator. Only
@@ -1144,8 +1304,28 @@ public:
       return true;
     }
     capture_ = *captures.begin();
-    std::vector<Encoding> encodings;
-    for (int type = 0; type != 6; ++type) {
+    Encoding string_encoding;
+    if (!PartEncoding(part, 0, &string_encoding))
+      return false;
+    if (string_encoding.empty_arguments_fallback) {
+      // Generated calls bind whole arguments as serialized text or a mapping.
+      // Keep the ordinary six-type proof for all other capture encodings.
+      Encoding mapping_encoding;
+      if (!PartEncoding(part, 5, &mapping_encoding))
+        return false;
+      if (string_encoding.json || string_encoding.trim ||
+          string_encoding.quoted || string_encoding.cdata ||
+          !mapping_encoding.json || mapping_encoding.trim ||
+          mapping_encoding.quoted || mapping_encoding.cdata)
+        return Fail(
+            "empty arguments fallback requires raw STRING and JSON mapping");
+      *out = {TextValueWire::StringElseJson};
+      if (error_)
+        error_->clear();
+      return true;
+    }
+    std::vector<Encoding> encodings{string_encoding};
+    for (int type = 1; type != 6; ++type) {
       Encoding encoding;
       if (!PartEncoding(part, type, &encoding))
         return false;
@@ -1206,6 +1386,7 @@ private:
     bool coerced = false;
     bool quoted = false;
     bool cdata = false;
+    bool empty_arguments_fallback = false;
   };
   bool Fail(std::string message) {
     if (error_)
@@ -1219,6 +1400,7 @@ private:
           "value codec depends on an unsupported non-type source predicate");
     *out = yes;
     out->coerced |= no.coerced;
+    out->empty_arguments_fallback |= no.empty_arguments_fallback;
     return true;
   }
   void Captures(const TextFormatPart &part, std::set<TextCapture> *out) {
@@ -1390,8 +1572,7 @@ private:
       if (part.capture == TextCapture::Literal && part.literal.empty())
         continue;
       if (value || part.capture == TextCapture::Literal)
-        return Fail(
-            "value codec contains additional literal or capture framing");
+        return Fail(kExtraValueFraming);
       value = &part;
     }
     return value ? PartEncoding(*value, type, out)
@@ -1444,6 +1625,21 @@ private:
       *out = {};
       out->cdata = true;
       return true;
+    }
+    if (capture_ == TextCapture::Arguments && type == 0 &&
+        Subject(part.predicate) && !part.HasBodyError() &&
+        !part.HasOtherwiseError() && part.body.size() == 1 &&
+        part.body[0].body.empty() && part.body[0].otherwise.empty() &&
+        RawValue(part.body[0])) {
+      std::string fallback;
+      // In the STRING world only the empty string can select this arm.
+      // It supplies the canonical empty argument object, never a decoration
+      // or substitution for a nonempty serialized value.
+      if (LiteralSequence(part.otherwise, &fallback) && fallback == "{}") {
+        *out = {};
+        out->empty_arguments_fallback = true;
+        return true;
+      }
     }
     if (type == 2 && !part.HasBodyError() && !part.HasOtherwiseError()) {
       std::string yes, no;

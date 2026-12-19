@@ -8,8 +8,64 @@ semantic boundary and oracle, then use upstream Loom tools to check, measure, an
 inspect that workload. Ordinary GGUF/module/package generation remains with
 [the model builder](gguf-export.md).
 
-See [GPU implementation contracts](hardware-support.md) for the separation of
+See [hardware implementation contracts](hardware-support.md) for the separation of
 generation requirements, physical-device qualification and runtime smoke checks.
+
+## Hardware onboarding ladder
+
+Use the tiered runner before downloading or exporting a model:
+
+```sh
+loom-bench --tier=primitives --platform=spirv --device=vulkan --filter=silu --dry-run
+loom-bench --tier=ops --arch=qwen35-0.8b --platform=amdgpu:gfx1100 \
+  --device=amdgpu://0 --dry-run
+loom-bench --tier=layer --arch=llama --platform=amdgpu:gfx1151 \
+  --device=amdgpu://0 --cache-mode=hot --jsonl=layer.jsonl
+loom-bench --tier=model --dry-run -- --model stories15m
+```
+
+`primitives` checks isolated arithmetic and packing, `ops` uses composed
+production-routed operations, `layer` executes a reduced-vocabulary decoder
+layer, and `model` delegates to `model-bench`. The first three tiers use
+deterministic synthetic operands and report `download_bytes: 0`. Use `--list`
+to inspect available cases and `--dry-run` to emit the machine-readable plan.
+Unsupported geometry remains visible with a reason; it is never replaced with
+an approximate shape.
+
+[`tools/bench/packs.json`](../../tools/bench/packs.json) is the versioned shape
+catalog. Architecture entries contain pinned GGUF-header provenance, shared
+parameters, unique layer profiles, tensor codecs/extents, and layer
+multiplicities. Model entries separately identify optional tier-4 checkpoints
+and raw prompt IDs. Reading architecture packs has no weight-download side
+effects; model downloads require the explicit tier-4 `--fetch` flag.
+
+Platform, runtime device, and optional compiler target are independent. Use
+`--platform=spirv --device=vulkan` for Vulkan; use the full offline target
+`spirv:vulkan1.3+bda+subgroup32+reductions+hal` only when an explicit
+`--target` is needed. Use `--platform=amdgpu:gfx1100` or
+`amdgpu:gfx1201` during silicon bring-up and `amdgpu:gfx1151` for the tuned
+Strix Halo profile. The gfx1201 benchmark target is not a maintained converter
+recipe.
+
+Named schedule groups come from `early_bindings` in `platforms.cc`:
+
+```sh
+loom-bench --tier=ops --arch=llama --platform=amdgpu:gfx1151 \
+  --device=amdgpu://0 --filter=attn_q \
+  --sweep-bindings=gfx11_projection_tiles
+```
+
+The sweeper toggles only bindings whose capacity predicate matches the case and
+reports interleaved ABABA medians. Individual binding names are also accepted.
+Use this to qualify a schedule decision before making it part of a platform
+profile.
+
+`--config=spirv` is the canonical Bazel backend preset. Use
+`--config=spirv-opt` for optimized offline validation with ThinLTO disabled;
+the SPIR-V benchmark resolver uses the same preset so local and CI actions share
+cache keys. A read-only native tool snapshot may be selected with
+`--tools-dir=PATH` or `LOOM_BENCH_TOOLS_DIR`; explicit per-tool paths take
+precedence, and fixture targets still resolve through Bazel.
 
 ## Operation benchmark runner
 
@@ -22,20 +78,29 @@ deterministic synthetic inputs and require no model downloads.
 
 ```bash
 bench=( python -m tools.bench.loom_bench
-        --output-base="$bench_state/bazel" --device=amdgpu:gfx1151
-        --runtime-device=amdgpu://0 )
+        --output-base="$bench_state/bazel" --platform=amdgpu:gfx1151
+        --device=amdgpu://0 )
 "${bench[@]}" --suite=core --filter='^matrix_q4k_decode$' --dry-run
 "${bench[@]}" --suite=core --filter='^matrix_q4k_decode$' --cache-mode=hot \
   --check --run-under="$gpu_lease_wrapper" --jsonl="$bench_state/core.jsonl"
 ```
 
-`--device` selects the compiler target; `--runtime-device` selects the HAL
-device independently. Supply the site's exclusive GPU wrapper with
-`--run-under`; only native access checks and timing commands use it. Use
+`--platform` selects the provider profile, `--device` selects the HAL device,
+and `--target` optionally overrides the compiler target. The legacy
+`--runtime-device` spelling remains accepted. Supply the site's exclusive GPU
+wrapper with `--run-under`; only native access checks and timing commands use it. Use
 `--bazel` if the pinned launcher is outside `PATH`. Paths to pinned binaries
 can be provided via `--loom-benchmark`, `--loom-test` and
 `--loom-model-inspect`. Override `--peak-tflops` and `--peak-gbps` for device
 utilization estimates on other hardware.
+
+For repeated full-model development runs, `model-bench` accepts
+`--reference-cache-dir=PATH` or `LOOM_BENCH_REF_CACHE`. A hit reuses both
+verified llama.cpp bookend windows only when checkpoint bytes, prompt,
+workload, capacities, backend, server bytes, and reference flags match. The
+JSONL row records `reference_cached` and the cache key. Use
+`--refresh-reference-cache` to replace successful entries; omit the cache for
+final live-bracketed scorecards.
 
 `--check` requires nonempty, passing SOURCE and bytecode access-sanitizer
 trials before timing the candidate. Every timed run enables scenario

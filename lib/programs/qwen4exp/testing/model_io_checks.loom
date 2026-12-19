@@ -755,3 +755,63 @@ check.scenario @io.q4_0_projection {
   }
   check.return
 }
+
+command.decl @qwen4exp_verify_head() launch(%epoch: buffer, %residual: buffer, %gamma: buffer, %down: buffer, %up: buffer, %weight: buffer, %predictions: buffer)
+
+kernel.def @io.verify_seed() {
+  %one = index.constant 1 : index
+  kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%one, %one, %one) : index
+} launch(%epoch: buffer, %residual: buffer, %weight: buffer) {
+  %yes = scalar.constant true : i1
+  func.call @io.head_seed(%yes, %epoch, %residual, %weight) : (i1, buffer, buffer, buffer)
+  %origin = index.constant 0 : offset
+  %packet = buffer.view %epoch[%origin] : buffer -> view<31xi32>
+  %request = scalar.constant 3 : i32
+  %positive_row = scalar.constant 0 : i32
+  %negative_row = scalar.constant 16 : i32
+  view.store %request, %packet[2] : i32, view<31xi32>
+  view.store %negative_row, %packet[27] : i32, view<31xi32>
+  view.store %positive_row, %packet[28] : i32, view<31xi32>
+  view.store %negative_row, %packet[29] : i32, view<31xi32>
+  kernel.return
+}
+
+command.def @io.verify_actual() launch(%epoch: buffer, %residual: buffer, %gamma: buffer, %down: buffer, %up: buffer, %weight: buffer, %ids: buffer) {
+  kernel.launch @io.verify_seed(%epoch, %residual, %weight) : (buffer, buffer, buffer)
+  command.launch @qwen4exp_verify_head(%epoch, %residual, %gamma, %down, %up, %weight, %ids) : (buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+func.def @io.verify_reference(%epoch: buffer, %residual: buffer, %gamma: buffer, %down: buffer, %up: buffer, %weight: buffer, %ids: buffer) {
+  %origin = index.constant 0 : offset
+  %out = buffer.view %ids[%origin] : buffer -> view<4xi32>
+  // The endpoint golden has positive rows tied at token 0 after BF16
+  // rounding and negative rows tied at token 2. The fourth slot is inactive.
+  %positive = scalar.constant 0 : i32
+  %negative = scalar.constant 2 : i32
+  view.store %negative, %out[0] : i32, view<4xi32>
+  view.store %positive, %out[1] : i32, view<4xi32>
+  view.store %negative, %out[2] : i32, view<4xi32>
+  func.return
+}
+
+check.scenario @io.verify_four_slots_with_partial_final_pair {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %epoch = check.generate.fill value(17) : tensor<31xi32>
+    %residual = check.generate.fill value(32704) : tensor<174080xi16>
+    %gamma = check.generate.fill value(1.0) : tensor<10240xf32>
+    %down = check.generate.fill value(0) : tensor<3481600xi8>
+    %up = check.generate.fill value(0) : tensor<3481600xi8>
+    %weight = check.generate.fill value(0) : tensor<1392640xi8>
+    %owner = check.generate.fill value(-7) : tensor<20xi32>
+    %ids = check.tensor.view %owner offset(32) : tensor<20xi32> -> tensor<4xi32>
+    %prefix = check.tensor.view %owner offset(0) : tensor<20xi32> -> tensor<8xi32>
+    %suffix = check.tensor.view %owner offset(48) : tensor<20xi32> -> tensor<8xi32>
+    check.compare<@io.verify_actual, @io.verify_reference>(%epoch, %residual, %gamma, %down, %up, %weight, %ids) : (tensor<31xi32>, tensor<174080xi16>, tensor<10240xf32>, tensor<3481600xi8>, tensor<3481600xi8>, tensor<1392640xi8>, tensor<4xi32>) -> () {
+      check.expect.bitwise actual(%ids) expected(%ids) : tensor<4xi32>
+      check.expect.bitwise actual(%prefix) expected(%prefix) : tensor<8xi32>
+      check.expect.bitwise actual(%suffix) expected(%suffix) : tensor<8xi32>
+    }
+  }
+  check.return
+}

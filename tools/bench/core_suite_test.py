@@ -102,6 +102,7 @@ class CoreSuiteTest(unittest.TestCase):
                 "IQ2_XXS",
                 "IQ1_M",
                 "IQ1_S",
+                "Q1_0",
                 "Q2_0",
             },
         )

@@ -13,7 +13,15 @@ struct DFlashDescriptor;
 namespace hrx::loom_port {
 namespace internal {
 struct Producer;
+
+// Preserve the established target tile for short draft blocks. A 16-row
+// sidecar uses its full verifier tile (15 guesses and one anchor).
+inline uint64_t DFlashVerificationRows(uint64_t proposal_rows) {
+  if (proposal_rows == 16)
+    return 16;
+  return proposal_rows < 4 ? proposal_rows : 4;
 }
+} // namespace internal
 struct ConfigurationSettings {
   ConfigurationSettings(uint64_t token_capacity = 128,
                         uint64_t context_capacity = 512,
@@ -31,6 +39,7 @@ struct ConfigurationSettings {
   std::vector<std::string> runtime_pool_keys;
   // Optional, admitted draft geometry borrowed during configuration.
   const model::DFlashDescriptor *dflash = nullptr;
+  bool prepare_q8_panel16 = false;
 
 private:
   friend class GgufModelBuilder;

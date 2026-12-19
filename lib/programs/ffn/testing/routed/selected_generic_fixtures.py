@@ -43,6 +43,46 @@ for capacity, minimum, active in [(16, 17, 16), (17, 0, 17), (17, 64, 17)] + [
             selection_minimum=minimum,
         )
     )
+# Exercise the codec-independent occupied-row clipping used by large top-8
+# routed prefill without allocating a full model-sized token packet.
+chunks.append(
+    generic.emit_case(
+        h,
+        baseline,
+        prep,
+        17,
+        2048,
+        512,
+        256,
+        8,
+        (12, 12, 13),
+        17,
+        "spread",
+        case_name="selected_generic_compact_top8_mixed",
+        quantized=False,
+        combine=True,
+        benchmark=True,
+        selection_minimum=17,
+    )
+)
+# Mid-sized top-8 buckets mix full waves with a padded last wave. Use
+# independent gate/up codecs and an inactive token tail in the public path.
+chunks.append(
+    generic.emit_case(
+        h,
+        baseline,
+        prep,
+        33,
+        1024,
+        512,
+        128,
+        8,
+        (39, 14, 12),
+        23,
+        "concentrated",
+        case_name="selected_generic_compact_top8_partial_wave",
+    )
+)
 # Every ACTUAL large down-product entry must leave complete dirty scratch
 # untouched when unselected. Indirect profile grid metadata alone can be unknown.
 program = Path(paths["grouped_generic_experts.loom"]).read_text()

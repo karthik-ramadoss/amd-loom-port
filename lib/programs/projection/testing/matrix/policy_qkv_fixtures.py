@@ -334,6 +334,7 @@ def emit(h, mode, destination):
                 ((12, 13, 14), 13, 7),
                 ((8, 14, 13), 257, 65),
                 ((12, 12, 8), 512, 128),
+                ((8, 8, 8), 129, 67),
             )
             for active in (0, 1)
         ]
@@ -351,13 +352,17 @@ def emit(h, mode, destination):
             for case in matrix_cases
             if case[-2] == 13
             for width in (256, 768)
+        ] + [
+            (True, True, case, width)
+            for case in matrix_cases
+            if case[1] == (8, 8, 8)
+            for width in (256, 768, 2048)
         ]
         out.append(
             "kernel.decl @llm.rmsnorm.pack_canonical_q8_1_x4_singleton(%width:index)"
             " launch(%w:index,%epsilon:f32,%count:buffer,%input:buffer,%gamma:buffer,%output:buffer)\n"
-            "kernel.decl @llm.projection.decode_qkv(%query:index,%kv:index)"
-            " launch(%w:index,%q:index,%k:index,%qt:index,%kt:index,%vt:index,%packed:buffer,"
-            "%qw:buffer,%kw:buffer,%vw:buffer,%qo:buffer,%ko:buffer,%vo:buffer)\n"
+            "kernel.decl @llm.projection.decode_qkv(%Q:index,%KV:index)"
+            " launch(%K:index,%query:index,%kv:index,%qt:index,%kt:index,%vt:index,%packed:buffer,%qw:buffer,%kw:buffer,%vw:buffer,%q:buffer,%k:buffer,%v:buffer)\n"
         )
     for (
         rms,

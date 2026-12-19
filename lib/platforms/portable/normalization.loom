@@ -1,0 +1,57 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+func.decl @llm.active_row(%row: index, %begin: index, %fixed_count: i32, %origin: offset, %count: buffer) -> (i1)
+
+func.decl @llm.decoder.active_row(%row: index, %rows: index, %count: buffer) -> (i1)
+
+template.decl @llm.rmsnorm.row_add_residual(%width: index, %divisor: f32, %rows: index, %row: index, %output_origin: offset, %epsilon: f32, %input: buffer, %weight: buffer, %residual: buffer)
+
+// Post-norm families normalize the branch alone before it joins the residual.
+kernel.def @llm.portable.norm_then_add(%rows: index, %width: index, %strict: i1) {
+  %one = index.constant 1 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%one, %rows, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%rows_arg: index, %width_arg: index, %strict_count: i1, %epsilon: f32, %count: buffer, %branch: buffer, %gamma: buffer, %residual: buffer) {
+  %rows = index.assume %rows_arg [range(%rows_arg, 1, 512)] : index
+  %width = index.assume %width_arg [range(%width_arg, 1, 32768)] : index
+  %row_id = kernel.workgroup.id<y> : index
+  %row = index.assume %row_id [lt(%row_id, %rows)] : index
+  %active = scf.if %strict_count -> (i1) {
+    %valid = func.call @llm.decoder.active_row(%row, %rows, %count) : (index, index, buffer) -> (i1)
+    scf.yield %valid : i1
+  } else {
+    %zero = index.constant 0 : index
+    %origin = index.constant 0 : offset
+    %dynamic = scalar.constant -1 : i32
+    %valid = func.call @llm.active_row(%row, %zero, %dynamic, %origin, %count) : (index, index, i32, offset, buffer) -> (i1)
+    scf.yield %valid : i1
+  }
+  scf.if %active {
+    %word = index.constant 4 : offset
+    %row_bytes = index.scale %width, %word : index, offset -> offset
+    %origin = index.scale %row, %row_bytes : index, offset -> offset
+    %width_i32 = index.cast %width : index to i32
+    %divisor = scalar.uitofp %width_i32 : i32 to f32
+    template.apply<@llm.rmsnorm.row_add_residual>(%width, %divisor, %rows, %row, %origin, %epsilon, %branch, %gamma, %residual) : (index, f32, index, index, offset, f32, buffer, buffer, buffer)
+  }
+  kernel.return
+}
+
+config.decl @loom_port.model.rms_epsilon : f32
+
+template.decl @llm.decoder.rms_residual(%rows: index, %width: index, %epsilon: f32, %count: buffer, %branch: buffer, %gamma: view<[%width]xf32>, %residual: buffer)
+
+template.def<@llm.decoder.rms_residual> priority(20) @llm_portable_decoder_norm_residual(%rows: index, %width: index, %epsilon: f32, %count: buffer, %branch: buffer, %gamma: view<[%width]xf32>, %residual: buffer) where [range(%rows, 1, 512), range(%width, 1, 32768)] {
+  %strict = scalar.constant true : i1
+  kernel.launch @llm.portable.norm_then_add[%rows, %width, %strict](%rows, %width, %strict, %epsilon, %count, %branch, %gamma, %residual) : [index, index, i1](index, index, i1, f32, buffer, buffer, view<[%width]xf32>, buffer)
+  template.return
+}
+
+template.decl @llm.gemma.norm_residual(%rows: index, %width: index, %count: buffer, %branch: buffer, %gamma: view<[%width]xf32>, %residual: buffer)
+
+template.def<@llm.gemma.norm_residual> priority(20) @llm_portable_gemma_norm_residual(%rows: index, %width: index, %count: buffer, %branch: buffer, %gamma: view<[%width]xf32>, %residual: buffer) where [range(%rows, 1, 512), range(%width, 1, 32768)] {
+  %epsilon = config.get @loom_port.model.rms_epsilon : f32
+  %strict = scalar.constant false : i1
+  kernel.launch @llm.portable.norm_then_add[%rows, %width, %strict](%rows, %width, %strict, %epsilon, %count, %branch, %gamma, %residual) : [index, index, i1](index, index, i1, f32, buffer, buffer, view<[%width]xf32>, buffer)
+  template.return
+}

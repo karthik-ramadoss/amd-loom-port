@@ -1,0 +1,462 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+func.decl @llm.portable.attention.position(%row: index, %start: index, %active: i1, %admitted: index, %capacity: index, %co: offset, %control: buffer) -> (i1, index)
+
+template.decl @llm.portable.attention.bindings(%span_layout: i1, %capacity: index, %ko: offset, %vo: offset, %mo: offset, %co: offset, %control: buffer, %map: buffer) -> (i1, index, offset, offset, offset, offset)
+
+target.decl @llm.platform.target.wave32
+
+func.decl @llm.attention.descriptor_position(%row: index, %rows: index, %capacity: index, %origin: offset, %epoch: buffer) -> (i1, index)
+
+func.decl @qwen38_kv_position(%logical_capacity: index, %map: buffer, %map_origin: offset, %position: index, %pool_capacity: index) -> (index)
+
+func.def public inline @llm_portable_attention_kv_row(%logical: index, %capacity: index, %pool: index, %stride: offset, %origin: offset, %mo: offset, %map: buffer) -> (offset) {
+  %zero = index.constant 0 : index
+  %paged = index.cmp ne, %pool, %zero : index
+  %physical = scf.if %paged -> (index) {
+    %position = func.call @qwen38_kv_position(%capacity, %map, %mo, %logical, %pool) : (index, buffer, offset, index, index) -> (index)
+    scf.yield %position : index
+  } else {
+    scf.yield %logical : index
+  }
+  %delta = index.scale %physical, %stride : index, offset -> offset
+  %row = index.add %origin, %delta : offset
+  func.return %row : offset
+}
+
+// Accumulate separate cache rows into a pair of output channels.
+func.def inline @llm_portable_attention_decode_values(%first: index, %step: index, %remaining: index, %channel: index, %kvwidth: index, %stride: offset, %vo: offset, %cache: buffer, %scores: view<128xf32>, %rows: view<128xi32>) -> (vector<2xf32>) {
+  %zero_pair = vector.splatf 0.0 : vector<2xf32>
+  %value = scf.for %t = [%first to %remaining step %step](%acc = %zero_pair : vector<2xf32>) -> (vector<2xf32>) {
+    %i = index.assume %t [range(%t, 0, 127)] : index
+    %physical_word = view.load %rows[%i] : view<128xi32> -> i32
+    %physical = index.cast %physical_word : i32 to index
+    %offset = index.scale %physical, %stride : index, offset -> offset
+    %at = index.add %vo, %offset : offset
+    %v = buffer.view %cache[%at] : buffer -> view<[%kvwidth]xf16>
+    %half = vector.load %v[%channel] : view<[%kvwidth]xf16> -> vector<2xf16>
+    %value = vector.extf %half : vector<2xf16> to vector<2xf32>
+    %w = view.load %scores[%i] : view<128xf32> -> f32
+    %weights = vector.splat %w : vector<2xf32>
+    %product = vector.mulf %value, %weights : vector<2xf32>
+    %next = vector.addf %acc, %product : vector<2xf32>
+    scf.yield %next : vector<2xf32>
+  }
+  func.return %value : vector<2xf32>
+}
+
+// A workgroup owns one head and one KV partition. Each subgroup computes
+// independent scores along the head dimension. Threads then reuse the
+// published softmax weights to accumulate separate value channels.
+kernel.def target(@llm.platform.target.wave32) @llm.portable.attention.decode_partial(%heads: index, %parts: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 128 : index
+  kernel.launch.config workgroups(%heads, %parts, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%tile: index, %H: index, %QH: index, %KH: index, %P: index, %capacity: index, %window: index, %pool: index, %scale: f32, %cap: f32, %stride: offset, %ko_arg: offset, %vo_arg: offset, %mo_arg: offset, %co_arg: offset, %qo: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %partial: buffer, %strict_count: i1, %span_layout: i1, %direct_sink: i1, %sinks: buffer, %oo: offset) {
+  %active_span, %first_token, %ko, %vo, %mo, %co = template.apply<@llm.portable.attention.bindings>(%span_layout, %capacity, %ko_arg, %vo_arg, %mo_arg, %co_arg, %control, %map) : (i1, index, offset, offset, offset, offset, buffer, buffer) -> (i1, index, offset, offset, offset, offset)
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %threads = index.constant 128 : index
+  %width = target.subgroup.size : index
+  %waves = index.div %threads, %width : index
+  %head_raw = kernel.workgroup.id<x> : index
+  %head = index.assume %head_raw [lt(%head_raw, %QH)] : index
+  %part_raw = kernel.workgroup.id<y> : index
+  %part = index.assume %part_raw [lt(%part_raw, %P)] : index
+  %thread = kernel.workitem.id<x> : index
+  %wave = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %ratio = index.div %QH, %KH : index
+  %kh = index.div %head, %ratio : index
+  %qbase = index.mul %head, %H : index
+  %kvbase = index.mul %kh, %H : index
+  %qwidth = index.mul %QH, %H : index
+  %kvwidth = index.mul %KH, %H : index
+  %record_width = index.add %H, %two : index
+  %origin = index.constant 0 : offset
+  %bytes = index.constant 512 : offset
+  %storage = buffer.alloca<workgroup> align(16) %bytes : buffer
+  %row_storage = buffer.alloca<workgroup> align(16) %bytes : buffer
+  %rows = buffer.view %row_storage[%origin] : buffer -> view<128xi32>
+  %scores = buffer.view %storage[%origin] : buffer -> view<128xf32>
+  %records_origin = index.constant 16 : offset
+  %record = buffer.view %partial[%records_origin] : buffer -> view<[%P]x[%QH]x[%record_width]xf32>
+  %q = buffer.view %query[%qo] : buffer -> view<[%qwidth]xf32>
+  %max_count = index.constant 2147483647 : index
+  %admitted = scf.select %strict_count, %one, %max_count : index
+  %valid, %position = func.call @llm.portable.attention.position(%zero, %first_token, %active_span, %admitted, %capacity, %co, %control) : (index, index, i1, index, index, offset, buffer) -> (i1, index)
+  %context = index.add %position, %one : index
+  %end = scf.select %valid, %context, %zero : index
+  %trimmed = index.cmp ult, %window, %end : index
+  %windowed = index.cmp ne, %window, %zero : index
+  %limited = scalar.andi %trimmed, %windowed : i1
+  %start = scf.if %limited -> (index) {
+    %begin = index.sub %end, %window : index
+    scf.yield %begin : index
+  } else {
+    scf.yield %zero : index
+  }
+  %begin_at = index.mul %part, %tile : index
+  %base = index.add %begin_at, %start : index
+  %sentinel = scalar.constant -3.4028234663852886e+38 : f32
+  %zero_f = scalar.constant 0.0 : f32
+  %capped = scalar.cmpf ogt, %cap, %zero_f : f32
+  %safe_base = index.min %base, %end : index
+  %available = index.sub %end, %safe_base : index
+  %remaining = index.min %available, %tile : index
+  // Publish the actual prefix of written records for the merge. Every
+  // other padded workgroup can leave its unused record untouched.
+  %head_zero = index.cmp eq, %head, %zero : index
+  %part_zero = index.cmp eq, %part, %zero : index
+  %thread_zero = index.cmp eq, %thread, %zero : index
+  %first_group = scalar.andi %head_zero, %part_zero : i1
+  %first = scalar.andi %first_group, %thread_zero : i1
+  %no = scalar.constant false : i1
+  %write_header = scalar.cmpi eq, %direct_sink, %no : i1
+  %publish_count = scalar.andi %first, %write_header : i1
+  scf.if %publish_count {
+    %steps = index.sub %end, %start : index
+    %round = index.sub %tile, %one : index
+    %rounded = index.add %steps, %round : index
+    %bounded = index.assume %rounded [range(%rounded, 0, 262271)] : index
+    %live = index.div %bounded, %tile : index
+    %bits = index.cast %live : index to i32
+    %header = buffer.view %partial[%origin] : buffer -> view<1xi32>
+    view.store %bits, %header[0] : i32, view<1xi32>
+  }
+  %has_rows = index.cmp ne, %remaining, %zero : index
+  %need_output = scalar.ori %has_rows, %direct_sink : i1
+  scf.if %need_output {
+    // Resolve each live page row once per partition and use it for both
+    // score and value loads. This also handles a window starting mid-page.
+    %row_token = index.add %base, %thread : index
+    %row_live = index.cmp ult, %thread, %remaining : index
+    scf.if %row_live {
+      %logical = index.assume %row_token [range(%row_token, 0, 262143), lt(%row_token, %capacity)] : index
+      %physical = func.call @qwen38_kv_position(%capacity, %map, %mo, %logical, %pool) : (index, buffer, offset, index, index) -> (index)
+      %bits = index.cast %physical : index to i32
+      view.store %bits, %rows[%thread] : i32, view<128xi32>
+    } else {
+      view.store %sentinel, %scores[%thread] : f32, view<128xf32>
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    // The query packet is invariant across all keys visited by a wave.
+    %depth = index.constant 4 : index
+    %step = index.mul %width, %depth : index
+    %first = index.mul %lane, %depth : index
+    %first_live = index.cmp ult, %first, %H : index
+    %q0 = scf.if %first_live -> (vector<4xf32>) {
+      %raw = index.add %qbase, %first : index
+      %channel = index.assume %raw [multiple_of(%raw, 4), lt(%raw, %qwidth)] : index
+      %query_packet = vector.load %q[%channel] : view<[%qwidth]xf32> -> vector<4xf32>
+      scf.yield %query_packet : vector<4xf32>
+    } else {
+      %zero_packet = vector.splatf 0.0 : vector<4xf32>
+      scf.yield %zero_packet : vector<4xf32>
+    }
+    scf.for %s = [%wave to %remaining step %waves] {
+      %slot = index.assume %s [range(%s, 0, 127)] : index
+      %physical_word = view.load %rows[%slot] : view<128xi32> -> i32
+      %physical = index.cast %physical_word : i32 to index
+      %offset = index.scale %physical, %stride : index, offset -> offset
+      %at = index.add %ko, %offset : offset
+      %k = buffer.view %cache[%at] : buffer -> view<[%kvwidth]xf16>
+      %first_sum = scf.if %first_live -> (f32) {
+        %k0_raw = index.add %kvbase, %first : index
+        %k0_channel = index.assume %k0_raw [multiple_of(%k0_raw, 4), lt(%k0_raw, %kvwidth)] : index
+        %khv = vector.load %k[%k0_channel] : view<[%kvwidth]xf16> -> vector<4xf16>
+        %kv = vector.extf %khv : vector<4xf16> to vector<4xf32>
+        %product = vector.mulf %q0, %kv : vector<4xf32>
+        %dot = vector.reduce<addf> %product, %zero_f : vector<4xf32>, f32
+        scf.yield %dot : f32
+      } else {
+        scf.yield %zero_f : f32
+      }
+      %next_depth = index.add %first, %step : index
+      %sum = scf.for %d = [%next_depth to %H step %step](%acc = %first_sum : f32) -> (f32) {
+        %qch_raw = index.add %qbase, %d : index
+        %kch_raw = index.add %kvbase, %d : index
+        %qch = index.assume %qch_raw [multiple_of(%qch_raw, 4), lt(%qch_raw, %qwidth)] : index
+        %kch = index.assume %kch_raw [multiple_of(%kch_raw, 4), lt(%kch_raw, %kvwidth)] : index
+        %qv = vector.load %q[%qch] : view<[%qwidth]xf32> -> vector<4xf32>
+        %khv = vector.load %k[%kch] : view<[%kvwidth]xf16> -> vector<4xf16>
+        %kv = vector.extf %khv : vector<4xf16> to vector<4xf32>
+        %product = vector.mulf %qv, %kv : vector<4xf32>
+        %next = vector.reduce<addf> %product, %acc : vector<4xf32>, f32
+        scf.yield %next : f32
+      }
+      %dot = kernel.subgroup.reduce<addf> %sum : f32
+      %scaled = scalar.mulf %dot, %scale : f32
+      %score = scf.if %capped -> (f32) {
+        %ratio = scalar.divf %scaled, %cap : f32
+        %tanh = scalar.tanhf<afn> %ratio : f32
+        %limited = scalar.mulf %tanh, %cap : f32
+        scf.yield %limited : f32
+      } else {
+        scf.yield %scaled : f32
+      }
+      %leader = index.cmp eq, %lane, %zero : index
+      scf.if %leader {
+        view.store %score, %scores[%slot] : f32, view<128xf32>
+      }
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %score = view.load %scores[%thread] : view<128xf32> -> f32
+    %kv_max = kernel.workgroup.reduce<maxnumf> %score : f32
+    %sink = scf.if %direct_sink -> (f32) {
+      %logits = buffer.view %sinks[%origin] : buffer -> view<[%QH]xf32>
+      %logit = view.load %logits[%head] : view<[%QH]xf32> -> f32
+      scf.yield %logit : f32
+    } else {
+      scf.yield %sentinel : f32
+    }
+    %max = scalar.maxnumf %kv_max, %sink : f32
+    %weight = scf.if %row_live -> (f32) {
+      %shifted = scalar.subf %score, %max : f32
+      %exponent = scalar.expf<afn> %shifted : f32
+      scf.yield %exponent : f32
+    } else {
+      scf.yield %zero_f : f32
+    }
+    %sum = kernel.workgroup.reduce<addf> %weight : f32
+    // Every reader must finish with score storage before it becomes weights.
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    view.store %weight, %scores[%thread] : f32, view<128xf32>
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %leader = index.cmp eq, %thread, %zero : index
+    %no = scalar.constant false : i1
+    %store_record = scalar.cmpi eq, %direct_sink, %no : i1
+    %publish = scalar.andi %leader, %store_record : i1
+    scf.if %publish {
+      view.store %max, %record[%part, %head, 0] : f32, view<[%P]x[%QH]x[%record_width]xf32>
+      view.store %sum, %record[%part, %head, 1] : f32, view<[%P]x[%QH]x[%record_width]xf32>
+    }
+    %denom = scf.if %direct_sink -> (f32) {
+      %shift = scalar.subf %sink, %max : f32
+      %weight = scalar.expf<afn> %shift : f32
+      %total = scalar.addf %sum, %weight : f32
+      scf.yield %total : f32
+    } else {
+      %unit = scalar.constant 1.0 : f32
+      scf.yield %unit : f32
+    }
+    %first_channel = index.mul %thread, %two : index
+    %channel_step = index.mul %threads, %two : index
+    %zero_pair = vector.splat %zero_f : vector<2xf32>
+    // When a head occupies fewer than all lanes, put the spare waves on
+    // distinct cache rows and reduce their independent value accumulators.
+    %pair_count = index.div %H, %two : index
+    %cohorts = index.div %threads, %pair_count : index
+    %tail = index.rem %threads, %pair_count : index
+    %aligned = index.cmp eq, %tail, %zero : index
+    %full_wave = index.cmp uge, %pair_count, %width : index
+    %available_cohorts = index.cmp ugt, %cohorts, %one : index
+    %compatible = scalar.andi %aligned, %full_wave : i1
+    %parallel = scalar.andi %compatible, %available_cohorts : i1
+    %value_bytes = index.constant 1024 : offset
+    %value_storage = buffer.alloca<workgroup> align(16) %value_bytes : buffer
+    %values = buffer.view %value_storage[%origin] : buffer -> view<128x2xf32>
+    scf.if %parallel {
+      %pair = index.rem %thread, %pair_count : index
+      %cohort = index.div %thread, %pair_count : index
+      %in_head = index.mul %pair, %two : index
+      %raw = index.add %kvbase, %in_head : index
+      %channel = index.assume %raw [multiple_of(%raw, 2), lt(%raw, %kvwidth)] : index
+      %value = func.call @llm_portable_attention_decode_values(%cohort, %cohorts, %remaining, %channel, %kvwidth, %stride, %vo, %cache, %scores, %rows) : (index, index, index, index, index, offset, offset, buffer, view<128xf32>, view<128xi32>) -> (vector<2xf32>)
+      vector.store %value, %values[%thread, 0] : vector<2xf32>, view<128x2xf32>
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    }
+    scf.for %d = [%first_channel to %H step %channel_step] {
+      %channel_raw = index.add %kvbase, %d : index
+      %channel = index.assume %channel_raw [multiple_of(%channel_raw, 2), lt(%channel_raw, %kvwidth)] : index
+      %value = scf.if %parallel -> (vector<2xf32>) {
+        %value = scf.for %cohort = [%zero to %cohorts step %one](%acc = %zero_pair : vector<2xf32>) -> (vector<2xf32>) {
+          %raw = index.madd %cohort, %pair_count, %thread : index
+          %lane = index.assume %raw [range(%raw, 0, 127)] : index
+          %local = vector.load %values[%lane, 0] : view<128x2xf32> -> vector<2xf32>
+          %sum = vector.addf %acc, %local : vector<2xf32>
+          scf.yield %sum : vector<2xf32>
+        }
+        scf.yield %value : vector<2xf32>
+      } else {
+        %value = func.call @llm_portable_attention_decode_values(%zero, %one, %remaining, %channel, %kvwidth, %stride, %vo, %cache, %scores, %rows) : (index, index, index, index, index, offset, offset, buffer, view<128xf32>, view<128xi32>) -> (vector<2xf32>)
+        scf.yield %value : vector<2xf32>
+      }
+      scf.if %direct_sink {
+        %out = buffer.view %partial[%oo] : buffer -> view<[%qwidth]xf32>
+        %channel_raw = index.madd %head, %H, %d : index
+        %channel = index.assume %channel_raw [multiple_of(%channel_raw, 2), lt(%channel_raw, %qwidth)] : index
+        %denominator = vector.splat %denom : vector<2xf32>
+        %normalized = vector.divf %value, %denominator : vector<2xf32>
+        vector.store %normalized, %out[%channel] : vector<2xf32>, view<[%qwidth]xf32>
+      } else {
+        %column_raw = index.add %d, %two : index
+        %column = index.assume %column_raw [lt(%column_raw, %record_width)] : index
+        %next_raw = index.add %column, %one : index
+        %next_column = index.assume %next_raw [lt(%next_raw, %record_width)] : index
+        %lo = vector.extract %value[0] : vector<2xf32> -> f32
+        %hi = vector.extract %value[1] : vector<2xf32> -> f32
+        view.store %lo, %record[%part, %head, %column] : f32, view<[%P]x[%QH]x[%record_width]xf32>
+        view.store %hi, %record[%part, %head, %next_column] : f32, view<[%P]x[%QH]x[%record_width]xf32>
+      }
+    }
+  }
+  kernel.return
+}
+
+kernel.def target(@llm.platform.target.wave32) @llm.portable.attention.decode_merge(%heads: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 128 : index
+  kernel.launch.config workgroups(%heads, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%H: index, %QH: index, %P: index, %oo: offset, %partial: buffer, %out: buffer, %head_gate: i1, %gate_origin: offset, %gate: buffer, %with_sink: i1, %sinks: buffer, %element_gate: i1) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %threads = index.constant 128 : index
+  %origin = index.constant 0 : offset
+  %width = index.add %H, %two : index
+  %qwidth = index.mul %QH, %H : index
+  %head_raw = kernel.workgroup.id<x> : index
+  %head = index.assume %head_raw [lt(%head_raw, %QH)] : index
+  %thread = kernel.workitem.id<x> : index
+  %header = buffer.view %partial[%origin] : buffer -> view<1xi32>
+  %representation = view.load %header[0] : view<1xi32> -> i32
+  %runtime_parts = index.cast %representation : i32 to index
+  %live_parts = index.min %runtime_parts, %P : index
+  %records_origin = index.constant 16 : offset
+  %record = buffer.view %partial[%records_origin] : buffer -> view<[%P]x[%QH]x[%width]xf32>
+  %output = buffer.view %out[%oo] : buffer -> view<[%qwidth]xf32>
+  %zero_f = scalar.constant 0.0 : f32
+  %one_f = scalar.constant 1.0 : f32
+  %minimum = scalar.constant -3.4028234663852886e+38 : f32
+  %word = index.constant 4 : offset
+  %weights_bytes = index.scale %P, %word : index, offset -> offset
+  %storage = buffer.alloca<workgroup> align(16) %weights_bytes : buffer
+  %weights = buffer.view %storage[%origin] : buffer -> view<[%P]xf32>
+  // Compute each record's softmax rescale once per head. The weighted
+  // value channels share the same rescale and normalization denominator.
+  %local_max = scf.for %p = [%thread to %live_parts step %threads](%acc = %minimum : f32) -> (f32) {
+    %m = view.load %record[%p, %head, 0] : view<[%P]x[%QH]x[%width]xf32> -> f32
+    %next = scalar.maxnumf %acc, %m : f32
+    scf.yield %next : f32
+  }
+  %kv_max = kernel.workgroup.reduce<maxnumf> %local_max : f32
+  // The sink has zero value and contributes once across all partitions.
+  %sink = scf.if %with_sink -> (f32) {
+    %sink_origin = index.constant 0 : offset
+    %sink_view = buffer.view %sinks[%sink_origin] : buffer -> view<[%QH]xf32>
+    %logit = view.load %sink_view[%head] : view<[%QH]xf32> -> f32
+    scf.yield %logit : f32
+  } else {
+    scf.yield %minimum : f32
+  }
+  %max = scalar.maxnumf %kv_max, %sink : f32
+  %local_sum = scf.for %p = [%thread to %live_parts step %threads](%acc = %zero_f : f32) -> (f32) {
+    %m = view.load %record[%p, %head, 0] : view<[%P]x[%QH]x[%width]xf32> -> f32
+    %l = view.load %record[%p, %head, 1] : view<[%P]x[%QH]x[%width]xf32> -> f32
+    %shift = scalar.subf %m, %max : f32
+    %rescale = scalar.expf<afn> %shift : f32
+    %scaled_l = scalar.mulf %l, %rescale : f32
+    %next = scalar.addf %acc, %scaled_l : f32
+    view.store %rescale, %weights[%p] : f32, view<[%P]xf32>
+    scf.yield %next : f32
+  }
+  %kv_sum = kernel.workgroup.reduce<addf> %local_sum : f32
+  %valid = scalar.cmpf ogt, %kv_sum, %zero_f : f32
+  %denom = scf.if %with_sink -> (f32) {
+    %shift = scalar.subf %sink, %max : f32
+    %weight = scalar.expf<afn> %shift : f32
+    %sum = scalar.addf %kv_sum, %weight : f32
+    scf.yield %sum : f32
+  } else {
+    scf.yield %kv_sum : f32
+  }
+  %nonempty = scalar.cmpf ogt, %denom, %zero_f : f32
+  %safe_denom = scf.select %nonempty, %denom, %one_f : f32
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %apply_gate = scalar.andi %head_gate, %valid : i1
+  %factor = scf.if %apply_gate -> (f32) {
+    %gates = buffer.view %gate[%gate_origin] : buffer -> view<[%QH]xf32>
+    %logit = view.load %gates[%head] : view<[%QH]xf32> -> f32
+    %negative = scalar.negf %logit : f32
+    %exp = scalar.expf<afn> %negative : f32
+    %sigmoid_denom = scalar.addf %one_f, %exp : f32
+    %sigmoid = scalar.divf %one_f, %sigmoid_denom : f32
+    scf.yield %sigmoid : f32
+  } else {
+    scf.yield %one_f : f32
+  }
+  %apply_element_gate = scalar.andi %element_gate, %valid : i1
+  scf.for %d = [%thread to %H step %threads] {
+    %column_raw = index.add %d, %two : index
+    %column = index.assume %column_raw [lt(%column_raw, %width)] : index
+    %numerator = scf.for %p = [%zero to %live_parts step %one](%acc = %zero_f : f32) -> (f32) {
+      %v = view.load %record[%p, %head, %column] : view<[%P]x[%QH]x[%width]xf32> -> f32
+      %rescale = view.load %weights[%p] : view<[%P]xf32> -> f32
+      %scaled_v = scalar.mulf %v, %rescale : f32
+      %next = scalar.addf %acc, %scaled_v : f32
+      scf.yield %next : f32
+    }
+    %normalized = scalar.divf %numerator, %safe_denom : f32
+    %value = scalar.mulf %normalized, %factor : f32
+    %index_raw = index.madd %head, %H, %d : index
+    %index = index.assume %index_raw [lt(%index_raw, %qwidth)] : index
+    %result = scf.if %apply_element_gate -> (f32) {
+      %gates = buffer.view %gate[%gate_origin] : buffer -> view<[%qwidth]xf32>
+      %g = view.load %gates[%index] : view<[%qwidth]xf32> -> f32
+      %gated = scalar.mulf %value, %g : f32
+      scf.yield %gated : f32
+    } else {
+      scf.yield %value : f32
+    }
+    view.store %result, %output[%index] : f32, view<[%qwidth]xf32>
+  }
+  kernel.return
+}
+
+template.decl @llm.portable.attention.evaluate_variant(%H: index, %C: index, %QH: index, %KH: index, %capacity: index, %window: index, %pool: index, %scale: f32, %cap: f32, %stride: offset, %ko: offset, %vo: offset, %mo: offset, %co: offset, %qo: offset, %oo: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %out: buffer, %strict_count: i1, %head_gate: i1, %gate_origin: offset, %gate: buffer, %with_sink: i1, %sinks: view<[%QH]xf32>, %element_gate: i1, %span_layout: i1)
+
+template.def<@llm.portable.attention.evaluate_variant> priority(10) @llm_portable_attention_split_decode(%H: index, %C: index, %QH: index, %KH: index, %capacity: index, %window: index, %pool: index, %scale: f32, %cap: f32, %stride: offset, %ko: offset, %vo: offset, %mo: offset, %co: offset, %qo: offset, %oo: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %out: buffer, %strict_count: i1, %head_gate: i1, %gate_origin: offset, %gate: buffer, %with_sink: i1, %sinks: view<[%QH]xf32>, %element_gate: i1, %span_layout: i1) where [range(%H, 16, 512), multiple_of(%H, 16), eq(%C, 1), range(%QH, 1, 128), range(%KH, 1, 64), multiple_of(%QH, %KH), range(%capacity, 128, 262144), range(%window, 0, 262144), range(%pool, 0, 8388608), multiple_of(%pool, 64)] {
+  %one = index.constant 1 : index
+  %zero = index.constant 0 : index
+  %short = index.constant 64 : index
+  %long = index.constant 128 : index
+  %record_budget = index.constant 8192 : index
+  %windowed = index.cmp ne, %window, %zero : index
+  %bounded = index.min %capacity, %window : index
+  %span = scf.select %windowed, %bounded, %capacity : index
+  // Shorten the sequential value scan where the partition count is
+  // modest. Keep larger cache allocations on the wider partition so
+  // the record merge and scratch space remain bounded.
+  %small_cache = index.cmp ule, %span, %record_budget : index
+  %tile = scf.select %small_cache, %short, %long : index
+  %rounding = index.sub %tile, %one : index
+  %two = index.constant 2 : index
+  %word = index.constant 4 : offset
+  %rounded = index.add %span, %rounding : index
+  %parts = index.div %rounded, %tile : index
+  %width = index.add %H, %two : index
+  %records = index.mul %QH, %parts : index
+  %elements = index.mul %records, %width : index
+  %record_bytes = index.scale %elements, %word : index, offset -> offset
+  %header_bytes = index.constant 16 : offset
+  %bytes = index.add %record_bytes, %header_bytes : offset
+  // A learned sink only changes normalization. When the entire window
+  // fits in one tile, finish normalization in the partial kernel.
+  %fits = index.cmp ule, %span, %long : index
+  %no_gate = scalar.constant false : i1
+  %gated = scalar.ori %head_gate, %element_gate : i1
+  %ungated = scalar.cmpi eq, %gated, %no_gate : i1
+  %sink_only = scalar.andi %with_sink, %ungated : i1
+  %direct = scalar.andi %fits, %sink_only : i1
+  scf.if %direct {
+    kernel.launch @llm.portable.attention.decode_partial[%QH, %one](%long, %H, %QH, %KH, %one, %capacity, %window, %pool, %scale, %cap, %stride, %ko, %vo, %mo, %co, %qo, %control, %map, %query, %cache, %out, %strict_count, %span_layout, %direct, %sinks, %oo) : [index, index](index, index, index, index, index, index, index, index, f32, f32, offset, offset, offset, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, i1, i1, i1, view<[%QH]xf32>, offset)
+  } else {
+    %partial = buffer.alloca<global> align(256) %bytes : buffer
+    kernel.launch @llm.portable.attention.decode_partial[%QH, %parts](%tile, %H, %QH, %KH, %parts, %capacity, %window, %pool, %scale, %cap, %stride, %ko, %vo, %mo, %co, %qo, %control, %map, %query, %cache, %partial, %strict_count, %span_layout, %direct, %sinks, %oo) : [index, index](index, index, index, index, index, index, index, index, f32, f32, offset, offset, offset, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, i1, i1, i1, view<[%QH]xf32>, offset)
+    kernel.launch @llm.portable.attention.decode_merge[%QH](%H, %QH, %parts, %oo, %partial, %out, %head_gate, %gate_origin, %gate, %with_sink, %sinks, %element_gate) : [index](index, index, index, offset, buffer, buffer, i1, offset, buffer, i1, view<[%QH]xf32>, i1)
+  }
+  template.return
+}

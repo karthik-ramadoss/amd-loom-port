@@ -18,6 +18,10 @@ kernel.decl @llama32_rotary_publish_kv(%row_capacity: index) launch(%direct_valu
 
 kernel.decl @llama32_rotary_query(%token_capacity0: index) launch(%control_kind: index, %control_origin: offset, %token_begin: index, %control: buffer, %factors: buffer, %projection: buffer, %query: buffer)
 
+config.decl @llm.platform.attention.portable_fused_prepare : index
+
+kernel.decl @llama32_prepare_attention_fused(%token_capacity0: index) launch(%layer0: index, %cache_base: offset, %control_kind: index, %control_origin: offset, %map_origin: offset, %control: buffer, %map: buffer, %factors: buffer, %q: buffer, %key: buffer, %value: buffer, %query: buffer, %cache: buffer)
+
 kernel.decl @llama32_publish_kv(%token_capacity0: index) launch(%layer0: index, %cache_base: offset, %control_kind: index, %control_origin: offset, %token_begin: index, %map_origin: offset, %control: buffer, %map: buffer, %factors: buffer, %key: buffer, %value: buffer, %cache: buffer)
 
 template.decl @loom_port.llama.attend_rows(%layer: index, %phase: index, %rows: index, %control_origin: offset, %cache_base: offset, %map_origin: offset, %control: buffer, %map: buffer, %query: buffer, %cache: buffer, %attended: buffer)
@@ -94,21 +98,21 @@ command.def @loom_port.llama.attention_body(%layer: index, %phase: index, %rows:
   %rope_enabled = index.cmp ne, %rope_setting, %zero : index
   %rows512 = index.constant 512 : index
   %head128 = index.constant 128 : index
-  %q32 = index.constant 32 : index
-  %kv1024 = index.constant 1024 : index
   %c4096 = index.constant 4096 : index
   %cache_capacity = config.get @loom_port.attention.cache_capacity : index
   %pool_capacity = config.get @loom_port.attention.pool_capacity : index
   %rows_fit = index.cmp eq, %rows, %rows512 : index
   %head_fit = index.cmp eq, %head_size, %head128 : index
-  %query_fit = index.cmp eq, %q_heads, %q32 : index
-  %kv_fit = index.cmp eq, %kv, %kv1024 : index
+  %q_limit = index.constant 64 : index
+  %kv_limit = index.constant 2048 : index
+  %query_fit = index.cmp ule, %q_heads, %q_limit : index
+  %kv_fit = index.cmp ule, %kv, %kv_limit : index
   %cache_fit = index.cmp eq, %cache_capacity, %c4096 : index
   %pool_fit = index.cmp eq, %pool_capacity, %c4096 : index
   %span_fit = scalar.andi %prefill, %rows_fit : i1
   %heads_fit = scalar.andi %query_fit, %kv_fit : i1
   %layout_fit = scalar.andi %cache_fit, %pool_fit : i1
-  %model_fit = scalar.andi %heads_fit, %head_fit : i1
+  %rotary_geometry = scalar.andi %heads_fit, %head_fit : i1
   %legacy_layout = scalar.andi %span_fit, %layout_fit : i1
   %rows32 = index.constant 32 : index
   %rows64 = index.constant 64 : index
@@ -122,7 +126,7 @@ command.def @loom_port.llama.attention_body(%layer: index, %phase: index, %rows:
   %widened_layout = scalar.ori %short_layout, %bulk_layout : i1
   %available_layout = scalar.ori %legacy_layout, %widened_layout : i1
   %workload_fit = scalar.andi %prefill, %available_layout : i1
-  %shape_fit = scalar.andi %model_fit, %workload_fit : i1
+  %shape_fit = scalar.andi %rotary_geometry, %workload_fit : i1
   %fused = scalar.andi %rope_enabled, %shape_fit : i1
   %value_setting = config.get @llm.platform.attention.llama_direct_value_cache : index
   %q4 = index.constant 12 : index
@@ -134,14 +138,28 @@ command.def @loom_port.llama.attention_body(%layer: index, %phase: index, %rows:
   %value_fit = scalar.ori %value_q4, %value_q6 : i1
   %qk_fit = scalar.andi %key_q4, %query_q4 : i1
   %codecs_fit = scalar.andi %qk_fit, %value_fit : i1
-  %hidden_fit = index.cmp eq, %hidden, %c4096 : index
-  %projection_fit = scalar.andi %codecs_fit, %hidden_fit : i1
+  %codec_block = index.constant 256 : index
+  %value_tile = index.constant 128 : index
+  %min_width = index.constant 256 : index
+  %max_width = index.constant 32768 : index
+  %hidden_tail = index.rem %hidden, %codec_block : index
+  %value_tail = index.rem %kv, %value_tile : index
+  %hidden_aligned = index.cmp eq, %hidden_tail, %zero : index
+  %value_aligned = index.cmp eq, %value_tail, %zero : index
+  %hidden_min = index.cmp uge, %hidden, %min_width : index
+  %hidden_max = index.cmp ule, %hidden, %max_width : index
+  %hidden_bounded = scalar.andi %hidden_min, %hidden_max : i1
+  %tiles = scalar.andi %hidden_aligned, %value_aligned : i1
+  %projection_geometry = scalar.andi %hidden_bounded, %tiles : i1
+  %projection_fit = scalar.andi %codecs_fit, %projection_geometry : i1
   %legacy_fused = scalar.andi %fused, %legacy_layout : i1
   %direct_fit = scalar.andi %projection_fit, %legacy_fused : i1
   %direct_value = scf.select %direct_fit, %value_setting, %zero : index
   %direct = index.cmp ne, %direct_value, %zero : index
   scf.if %direct {
-    %plane_bytes = index.constant 8388608 : offset
+    %half = index.constant 2 : offset
+    %row_bytes = index.scale %kv, %half : index, offset -> offset
+    %plane_bytes = index.scale %pool_capacity, %row_bytes : index, offset -> offset
     %key_index = index.mul %layer, %two : index
     %plane_offset = index.scale %key_index, %plane_bytes : index, offset -> offset
     %key_plane = index.add %cache_base, %plane_offset : offset
@@ -164,8 +182,14 @@ command.def @loom_port.llama.attention_body(%layer: index, %phase: index, %rows:
   scf.if %fused {
     kernel.launch @llama32_rotary_publish_kv[%rows](%direct_value, %layer, %cache_base, %control_origin, %map_origin, %control, %map, %factors, %q, %k, %v, %query, %cache) : [index](index, index, offset, offset, offset, buffer, buffer, view<[%factor_count]xf32>, buffer, buffer, buffer, buffer, buffer)
   } else {
-    kernel.launch @llama32_rotary_query[%rows](%phase, %control_origin, %zero, %control, %factors, %q, %query) : [index](index, offset, index, buffer, view<[%factor_count]xf32>, buffer, buffer)
-    kernel.launch @llama32_publish_kv[%rows](%layer, %cache_base, %phase, %control_origin, %zero, %map_origin, %control, %map, %factors, %k, %v, %cache) : [index](index, offset, index, offset, index, offset, buffer, buffer, view<[%factor_count]xf32>, buffer, buffer, buffer)
+    %setting = config.get @llm.platform.attention.portable_fused_prepare : index
+    %portable = index.cmp ne, %setting, %zero : index
+    scf.if %portable {
+      kernel.launch @llama32_prepare_attention_fused[%rows](%layer, %cache_base, %phase, %control_origin, %map_origin, %control, %map, %factors, %q, %k, %v, %query, %cache) : [index](index, offset, index, offset, offset, buffer, buffer, view<[%factor_count]xf32>, buffer, buffer, buffer, buffer, buffer)
+    } else {
+      kernel.launch @llama32_rotary_query[%rows](%phase, %control_origin, %zero, %control, %factors, %q, %query) : [index](index, offset, index, buffer, view<[%factor_count]xf32>, buffer, buffer)
+      kernel.launch @llama32_publish_kv[%rows](%layer, %cache_base, %phase, %control_origin, %zero, %map_origin, %control, %map, %factors, %k, %v, %cache) : [index](index, offset, index, offset, index, offset, buffer, buffer, view<[%factor_count]xf32>, buffer, buffer, buffer)
+    }
   }
   // Publication precedes causal consumption; the provider clears inactive rows.
   template.apply<@loom_port.llama.attend_rows>(%layer, %phase, %rows, %control_origin, %cache_base, %map_origin, %control, %map, %query, %cache, %attended) : (index, index, index, offset, offset, offset, buffer, buffer, buffer, buffer, buffer)

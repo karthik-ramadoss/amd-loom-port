@@ -100,6 +100,83 @@ GgufCatalog Model(bool qwen = false, bool tie = false) {
   }
   return c;
 }
+TEST(ModelDescriptor, NemotronHAcceptsMixedAttentionSharedAndSsmStorage) {
+  GgufCatalog c;
+  c.architecture = "nemotron_h_moe";
+  const auto prefix = c.architecture + ".";
+  constexpr uint64_t E = 1024, W = 512, S = 256, F = 128, X = 32;
+  for (const auto &[key, value] :
+       std::vector<std::pair<const char *, uint64_t>>{
+           {"block_count", 3},
+           {"embedding_length", E},
+           {"context_length", 2048},
+           {"vocab_size", 256},
+           {"attention.head_count", 4},
+           {"attention.key_length", 128},
+           {"attention.value_length", 128},
+           {"rope.dimension_count", 64},
+           {"expert_used_count", 4},
+           {"expert_count", X},
+           {"expert_feed_forward_length", F},
+           {"expert_shared_feed_forward_length", S},
+           {"expert_shared_count", 1},
+           {"ssm.conv_kernel", 4},
+           {"ssm.state_size", 32},
+           {"ssm.inner_size", W},
+           {"ssm.group_count", 2},
+           {"ssm.time_step_rank", 8}})
+    Scalar(c, prefix + key, value);
+  Array(c, prefix + "attention.head_count_kv",
+        {uint64_t(0), uint64_t(0), uint64_t(2)});
+  Array(c, prefix + "feed_forward_length", {uint64_t(0), F, uint64_t(0)});
+  Scalar(c, prefix + "attention.layer_norm_rms_epsilon", 1e-5, 6);
+  Scalar(c, prefix + "expert_weights_scale", 2.5, 6);
+  Scalar(c, prefix + "expert_weights_norm", true, 7);
+
+  auto tensor = [&](const char *name, uint32_t tag,
+                    std::initializer_list<int64_t> shape) {
+    Tensor(c, name, shape);
+    auto &t = c.tensors.back();
+    t.rank = shape.size();
+    t.storage_type = tag;
+    const auto k = *shape.begin();
+    ASSERT_TRUE(
+        EncodedTensorByteSize(tag, k, t.byte_size / (4 * k), &t.byte_size));
+  };
+  tensor("token_embd.weight", 6, {E, 256});
+  tensor("output.weight", 8, {E, 256});
+  tensor("output_norm.weight", 0, {E});
+  tensor("blk.0.attn_norm.weight", 0, {E});
+  tensor("blk.0.ssm_in.weight", 6, {E, 2 * W + 4 * 32 + 8});
+  tensor("blk.0.ssm_conv1d.weight", 0, {4, W + 4 * 32});
+  tensor("blk.0.ssm_conv1d.bias", 0, {W + 4 * 32});
+  tensor("blk.0.ssm_dt.bias", 0, {8});
+  tensor("blk.0.ssm_a", 0, {1, 8});
+  tensor("blk.0.ssm_d", 0, {1, 8});
+  tensor("blk.0.ssm_norm.weight", 0, {W / 2, 2});
+  tensor("blk.0.ssm_out.weight", 14, {W, E});
+  tensor("blk.1.attn_norm.weight", 0, {E});
+  tensor("blk.1.ffn_gate_inp.weight", 0, {E, X});
+  tensor("blk.1.exp_probs_b.bias", 0, {X});
+  tensor("blk.1.ffn_up_exps.weight", 6, {E, F, X});
+  tensor("blk.1.ffn_down_exps.weight", 7, {F, E, X});
+  tensor("blk.1.ffn_up_shexp.weight", 6, {E, S});
+  tensor("blk.1.ffn_down_shexp.weight", 8, {S, E});
+  tensor("blk.2.attn_norm.weight", 0, {E});
+  tensor("blk.2.attn_q.weight", 7, {E, 512});
+  tensor("blk.2.attn_k.weight", 6, {E, 256});
+  tensor("blk.2.attn_v.weight", 7, {E, 256});
+  tensor("blk.2.attn_output.weight", 12, {512, E});
+
+  ModelDescriptor descriptor;
+  std::string error;
+  ASSERT_TRUE(LoadModelDescriptor(c, &descriptor, &error)) << error;
+  ASSERT_EQ(descriptor.layers.size(), 3u);
+  EXPECT_EQ(descriptor.layers[0].kind, LayerKind::kMamba2);
+  EXPECT_EQ(descriptor.layers[1].kind, LayerKind::kFeedForward);
+  EXPECT_EQ(descriptor.layers[2].kind, LayerKind::kAttention);
+}
+
 MetadataRecord &Field(GgufCatalog &c, const std::string &suffix) {
   return *std::find_if(c.metadata.begin(), c.metadata.end(), [&](auto &f) {
     return f.key == c.architecture + "." + suffix;
@@ -620,6 +697,26 @@ TEST(ModelDescriptor, UnsupportedVariantsRemainCatalogFacts) {
   Tensor(c, "blk.0.attn_q.bias", {8});
   Reject(c, "optional bias");
 }
+TEST(ModelDescriptor, DraftsAndEncodersCannotBeAdmittedAsCausalDecoders) {
+  const auto causal = Model();
+  ModelDescriptor model;
+  std::string error;
+  ASSERT_TRUE(LoadModelDescriptor(causal, &model, &error)) << error;
+
+  for (const char *family :
+       {"dflash", "eagle3", "hy_v4_next_dfly", "strata-ple", "strata-embd",
+        "termite-gliner-head", "bert", "t5encoder", "gemma-embedding",
+        "kimodo-llm2vec"}) {
+    SCOPED_TRACE(family);
+    auto catalog = causal;
+    catalog.architecture = family;
+    // Even complete decoder geometry and tensor roles must not override the
+    // artifact's declared execution contract.
+    for (auto &field : catalog.metadata)
+      field.key.replace(0, causal.architecture.size(), family);
+    Reject(catalog, "unsupported architecture: " + catalog.architecture);
+  }
+}
 TEST(ModelDescriptor, Qwen3MoeRequiresArchitectureAndExpertMetadata) {
   auto c = Model();
   c.architecture = "qwen3moe";
@@ -959,6 +1056,15 @@ TEST(ModelDescriptorQwen3, OrdinaryLayerHasIndependentQueryWidthAndHeadNorms) {
   EXPECT_FALSE(LoadModelDescriptor(missing, &m, &error));
   EXPECT_NE(error.find("attn_k_norm.weight"), std::string::npos);
   EXPECT_EQ(m.layers.size(), 2u);
+  // A declared no-pooling mode is a generative decoder. A pooled checkpoint
+  // requires a different output contract even if all decoder tensors match.
+  auto pooling = c;
+  Scalar(pooling, "qwen3.pooling_type", uint64_t{0});
+  ASSERT_TRUE(LoadModelDescriptor(pooling, &m, &error)) << error;
+  Field(pooling, "pooling_type").scalar = uint64_t{3};
+  EXPECT_FALSE(LoadModelDescriptor(pooling, &m, &error));
+  EXPECT_NE(error.find("qwen3.pooling_type=3 requires a pooled output"),
+            std::string::npos);
   Scalar(c, "qwen3.rope.dimension_count", uint64_t{2});
   EXPECT_FALSE(LoadModelDescriptor(c, &m, &error));
   EXPECT_NE(error.find("RoPE width"), std::string::npos);

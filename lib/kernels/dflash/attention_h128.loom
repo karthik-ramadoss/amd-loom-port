@@ -40,7 +40,7 @@ func.decl @qwen38_spec_row_kv_map_origin(%rows: buffer, %row: index) -> (offset)
 
 func.decl @qwen38_kv_position(%logical_capacity: index, %map: buffer, %map_origin: offset, %position: index, %pool_capacity: index) -> (index)
 
-amdgpu.target<gfx11-generic> @dflash_wave32 {subgroup_size = 32}
+target.decl @llm.platform.target.wave32
 
 // A 64-thread workgroup owns one 128-channel head. Each lane retains both
 // halves before the reduction, so normalization and full-width NEOX rotation
@@ -91,7 +91,7 @@ func.def inline @dflash_normalize_rotate(%tokens: index, %heads: index, %token: 
 
 // Query and block K/V are private to this proposal. Committed K/V is generated
 // separately from target features, never copied from these noisy block inputs.
-kernel.def target(@dflash_wave32) @qwen38_dflash_query_prepare(%tokens: index, %spans: index) {
+kernel.def target(@llm.platform.target.wave32) @qwen38_dflash_query_prepare(%tokens: index, %spans: index) {
   %block = config.get @loom_port.dflash.block_rows : index
   %heads = config.get @loom_port.dflash.query_heads : index
   %threads = index.constant 64 : index
@@ -152,7 +152,7 @@ func.def inline @dflash_prepare_key_value(%tokens: index, %storage: index, %toke
   func.return
 }
 
-kernel.def target(@dflash_wave32) @qwen38_dflash_block_prepare(%tokens: index, %spans: index) {
+kernel.def target(@llm.platform.target.wave32) @qwen38_dflash_block_prepare(%tokens: index, %spans: index) {
   %block = config.get @loom_port.dflash.block_rows : index
   %heads = config.get @loom_port.dflash.kv_heads : index
   %threads = index.constant 64 : index
@@ -180,7 +180,7 @@ kernel.def target(@dflash_wave32) @qwen38_dflash_block_prepare(%tokens: index, %
   kernel.return
 }
 
-kernel.def target(@dflash_wave32) @qwen38_dflash_context_prepare(%tokens: index, %spans: index) {
+kernel.def target(@llm.platform.target.wave32) @qwen38_dflash_context_prepare(%tokens: index, %spans: index) {
   %heads = config.get @loom_port.dflash.kv_heads : index
   %threads = index.constant 64 : index
   %c1 = index.constant 1 : index
@@ -230,7 +230,7 @@ kernel.def target(@dflash_wave32) @qwen38_dflash_context_prepare(%tokens: index,
 // each lane loads four adjacent head elements. Logits and softmax remain in
 // LDS. Only accepted target-feature K/V is read from the pooled context; the
 // entire noncausal proposal block is read from separate transient planes.
-kernel.def target(@dflash_wave32) @qwen38_dflash_attention(%tokens: index, %spans: index, %local: i1, %causal: i1) {
+kernel.def target(@llm.platform.target.wave32) @qwen38_dflash_attention(%tokens: index, %spans: index, %local: i1, %causal: i1) {
   %block = config.get @loom_port.dflash.block_rows : index
   %heads = config.get @loom_port.dflash.query_heads : index
   %threads = index.constant 256 : index

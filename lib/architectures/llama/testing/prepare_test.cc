@@ -20,14 +20,13 @@ const OrdinaryPreparationCase kCase{
     "generated.llama_decode_epoch"};
 
 TEST(LlamaPreparationTest, CompleteRecordsRegistrationsAndNativeImports) {
-  CheckPreparationRecords(kCase, {{1, 1},
-                                  {1, 63},
+  CheckPreparationRecords(kCase, {{1, 64},
                                   {128, 128},
-                                  {128, 129},
-                                  {129, 129},
+                                  {128, 192},
+                                  {129, 192},
                                   {128, 4096},
                                   {512, 512},
-                                  {512, 513},
+                                  {512, 576},
                                   {512, 131072}});
 }
 

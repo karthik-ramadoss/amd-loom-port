@@ -30,6 +30,22 @@ def weights(h, tag, width, columns):
         22: iq2_s_fixtures.weights,
         23: iq4_xs_fixtures.weights,
     }
+    if tag == 41:
+        encoded, rows = bytearray(), []
+        for column in range(columns):
+            row = []
+            for block in range(width // 128):
+                scale = (1 + (3 * column + block) % 7) / 256
+                masks = [(37 * i + 47 * column + 81 * block) % 256 for i in range(16)]
+                encoded.extend(struct.pack("<e", scale))
+                encoded.extend(masks)
+                row.extend(
+                    scale if mask & (1 << bit) else -scale
+                    for mask in masks
+                    for bit in range(8)
+                )
+            rows.append(row)
+        return bytes(encoded), rows
     if tag in (16, 17):
         return iq2_fixtures.weight_rows(tag, width, columns)
     if tag in (19, 29, 42):
@@ -113,12 +129,12 @@ def main():
     helper, suite, dest = sys.argv[1:]
     h = iq3_s_fixtures.helpers(helper)
     shapes = runpy.run_path(suite)
-    k, n = shapes["LOWBIT_WIDTH"], shapes["LOWBIT_COLUMNS"]
     out = [
         "template.decl @llm.projection.matrix(%T:index,%K:index,%N:index,%tag:index,%bytes:index,%count:buffer,%input:buffer,%weight:view<[%bytes]xi8>,%output:buffer)\n",
-        h.fixture_config(tokens=1, outputs=n),
+        h.fixture_config(tokens=1, outputs=shapes["LOWBIT_COLUMNS"]),
     ]
     for tag, _, block, stride in shapes["LOWBIT_FORMATS"]:
+        k, n = shapes["lowbit_shape"](tag)
         out.append(case(h, tag, k, n, k // block * stride * n, 8, ""))
         out.append(case(h, tag, 768, 13, 768 // block * stride * 13, 13, "_tail"))
     Path(dest).write_text("".join(out))

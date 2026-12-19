@@ -47,11 +47,13 @@ loom_provider_checks(
 ) for family in [
     "qwen2_q6",
     "mellum_q8",
+    "q6_top1",
 ]]
 
 [loom_provider_checks(
     name = "head_" + family,
     checks = [":head_" + family + "_fixtures"],
+    config = {"llm.platform.projection.q6k_wide_singleton": "1"} if family == "q6_top1" else {},
     declarations = "//lib/serving:model_config.loom",
     execution_profiles = [AMD_GPU_HARDWARE_PROFILE],
     provider_name = "head_" + family + "_provider",
@@ -63,10 +65,11 @@ loom_provider_checks(
         "//lib/programs/projection:packed_sources",
         "//lib/programs/projection:prepared_rows.loom",
         "//lib/programs/output:configured_norm.loom",
-    ],
+    ] + (["//lib/platforms/amdgpu/gfx11/projection:greedy_decode.loom"] if family == "q6_top1" else []),
 ) for family in [
     "qwen2_q6",
     "mellum_q8",
+    "q6_top1",
 ]]
 
 [genrule(

@@ -51,11 +51,21 @@ TEST_F(ConfiguredLlamaModelTest,
         << Diagnostics(result);
     loomc_result_release(result);
     for (const auto &entry : std::vector<std::pair<const char *, float>>{
-             {"llama32_rotary_query", 0.75f},
-             {"llama32_publish_kv", 0.75f},
+             {"llama32_rotary_query_head", 0.75f},
+             {"llama32_publish_kv_head", 0.75f},
              {"llama32_attention_rows", 0.125f}}) {
-      const auto *kernel = Definition(view.module, entry.first);
-      ASSERT_TRUE(kernel && loom_kernel_def_isa(kernel)) << entry.first;
+      const auto *definition = Definition(view.module, entry.first);
+      ASSERT_TRUE(definition) << entry.first;
+      const loom_region_t *body = nullptr;
+      const auto kind =
+          loom_op_vtable_name(loom_op_vtable(view.module, definition));
+      if (std::string(kind.data, kind.size) == "func.def") {
+        ASSERT_EQ(definition->region_count, 1u);
+        body = loom_op_regions(definition)[0];
+      } else if (loom_kernel_def_isa(definition)) {
+        body = loom_kernel_def_body(definition);
+      }
+      ASSERT_TRUE(body) << entry.first;
       size_t uses = 0;
       std::function<void(const loom_region_t *)> inspect =
           [&](const loom_region_t *region) {
@@ -87,7 +97,7 @@ TEST_F(ConfiguredLlamaModelTest,
                   inspect(loom_op_regions(op)[i]);
               }
           };
-      inspect(loom_kernel_def_body(kernel));
+      inspect(body);
       EXPECT_GT(uses, 0u) << entry.first;
     }
   }

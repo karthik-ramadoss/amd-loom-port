@@ -16,6 +16,7 @@ import sys
 # Actual fixture inputs, not production selection or a model registry.
 CASES = {
     "qwen2_q6": (3584, 152064, 14),
+    "q6_top1": (1024, 65539, 14),
     "mellum_q8": (2304, 98304, 8),
 }
 CODES = [127, -63, 31, -7, 127, 63, -31, 7] * 2 + [63, -31, 15, -3, 63, 31, -15, 3] * 2
@@ -79,14 +80,21 @@ template.decl @llm.output.last_greedy(%capacity:index,%begin:index,%origin:offse
         prep.HEADER,
         "".join(out.lines),
     ]
-    for cut, active in [
+    cuts = [
         ("prepared", 2),
         ("complete", 2),
         ("zero", 0),
         ("negative", -1),
         ("overflow", 4),
         ("full_head", 2),
-    ]:
+    ]
+    if family == "q6_top1":
+        text.append(
+            "template.decl @llm.platform.output.packed_top1(%policy:index,%K:index,%N:index,%tag:index,%B:index,%packed:buffer,%weight:view<[%B]xi8>,%output:buffer) -> (i1)\n"
+            "template.decl @llm.output.select_logits_f32(%vocab:index,%logits:buffer,%token:buffer)\n"
+        )
+        cuts = [("fused", 2), ("unfused", 2)]
+    for cut, active in cuts:
         name = f"head_{family}_{cut}"
         prepared, full = cut == "prepared", cut == "full_head"
         live = active == 2
@@ -124,7 +132,23 @@ template.decl @llm.output.last_greedy(%capacity:index,%begin:index,%origin:offse
   %wv = buffer.view %weight[%origin] : buffer -> view<[%B]xi8>
 """
         approximate = ()
-        if full:
+        if family == "q6_top1":
+            buffers += [
+                ("packed", "i8", len(packet), 91),
+                ("token", "i32", 1, -19),
+            ]
+            inputs["packed"] = packet
+            outputs["token"] = prep.bytes_of([4096], "i")
+            command += "  %canonical = index.constant 1 : index\n"
+            if cut == "fused":
+                command += "  %selected = template.apply<@llm.platform.output.packed_top1>(%canonical,%K,%V,%tag,%B,%packed,%wv,%token) : (index,index,index,index,index,buffer,view<[%B]xi8>,buffer) -> (i1)\n"
+            else:
+                command += f"""  %logit_bytes = index.constant {vocab * 4} : offset
+  %logits = buffer.alloca<global> align(256) %logit_bytes : buffer
+  template.apply<@llm.projection.project_packed>(%canonical,%tag,%one,%one,%K,%V,%B,%zero,%fixed,%origin,%count,%packed,%wv,%logits) : (index,index,index,index,index,index,index,index,i32,offset,buffer,buffer,view<[%B]xi8>,buffer)
+  template.apply<@llm.output.select_logits_f32>(%V,%logits,%token) : (index,buffer,buffer)
+"""
+        elif full:
             buffers.append(("token", "i32", 1, -19))
             outputs["token"] = prep.bytes_of([4096], "i")
             command += "  template.apply<@llm.output.last_greedy>(%C,%begin,%count_origin,%K,%V,%B,%policy,%tag,%input,%count,%gv,%wv,%token) : (index,index,offset,index,index,index,index,index,buffer,buffer,view<[%K]xf32>,view<[%B]xi8>,buffer)\n"
@@ -156,7 +180,7 @@ template.decl @llm.output.last_greedy(%capacity:index,%begin:index,%origin:offse
                 initializers="  func.call @head.weights(%weight) : (buffer)\n",
             )
         )
-        if cut in ("prepared", "complete"):
+        if cut in ("prepared", "complete", "fused", "unfused"):
             for suffix in ("", "_control"):
                 text.append(f"check.benchmark<@{name}> @bench_{name}{suffix}\n")
     return "".join(text)

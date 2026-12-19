@@ -2,17 +2,11 @@
 // SPDX-License-Identifier: MIT
 func.decl @ggml.q8_0.values32(%weight: buffer, %origin: offset, %group: index) -> (vector<32xf32>)
 
-func.decl @llm.experts.nvfp4_values(%weight: buffer, %origin: offset, %half: index) -> (vector<32xf32>)
+func.decl @llm.experts.nvfp4_row_values32(%weight: buffer, %origin: offset, %group: index) -> (vector<32xf32>)
 
 func.def public inline @llm.experts.compressed_f32_values32(%weight: buffer, %origin: offset, %group: index, %nv: i1) -> (vector<32xf32>) {
   %values = scf.if %nv -> (vector<32xf32>) {
-    %two = index.constant 2 : index
-    %stride = index.constant 36 : offset
-    %block = index.div %group, %two : index
-    %half = index.rem %group, %two : index
-    %delta = index.scale %block, %stride : index, offset -> offset
-    %at = index.add %origin, %delta : offset
-    %v = func.call @llm.experts.nvfp4_values(%weight, %at, %half) : (buffer, offset, index) -> (vector<32xf32>)
+    %v = func.call @llm.experts.nvfp4_row_values32(%weight, %origin, %group) : (buffer, offset, index) -> (vector<32xf32>)
     scf.yield %v : vector<32xf32>
   } else {
     %v = func.call @ggml.q8_0.values32(%weight, %origin, %group) : (buffer, offset, index) -> (vector<32xf32>)

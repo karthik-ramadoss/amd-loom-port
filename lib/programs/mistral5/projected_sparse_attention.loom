@@ -1,0 +1,41 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+command.decl @mistral5.index_query_input(%rows: index, %hidden: index, %co: offset) launch(%control: buffer, %input: buffer, %gamma: buffer, %bias: buffer, %output: buffer)
+
+command.decl @mistral5.sparse_attention(%rows: index, %capacity: index, %pool: index, %stride: index, %co: offset, %mo: offset, %io: offset, %ko: offset, %vo: offset) launch(%control: buffer, %map: buffer, %index_q: buffer, %index_k: buffer, %index_weights: buffer, %index_gamma: buffer, %index_bias: buffer, %query: buffer, %key: buffer, %value: buffer, %arena: buffer, %selected: buffer, %output: buffer)
+
+// The caller owns main Q/K/V and output projections. These bindings build the
+// independent indexer inputs from the hidden row using the selected matrix
+// backend, including mixed storage and the four-column score-weight matrix.
+func.decl pure @llm.projection.matrix_output_rows(%rows: index) -> (index)
+
+template.decl @llm.projection.matrix(%rows: index, %input_width: index, %output_width: index, %tag: index, %weight_bytes: index, %count: buffer, %input: buffer, %weight: view<[%weight_bytes]xi8>, %output: buffer)
+
+template.decl @mistral5.projected_sparse_attention(%rows: index, %hidden: index, %capacity: index, %pool: index, %stride: index, %control_origin: offset, %map_origin: offset, %index_origin: offset, %key_origin: offset, %value_origin: offset, %q_tag: index, %q_bytes: index, %k_tag: index, %k_bytes: index, %w_tag: index, %w_bytes: index, %control: buffer, %count: buffer, %map: buffer, %input: buffer, %q_gamma: buffer, %q_bias: buffer, %k_gamma: buffer, %k_bias: buffer, %wq: view<[%q_bytes]xi8>, %wk: view<[%k_bytes]xi8>, %ww: view<[%w_bytes]xi8>, %query: buffer, %key: buffer, %value: buffer, %arena: buffer, %selected: buffer, %output: buffer)
+
+template.def<@mistral5.projected_sparse_attention> @mistral5_projected_sparse_attention(%rows: index, %hidden: index, %capacity: index, %pool: index, %stride: index, %control_origin: offset, %map_origin: offset, %index_origin: offset, %key_origin: offset, %value_origin: offset, %q_tag: index, %q_bytes: index, %k_tag: index, %k_bytes: index, %w_tag: index, %w_bytes: index, %control: buffer, %count: buffer, %map: buffer, %input: buffer, %q_gamma: buffer, %q_bias: buffer, %k_gamma: buffer, %k_bias: buffer, %wq: view<[%q_bytes]xi8>, %wk: view<[%k_bytes]xi8>, %ww: view<[%w_bytes]xi8>, %query: buffer, %key: buffer, %value: buffer, %arena: buffer, %selected: buffer, %output: buffer) where [range(%rows, 1, 512), range(%hidden, 1, 32768), range(%capacity, 1, 1048576), range(%pool, 0, 8388608), multiple_of(%pool, 64)] {
+  %word = index.constant 4 : offset
+  %hidden_elements = index.mul %rows, %hidden : index
+  %normalized_bytes = index.scale %hidden_elements, %word : index, offset -> offset
+  %normalized = buffer.alloca<global> align(256) %normalized_bytes : buffer
+  command.launch @mistral5.index_query_input[%rows, %hidden, %control_origin](%control, %input, %q_gamma, %q_bias, %normalized) : [index, index, offset](buffer, buffer, buffer, buffer, buffer)
+  %physical = func.call pure @llm.projection.matrix_output_rows(%rows) : (index) -> (index)
+  %q_width = index.constant 512 : index
+  %k_width = index.constant 128 : index
+  %w_width = index.constant 4 : index
+  %q_elements = index.mul %physical, %q_width : index
+  %k_elements = index.mul %physical, %k_width : index
+  %w_elements = index.mul %physical, %w_width : index
+  %q_extent = index.scale %q_elements, %word : index, offset -> offset
+  %k_extent = index.scale %k_elements, %word : index, offset -> offset
+  %w_extent = index.scale %w_elements, %word : index, offset -> offset
+  %index_q = buffer.alloca<global> align(256) %q_extent : buffer
+  %index_k = buffer.alloca<global> align(256) %k_extent : buffer
+  %weights = buffer.alloca<global> align(256) %w_extent : buffer
+  template.apply<@llm.projection.matrix>(%rows, %hidden, %q_width, %q_tag, %q_bytes, %count, %normalized, %wq, %index_q) : (index, index, index, index, index, buffer, buffer, view<[%q_bytes]xi8>, buffer)
+  template.apply<@llm.projection.matrix>(%rows, %hidden, %k_width, %k_tag, %k_bytes, %count, %input, %wk, %index_k) : (index, index, index, index, index, buffer, buffer, view<[%k_bytes]xi8>, buffer)
+  template.apply<@llm.projection.matrix>(%rows, %hidden, %w_width, %w_tag, %w_bytes, %count, %input, %ww, %weights) : (index, index, index, index, index, buffer, buffer, view<[%w_bytes]xi8>, buffer)
+  command.launch @mistral5.sparse_attention[%rows, %capacity, %pool, %stride, %control_origin, %map_origin, %index_origin, %key_origin, %value_origin](%control, %map, %index_q, %index_k, %weights, %k_gamma, %k_bias, %query, %key, %value, %arena, %selected, %output) : [index, index, index, index, offset, offset, offset, offset, offset](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  template.return
+}

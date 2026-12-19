@@ -1444,6 +1444,139 @@ TEST(TemplateAnalysisTest, UnsupportedSourceNeverPublishesPartialAnalysis) {
   EXPECT_EQ(diagnostic.source_name, "unsupported.jinja");
 }
 
+std::string HistoryEffortSource() {
+  std::ifstream stream(Root() / "lib/text/testing/fixtures/chat_templates/"
+                                "history_effort/request_override.jinja");
+  EXPECT_TRUE(stream);
+  return std::string(std::istreambuf_iterator<char>(stream), {});
+}
+
+TEST(TemplateAnalysisTest, HistoryEffortReportsColdDomainAndRendersLiveModes) {
+  const auto original = HistoryEffortSource();
+  for (int shape = 0; shape < 3; ++shape) {
+    SCOPED_TRACE(shape);
+    auto source = original;
+    const auto replace = [&](std::string_view before, std::string_view after) {
+      const auto position = source.find(before);
+      ASSERT_NE(position, std::string::npos);
+      source.replace(position, before.size(), after);
+    };
+    if (shape == 1) {
+      // A source flag may gate the override and the validation can use a
+      // named allowlist or a literal tuple.
+      replace("if state.effort",
+              "if state.effort and honor_tags | default(true)");
+      replace("resolved not in modes",
+              "resolved not in ('xhigh', 'medium', 'low', 'extended')");
+      replace("resolved not in modes",
+              "resolved not in ('xhigh', 'medium', 'low', 'extended')");
+    }
+    if (shape == 2) {
+      replace("{%- set reasoning_effort = state.effort -%}",
+              "{%- set cached_effort = state.effort -%}"
+              "{%- set reasoning_effort = state.effort -%}");
+      replace("{%- set instruction = '' -%}",
+              "{%- if cached_effort is defined and cached_effort -%}"
+              "{%- set reasoning_effort = cached_effort -%}{%- endif -%}"
+              "{%- set instruction = '' -%}");
+    }
+    const auto options = Options(shape == 2);
+    AnalyzedTemplate result;
+    Diagnostic diagnostic;
+    ASSERT_TRUE(CompileAndAnalyze(source, "history-effort.jinja", {}, options,
+                                  &result, &diagnostic))
+        << diagnostic.line << ':' << diagnostic.column << ": "
+        << diagnostic.message;
+    EXPECT_TRUE(result.reasoning.enabled);
+    EXPECT_EQ(result.reasoning.effort_mask, 44);   // low, medium, xhigh
+    EXPECT_EQ(result.reasoning.default_effort, 5); // xhigh
+    std::unique_ptr<PreparedTemplate> renderer;
+    std::string error, prompt;
+    ASSERT_TRUE(PreparedTemplate::Prepare(result.renderer, options.helper_root,
+                                          {}, options.bytecode, &renderer,
+                                          &error))
+        << error;
+    const auto render = [&](std::string_view history, std::string_view settings,
+                            std::string_view expected) {
+      ASSERT_TRUE(renderer->Render(
+          "{\"add_generation_prompt\":true,\"messages\":" +
+              std::string(history) + std::string(settings) + "}",
+          &prompt, &error))
+          << error;
+      EXPECT_EQ(prompt, expected);
+    };
+    constexpr auto clean = R"([{"role":"user","content":"question"}])";
+    render(clean, "",
+           "<options>think:xhigh</options><turn>user:question</turn>"
+           "<turn>assistant:<think>");
+    render(clean, R"(,"enable_thinking":false)",
+           "<options>answer:medium</options><turn>user:question</turn>"
+           "<turn>assistant:<think></think>");
+    render(clean, R"(,"reasoning_effort":"extended")",
+           "<options>think:extended</options><turn>user:question</turn>"
+           "<turn>assistant:<think>");
+    EXPECT_FALSE(renderer->Render(
+        R"({"messages":[{"role":"user","content":"question"}],"reasoning_effort":"unknown"})",
+        &prompt, &error));
+    constexpr auto tagged =
+        R"([{"role":"user","content":"first {REASON:xhigh}"},{"role":"assistant","content":"answer"},{"role":"user","content":"second {REASON:ilow}"}])";
+    render(
+        tagged, R"(,"reasoning_effort":"unknown")",
+        "<options>answer:low</options><turn>user:first</turn>"
+        "<turn>assistant:<think></think>answer</turn><turn>user:second</turn>"
+        "<turn>assistant:<think></think>");
+    constexpr auto resumed =
+        R"([{"role":"user","content":"first {REASON:ilow}"},{"role":"assistant","content":"answer"},{"role":"user","content":"second {REASON:medium}"}])";
+    render(
+        resumed, R"(,"enable_thinking":false,"reasoning_effort":"xhigh")",
+        "<options>think:medium</options><turn>user:first</turn>"
+        "<turn>assistant:<think></think>answer</turn><turn>user:second</turn>"
+        "<turn>assistant:<think>");
+    // Reusing the compiled module for an unrelated request starts a fresh
+    // history scan and never carries the previous mode forward.
+    render(clean, R"(,"reasoning_effort":"low")",
+           "<options>think:low</options><turn>user:question</turn>"
+           "<turn>assistant:<think>");
+    TextTurnControls controls;
+    ASSERT_TRUE(EmitTextTurnControls(source, "history-effort.jinja",
+                                     result.format, {}, &controls, &diagnostic))
+        << diagnostic.message;
+    if (shape == 1)
+      render(
+          tagged, R"(,"honor_tags":false,"reasoning_effort":"medium")",
+          "<options>think:medium</options><turn>user:first</turn>"
+          "<turn>assistant:<think></think>answer</turn><turn>user:second</turn>"
+          "<turn>assistant:<think>");
+  }
+}
+
+TEST(TemplateAnalysisTest, HistoryEffortRejectsUnprovedRequestDomains) {
+  const auto source = HistoryEffortSource();
+  for (const auto &[before, after] : {
+           std::pair{"resolved not in modes",
+                     "resolved not in ('xhigh', 'low')"},
+           std::pair{"if state.effort",
+                     "if state.effort and reasoning_effort == 'low'"},
+           std::pair{
+               "set messages = state.rows -%}",
+               "set messages = state.rows -%}{%- set modes = ['medium'] -%}"},
+       }) {
+    SCOPED_TRACE(after);
+    auto changed = source;
+    const auto position = changed.find(before);
+    ASSERT_NE(position, std::string::npos);
+    changed.replace(position, std::string_view(before).size(), after);
+    AnalyzedTemplate result;
+    Diagnostic diagnostic;
+    EXPECT_FALSE(CompileAndAnalyze(changed, "unproved-history-effort.jinja", {},
+                                   Options(false), &result, &diagnostic));
+    EXPECT_TRUE(result.format.alternatives.empty());
+    EXPECT_NE(diagnostic.message.find("rewritten from history loop state"),
+              std::string::npos)
+        << diagnostic.message;
+  }
+}
+
 TEST(TemplateAnalysisTest, ColdReasoningTracksSourceDefaultsAndLiteralDomains) {
   const char *path =
       "lib/text/testing/fixtures/chat_templates/spark/93d6aa90.jinja";

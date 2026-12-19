@@ -70,6 +70,20 @@ TEST(PlatformMaterialization, qwenvl) {
   ::hrx::loom_port::testing::CheckPlatformMaterialization(Catalog(false));
   ::hrx::loom_port::testing::CheckPlatformMaterialization(Catalog(true));
 }
+TEST(QwenVlConfiguration, RequiresDeclaredTextBlockCount) {
+  auto catalog = Catalog(true);
+  const auto count = std::find_if(
+      catalog.metadata.begin(), catalog.metadata.end(),
+      [](const auto &entry) { return entry.key == "qwen3vl.block_count"; });
+  ASSERT_NE(count, catalog.metadata.end());
+  catalog.metadata.erase(count);
+
+  model::ModelDescriptor descriptor;
+  std::string error;
+  EXPECT_FALSE(model::LoadModelDescriptor(catalog, &descriptor, &error));
+  EXPECT_EQ(error, "missing required metadata: qwen3vl.block_count");
+}
+
 TEST(QwenVlConfiguration, KeepsSourceFamilyAndUsesExistingBackbone) {
   for (bool third : {false, true}) {
     auto c = Catalog(third);

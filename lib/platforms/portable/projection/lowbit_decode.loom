@@ -1,0 +1,370 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+target.decl @llm.platform.target.wave32
+
+func.decl pure @ggml.qk.storage_geometry(%tag: index) -> (index, index)
+
+func.decl @llm.active_row(%row: index, %row_origin: index, %fixed_count: i32, %count_origin: offset, %count: buffer) -> (i1)
+
+template.decl @ggml.q8_1_x4.block32(%input: buffer, %row: offset, %block: index) -> (vector<32xi8>, f32)
+
+func.decl @ggml.q2_k.codes32(%arg0: buffer, %arg1: offset, %arg2: index) -> (vector<32xi8>, f32, f32, f32, f32)
+
+func.decl @ggml_q3_k_codes(%arg0: buffer, %arg1: offset, %arg2: index) -> (vector<32xi8>, f32, f32)
+
+func.decl @ggml_iq2_codes_and_scales_bound(%arg0: index, %arg1: buffer, %arg2: offset, %arg3: index, %table0: buffer, %table1: buffer) -> (vector<32xi8>, vector<4xf32>)
+
+func.decl @ggml.iq3_xxs.codes32_bound(%arg0: buffer, %arg1: offset, %arg2: index, %table0: buffer, %table1: buffer) -> (vector<32xi8>, f32)
+
+func.decl @ggml.iq1.codes32_bound(%arg0: i1, %arg1: buffer, %arg2: offset, %arg3: index, %table0: buffer) -> (vector<32xi8>, f32, f32)
+
+func.decl @ggml.iq4_nl.codes32(%arg0: buffer, %arg1: offset) -> (vector<32xi8>, f32)
+
+func.decl @ggml.iq3_s.codes32_bound(%arg0: buffer, %arg1: offset, %arg2: index, %table0: buffer) -> (vector<32xi8>, f32)
+
+func.decl @ggml.iq2_s.codes32_bound(%arg0: buffer, %arg1: offset, %arg2: index, %table0: buffer) -> (vector<32xi8>, f32, f32)
+
+func.decl @ggml.iq4_xs.codes32(%arg0: buffer, %arg1: offset, %arg2: index) -> (vector<32xi8>, f32)
+
+func.decl @ggml_q1_0_codes32(%arg0: buffer, %arg1: offset, %arg2: index) -> (vector<32xi8>, f32)
+
+func.decl @ggml.q2_0.codes32(%arg0: buffer, %arg1: offset, %arg2: index) -> (vector<32xi8>, f32)
+
+func.def pure inline @llm.portable.lowbit.dot4(%weight: vector<32xi8>, %activation: vector<32xi8>) -> (vector<8xi32>) {
+  %zero = vector.splati 0 : vector<8xi32>
+  %products = vector.dot4i<s8s8> %weight, %activation, %zero : vector<32xi8>, vector<32xi8>, vector<8xi32>
+  func.return %products : vector<8xi32>
+}
+
+func.def pure inline @llm.portable.lowbit.scale_halves(%products: vector<8xi32>, %scale0: f32, %scale1: f32) -> (f32) {
+  %zero = scalar.constant 0 : i32
+  %low = vector.slice %products[0] : vector<8xi32> -> vector<4xi32>
+  %high = vector.slice %products[4] : vector<8xi32> -> vector<4xi32>
+  %sum0 = vector.reduce<addi> %low, %zero : vector<4xi32>, i32
+  %sum1 = vector.reduce<addi> %high, %zero : vector<4xi32>, i32
+  %wide0 = scalar.sitofp %sum0 : i32 to f32
+  %wide1 = scalar.sitofp %sum1 : i32 to f32
+  %scaled0 = scalar.mulf %wide0, %scale0 : f32
+  %scaled1 = scalar.mulf %wide1, %scale1 : f32
+  %value = scalar.addf %scaled0, %scaled1 : f32
+  func.return %value : f32
+}
+
+func.def pure inline @llm.portable.lowbit.scale_quarters(%products: vector<8xi32>, %scales: vector<4xf32>) -> (f32) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %four = index.constant 4 : index
+  %initial = scalar.constant 0.0 : f32
+  %value = scf.for %i = [%zero to %four step %one](%acc = %initial : f32) -> (f32) unroll {
+    %lo = index.mul %i, %two : index
+    %hi = index.add %lo, %one : index
+    %a = vector.extract %products[%lo] : vector<8xi32> -> i32
+    %b = vector.extract %products[%hi] : vector<8xi32> -> i32
+    %sum = scalar.addi %a, %b : i32
+    %wide = scalar.sitofp %sum : i32 to f32
+    %scale = vector.extract %scales[%i] : vector<4xf32> -> f32
+    %scaled = scalar.mulf %wide, %scale : f32
+    %next = scalar.addf %acc, %scaled : f32
+    scf.yield %next : f32
+  }
+  func.return %value : f32
+}
+
+// The launch specializes the codec. Each lane consumes one packed K32 group.
+func.def inline @llm.portable.lowbit.dot(%tag: index, %weight: buffer, %origin: offset, %within: index, %activation: vector<32xi8>, %grid: buffer, %signs: buffer) -> (f32) {
+  %value = scf.switch %tag -> (f32) {
+    case 10 {
+      %codes, %scale0, %scale1, %min0, %min1 = func.call @ggml.q2_k.codes32(%weight, %origin, %within) : (buffer, offset, index) -> (vector<32xi8>, f32, f32, f32, f32)
+      %products = func.call pure @llm.portable.lowbit.dot4(%codes, %activation) : (vector<32xi8>, vector<32xi8>) -> (vector<8xi32>)
+      %scaled = func.call pure @llm.portable.lowbit.scale_halves(%products, %scale0, %scale1) : (vector<8xi32>, f32, f32) -> (f32)
+      %ones = vector.splati 1 : vector<32xi8>
+      %sums = func.call pure @llm.portable.lowbit.dot4(%ones, %activation) : (vector<32xi8>, vector<32xi8>) -> (vector<8xi32>)
+      %minimum = func.call pure @llm.portable.lowbit.scale_halves(%sums, %min0, %min1) : (vector<8xi32>, f32, f32) -> (f32)
+      %result = scalar.subf %scaled, %minimum : f32
+      scf.yield %result : f32
+    }
+    case 11 {
+      %codes, %scale0, %scale1 = func.call @ggml_q3_k_codes(%weight, %origin, %within) : (buffer, offset, index) -> (vector<32xi8>, f32, f32)
+      %products = func.call pure @llm.portable.lowbit.dot4(%codes, %activation) : (vector<32xi8>, vector<32xi8>) -> (vector<8xi32>)
+      %result = func.call pure @llm.portable.lowbit.scale_halves(%products, %scale0, %scale1) : (vector<8xi32>, f32, f32) -> (f32)
+      scf.yield %result : f32
+    }
+    case 16 {
+      %codes, %scales = func.call @ggml_iq2_codes_and_scales_bound(%tag, %weight, %origin, %within, %grid, %signs) : (index, buffer, offset, index, buffer, buffer) -> (vector<32xi8>, vector<4xf32>)
+      %products = func.call pure @llm.portable.lowbit.dot4(%codes, %activation) : (vector<32xi8>, vector<32xi8>) -> (vector<8xi32>)
+      %result = func.call pure @llm.portable.lowbit.scale_quarters(%products, %scales) : (vector<8xi32>, vector<4xf32>) -> (f32)
+      scf.yield %result : f32
+    }
+    case 17 {
+      %codes, %scales = func.call @ggml_iq2_codes_and_scales_bound(%tag, %weight, %origin, %within, %grid, %signs) : (index, buffer, offset, index, buffer, buffer) -> (vector<32xi8>, vector<4xf32>)
+      %products = func.call pure @llm.portable.lowbit.dot4(%codes, %activation) : (vector<32xi8>, vector<32xi8>) -> (vector<8xi32>)
+      %result = func.call pure @llm.portable.lowbit.scale_quarters(%products, %scales) : (vector<8xi32>, vector<4xf32>) -> (f32)
+      scf.yield %result : f32
+    }
+    case 18 {
+      %codes, %scale = func.call @ggml.iq3_xxs.codes32_bound(%weight, %origin, %within, %grid, %signs) : (buffer, offset, index, buffer, buffer) -> (vector<32xi8>, f32)
+      %products = func.call pure @llm.portable.lowbit.dot4(%codes, %activation) : (vector<32xi8>, vector<32xi8>) -> (vector<8xi32>)
+      %zero = scalar.constant 0 : i32
+      %sum = vector.reduce<addi> %products, %zero : vector<8xi32>, i32
+      %wide = scalar.sitofp %sum : i32 to f32
+      %result = scalar.mulf %wide, %scale : f32
+      scf.yield %result : f32
+    }
+    case 19 {
+      %medium = scalar.constant false : i1
+      %codes, %scale0, %scale1 = func.call @ggml.iq1.codes32_bound(%medium, %weight, %origin, %within, %grid) : (i1, buffer, offset, index, buffer) -> (vector<32xi8>, f32, f32)
+      %products = func.call pure @llm.portable.lowbit.dot4(%codes, %activation) : (vector<32xi8>, vector<32xi8>) -> (vector<8xi32>)
+      %result = func.call pure @llm.portable.lowbit.scale_halves(%products, %scale0, %scale1) : (vector<8xi32>, f32, f32) -> (f32)
+      scf.yield %result : f32
+    }
+    case 20 {
+      %codes, %scale = func.call @ggml.iq4_nl.codes32(%weight, %origin) : (buffer, offset) -> (vector<32xi8>, f32)
+      %products = func.call pure @llm.portable.lowbit.dot4(%codes, %activation) : (vector<32xi8>, vector<32xi8>) -> (vector<8xi32>)
+      %zero = scalar.constant 0 : i32
+      %sum = vector.reduce<addi> %products, %zero : vector<8xi32>, i32
+      %wide = scalar.sitofp %sum : i32 to f32
+      %result = scalar.mulf %wide, %scale : f32
+      scf.yield %result : f32
+    }
+    case 21 {
+      %codes, %scale = func.call @ggml.iq3_s.codes32_bound(%weight, %origin, %within, %grid) : (buffer, offset, index, buffer) -> (vector<32xi8>, f32)
+      %products = func.call pure @llm.portable.lowbit.dot4(%codes, %activation) : (vector<32xi8>, vector<32xi8>) -> (vector<8xi32>)
+      %zero = scalar.constant 0 : i32
+      %sum = vector.reduce<addi> %products, %zero : vector<8xi32>, i32
+      %wide = scalar.sitofp %sum : i32 to f32
+      %result = scalar.mulf %wide, %scale : f32
+      scf.yield %result : f32
+    }
+    case 22 {
+      %codes, %scale0, %scale1 = func.call @ggml.iq2_s.codes32_bound(%weight, %origin, %within, %grid) : (buffer, offset, index, buffer) -> (vector<32xi8>, f32, f32)
+      %products = func.call pure @llm.portable.lowbit.dot4(%codes, %activation) : (vector<32xi8>, vector<32xi8>) -> (vector<8xi32>)
+      %result = func.call pure @llm.portable.lowbit.scale_halves(%products, %scale0, %scale1) : (vector<8xi32>, f32, f32) -> (f32)
+      scf.yield %result : f32
+    }
+    case 23 {
+      %codes, %scale = func.call @ggml.iq4_xs.codes32(%weight, %origin, %within) : (buffer, offset, index) -> (vector<32xi8>, f32)
+      %products = func.call pure @llm.portable.lowbit.dot4(%codes, %activation) : (vector<32xi8>, vector<32xi8>) -> (vector<8xi32>)
+      %zero = scalar.constant 0 : i32
+      %sum = vector.reduce<addi> %products, %zero : vector<8xi32>, i32
+      %wide = scalar.sitofp %sum : i32 to f32
+      %result = scalar.mulf %wide, %scale : f32
+      scf.yield %result : f32
+    }
+    case 29 {
+      %medium = scalar.constant true : i1
+      %codes, %scale0, %scale1 = func.call @ggml.iq1.codes32_bound(%medium, %weight, %origin, %within, %grid) : (i1, buffer, offset, index, buffer) -> (vector<32xi8>, f32, f32)
+      %products = func.call pure @llm.portable.lowbit.dot4(%codes, %activation) : (vector<32xi8>, vector<32xi8>) -> (vector<8xi32>)
+      %result = func.call pure @llm.portable.lowbit.scale_halves(%products, %scale0, %scale1) : (vector<8xi32>, f32, f32) -> (f32)
+      scf.yield %result : f32
+    }
+    case 41 {
+      %codes, %scale = func.call @ggml_q1_0_codes32(%weight, %origin, %within) : (buffer, offset, index) -> (vector<32xi8>, f32)
+      %products = func.call pure @llm.portable.lowbit.dot4(%codes, %activation) : (vector<32xi8>, vector<32xi8>) -> (vector<8xi32>)
+      %zero = scalar.constant 0 : i32
+      %sum = vector.reduce<addi> %products, %zero : vector<8xi32>, i32
+      %wide = scalar.sitofp %sum : i32 to f32
+      %result = scalar.mulf %wide, %scale : f32
+      scf.yield %result : f32
+    }
+    case 42 {
+      %codes, %scale = func.call @ggml.q2_0.codes32(%weight, %origin, %within) : (buffer, offset, index) -> (vector<32xi8>, f32)
+      %products = func.call pure @llm.portable.lowbit.dot4(%codes, %activation) : (vector<32xi8>, vector<32xi8>) -> (vector<8xi32>)
+      %zero = scalar.constant 0 : i32
+      %sum = vector.reduce<addi> %products, %zero : vector<8xi32>, i32
+      %wide = scalar.sitofp %sum : i32 to f32
+      %result = scalar.mulf %wide, %scale : f32
+      scf.yield %result : f32
+    }
+    default {
+      %zero = scalar.constant 0.0 : f32
+      scf.yield %zero : f32
+    }
+  }
+  func.return %value : f32
+}
+
+// Each subgroup produces two columns from a single load of the activations.
+kernel.def target(@llm.platform.target.wave32) @llm.portable.lowbit_decode_gemv(%columns: index, %codec: index) {
+  %one = index.constant 1 : index
+  %subgroups = index.constant 4 : index
+  %tile = index.constant 8 : index
+  %wave = target.subgroup.size : index
+  %threads = index.mul %wave, %subgroups : index
+  %tail = index.constant 7 : index
+  %rounded = index.add %columns, %tail : index
+  %groups = index.div %rounded, %tile : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%rows: index, %K: index, %N: index, %tag: index, %row_origin: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %input: buffer, %weight: buffer, %output: buffer, %grid: buffer, %signs: buffer) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %four = index.constant 4 : index
+  %thirty_two = index.constant 32 : index
+  %base = index.constant 0 : offset
+  %group = kernel.workgroup.id<x> : index
+  %subgroup = kernel.subgroup.id : index
+  %pair = index.madd %group, %four, %subgroup : index
+  %column0 = index.mul %pair, %two : index
+  %column1 = index.add %column0, %one : index
+  %inside = index.cmp ult, %column0, %N : index
+  %active = func.call @llm.active_row(%zero, %row_origin, %fixed_count, %count_origin, %count) : (index, index, i32, offset, buffer) -> (i1)
+  %live = scalar.andi %active, %inside : i1
+  scf.if %live {
+    %second = index.cmp ult, %column1, %N : index
+    %block, %bytes = func.call pure @ggml.qk.storage_geometry(%tag) : (index) -> (index, index)
+    %groups_per_block = index.div %block, %thirty_two : index
+    %groups = index.div %K, %thirty_two : index
+    %blocks = index.div %K, %block : index
+    %row_bytes = index.mul %blocks, %bytes : index
+    %row_stride = index.cast %row_bytes : index to offset
+    %block_stride = index.cast %bytes : index to offset
+    %row0 = index.scale %column0, %row_stride : index, offset -> offset
+    %row1 = index.scale %column1, %row_stride : index, offset -> offset
+    %lane = kernel.subgroup.lane.id : index
+    %wave = target.subgroup.size : index
+    %initial = scalar.constant 0.0 : f32
+    %sum0, %sum1 = scf.for %g = [%lane to %groups step %wave](%acc0 = %initial : f32, %acc1 = %initial : f32) -> (f32, f32) {
+      %b = index.div %g, %groups_per_block : index
+      %within = index.rem %g, %groups_per_block : index
+      %displacement = index.scale %b, %block_stride : index, offset -> offset
+      %codes, %scale = template.apply<@ggml.q8_1_x4.block32>(%input, %base, %g) : (buffer, offset, index) -> (vector<32xi8>, f32)
+      %origin0 = index.add %row0, %displacement : offset
+      %dot0 = func.call @llm.portable.lowbit.dot(%tag, %weight, %origin0, %within, %codes, %grid, %signs) : (index, buffer, offset, index, vector<32xi8>, buffer, buffer) -> (f32)
+      %product0 = scalar.mulf %dot0, %scale : f32
+      %next0 = scalar.addf %acc0, %product0 : f32
+      %next1 = scf.if %second -> (f32) {
+        %origin1 = index.add %row1, %displacement : offset
+        %dot1 = func.call @llm.portable.lowbit.dot(%tag, %weight, %origin1, %within, %codes, %grid, %signs) : (index, buffer, offset, index, vector<32xi8>, buffer, buffer) -> (f32)
+        %product1 = scalar.mulf %dot1, %scale : f32
+        %value = scalar.addf %acc1, %product1 : f32
+        scf.yield %value : f32
+      } else {
+        scf.yield %acc1 : f32
+      }
+      scf.yield %next0, %next1 : f32, f32
+    }
+    %value0 = kernel.subgroup.reduce<addf> %sum0 : f32
+    %value1 = kernel.subgroup.reduce<addf> %sum1 : f32
+    %leader = index.cmp eq, %lane, %zero : index
+    scf.if %leader {
+      %y = buffer.view %output[%base] : buffer -> view<[%rows]x[%N]xf32>
+      %row = index.assume %zero [lt(%zero, %rows)] : index
+      %col0 = index.assume %column0 [lt(%column0, %N)] : index
+      view.store %value0, %y[%row, %col0] : f32, view<[%rows]x[%N]xf32>
+      scf.if %second {
+        %col1 = index.assume %column1 [lt(%column1, %N)] : index
+        view.store %value1, %y[%row, %col1] : f32, view<[%rows]x[%N]xf32>
+      }
+    }
+  }
+  kernel.return
+}
+
+template.decl @llm.portable.lowbit.tables(%tag: index, %unused: buffer) -> (buffer, buffer)
+
+template.def<@llm.portable.lowbit.tables> @llm_portable_lowbit_no_tables(%tag: index, %unused: buffer) -> (buffer, buffer) {
+  template.return %unused, %unused : buffer, buffer
+}
+
+template.decl @llm.projection.contract(%bytes: index, %expected: index, %rows: index, %row_limit: index, %width: index, %width_limit: index)
+
+template.decl @llm.projection.project_packed(%policy: index, %tag: index, %launch_rows: index, %rows: index, %K: index, %N: index, %B: index, %row_origin: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %packed: buffer, %weight: view<[%B]xi8>, %output: buffer)
+
+template.decl @llm.portable.lowbit.launch(%policy: index, %tag: index, %launch_rows: index, %rows: index, %K: index, %N: index, %B: index, %row_origin: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %packed: buffer, %weight: view<[%B]xi8>, %output: buffer)
+
+template.def<@llm.portable.lowbit.launch> @llm_portable_lowbit_launch(%policy: index, %tag: index, %launch_rows: index, %rows: index, %K: index, %N: index, %B: index, %row_origin: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %packed: buffer, %weight: view<[%B]xi8>, %output: buffer) {
+  %block, %bytes = func.call pure @ggml.qk.storage_geometry(%tag) : (index) -> (index, index)
+  %blocks = index.div %K, %block : index
+  %row_bytes = index.mul %blocks, %bytes : index
+  %expected = index.mul %N, %row_bytes : index
+  %row_limit = index.constant 2048 : index
+  %width_limit = index.constant 262144 : index
+  template.apply<@llm.projection.contract>(%B, %expected, %rows, %row_limit, %N, %width_limit) : (index, index, index, index, index, index)
+  %grid, %signs = template.apply<@llm.portable.lowbit.tables>(%tag, %packed) : (index, buffer) -> (buffer, buffer)
+  kernel.launch @llm.portable.lowbit_decode_gemv[%N, %tag](%rows, %K, %N, %tag, %row_origin, %fixed_count, %count_origin, %count, %packed, %weight, %output, %grid, %signs) : [index, index](index, index, index, index, index, i32, offset, buffer, buffer, view<[%B]xi8>, buffer, buffer, buffer)
+  template.return
+}
+
+template.def<@llm.projection.project_packed> priority(10) @llm_portable_lowbit_k(%policy: index, %tag: index, %launch_rows: index, %rows: index, %K: index, %N: index, %B: index, %row_origin: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %packed: buffer, %weight: view<[%B]xi8>, %output: buffer) where [eq(%policy, 1), range(%tag, 10, 11), eq(%launch_rows, 1), range(%rows, 1, 2048), range(%K, 256, 32768), multiple_of(%K, 256), range(%N, 1, 262144)] {
+  template.apply<@llm.portable.lowbit.launch>(%policy, %tag, %launch_rows, %rows, %K, %N, %B, %row_origin, %fixed_count, %count_origin, %count, %packed, %weight, %output) : (index, index, index, index, index, index, index, index, i32, offset, buffer, buffer, view<[%B]xi8>, buffer)
+  template.return
+}
+
+template.def<@llm.projection.project_packed> priority(10) @llm_portable_lowbit_iq_small(%policy: index, %tag: index, %launch_rows: index, %rows: index, %K: index, %N: index, %B: index, %row_origin: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %packed: buffer, %weight: view<[%B]xi8>, %output: buffer) where [eq(%policy, 1), range(%tag, 16, 19), eq(%launch_rows, 1), range(%rows, 1, 2048), range(%K, 256, 32768), multiple_of(%K, 256), range(%N, 1, 262144)] {
+  template.apply<@llm.portable.lowbit.launch>(%policy, %tag, %launch_rows, %rows, %K, %N, %B, %row_origin, %fixed_count, %count_origin, %count, %packed, %weight, %output) : (index, index, index, index, index, index, index, index, i32, offset, buffer, buffer, view<[%B]xi8>, buffer)
+  template.return
+}
+
+template.def<@llm.projection.project_packed> priority(10) @llm_portable_lowbit_iq_large(%policy: index, %tag: index, %launch_rows: index, %rows: index, %K: index, %N: index, %B: index, %row_origin: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %packed: buffer, %weight: view<[%B]xi8>, %output: buffer) where [eq(%policy, 1), range(%tag, 21, 23), eq(%launch_rows, 1), range(%rows, 1, 2048), range(%K, 256, 32768), multiple_of(%K, 256), range(%N, 1, 262144)] {
+  template.apply<@llm.portable.lowbit.launch>(%policy, %tag, %launch_rows, %rows, %K, %N, %B, %row_origin, %fixed_count, %count_origin, %count, %packed, %weight, %output) : (index, index, index, index, index, index, index, index, i32, offset, buffer, buffer, view<[%B]xi8>, buffer)
+  template.return
+}
+
+template.def<@llm.projection.project_packed> priority(10) @llm_portable_lowbit_iq4_nl(%policy: index, %tag: index, %launch_rows: index, %rows: index, %K: index, %N: index, %B: index, %row_origin: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %packed: buffer, %weight: view<[%B]xi8>, %output: buffer) where [eq(%policy, 1), eq(%tag, 20), eq(%launch_rows, 1), range(%rows, 1, 2048), range(%K, 128, 32768), multiple_of(%K, 128), range(%N, 1, 262144)] {
+  template.apply<@llm.portable.lowbit.launch>(%policy, %tag, %launch_rows, %rows, %K, %N, %B, %row_origin, %fixed_count, %count_origin, %count, %packed, %weight, %output) : (index, index, index, index, index, index, index, index, i32, offset, buffer, buffer, view<[%B]xi8>, buffer)
+  template.return
+}
+
+template.def<@llm.projection.project_packed> priority(10) @llm_portable_lowbit_iq1_m(%policy: index, %tag: index, %launch_rows: index, %rows: index, %K: index, %N: index, %B: index, %row_origin: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %packed: buffer, %weight: view<[%B]xi8>, %output: buffer) where [eq(%policy, 1), eq(%tag, 29), eq(%launch_rows, 1), range(%rows, 1, 2048), range(%K, 256, 32768), multiple_of(%K, 256), range(%N, 1, 262144)] {
+  template.apply<@llm.portable.lowbit.launch>(%policy, %tag, %launch_rows, %rows, %K, %N, %B, %row_origin, %fixed_count, %count_origin, %count, %packed, %weight, %output) : (index, index, index, index, index, index, index, index, i32, offset, buffer, buffer, view<[%B]xi8>, buffer)
+  template.return
+}
+
+template.def<@llm.projection.project_packed> priority(10) @llm_portable_lowbit_q1_q2(%policy: index, %tag: index, %launch_rows: index, %rows: index, %K: index, %N: index, %B: index, %row_origin: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %packed: buffer, %weight: view<[%B]xi8>, %output: buffer) where [eq(%policy, 1), range(%tag, 41, 42), eq(%launch_rows, 1), range(%rows, 1, 2048), range(%K, 128, 32768), multiple_of(%K, 128), range(%N, 1, 262144)] {
+  template.apply<@llm.portable.lowbit.launch>(%policy, %tag, %launch_rows, %rows, %K, %N, %B, %row_origin, %fixed_count, %count_origin, %count, %packed, %weight, %output) : (index, index, index, index, index, index, index, index, i32, offset, buffer, buffer, view<[%B]xi8>, buffer)
+  template.return
+}
+
+func.decl pure @ggml.q8_1_x4.groups_per_row(%K: index) -> (index)
+
+kernel.decl @ggml_quantize_q8_1_x4_counted_f32(%rows: index, %K: index) launch(%capacity: index, %width: index, %count: buffer, %input: buffer, %packed: buffer)
+
+template.decl @llm.projection.matrix(%rows: index, %K: index, %N: index, %tag: index, %B: index, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer)
+
+template.decl @llm.portable.lowbit.matrix(%rows: index, %K: index, %N: index, %tag: index, %B: index, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer)
+
+template.def<@llm.portable.lowbit.matrix> @llm_portable_lowbit_matrix(%rows: index, %K: index, %N: index, %tag: index, %B: index, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer) {
+  %groups = func.call pure @ggml.q8_1_x4.groups_per_row(%K) : (index) -> (index)
+  %packet = index.constant 144 : offset
+  %bytes = index.scale %groups, %packet : index, offset -> offset
+  %packed = buffer.alloca<global> align(256) %bytes : buffer
+  kernel.launch @ggml_quantize_q8_1_x4_counted_f32[%rows, %K](%rows, %K, %count, %input, %packed) : [index, index](index, index, buffer, buffer, buffer)
+  %origin = index.constant 0 : offset
+  %row_origin = index.constant 0 : index
+  %canonical = index.constant 1 : index
+  %dynamic = scalar.constant -1 : i32
+  template.apply<@llm.portable.lowbit.launch>(%canonical, %tag, %rows, %rows, %K, %N, %B, %row_origin, %dynamic, %origin, %count, %packed, %weight, %output) : (index, index, index, index, index, index, index, index, i32, offset, buffer, buffer, view<[%B]xi8>, buffer)
+  template.return
+}
+
+template.def<@llm.projection.matrix> priority(70) @llm_portable_lowbit_matrix_k(%rows: index, %K: index, %N: index, %tag: index, %B: index, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer) where [range(%tag, 10, 11), eq(%rows, 1), range(%K, 256, 32768), multiple_of(%K, 256), range(%N, 1, 262144)] {
+  template.apply<@llm.portable.lowbit.matrix>(%rows, %K, %N, %tag, %B, %count, %input, %weight, %output) : (index, index, index, index, index, buffer, buffer, view<[%B]xi8>, buffer)
+  template.return
+}
+
+template.def<@llm.projection.matrix> priority(70) @llm_portable_lowbit_matrix_iq_small(%rows: index, %K: index, %N: index, %tag: index, %B: index, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer) where [range(%tag, 16, 19), eq(%rows, 1), range(%K, 256, 32768), multiple_of(%K, 256), range(%N, 1, 262144)] {
+  template.apply<@llm.portable.lowbit.matrix>(%rows, %K, %N, %tag, %B, %count, %input, %weight, %output) : (index, index, index, index, index, buffer, buffer, view<[%B]xi8>, buffer)
+  template.return
+}
+
+template.def<@llm.projection.matrix> priority(70) @llm_portable_lowbit_matrix_iq_large(%rows: index, %K: index, %N: index, %tag: index, %B: index, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer) where [range(%tag, 21, 23), eq(%rows, 1), range(%K, 256, 32768), multiple_of(%K, 256), range(%N, 1, 262144)] {
+  template.apply<@llm.portable.lowbit.matrix>(%rows, %K, %N, %tag, %B, %count, %input, %weight, %output) : (index, index, index, index, index, buffer, buffer, view<[%B]xi8>, buffer)
+  template.return
+}
+
+template.def<@llm.projection.matrix> priority(70) @llm_portable_lowbit_matrix_iq4_nl(%rows: index, %K: index, %N: index, %tag: index, %B: index, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer) where [eq(%tag, 20), eq(%rows, 1), range(%K, 128, 32768), multiple_of(%K, 128), range(%N, 1, 262144)] {
+  template.apply<@llm.portable.lowbit.matrix>(%rows, %K, %N, %tag, %B, %count, %input, %weight, %output) : (index, index, index, index, index, buffer, buffer, view<[%B]xi8>, buffer)
+  template.return
+}
+
+template.def<@llm.projection.matrix> priority(70) @llm_portable_lowbit_matrix_iq1_m(%rows: index, %K: index, %N: index, %tag: index, %B: index, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer) where [eq(%tag, 29), eq(%rows, 1), range(%K, 256, 32768), multiple_of(%K, 256), range(%N, 1, 262144)] {
+  template.apply<@llm.portable.lowbit.matrix>(%rows, %K, %N, %tag, %B, %count, %input, %weight, %output) : (index, index, index, index, index, buffer, buffer, view<[%B]xi8>, buffer)
+  template.return
+}
+
+template.def<@llm.projection.matrix> priority(70) @llm_portable_lowbit_matrix_q1_q2(%rows: index, %K: index, %N: index, %tag: index, %B: index, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer) where [range(%tag, 41, 42), eq(%rows, 1), range(%K, 128, 32768), multiple_of(%K, 128), range(%N, 1, 262144)] {
+  template.apply<@llm.portable.lowbit.matrix>(%rows, %K, %N, %tag, %B, %count, %input, %weight, %output) : (index, index, index, index, index, buffer, buffer, view<[%B]xi8>, buffer)
+  template.return
+}

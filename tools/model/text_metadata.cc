@@ -64,6 +64,13 @@ bool ReadTextMetadata(FILE *file, const GgufCatalog &catalog, TextMetadata *out,
     };
     array("tokenizer.ggml.tokens", result.vocabulary);
     array("tokenizer.ggml.merges", result.merges);
+    if (const auto *special =
+            FindMetadata(catalog, "tokenizer.ggml.tekken_special_count")) {
+      const auto count = TokenId(*special);
+      if (result.vocabulary && count && *count > 0 &&
+          *count < result.vocabulary->count())
+        result.tekken_special_count = count;
+    }
     if (const auto *types =
             FindMetadata(catalog, "tokenizer.ggml.token_type")) {
       if (types->source_type != 9 || types->element_type != 5 ||
@@ -102,14 +109,30 @@ bool ReadTextMetadata(FILE *file, const GgufCatalog &catalog, TextMetadata *out,
       const auto *json = String(*field);
       result.embedded_tokenizer_json = json ? *json : std::string{};
     }
-    for (const char *key : {"tokenizer.ggml.add_space_prefix",
-                            "tokenizer.ggml.remove_extra_whitespaces",
-                            "tokenizer.ggml.clean_spaces"}) {
-      if (const auto *field = FindMetadata(catalog, key)) {
-        const auto *value = std::get_if<bool>(&field->scalar);
-        if (field->source_type != 7 || !value || *value)
-          Issue(result.reconstruction_issues, key,
-                "reconstruction requires this option to be absent or false");
+    if (result.IsSentencePieceBpe()) {
+      flag("tokenizer.ggml.add_space_prefix", result.add_space_prefix);
+      flag("tokenizer.ggml.clean_spaces", result.clean_spaces);
+      string("tokenizer.ggml.metaspace.prepend_scheme",
+             result.metaspace_prepend_scheme);
+      if (const auto *scores = FindMetadata(catalog, "tokenizer.ggml.scores")) {
+        if (scores->float32_array)
+          result.scores = scores->float32_array;
+        else if (scores->int32_array)
+          result.integer_scores = scores->int32_array;
+        else
+          Issue(result.reconstruction_issues, scores->key,
+                "expected a GGUF F32 or I32 score array");
+      }
+    } else {
+      for (const char *key : {"tokenizer.ggml.add_space_prefix",
+                              "tokenizer.ggml.remove_extra_whitespaces",
+                              "tokenizer.ggml.clean_spaces"}) {
+        if (const auto *field = FindMetadata(catalog, key)) {
+          const auto *value = std::get_if<bool>(&field->scalar);
+          if (field->source_type != 7 || !value || *value)
+            Issue(result.reconstruction_issues, key,
+                  "reconstruction requires this option to be absent or false");
+        }
       }
     }
     if (const auto *added =
@@ -128,6 +151,10 @@ bool ReadTextMetadata(FILE *file, const GgufCatalog &catalog, TextMetadata *out,
                 "expected a nonnegative GGUF integer token ID");
           continue;
         }
+        // UINT32_MAX denotes an absent optional role in early SPM exports.
+        if (result.IsSentencePieceBpe() && field.source_type == 4 &&
+            *id == UINT32_MAX)
+          continue;
         if (!result.vocabulary || *id >= result.vocabulary->count()) {
           Issue(result.token_issues, field.key,
                 "token ID requires a vocabulary and must be smaller than its "

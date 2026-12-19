@@ -1,0 +1,31 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+template.decl @llm.platform.projection.try_checked_gated_rows(%C: index, %E: index, %F: index, %gt: index, %ut: index, %dt: index, %gb: index, %ub: index, %db: index, %scaled: i1, %count: buffer, %normal: buffer, %scales: buffer, %gw: view<[%gb]xi8>, %uw: view<[%ub]xi8>) -> (i1, buffer, buffer, buffer, buffer, index)
+
+template.decl @llm.projection.checked_gated_prefill(%C: index, %K: index, %N: index, %GB: index, %UB: index, %gelu: i1, %count: buffer, %prepared: buffer, %factors: buffer, %gate: view<[%GB]xi8>, %up: view<[%UB]xi8>) -> (buffer, buffer, index, index, index)
+
+func.decl pure @llm.projection.checked_gate_eligible(%C: index, %K: index, %N: index, %gt: index, %ut: index, %dt: index, %GB: index, %UB: index, %DB: index, %gelu: i1) -> (i1)
+
+kernel.decl @llm.platform.regular_projection.codec12(%P$238: index, %N$239: index) launch(%C: index, %P$241: index, %K_arg: index, %N$243: index, %count: buffer, %input: buffer, %scales: buffer, %weight: buffer, %output: buffer)
+
+template.def<@llm.platform.projection.try_checked_gated_rows> priority(10) @llm_gfx11_projection_checked_gated_rows(%C: index, %E: index, %F: index, %gt: index, %ut: index, %dt: index, %gb: index, %ub: index, %db: index, %scaled: i1, %count: buffer, %normal: buffer, %scales: buffer, %gw: view<[%gb]xi8>, %uw: view<[%ub]xi8>) -> (i1, buffer, buffer, buffer, buffer, index) {
+  %word = index.constant 4 : offset
+  %ae = index.mul %C, %F : index
+  %ab = index.scale %ae, %word : index, offset -> offset
+  %gelu = scalar.constant true : i1
+  %eligible = func.call pure @llm.projection.checked_gate_eligible(%C, %E, %F, %gt, %ut, %dt, %gb, %ub, %db, %gelu) : (index, index, index, index, index, index, index, index, index, i1) -> (i1)
+  %use_checked = scalar.andi %scaled, %eligible : i1
+  %packet, %factors, %gate, %up, %fallback = scf.if %use_checked -> (buffer, buffer, buffer, buffer, index) {
+    %packet, %factors, %full, %partial, %fallback = template.apply<@llm.projection.checked_gated_prefill>(%C, %E, %F, %gb, %ub, %gelu, %count, %normal, %scales, %gw, %uw) : (index, index, index, index, index, i1, buffer, buffer, buffer, view<[%gb]xi8>, view<[%ub]xi8>) -> (buffer, buffer, index, index, index)
+    %gate = buffer.alloca<global> align(256) %ab : buffer
+    %up = buffer.alloca<global> align(256) %ab : buffer
+    kernel.launch @llm.platform.regular_projection.codec12[%fallback, %F](%C, %C, %E, %F, %count, %normal, %scales, %gw, %gate) : [index, index](index, index, index, index, buffer, buffer, buffer, view<[%gb]xi8>, buffer)
+    kernel.launch @llm.platform.regular_projection.codec12[%fallback, %F](%C, %C, %E, %F, %count, %normal, %scales, %uw, %up) : [index, index](index, index, index, index, buffer, buffer, buffer, view<[%ub]xi8>, buffer)
+    scf.yield %packet, %factors, %gate, %up, %fallback : buffer, buffer, buffer, buffer, index
+  } else {
+    %zero = index.constant 0 : index
+    scf.yield %normal, %normal, %normal, %normal, %zero : buffer, buffer, buffer, buffer, index
+  }
+  template.return %use_checked, %packet, %factors, %gate, %up, %fallback : i1, buffer, buffer, buffer, buffer, index
+}

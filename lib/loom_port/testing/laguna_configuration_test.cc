@@ -131,7 +131,7 @@ TEST(LagunaConfiguration, UnusedResolvedAnnotationsDoNotRestrictSelectedMath) {
   for (uint64_t annotation : {0u, 7u}) {
     auto m = original;
     m.routed_experts->shared_expert_count = annotation;
-    m.training_context = annotation;
+    m.training_context = annotation ? 65536 : 0;
     for (auto &l : m.layers) {
       l.attention_ordinal = annotation;
       l.rope_enabled = annotation != 0;

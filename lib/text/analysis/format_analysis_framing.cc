@@ -947,7 +947,8 @@ bool Analysis::Describe(Parts parts, TextFormatAlternative *out) {
     out->evidence.push_back(calls->source);
     return true;
   }
-  if (DescribeFencedJson(&out->tools, named_bindings, out->assistant_header)) {
+  if (DescribeNamedArguments(&out->tools, named_bindings) ||
+      DescribeFencedJson(&out->tools, named_bindings, out->assistant_header)) {
     out->evidence.push_back(calls->source);
     return true;
   }

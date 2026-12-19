@@ -1,0 +1,250 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+// Single-span adapter for the per-head wide backend. Each live row uses
+// the same position-dependent reduction as singleton decode. Combine owns
+// publication and clears the inactive rows.
+target.decl @llm.platform.target.wave32
+
+config.decl @loom_port.model.query_heads : index
+
+config.decl @loom_port.model.kv_heads : index
+
+config.decl @qwen.model.kv_plane_token_bytes : index
+
+config.decl @loom_port.model.attention_scale : f32
+
+config.decl @loom_port.attention.cache_capacity : index
+
+config.decl @loom_port.attention.pool_capacity : index
+
+func.decl @qwen38_row_kv_origin(%rows: buffer, %row: index, %layer_origin: offset) -> (offset)
+
+func.decl @qwen38_row_kv_map_origin(%logical_capacity: index, %row: index) -> (offset)
+
+// Validate the packet before accessing its descriptor or resident state.
+func.def readonly inline @llm.attention.qwen_wide_row(%C: index, %capacity: index, %token: index, %epoch: buffer) -> (i1, index, index) {
+  %origin = index.constant 0 : offset
+  %header = buffer.view %epoch[%origin] : buffer -> view<3xi32>
+  %extent = view.load %header[0] : view<3xi32> -> i32
+  %spans = view.load %header[1] : view<3xi32> -> i32
+  %zero = scalar.constant 0 : i32
+  %one = scalar.constant 1 : i32
+  %C32 = index.cast %C : index to i32
+  %token_word = index.cast %token : index to i32
+  %one_span = scalar.cmpi eq, %spans, %one : i32
+  %live = scalar.cmpi ult, %token_word, %extent : i32
+  %bounded = scalar.cmpi ule, %extent, %C32 : i32
+  %extent_ok = scalar.andi %live, %bounded : i1
+  %header_ok = scalar.andi %one_span, %extent_ok : i1
+  %valid, %resident, %visible = scf.if %header_ok -> (i1, index, index) {
+    %co = index.constant 12 : offset
+    %packet = buffer.view %epoch[%co] : buffer -> view<5xi32>
+    %count = view.load %packet[0] : view<5xi32> -> i32
+    %base = view.load %packet[1] : view<5xi32> -> i32
+    %begin = view.load %packet[2] : view<5xi32> -> i32
+    %row = view.load %packet[3] : view<5xi32> -> i32
+    %cap32 = index.cast %capacity : index to i32
+    %rows = scalar.constant 64 : i32
+    %relative = scalar.subi %token_word, %begin : i32
+    %begin_fits = scalar.cmpi ule, %begin, %token_word : i32
+    %end = scalar.addi %begin, %count : i32
+    %end_fits = scalar.cmpi ule, %end, %extent : i32
+    %inside = scalar.cmpi ult, %relative, %count : i32
+    %count_fits = scalar.cmpi ule, %count, %C32 : i32
+    %position = scalar.addi %base, %relative : i32
+    %base_fits = scalar.cmpi ult, %base, %cap32 : i32
+    %position_fits = scalar.cmpi ult, %position, %cap32 : i32
+    %row_fits = scalar.cmpi ult, %row, %rows : i32
+    %start_ok = scalar.andi %begin_fits, %base_fits : i1
+    %end_ok = scalar.andi %end_fits, %position_fits : i1
+    %token_ok = scalar.andi %inside, %count_fits : i1
+    %span_ok = scalar.andi %start_ok, %end_ok : i1
+    %local_ok = scalar.andi %token_ok, %row_fits : i1
+    %ok = scalar.andi %span_ok, %local_ok : i1
+    %frontier = scalar.addi %position, %one : i32
+    %row_index = index.cast %row : i32 to index
+    %visible_index = index.cast %frontier : i32 to index
+    scf.yield %ok, %row_index, %visible_index : i1, index, index
+  } else {
+    %no = scalar.constant false : i1
+    %absent = index.constant 0 : index
+    scf.yield %no, %absent, %absent : i1, index, index
+  }
+  func.return %valid, %resident, %visible : i1, index, index
+}
+
+func.def pure inline @llm.attention.qwen_wide_state_offset(%heads: index, %slots: index, %row: index) -> (offset) {
+  %record_size = index.constant 1032 : offset
+  %records = index.mul %heads, %slots : index
+  %first_record = index.mul %row, %records : index
+  %offset = index.scale %first_record, %record_size : index, offset -> offset
+  func.return %offset : offset
+}
+
+func.decl @llm.platform.attention.wide_per_head_state(%H: index, %QH: index, %KH: index, %head: index, %lane: index, %part: index, %begin: index, %visible: index, %capacity: index, %pool: index, %slots: index, %scale: f32, %stride: offset, %ko: offset, %vo: offset, %mo: offset, %qo: offset, %so: offset, %map: buffer, %query: buffer, %cache: buffer, %state: buffer)
+
+func.decl @llm.platform.attention.wide_per_head_combine(%H: index, %QH: index, %head: index, %lane: index, %visible: index, %slots: index, %so: offset, %oo: offset, %fo: offset, %state: buffer, %factor: buffer, %output: buffer, %has_factor: i1)
+
+kernel.def target(@llm.platform.target.wave32) @llm.platform.attention.qwen_per_head_split(%slots0: index, %tokens: index) {
+  %slots = index.assume %slots0 [range(%slots0, 1, 64)] : index
+  %qh0 = config.get @loom_port.model.query_heads : index
+  %kh0 = config.get @loom_port.model.kv_heads : index
+  %QH = index.assume %qh0 [range(%qh0, 1, 32)] : index
+  %KH = index.assume %kh0 [range(%kh0, 1, 4), le(%kh0, %QH)] : index
+  %ratio = index.div %QH, %KH : index
+  %wave = index.constant 32 : index
+  %threads = index.mul %ratio, %wave : index
+  %one = index.constant 1 : index
+  kernel.launch.config workgroups(%KH, %slots, %tokens) workgroup_size(%threads, %one, %one) : index
+} launch(%slots: index, %tokens: index, %layer_origin: offset, %epoch: buffer, %rows: buffer, %query: buffer, %cache: buffer, %state: buffer) {
+  %capacity = config.get @loom_port.attention.cache_capacity : index
+  %row = kernel.workgroup.id<z> : index
+  %valid, %resident0, %visible0 = func.call readonly @llm.attention.qwen_wide_row(%tokens, %capacity, %row, %epoch) : (index, index, index, buffer) -> (i1, index, index)
+  scf.if %valid {
+    %zero = index.constant 0 : index
+    %H = index.constant 256 : index
+    %QH = config.get @loom_port.model.query_heads : index
+    %KH = config.get @loom_port.model.kv_heads : index
+    %pool = config.get @loom_port.attention.pool_capacity : index
+    %scale = config.get @loom_port.model.attention_scale : f32
+    %row_bytes = config.get @qwen.model.kv_plane_token_bytes : index
+    %stride = index.cast %row_bytes : index to offset
+    %ratio = index.div %QH, %KH : index
+    %kv = kernel.workgroup.id<x> : index
+    %wave = kernel.subgroup.id : index
+    %head0 = index.madd %kv, %ratio, %wave : index
+    %head = index.assume %head0 [range(%head0, 0, 31), lt(%head0, %QH)] : index
+    %lane = kernel.subgroup.lane.id : index
+    %part0 = kernel.workgroup.id<y> : index
+    %part = index.assume %part0 [range(%part0, 0, 63), lt(%part0, %slots)] : index
+    %resident = index.assume %resident0 [range(%resident0, 0, 63)] : index
+    %visible = index.assume %visible0 [range(%visible0, 1, 262144), le(%visible0, %capacity)] : index
+    %ko = func.call @qwen38_row_kv_origin(%rows, %resident, %layer_origin) : (buffer, index, offset) -> (offset)
+    %paged = index.cmp ne, %pool, %zero : index
+    %physical = scf.select %paged, %pool, %capacity : index
+    %plane = index.scale %physical, %stride : index, offset -> offset
+    %vo = index.add %ko, %plane : offset
+    %mo = func.call @qwen38_row_kv_map_origin(%capacity, %resident) : (index, index) -> (offset)
+    %width = index.mul %QH, %H : index
+    %word = index.constant 4 : offset
+    %query_stride = index.scale %width, %word : index, offset -> offset
+    %qo = index.scale %row, %query_stride : index, offset -> offset
+    %so = func.call pure @llm.attention.qwen_wide_state_offset(%QH, %slots, %row) : (index, index, index) -> (offset)
+    func.call @llm.platform.attention.wide_per_head_state(%H, %QH, %KH, %head, %lane, %part, %zero, %visible, %capacity, %pool, %slots, %scale, %stride, %ko, %vo, %mo, %qo, %so, %rows, %query, %cache, %state) : (index, index, index, index, index, index, index, index, index, index, index, f32, offset, offset, offset, offset, offset, offset, buffer, buffer, buffer, buffer)
+  }
+  kernel.return
+}
+
+kernel.def target(@llm.platform.target.wave32) @llm.platform.attention.qwen_per_head_combine(%slots0: index, %tokens: index) {
+  %heads = config.get @loom_port.model.query_heads : index
+  %one = index.constant 1 : index
+  %threads = index.constant 32 : index
+  kernel.launch.config workgroups(%heads, %one, %tokens) workgroup_size(%threads, %one, %one) : index
+} launch(%slots: index, %tokens: index, %epoch: buffer, %state: buffer, %gate: buffer, %output: buffer) {
+  %capacity = config.get @loom_port.attention.cache_capacity : index
+  %H = index.constant 256 : index
+  %QH = config.get @loom_port.model.query_heads : index
+  %head0 = kernel.workgroup.id<x> : index
+  %head = index.assume %head0 [range(%head0, 0, 31), lt(%head0, %QH)] : index
+  %lane0 = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 31)] : index
+  %width = index.mul %QH, %H : index
+  %row = kernel.workgroup.id<z> : index
+  %word = index.constant 4 : offset
+  %query_stride = index.scale %width, %word : index, offset -> offset
+  %oo = index.scale %row, %query_stride : index, offset -> offset
+  %valid, %resident, %visible0 = func.call readonly @llm.attention.qwen_wide_row(%tokens, %capacity, %row, %epoch) : (index, index, index, buffer) -> (i1, index, index)
+  scf.if %valid {
+    %visible = index.assume %visible0 [range(%visible0, 1, 262144), le(%visible0, %capacity)] : index
+    %so = func.call pure @llm.attention.qwen_wide_state_offset(%QH, %slots, %row) : (index, index, index) -> (offset)
+    %yes = scalar.constant true : i1
+    func.call @llm.platform.attention.wide_per_head_combine(%H, %QH, %head, %lane, %visible, %slots, %so, %oo, %oo, %state, %gate, %output, %yes) : (index, index, index, index, index, index, offset, offset, offset, buffer, buffer, buffer, i1)
+  } else {
+    %eight = index.constant 8 : index
+    %head_base = index.mul %head, %H : index
+    %lane_base = index.mul %lane, %eight : index
+    %element = index.add %head_base, %lane_base : index
+    %out = buffer.view %output[%oo] : buffer -> view<[%width]xf32>
+    %zero_value = vector.splatf 0.0 : vector<8xf32>
+    vector.store %zero_value, %out[%element] : vector<8xf32>, view<[%width]xf32>
+  }
+  kernel.return
+}
+
+config.decl @loom_port.model.head_size : index
+
+config.decl @loom_port.model.query_size : index
+
+template.decl @llm.platform.attention.try_qwen_wide(%verify: i1, %C: index, %spans: index, %layer_origin: offset, %epoch: buffer, %rows: buffer, %query: buffer, %gate: buffer, %cache: buffer, %output: buffer) -> (i1)
+
+template.def<@llm.platform.attention.try_qwen_wide> priority(10) @llm_attention_try_qwen_wide_gfx11(%verify: i1, %C: index, %spans: index, %layer_origin: offset, %epoch: buffer, %rows: buffer, %query: buffer, %gate: buffer, %cache: buffer, %output: buffer) -> (i1) where [range(%C, 1, 512), range(%spans, 1, 64)] {
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %eight = index.constant 8 : index
+  %thirtytwo = index.constant 32 : index
+  %four = index.constant 4 : index
+  %H256 = index.constant 256 : index
+  %zero = index.constant 0 : index
+  %QH = config.get @loom_port.model.query_heads : index
+  %KH = config.get @loom_port.model.kv_heads : index
+  %H = config.get @loom_port.model.head_size : index
+  %stride = config.get @qwen.model.kv_plane_token_bytes : index
+  %kvwidth = index.mul %KH, %H : index
+  %packed_stride = index.mul %kvwidth, %two : index
+  %singleton = index.cmp eq, %C, %one : index
+  %wide = index.cmp eq, %H, %H256 : index
+  %packed = index.cmp eq, %stride, %packed_stride : index
+  %query_size = config.get @loom_port.model.query_size : index
+  %width = index.mul %QH, %H : index
+  %coherent = index.cmp eq, %query_size, %width : index
+  %short = index.cmp ule, %C, %eight : index
+  %single_span = index.cmp eq, %spans, %one : index
+  %short_verify = scalar.andi %verify, %short : i1
+  %single_verify = scalar.andi %short_verify, %single_span : i1
+  %short_rows = scalar.ori %singleton, %single_verify : i1
+  %a = scalar.andi %short_rows, %wide : i1
+  %b = scalar.andi %a, %packed : i1
+  %c = scalar.andi %b, %coherent : i1
+  // Bound the existing per-head mapping and its already qualified256-thread
+  // launch envelope. Tuple names are not mathematical backend restrictions.
+  %qh_positive = index.cmp uge, %QH, %one : index
+  %qh_bound = index.cmp ule, %QH, %thirtytwo : index
+  %kh_positive = index.cmp uge, %KH, %one : index
+  %kh_bound = index.cmp ule, %KH, %four : index
+  %divisor = index.max %KH, %one : index
+  %remainder = index.rem %QH, %divisor : index
+  %divisible = index.cmp eq, %remainder, %zero : index
+  %ratio = index.div %QH, %divisor : index
+  %ratio_positive = index.cmp uge, %ratio, %one : index
+  %ratio_bound = index.cmp ule, %ratio, %eight : index
+  %q_bounds = scalar.andi %qh_positive, %qh_bound : i1
+  %k_bounds = scalar.andi %kh_positive, %kh_bound : i1
+  %head_bounds = scalar.andi %q_bounds, %k_bounds : i1
+  %ratio_bounds = scalar.andi %ratio_positive, %ratio_bound : i1
+  %mapping = scalar.andi %ratio_bounds, %divisible : i1
+  %heads = scalar.andi %head_bounds, %mapping : i1
+  %capacity = config.get @loom_port.attention.cache_capacity : index
+  %maximum_capacity = index.constant 262144 : index
+  %capacity_positive = index.cmp uge, %capacity, %one : index
+  %capacity_bound = index.cmp ule, %capacity, %maximum_capacity : index
+  %capacity_ok = scalar.andi %capacity_positive, %capacity_bound : i1
+  %geometry = scalar.andi %heads, %capacity_ok : i1
+  %eligible = scalar.andi %c, %geometry : i1
+  scf.if %eligible {
+    %thirtyone = index.constant 31 : index
+    %sixtyfour = index.constant 64 : index
+    %rounded = index.add %capacity, %thirtyone : index
+    %possible = index.div %rounded, %thirtytwo : index
+    %slots = index.min %possible, %sixtyfour : index
+    %record = index.add %H, %two : index
+    %records = index.mul %QH, %slots : index
+    %records_all = index.mul %records, %C : index
+    %elements = index.mul %records_all, %record : index
+    %word = index.constant 4 : offset
+    %bytes = index.scale %elements, %word : index, offset -> offset
+    %state = buffer.alloca<global> align(256) %bytes : buffer
+    kernel.launch @llm.platform.attention.qwen_per_head_split[%slots, %C](%slots, %C, %layer_origin, %epoch, %rows, %query, %cache, %state) : [index, index](index, index, offset, buffer, buffer, buffer, buffer, buffer)
+    kernel.launch @llm.platform.attention.qwen_per_head_combine[%slots, %C](%slots, %C, %epoch, %state, %gate, %output) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  }
+  template.return %eligible : i1
+}

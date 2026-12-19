@@ -6,7 +6,7 @@ config.decl @loom_port.model.token_capacity : %v: index where [range(%v, 1, 3276
 
 config.decl @loom_port.model.context_capacity : %v: index where [range(%v, 64, 262144), multiple_of(%v, 64)]
 
-config.decl @qwen4exp.model.verification_width : %v: index where [range(%v, 0, 8)]
+config.decl @qwen4exp.model.verification_width : %v: index where [range(%v, 0, 16)]
 
 config.decl @qwen4exp.model.packet_capacity : %v: index where [range(%v, 2, 32768)]
 

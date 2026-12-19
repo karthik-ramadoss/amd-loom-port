@@ -11,6 +11,7 @@
 #include "lib/text/serve/template_analysis.h"
 #include "tools/model/text_metadata.h"
 #include "loomc/target/amdgpu.h"
+#include "loomc/target/configured.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -65,6 +66,10 @@ IREE_FLAG_NAMED(
     "requires tokenizer, produces no package.");
 IREE_FLAG_NAMED(string, check_result, "check-result", nullptr,
                 "New JSON file with a typed compilation outcome.");
+IREE_FLAG_NAMED(
+    bool, prepare_q8_panel16, "prepare-q8-panel16", false,
+    "Prepare aligned Q8_0 recurrent projections for a gfx1151 Qwen4Exp package.");
+
 IREE_FLAG_NAMED(int64_t, context_capacity, "context-capacity", 512,
                 "Baked context capacity.");
 IREE_FLAG_NAMED(int64_t, prefill_capacity, "prefill-capacity", 128,
@@ -324,7 +329,8 @@ int Run(int argc, char **argv) {
   const std::string usage =
       "Generate a supported complete model from GGUF using maintained Loom products.\n"
       "Platform recipe: --platform=auto (default) detects a live AMD GPU.\n"
-      "Offline platforms: " +
+      "--platform=spirv selects cooperative prefill when the visible Vulkan devices support it.\n"
+      "Offline platform recipes: " +
       MaintainedPlatforms() +
       ".\n"
       "  loom-port MODEL.gguf --output=NEW_FILE [--format=bc|loom]\n"
@@ -371,6 +377,8 @@ int Run(int argc, char **argv) {
   if (FLAG_strict_prefill_audit &&
       (!module || package || inspect || FLAG_check_control))
     return Error("--strict-prefill-audit requires numerical-only --output");
+  if (FLAG_prepare_q8_panel16 && !package)
+    return Error("--prepare-q8-panel16 requires --output-dir");
   if (FLAG_check_control) {
     if (!tokenizer || module || package || inspect || FLAG_dflash)
       return Error("--check-control requires tokenizer and no output options");
@@ -403,8 +411,7 @@ int Run(int argc, char **argv) {
         "tokenizer and chat-template options require package preparation");
   if ((std::strcmp(FLAG_format, "bc") && std::strcmp(FLAG_format, "loom")) ||
       FLAG_prefill_capacity < 1 || FLAG_prefill_capacity > 2048 ||
-      FLAG_context_capacity < FLAG_prefill_capacity ||
-      FLAG_context_capacity > 262144)
+      FLAG_context_capacity < FLAG_prefill_capacity)
     return Error("unsupported format or context/prefill capacities");
   std::string error;
   if (inspect && (module || package) &&
@@ -454,6 +461,7 @@ int Run(int argc, char **argv) {
     resources_unavailable = true;
     return Error(resource_error);
   }
+  build.prepare_q8_panel16 = FLAG_prepare_q8_panel16;
   GgufPackageOptions options;
   if (package)
     options.output_directory = FLAG_output_dir;
@@ -477,6 +485,11 @@ int Run(int argc, char **argv) {
                           &configuration, &error))
     return Error(error);
   builder.reset();
+  if (package && configuration->prefill_capacity() != build.prefill_capacity)
+    std::fprintf(
+        stderr,
+        "loom-port: GPT-OSS Vulkan package limits prefill epochs to %llu tokens\n",
+        static_cast<unsigned long long>(configuration->prefill_capacity()));
   if (inspect && !Inspect(FLAG_configuration_output, *configuration, &error))
     return Error(error);
   if (!module && !package)
@@ -491,8 +504,11 @@ int Run(int argc, char **argv) {
 
   outcome = "internal_error";
   loomc_target_environment_t *environment = nullptr;
-  if (!Check(loomc_target_environment_create_amdgpu(loomc_allocator_system(),
-                                                    &environment)))
+  const bool spirv = std::string_view(platform.profile->backend) == "spirv";
+  if (!Check(spirv ? loomc_target_environment_create_configured(
+                         loomc_allocator_system(), &environment)
+                   : loomc_target_environment_create_amdgpu(
+                         loomc_allocator_system(), &environment)))
     return 1;
   Owner<loomc_target_environment_t, loomc_target_environment_release>
       environment_owner(environment, loomc_target_environment_release);

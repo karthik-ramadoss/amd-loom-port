@@ -5,9 +5,13 @@ config.decl @loom_port.model.token_capacity : %T: index where [range(%T, 1, 3276
 
 config.decl @loom_port.model.context_capacity : %C: index where [range(%C, 64, 262144), multiple_of(%C, 64)]
 
+config.def @llm.platform.attention.qsa_score_cohort = 0 : %value: index where [range(%value, 0, 1)]
+
 config.decl @loom_port.model.hidden_size : index
 
 config.decl @loom_port.model.query_heads : index
+
+func.decl pure @llm.attention.score_tile_rows(%end: index, %begin: index, %capacity: index) -> (index)
 
 func.decl pure @qwen4exp_qsa_score_layout(%tokens: index, %capacity: index) -> (index, offset, offset)
 
@@ -26,6 +30,8 @@ kernel.decl @qwen4exp_qsa_publish_tail(%neural_enabled: i1) launch(%cache_tail: 
 kernel.decl @qwen4exp_qsa_append_kv(%neural_enabled: i1) launch(%key_origin: offset, %value_origin: offset, %span: buffer, %mapping: buffer, %rows: buffer, %keys: buffer, %values: buffer, %weight: buffer, %arena: buffer)
 
 kernel.decl @qwen4exp_qsa_score_blocks(%tile_rows: index) launch(%query_begin_arg: index, %index_origin: offset, %span: buffer, %mapping: buffer, %rows: buffer, %queries: buffer, %arena: buffer, %scores: buffer)
+
+kernel.decl @qwen4exp_qsa_score_blocks_cohort(%tile_rows: index, %cohort: index) launch(%cohort_arg: index, %query_begin_arg: index, %index_origin: offset, %span: buffer, %mapping: buffer, %rows: buffer, %queries: buffer, %arena: buffer, %scores: buffer)
 
 kernel.decl @qwen4exp_qsa_select_blocks(%tile_rows: index) launch(%query_begin_arg: index, %span: buffer, %mapping: buffer, %scores: buffer, %selected: buffer)
 
@@ -101,8 +107,15 @@ command.def @qwen4exp_sparse_attention_mapped_rows(%layer_origin: offset, %launc
   kernel.launch @qwen4exp_qsa_prepare_queries[%yes, %four](%i, %four, %i, %epoch, %mapping, %indexqueryraw, %iqn, %indexquery) : [i1, index](index, index, index, buffer, buffer, buffer, buffer, buffer)
   command.launch @qwen4exp_project[%T, %h, %wide, %weight_origin, %query_tag](%epoch, %input, %qw, %querygate) : [index, index, index, offset, index](buffer, buffer, buffer, buffer)
   kernel.launch @qwen4exp_qsa_prepare_queries[%yes, %heads](%d, %heads, %small, %epoch, %mapping, %querygate, %qn, %query) : [i1, index](index, index, index, buffer, buffer, buffer, buffer, buffer)
-  %rows_fit = index.cmp ule, %launch_rows, %tile : index
-  %launch_tile = scf.select %rows_fit, %launch_rows, %tile : index
+  %launch_tile = func.call pure @llm.attention.score_tile_rows(%launch_rows, %zero, %tile) : (index, index, index) -> (index)
+  %cohort_mode = config.get @llm.platform.attention.qsa_score_cohort : index
+  %minimum_context = index.constant 2052 : index
+  %long_context = index.cmp uge, %C, %minimum_context : index
+  %minimum_rows = index.constant 32 : index
+  %large_tile = index.cmp uge, %launch_tile, %minimum_rows : index
+  %enabled = index.cmp eq, %cohort_mode, %one : index
+  %eligible = scalar.andi %long_context, %large_tile : i1
+  %reuse = scalar.andi %eligible, %enabled : i1
   // Score layout uses at least 512 rows per tile, or one tile for a smaller
   // packet. Enumerate the maximum tile count and prune unused launches.
   %minimum_tile = index.constant 512 : index
@@ -111,7 +124,11 @@ command.def @qwen4exp_sparse_attention_mapped_rows(%layer_origin: offset, %launc
     %begin = index.mul %ordinal, %tile : index
     %needed = index.cmp ult, %begin, %launch_rows : index
     scf.if %needed {
-      kernel.launch @qwen4exp_qsa_score_blocks[%launch_tile](%begin, %index_origin, %epoch, %mapping, %rows, %indexquery, %state, %scores) : [index](index, offset, buffer, buffer, buffer, buffer, buffer, buffer)
+      scf.if %reuse {
+        kernel.launch @qwen4exp_qsa_score_blocks_cohort[%launch_tile, %four](%four, %begin, %index_origin, %epoch, %mapping, %rows, %indexquery, %state, %scores) : [index, index](index, index, offset, buffer, buffer, buffer, buffer, buffer, buffer)
+      } else {
+        kernel.launch @qwen4exp_qsa_score_blocks[%launch_tile](%begin, %index_origin, %epoch, %mapping, %rows, %indexquery, %state, %scores) : [index](index, offset, buffer, buffer, buffer, buffer, buffer, buffer)
+      }
       kernel.launch @qwen4exp_qsa_select_blocks[%launch_tile](%begin, %epoch, %mapping, %scores, %selected) : [index](index, buffer, buffer, buffer, buffer)
     }
   }

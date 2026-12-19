@@ -133,6 +133,7 @@ struct RoutingSpec {
   uint32_t expert_groups = 0;
   uint32_t selected_groups = 0;
   uint32_t default_dense_layers = 0;
+  bool implicit_gating = false;
   const AllowedFormats &ExpertFormats() const;
 };
 
@@ -179,7 +180,7 @@ struct ArchitectureSpec {
   TextVision vision;
   std::optional<double> default_rope_base;
   SourcePublication publication = SourcePublication::kTextAndTurn;
-  uint64_t context_limit = 262144;
+  std::optional<uint64_t> context_limit = std::nullopt;
   FeedForward ffn = FeedForward::kDense;
   RopeSchedule rope_schedule;
   bool tied_output_required = false;
@@ -200,6 +201,9 @@ struct ArchitectureSpec {
   bool auxiliary_tail = false;
   bool checkpoint_scales = false;
 };
+struct ModelDescriptor;
+bool SupportsPlainDecoderYarn(const ArchitectureSpec &spec,
+                              const ModelDescriptor &model);
 const ArchitectureSpec *FindArchitectureSpec(std::string_view family);
 ArchitectureSpec DecoderSpecForExperts(const ArchitectureSpec &, bool routed);
 ArchitectureSpec DecoderSpecForLayers(const ArchitectureSpec &,

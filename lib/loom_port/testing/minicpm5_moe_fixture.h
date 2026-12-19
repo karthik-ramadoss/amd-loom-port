@@ -27,8 +27,7 @@ inline model::GgufCatalog Catalog() {
            {"expert_used_count", 16},
            {"expert_feed_forward_length", 512},
            {"expert_shared_count", 1},
-           {"leading_dense_block_count", 1},
-           {"expert_gating_func", 2}})
+           {"leading_dense_block_count", 1}})
     c.metadata.push_back({std::string("minicpm5_moe.") + key, 4, value});
   c.metadata.push_back({"minicpm5_moe.rope.freq_base", 6, 5e6});
   c.metadata.push_back(

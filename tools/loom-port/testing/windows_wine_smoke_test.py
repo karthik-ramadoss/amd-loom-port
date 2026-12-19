@@ -3,19 +3,27 @@
 # SPDX-License-Identifier: MIT
 """Smoke-test the staged Windows CLIs and offline conversion under Wine."""
 
+import argparse
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import tempfile
 
 from synthetic_llama_test import write_fixture
 
 
 def main():
-    converter, inspector, assets = map(Path, sys.argv[1:])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("converter", type=Path)
+    parser.add_argument("inspector", type=Path)
+    parser.add_argument("assets", type=Path)
+    parser.add_argument(
+        "--spirv", action="store_true", help="also export an offline SPIR-V package"
+    )
+    args = parser.parse_args()
+    converter, inspector, assets = args.converter, args.inspector, args.assets
     wine = os.environ.get("WINE", "wine")
     wineserver = os.environ.get("WINESERVER", "wineserver")
     with tempfile.TemporaryDirectory(prefix="loom-port-wine-") as scratch:
@@ -68,10 +76,18 @@ def main():
             if "llama" not in report or "token_embd.weight" not in report:
                 raise RuntimeError("Inspector did not report the synthetic Llama model")
 
-            for name, tokenizer_args in (
-                ("explicit tokenizer", [f"--tokenizer={windows_path(tokenizer)}"]),
-                ("reconstructed tokenizer", []),
-            ):
+            packages = [
+                (
+                    "explicit tokenizer",
+                    "amdgpu:gfx11-generic",
+                    [f"--tokenizer={windows_path(tokenizer)}"],
+                ),
+                ("reconstructed tokenizer", "amdgpu:gfx11-generic", []),
+            ]
+            if args.spirv:
+                # The full profile selects offline export without device discovery.
+                packages.append(("portable SPIR-V", "spirv:vulkan1.3", []))
+            for name, platform, tokenizer_args in packages:
                 package = work / name
                 run(
                     wine,
@@ -80,7 +96,7 @@ def main():
                     f"--output-dir={windows_path(package)}",
                     *tokenizer_args,
                     "--format=bc",
-                    "--platform=amdgpu:gfx11-generic",
+                    f"--platform={platform}",
                     "--prefill-capacity=8",
                     "--context-capacity=64",
                 )
@@ -123,7 +139,9 @@ def main():
                             "Package did not reconstruct the GGUF framing"
                         )
             print(
-                "Windows inspection and bytecode export passed under Wine", flush=True
+                "Windows inspection and bytecode export passed under Wine"
+                + (" (including portable SPIR-V)" if args.spirv else ""),
+                flush=True,
             )
         finally:
             # This prefix belongs to the smoke test. Finish Wine before removing it.

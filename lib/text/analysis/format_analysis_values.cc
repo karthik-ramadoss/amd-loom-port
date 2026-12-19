@@ -1621,6 +1621,12 @@ Value Analysis::ResolveOrdinary(const Expr &expr, Path &path,
     return result;
   }
   if (expr.kind == Expr::Kind::Binary && expr.args.size() == 2) {
+    if (const auto limit = default_output_limits_.find(expr.offset);
+        limit != default_output_limits_.end() && expr.text == "and" &&
+        IsBinary(expr.args[0], ">") &&
+        expr.args[0].args[0].kind == Expr::Kind::Name &&
+        expr.args[0].args[0].text == limit->second)
+      return Constant(false, expr);
     Value a = Resolve(expr.args[0], path, context);
     if (const auto truth = Truth(a);
         truth &&

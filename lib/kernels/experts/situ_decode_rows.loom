@@ -1,5 +1,7 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
+func.decl pure @llm.arithmetic.mul_add(%a: f32, %b: f32, %c: f32) -> (f32)
+
 func.def public inline @llm.experts.decode_selected(%count: buffer, %ids: buffer, %slot: index) -> (i1, index) {
   %origin = index.constant 0 : offset
   %packet = buffer.view %count[%origin] : buffer -> view<3xi32>
@@ -55,7 +57,7 @@ kernel.def @llm.experts.combine_decode() {
       %source = buffer.view %input[%origin] : buffer -> view<8x2304xf32>
       %m = view.load %mix[%slot] : view<8xf32> -> f32
       %v = view.load %source[%slot, %column] : view<8x2304xf32> -> f32
-      %updated = scalar.fmaf %m, %v, %acc : f32
+      %updated = func.call pure @llm.arithmetic.mul_add(%m, %v, %acc) : (f32, f32, f32) -> (f32)
       scf.yield %updated : f32
     } else {
       scf.yield %acc : f32

@@ -1,0 +1,121 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+target.decl @llm.platform.target.tuned_wave32
+
+template.decl @llm.platform.projection.try_q1_0_half_wave(%tag: index, %rows: index, %width: index, %columns: index, %bytes: index, %packed: buffer, %weight: view<[%bytes]xi8>, %output: buffer) -> (i1)
+
+config.decl @llm.platform.projection.q1_0_half_wave : index
+
+func.decl @ggml_q1_0_sign_word(%code: i8, %bit_base: index) -> (vector<4xi8>)
+
+// A lane reads an entire sign byte and the corresponding eight Q8 codes.
+// Both integer dots share the block scales and one vector payload load.
+func.def inline @llm_gfx11_q1_0_byte_dot(%block: index, %lane: index, %weight_row: offset, %weight: buffer, %packed: buffer) -> (f32) {
+  %zero = index.constant 0 : index
+  %two = index.constant 2 : index
+  %four = index.constant 4 : index
+  %wire = index.constant 18 : offset
+  %packet_bytes = index.constant 144 : offset
+  %scale_bytes = index.constant 2 : offset
+  %header_bytes = index.constant 16 : offset
+  %add = index.scale %block, %wire : index, offset -> offset
+  %weight_block = index.add %weight_row, %add : offset
+  %payload = index.add %weight_block, %scale_bytes : offset
+  %signs = buffer.view %weight[%payload] : buffer -> view<16xi8>
+  %weight_scales = buffer.view %weight[%weight_block] : buffer -> view<1xf16>
+  %sign_byte = view.load %signs[%lane] : view<16xi8> -> i8
+  %wd16 = view.load %weight_scales[0] : view<1xf16> -> f16
+  %wd = scalar.extf %wd16 : f16 to f32
+  %packet = index.scale %block, %packet_bytes : index, offset -> offset
+  %codes_offset = index.add %packet, %header_bytes : offset
+  %scales = buffer.view %packed[%packet] : buffer -> view<8xf16>
+  %codes = buffer.view %packed[%codes_offset] : buffer -> view<32xi32>
+  %group = index.div %lane, %four : index
+  %scale_index = index.mul %group, %two : index
+  %word_index = index.mul %lane, %two : index
+  %xd16 = view.load %scales[%scale_index] : view<8xf16> -> f16
+  %xd = scalar.extf %xd16 : f16 to f32
+  %packet_words = vector.load %codes[%word_index] : view<32xi32> -> vector<2xi32>
+  %x = vector.bitcast %packet_words : vector<2xi32> to vector<8xi8>
+  %lo = func.call @ggml_q1_0_sign_word(%sign_byte, %zero) : (i8, index) -> (vector<4xi8>)
+  %hi = func.call @ggml_q1_0_sign_word(%sign_byte, %four) : (i8, index) -> (vector<4xi8>)
+  %q = vector.concat<0> %lo, %hi : vector<4xi8>, vector<4xi8> -> vector<8xi8>
+  %initial = vector.splati 0 : vector<2xi32>
+  %dots = vector.dot4i<s8s8> %q, %x, %initial : vector<8xi8>, vector<8xi8>, vector<2xi32>
+  %z = scalar.constant 0 : i32
+  %dot = vector.reduce<addi> %dots, %z : vector<2xi32>, i32
+  %value = scalar.sitofp %dot : i32 to f32
+  %scaled = scalar.mulf %value, %wd : f32
+  %result = scalar.mulf %scaled, %xd : f32
+  func.return %result : f32
+}
+
+kernel.def target(@llm.platform.target.tuned_wave32) @llm.gfx11.projection.q1_0_half_wave(%columns: index) {
+  %one = index.constant 1 : index
+  %tile = index.constant 8 : index
+  %tail = index.constant 7 : index
+  %threads = index.constant 128 : index
+  %rounded = index.add %columns, %tail : index
+  %groups = index.div %rounded, %tile : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%width0: index, %columns0: index, %packed: buffer, %weight: buffer, %output: buffer) {
+  %width = index.assume %width0 [range(%width0, 512, 8192), multiple_of(%width0, 128)] : index
+  %columns = index.assume %columns0 [range(%columns0, 512, 262144)] : index
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %four = index.constant 4 : index
+  %tile = index.constant 8 : index
+  %half_wave = index.constant 16 : index
+  %block_width = index.constant 128 : index
+  %wire = index.constant 18 : offset
+  %blocks = index.div %width, %block_width : index
+  %stride = index.scale %blocks, %wire : index, offset -> offset
+  %thread = kernel.workitem.id<x> : index
+  %local_column = index.div %thread, %half_wave : index
+  %lane0 = index.rem %thread, %half_wave : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 15)] : index
+  %group = kernel.workgroup.id<x> : index
+  %base = index.mul %group, %tile : index
+  %column0 = index.add %base, %local_column : index
+  %live = index.cmp ult, %column0, %columns : index
+  scf.if %live {
+    %column = index.assume %column0 [lt(%column0, %columns)] : index
+    %weight_row = index.scale %column, %stride : index, offset -> offset
+    %initial = scalar.constant 0.0 : f32
+    %partial = scf.for %block = [%zero to %blocks step %one](%acc = %initial : f32) -> (f32) unroll(%four) {
+      %value = func.call @llm_gfx11_q1_0_byte_dot(%block, %lane, %weight_row, %weight, %packed) : (index, index, offset, buffer, buffer) -> (f32)
+      %sum = scalar.addf %acc, %value : f32
+      scf.yield %sum : f32
+    }
+    %mask8 = scalar.constant 8 : i32
+    %mask4 = scalar.constant 4 : i32
+    %mask2 = scalar.constant 2 : i32
+    %mask1 = scalar.constant 1 : i32
+    %wave = scalar.constant 32 : i32
+    %peer8, %valid8 = kernel.subgroup.shuffle<xor> %partial, %mask8, %wave : f32, i32, i32
+    %sum8 = scalar.addf %partial, %peer8 : f32
+    %peer4, %valid4 = kernel.subgroup.shuffle<xor> %sum8, %mask4, %wave : f32, i32, i32
+    %sum4 = scalar.addf %sum8, %peer4 : f32
+    %peer2, %valid2 = kernel.subgroup.shuffle<xor> %sum4, %mask2, %wave : f32, i32, i32
+    %sum2 = scalar.addf %sum4, %peer2 : f32
+    %peer1, %valid1 = kernel.subgroup.shuffle<xor> %sum2, %mask1, %wave : f32, i32, i32
+    %result = scalar.addf %sum2, %peer1 : f32
+    %leader = index.cmp eq, %lane, %zero : index
+    scf.if %leader {
+      %origin = index.constant 0 : offset
+      %out = buffer.view %output[%origin] : buffer -> view<[%columns]xf32>
+      view.store %result, %out[%column] : f32, view<[%columns]xf32>
+    }
+  }
+  kernel.return
+}
+
+template.def<@llm.platform.projection.try_q1_0_half_wave> priority(10) @llm_gfx11_q1_0_half_wave(%tag: index, %rows: index, %width: index, %columns: index, %bytes: index, %packed: buffer, %weight: view<[%bytes]xi8>, %output: buffer) -> (i1) where [eq(%tag, 41), eq(%rows, 1), range(%width, 512, 8192), multiple_of(%width, 128), range(%columns, 512, 262144)] {
+  %mode = config.get @llm.platform.projection.q1_0_half_wave : index
+  %one = index.constant 1 : index
+  %enabled = index.cmp eq, %mode, %one : index
+  scf.if %enabled {
+    kernel.launch @llm.gfx11.projection.q1_0_half_wave[%columns](%width, %columns, %packed, %weight, %output) : [index](index, index, buffer, view<[%bytes]xi8>, buffer)
+  }
+  template.return %enabled : i1
+}

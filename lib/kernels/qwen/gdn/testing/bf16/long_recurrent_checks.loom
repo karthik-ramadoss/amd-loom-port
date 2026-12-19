@@ -1,0 +1,64 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+func.decl @test.packet(%n: index, %position: index, %begin: index, %epoch: buffer, %rows: buffer)
+
+command.decl @recur.p2048() launch(%epoch: buffer, %rows: buffer, %qkv: buffer, %norm: buffer, %alpha: buffer, %beta: buffer, %a: buffer, %bias: buffer, %state: buffer, %output: buffer)
+
+// Identical K=1/16 across 128 keys reduces the dense update to a scalar
+// recurrence. Both state halves start poisoned so a fresh epoch must clear
+// the reader logically and write only the selected state bank.
+func.def @test.recur_p2048_dense_reference(%epoch: buffer, %rows: buffer, %qkv: buffer, %norm: buffer, %alpha: buffer, %beta: buffer, %a: buffer, %bias: buffer, %state: buffer, %output: buffer) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %n = index.constant 2048 : index
+  func.call @test.packet(%n, %zero, %zero, %epoch, %rows) : (index, index, index, buffer, buffer)
+  %initial = scalar.constant 0.0 : f64
+  %prediction_factor = scalar.constant 8.0 : f64
+  %value = scalar.constant 1.0 : f64
+  %gain = scalar.constant 0.03125 : f64
+  %query_factor = scalar.constant 0.70710678118654757 : f64
+  %row_bytes = index.constant 12288 : offset
+  %last = scf.for %t = [%zero to %n step %one](%s = %initial : f64) -> (f64) {
+    %prediction = scalar.mulf %s, %prediction_factor : f64
+    %residual = scalar.subf %value, %prediction : f64
+    %delta = scalar.mulf %residual, %gain : f64
+    %next = scalar.addf %s, %delta : f64
+    %result = scalar.mulf %next, %query_factor : f64
+    %out32 = scalar.fptrunc %result : f64 to f32
+    %out16 = scalar.fptrunc %out32 : f32 to bf16
+    %bits = scalar.bitcast %out16 : bf16 to i16
+    %row = index.scale %t, %row_bytes : index, offset -> offset
+    buffer.fill %bits, %output[%row], %row_bytes : i16
+    scf.yield %next : f64
+  }
+  %last32 = scalar.fptrunc %last : f64 to f32
+  %last_bits = scalar.bitcast %last32 : f32 to i32
+  %writer = index.constant 3146240 : offset
+  %state_bytes = index.constant 3145728 : offset
+  buffer.fill %last_bits, %state[%writer], %state_bytes : i32
+  func.return
+}
+
+check.scenario @check.recur.p2048_dense_golden {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %epoch = check.generate.fill value(0) : tensor<9xi32>
+    %rows = check.generate.fill value(0) : tensor<5xi64>
+    %qkv = check.generate.fill value(16256) : tensor<20971520xi16>
+    %norm = check.generate.fill value(0.0625) : tensor<65536xf32>
+    %alpha = check.generate.fill value(0.0) : tensor<98304xf32>
+    %beta = check.generate.fill value(0.0) : tensor<98304xf32>
+    %a = check.generate.fill value(0.0) : tensor<48xf32>
+    %bias = check.generate.fill value(0.0) : tensor<48xf32>
+    %state = check.generate.fill value(-7.0) : tensor<1573056xf32>
+    %owner = check.generate.fill value(4660) : tensor<12582944xi16>
+    %output = check.tensor.view %owner offset(32) : tensor<12582944xi16> -> tensor<12582912xi16>
+    check.compare<@recur.p2048, @test.recur_p2048_dense_reference>(%epoch, %rows, %qkv, %norm, %alpha, %beta, %a, %bias, %state, %output) : (tensor<9xi32>, tensor<5xi64>, tensor<20971520xi16>, tensor<65536xf32>, tensor<98304xf32>, tensor<98304xf32>, tensor<48xf32>, tensor<48xf32>, tensor<1573056xf32>, tensor<12582912xi16>) -> () {
+      check.expect.bitwise actual(%owner) expected(%owner) : tensor<12582944xi16>
+      check.expect.approximate actual(%state) expected(%state) atol(1.9999999999999999e-06) rtol(1.9999999999999999e-06) nan(same) : tensor<1573056xf32>, tensor<1573056xf32>
+      check.expect.bitwise actual(%qkv) expected(%qkv) : tensor<20971520xi16>
+      check.expect.bitwise actual(%norm) expected(%norm) : tensor<65536xf32>
+    }
+  }
+  check.return
+}

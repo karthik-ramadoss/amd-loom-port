@@ -102,6 +102,11 @@ while depth:
     depth += (indexed[end] == "{") - (indexed[end] == "}")
     end += 1
 indexed = indexed[:end] + "\n"
+# The observer and the production provider can be merged into one module.
+# Keep the copied helper in the observer namespace.
+indexed = indexed.replace(
+    "@llm.experts.load_indexed_activation(", "@routed.observe_load_indexed_activation("
+)
 indexed = replace_once(
     indexed, "@llm_indexed_swiglu_body(", "@routed.observe_gate_up_body("
 )

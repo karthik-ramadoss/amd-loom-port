@@ -12,7 +12,8 @@ namespace {
 model::GgufCatalog LatentCatalog(bool direct, uint64_t E = 512,
                                  uint64_t F = 256, uint64_t X = 32,
                                  uint64_t groups = 1,
-                                 uint64_t selected_groups = 1) {
+                                 uint64_t selected_groups = 1,
+                                 uint64_t kv_rank = 64) {
   constexpr uint64_t vocabulary = 256;
   model::GgufCatalog c;
   c.architecture = "deepseek2";
@@ -25,13 +26,13 @@ model::GgufCatalog LatentCatalog(bool direct, uint64_t E = 512,
            {"feed_forward_length", F},
            {"attention.head_count", 2},
            {"attention.head_count_kv", 1},
-           {"attention.key_length", 96},
-           {"attention.value_length", 64},
+           {"attention.key_length", kv_rank + 32},
+           {"attention.value_length", kv_rank},
            {"attention.key_length_mla", 96},
            {"attention.value_length_mla", 64},
            {"rope.dimension_count", 32},
            {"attention.q_lora_rank", direct ? 0 : 256},
-           {"attention.kv_lora_rank", 64},
+           {"attention.kv_lora_rank", kv_rank},
            {"expert_count", X},
            {"expert_used_count", groups == 1 ? 4
                                  : direct    ? 6
@@ -80,10 +81,10 @@ model::GgufCatalog LatentCatalog(bool direct, uint64_t E = 512,
       tensor(layer + "attn_q_a_norm.weight", 0, 256);
       tensor(layer + "attn_q_b.weight", 8, 256, 192);
     }
-    tensor(layer + "attn_kv_a_mqa.weight", 8, E, 96);
-    tensor(layer + "attn_kv_a_norm.weight", 0, 64);
-    tensor(layer + "attn_k_b.weight", 8, 64, 64, 2);
-    tensor(layer + "attn_v_b.weight", 8, 64, 64, 2);
+    tensor(layer + "attn_kv_a_mqa.weight", 8, E, kv_rank + 32);
+    tensor(layer + "attn_kv_a_norm.weight", 0, kv_rank);
+    tensor(layer + "attn_k_b.weight", 8, 64, kv_rank, 2);
+    tensor(layer + "attn_v_b.weight", 8, kv_rank, 64, 2);
     tensor(layer + "attn_output.weight", 8, 128, E);
     if (i == 0) {
       tensor(layer + "ffn_gate.weight", 12, E, F);
@@ -102,6 +103,30 @@ model::GgufCatalog LatentCatalog(bool direct, uint64_t E = 512,
     }
   }
   return c;
+}
+
+#ifdef LOOM_PORT_TEST_HAS_SPIRV
+TEST(DeepSeek2Configuration, MaterializesPortableAbsorbedAttention) {
+  std::string ir;
+  testing::CheckPlatformMaterialization(LatentCatalog(false), &ir, 17,
+                                        "spirv:vulkan1.3+coop-matrix");
+  EXPECT_NE(ir.find("attend_latent_prefix"), std::string::npos);
+  EXPECT_NE(ir.find("llm.portable.attention.mma_prefill"), std::string::npos);
+}
+#endif
+
+TEST(DeepSeek2Configuration, SelectsNativePartitionedAbsorbedDecode) {
+  for (uint64_t rank : {64, 256, 512}) {
+    SCOPED_TRACE(rank);
+    std::string ir;
+    testing::CheckPlatformMaterialization(
+        LatentCatalog(false, 512, 256, 32, 1, 1, rank), &ir, 1,
+        "amdgpu:gfx1151");
+    const bool native =
+        ir.find("kernel.launch @llm.gfx11.attention.latent_decode_part") !=
+        std::string::npos;
+    EXPECT_EQ(native, rank != 64);
+  }
 }
 
 TEST(DeepSeek2Configuration, MaterializesLowRankAndDirectQueryLayouts) {

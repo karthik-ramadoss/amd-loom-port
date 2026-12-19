@@ -21,7 +21,7 @@ template.def<@llm.platform.projection.post_add_packet_eligible> @llm_post_add_pa
   template.return %disabled : i1
 }
 
-kernel.decl @llm.platform.projection.post_add_packet(%padded: index) launch(%capacity: index, %physical: index, %epsilon: f32, %count: buffer, %delta: buffer, %residual: buffer, %gamma: buffer, %normal: buffer, %scales: buffer, %packet: buffer)
+kernel.decl @llm.platform.projection.post_add_packet(%padded: index) launch(%capacity: index, %physical: index, %width: index, %epsilon: f32, %count: buffer, %delta: buffer, %residual: buffer, %gamma: buffer, %normal: buffer, %scales: buffer, %packet: buffer)
 
 kernel.decl @llm.decoder.rmsnorm_active(%rows: index, %width: index) launch(%rows_arg: index, %width_arg: index, %epsilon: f32, %count: buffer, %input: buffer, %gamma: buffer, %output: buffer)
 
@@ -87,7 +87,7 @@ command.def @loom_port.qwen35moe.ffn_body(%rows: index, %schedule: index, %layer
     %factor_bytes = index.scale %physical, %eight : index, offset -> offset
     %half_rows = buffer.alloca<global> align(256) %packet_bytes : buffer
     %scale_pairs = buffer.alloca<global> align(256) %factor_bytes : buffer
-    kernel.launch @llm.platform.projection.post_add_packet[%physical](%rows, %physical, %epsilon, %count, %addend, %residual, %gamma, %normal, %scale_pairs, %half_rows) : [index](index, index, f32, buffer, buffer, buffer, view<[%hidden]xf32>, buffer, buffer, buffer)
+    kernel.launch @llm.platform.projection.post_add_packet[%physical](%rows, %physical, %hidden, %epsilon, %count, %addend, %residual, %gamma, %normal, %scale_pairs, %half_rows) : [index](index, index, index, f32, buffer, buffer, buffer, view<[%hidden]xf32>, buffer, buffer, buffer)
     scf.yield %half_rows, %scale_pairs : buffer, buffer
   } else {
     scf.if %add {

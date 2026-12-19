@@ -285,7 +285,7 @@ template.def<@llm.platform.projection.m256_single_tile> @llm_platform_projection
         template.apply<@llm.platform.projection.m256_product_epilogue>(%tag, %accumulate, %y_layout, %y_view, %wave_row3, %wave_col, %c48, %o0r3c3, %inv3, %zero8) : (index, i1, encoding<layout>, view<256x128xf32, %y_layout>, index, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>)
       }
     } else {
-      template.apply<@llm.platform.projection.m256_cache_write>(%map, %map_origin, %cache, %plane, %row_origin, %wave_row, %out_origin, %wave_col, %c0, %c1, %c16, %c32, %c48, %o0r0c0, %o0r0c1, %o0r0c2, %o0r0c3, %o0r1c0, %o0r1c1, %o0r1c2, %o0r1c3, %o0r2c0, %o0r2c1, %o0r2c2, %o0r2c3, %o0r3c0, %o0r3c1, %o0r3c2, %o0r3c3, %inv0, %inv1, %inv2, %inv3, %zero8) : (buffer, offset, buffer, offset, index, index, index, index, index, index, index, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>)
+      template.apply<@llm.platform.projection.m256_cache_write>(%n, %map, %map_origin, %cache, %plane, %row_origin, %wave_row, %out_origin, %wave_col, %c0, %c1, %c16, %c32, %c48, %o0r0c0, %o0r0c1, %o0r0c2, %o0r0c3, %o0r1c0, %o0r1c1, %o0r1c2, %o0r1c3, %o0r2c0, %o0r2c1, %o0r2c2, %o0r2c3, %o0r3c0, %o0r3c1, %o0r3c2, %o0r3c3, %inv0, %inv1, %inv2, %inv3, %zero8) : (index, buffer, offset, buffer, offset, index, index, index, index, index, index, index, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>)
     }
   }
   template.return
@@ -315,12 +315,11 @@ template.def<@llm.platform.projection.m256_cache_store> @llm_platform_projection
   template.return
 }
 
-template.decl @llm.platform.projection.m256_cache_write(%map: buffer, %map_origin: offset, %cache: buffer, %plane: offset, %row_origin: index, %wave_row: index, %out_origin: index, %wave_col: index, %c0: index, %c1: index, %c16: index, %c32: index, %c48: index, %o0r0c0: vector<8xf32>, %o0r0c1: vector<8xf32>, %o0r0c2: vector<8xf32>, %o0r0c3: vector<8xf32>, %o0r1c0: vector<8xf32>, %o0r1c1: vector<8xf32>, %o0r1c2: vector<8xf32>, %o0r1c3: vector<8xf32>, %o0r2c0: vector<8xf32>, %o0r2c1: vector<8xf32>, %o0r2c2: vector<8xf32>, %o0r2c3: vector<8xf32>, %o0r3c0: vector<8xf32>, %o0r3c1: vector<8xf32>, %o0r3c2: vector<8xf32>, %o0r3c3: vector<8xf32>, %inv0: vector<8xf32>, %inv1: vector<8xf32>, %inv2: vector<8xf32>, %inv3: vector<8xf32>, %zero8: vector<8xf32>)
+template.decl @llm.platform.projection.m256_cache_write(%width: index, %map: buffer, %map_origin: offset, %cache: buffer, %plane: offset, %row_origin: index, %wave_row: index, %out_origin: index, %wave_col: index, %c0: index, %c1: index, %c16: index, %c32: index, %c48: index, %o0r0c0: vector<8xf32>, %o0r0c1: vector<8xf32>, %o0r0c2: vector<8xf32>, %o0r0c3: vector<8xf32>, %o0r1c0: vector<8xf32>, %o0r1c1: vector<8xf32>, %o0r1c2: vector<8xf32>, %o0r1c3: vector<8xf32>, %o0r2c0: vector<8xf32>, %o0r2c1: vector<8xf32>, %o0r2c2: vector<8xf32>, %o0r2c3: vector<8xf32>, %o0r3c0: vector<8xf32>, %o0r3c1: vector<8xf32>, %o0r3c2: vector<8xf32>, %o0r3c3: vector<8xf32>, %inv0: vector<8xf32>, %inv1: vector<8xf32>, %inv2: vector<8xf32>, %inv3: vector<8xf32>, %zero8: vector<8xf32>)
 
-template.def<@llm.platform.projection.m256_cache_write> @llm_platform_projection_m256_cache_write(%map: buffer, %map_origin: offset, %cache: buffer, %plane: offset, %row_origin: index, %wave_row: index, %out_origin: index, %wave_col: index, %c0: index, %c1: index, %c16: index, %c32: index, %c48: index, %o0r0c0: vector<8xf32>, %o0r0c1: vector<8xf32>, %o0r0c2: vector<8xf32>, %o0r0c3: vector<8xf32>, %o0r1c0: vector<8xf32>, %o0r1c1: vector<8xf32>, %o0r1c2: vector<8xf32>, %o0r1c3: vector<8xf32>, %o0r2c0: vector<8xf32>, %o0r2c1: vector<8xf32>, %o0r2c2: vector<8xf32>, %o0r2c3: vector<8xf32>, %o0r3c0: vector<8xf32>, %o0r3c1: vector<8xf32>, %o0r3c2: vector<8xf32>, %o0r3c3: vector<8xf32>, %inv0: vector<8xf32>, %inv1: vector<8xf32>, %inv2: vector<8xf32>, %inv3: vector<8xf32>, %zero8: vector<8xf32>) {
+template.def<@llm.platform.projection.m256_cache_write> @llm_platform_projection_m256_cache_write(%width: index, %map: buffer, %map_origin: offset, %cache: buffer, %plane: offset, %row_origin: index, %wave_row: index, %out_origin: index, %wave_col: index, %c0: index, %c1: index, %c16: index, %c32: index, %c48: index, %o0r0c0: vector<8xf32>, %o0r0c1: vector<8xf32>, %o0r0c2: vector<8xf32>, %o0r0c3: vector<8xf32>, %o0r1c0: vector<8xf32>, %o0r1c1: vector<8xf32>, %o0r1c2: vector<8xf32>, %o0r1c3: vector<8xf32>, %o0r2c0: vector<8xf32>, %o0r2c1: vector<8xf32>, %o0r2c2: vector<8xf32>, %o0r2c3: vector<8xf32>, %o0r3c0: vector<8xf32>, %o0r3c1: vector<8xf32>, %o0r3c2: vector<8xf32>, %o0r3c3: vector<8xf32>, %inv0: vector<8xf32>, %inv1: vector<8xf32>, %inv2: vector<8xf32>, %inv3: vector<8xf32>, %zero8: vector<8xf32>) {
   %logical_row = index.add %row_origin, %wave_row : index
   %page = template.apply<@llm.platform.projection.m256_cache_page>(%map, %map_origin, %logical_row) : (buffer, offset, index) -> (index)
-  %width = index.constant 1024 : index
   %half = index.constant 2 : offset
   %page_size = index.constant 64 : index
   %valid = index.cmp ult, %page, %page_size : index
@@ -363,16 +362,27 @@ template.def<@llm.platform.projection.m256_enabled> @llm_platform_projection_m25
   template.return %enabled : i1
 }
 
-// P256 admits the measured Q4 tile geometry for both regular and paired
-// products. Narrower outputs retain their M128 route.
+// Keep narrow P256 products on M128. Full tiles and enough columns
+// amortize the larger donor tile on the tuned profile.
 func.def pure inline @llm.platform.projection.m256_q4_p256_shape(%K: index, %N: index) -> (i1) {
-  %width = index.constant 2048 : index
-  %n2048 = index.constant 2048 : index
-  %n4096 = index.constant 4096 : index
-  %k_ok = index.cmp eq, %K, %width : index
-  %n2048_ok = index.cmp eq, %N, %n2048 : index
-  %n4096_ok = index.cmp eq, %N, %n4096 : index
-  %n_ok = scalar.ori %n2048_ok, %n4096_ok : i1
-  %shape = scalar.andi %k_ok, %n_ok : i1
-  func.return %shape : i1
+  %zero = index.constant 0 : index
+  %block = index.constant 256 : index
+  %tile = index.constant 128 : index
+  %min_width = index.constant 1024 : index
+  %min_columns = index.constant 2048 : index
+  %limit = index.constant 32768 : index
+  %k_tail = index.rem %K, %block : index
+  %n_tail = index.rem %N, %tile : index
+  %k_aligned = index.cmp eq, %k_tail, %zero : index
+  %n_aligned = index.cmp eq, %n_tail, %zero : index
+  %k_enough = index.cmp uge, %K, %min_width : index
+  %n_enough = index.cmp uge, %N, %min_columns : index
+  %k_fits = index.cmp ule, %K, %limit : index
+  %n_fits = index.cmp ule, %N, %limit : index
+  %aligned = scalar.andi %k_aligned, %n_aligned : i1
+  %wide = scalar.andi %k_enough, %n_enough : i1
+  %bounded = scalar.andi %k_fits, %n_fits : i1
+  %shape = scalar.andi %wide, %bounded : i1
+  %eligible = scalar.andi %aligned, %shape : i1
+  func.return %eligible : i1
 }

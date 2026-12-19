@@ -1,0 +1,184 @@
+# Copyright 2026 AMD ROCm™ Software
+# SPDX-License-Identifier: MIT
+
+load("@hrx_system//loom/target/x86:execution_profiles.bzl", "X86_TASK_HARDWARE_PROFILE")
+load("@rules_python//python:defs.bzl", "py_test")
+load("//build_tools:loom_merge.bzl", "loom_merge")
+load("//build_tools:loom_testing.bzl", "loom_provider_checks")
+
+package(default_visibility = ["//visibility:private"])
+
+_ORACLE = "//lib/kernels/mistral5/testing:oracle.py"
+
+_PROGRAM = "//lib/programs/mistral5:wide_residual.loom"
+
+genrule(
+    name = "wide_residual_fixture",
+    testonly = True,
+    srcs = [
+        "fixture.py",
+        _ORACLE,
+        _PROGRAM,
+    ],
+    outs = ["wide_residual_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location fixture.py) $(location %s) $(location %s) $@" % (_ORACLE, _PROGRAM),
+)
+
+[loom_merge(
+    name = "goldens_" + form,
+    testonly = True,
+    srcs = [
+        ":wide_residual_fixture",
+        "//lib/programs/mistral5:wide_residual_sources",
+    ],
+    output_format = form,
+) for form in [
+    "text",
+    "bc",
+]]
+
+_GOLDENS = [
+    ":goldens_text",
+    ":goldens_bc",
+]
+
+genrule(
+    name = "wide_residual_benchmark_fixture",
+    testonly = True,
+    srcs = [
+        "wide_residual_benchmarks.py",
+        _PROGRAM,
+    ],
+    outs = ["wide_residual_benchmarks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location wide_residual_benchmarks.py) $(location %s) $@" % _PROGRAM,
+)
+
+loom_merge(
+    name = "wide_residual_benchmarks_text",
+    testonly = True,
+    srcs = [
+        ":wide_residual_benchmark_fixture",
+        "//lib/programs/mistral5:wide_residual_sources",
+    ],
+)
+
+_TESTER = "@hrx_system//loom/src/loom/tools/loom-test"
+
+py_test(
+    name = "wide_residual_scalar_test",
+    srcs = ["check_test.py"],
+    args = ["cpu"] + ["$(rootpath %s)" % label for label in [_TESTER] + _GOLDENS],
+    data = [_TESTER] + _GOLDENS,
+    main = "check_test.py",
+    target_compatible_with = select({
+        "@hrx_system//loom/config/arch:x86": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+_WIDE_RESIDUAL_TOOLS = [
+    "@hrx_system//loom/src/loom/tools/loom-link",
+    "@hrx_system//loom/src/loom/tools/loom-compile",
+    "//lib/loom_port:reflect_parameters",
+    "@@hrx++http_archive+spirv_tools//:spirv-val",
+    "@@hrx++http_archive+spirv_tools//:spirv-dis",
+]
+
+py_test(
+    name = "wide_residual_offline_test",
+    srcs = ["check_test.py"],
+    args = ["offline"] + ["$(rootpath %s)" % label for label in _WIDE_RESIDUAL_TOOLS + _GOLDENS],
+    data = _WIDE_RESIDUAL_TOOLS + _GOLDENS,
+    main = "check_test.py",
+    target_compatible_with = select({
+        "@hrx_system//loom/config/arch:spirv": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+genrule(
+    name = "sparse_fixture",
+    testonly = True,
+    srcs = [
+        "fixtures.py",
+        "//lib/programs/ffn/testing/routed:real_weight_generator",
+    ],
+    outs = ["sparse_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location fixtures.py) $(locations //lib/programs/ffn/testing/routed:real_weight_generator) $@",
+)
+
+loom_provider_checks(
+    name = "sparse",
+    checks = [":sparse_fixture"],
+    execution_profiles = [X86_TASK_HARDWARE_PROFILE],
+    parity = True,
+    provider_name = "sparse_provider",
+    provider_srcs = [
+        "targets_x86.loom",
+        "//lib/programs/mistral5:sparse_attention_sources",
+    ],
+)
+
+genrule(
+    name = "projection_config",
+    testonly = True,
+    srcs = ["//lib/programs/projection/testing:fixture_config.py"],
+    outs = ["projection_config.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location //lib/programs/projection/testing:fixture_config.py) $@ --tokens=512",
+)
+
+loom_merge(
+    name = "projection_provider",
+    testonly = True,
+    srcs = [
+        ":projection_config",
+        "//lib/kernels/experts:bf16_sources",
+        "//lib/platforms/amdgpu/gfx11:targets_gfx1151.loom",
+        "//lib/platforms/amdgpu/gfx11:wmma_abi.loom",
+        "//lib/platforms/amdgpu/gfx11/projection:sources",
+        "//lib/programs/projection:matrix_sources",
+        "//lib/programs/projection:packed_sources",
+        "//lib/programs/projection:prepared_rows_sources",
+    ],
+)
+
+loom_merge(
+    name = "portable_projection_provider",
+    testonly = True,
+    srcs = [
+        ":projection_config",
+        "//lib/programs/projection:matrix_sources",
+        "//lib/platforms/portable:dense",
+        "//lib/programs/projection:packed_sources",
+    ],
+)
+
+_SPARSE_OFFLINE_INPUTS = [
+    "@hrx_system//loom/src/loom/tools/loom-link",
+    "@hrx_system//loom/src/loom/tools/loom-compile",
+    "//lib/loom_port:reflect_parameters",
+    "@@hrx++http_archive+spirv_tools//:spirv-val",
+    ":sparse_fixture",
+    "//lib/platforms/portable/attention:targets_amdgpu.loom",
+    "//lib/platforms/portable/attention:targets_spirv",
+    "projected.loom",
+    "//lib/programs/mistral5:projected_sparse_attention.loom",
+    ":projection_provider",
+    ":portable_projection_provider",
+]
+
+py_test(
+    name = "sparse_offline_test",
+    srcs = ["offline_test.py"],
+    args = ["$(rootpath %s)" % label for label in _SPARSE_OFFLINE_INPUTS] + [
+        "$(rootpaths //lib/programs/mistral5:sparse_attention_sources)",
+    ],
+    data = _SPARSE_OFFLINE_INPUTS + [
+        "//lib/programs/mistral5:sparse_attention_sources",
+    ],
+    main = "offline_test.py",
+    target_compatible_with = select({
+        "@hrx_system//loom/config/arch:spirv": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)

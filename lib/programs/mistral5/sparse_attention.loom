@@ -1,0 +1,66 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+func.decl pure @llm.attention.score_tile_rows(%end: index, %begin: index, %capacity: index) -> (index)
+
+kernel.decl @mistral5.index_layernorm(%grid_rows: index) launch(%rows: index, %width: index, %control_origin: offset, %control: buffer, %input: buffer, %gamma: buffer, %bias: buffer, %output: buffer)
+
+kernel.decl @mistral5.publish_bf16(%grid_rows: index) launch(%rows: index, %width: index, %stride: index, %capacity: index, %pool: index, %control_origin: offset, %map_origin: offset, %cache_origin: offset, %control: buffer, %map: buffer, %input: buffer, %arena: buffer)
+
+kernel.decl @mistral5.index_scores(%grid_rows: index, %grid_history: index) launch(%rows: index, %tile: index, %first: index, %capacity: index, %pool: index, %index_stride: index, %control_origin: offset, %map_origin: offset, %index_origin: offset, %control: buffer, %map: buffer, %query: buffer, %weights: buffer, %arena: buffer, %scores: buffer)
+
+kernel.decl @mistral5.index_select(%grid_rows: index) launch(%rows: index, %tile: index, %first: index, %capacity: index, %control_origin: offset, %control: buffer, %scores: buffer, %selected: buffer)
+
+kernel.decl @mistral5.sparse_qk(%grid_rows: index, %grid_capacity: index) launch(%rows: index, %tile: index, %first: index, %capacity: index, %pool: index, %control_origin: offset, %map_origin: offset, %key_origin: offset, %control: buffer, %map: buffer, %query: buffer, %arena: buffer, %selected: buffer, %weights: buffer)
+
+kernel.decl @mistral5.normalize_sparse_qk(%grid_rows: index) launch(%rows: index, %tile: index, %first: index, %capacity: index, %control_origin: offset, %control: buffer, %weights: buffer)
+
+kernel.decl @mistral5.attend_selected(%grid_rows: index) launch(%rows: index, %tile: index, %first: index, %capacity: index, %pool: index, %control_origin: offset, %map_origin: offset, %value_origin: offset, %control: buffer, %map: buffer, %arena: buffer, %selected: buffer, %weights: buffer, %output: buffer)
+
+// Q LayerNorm is before the Q projection. K and head weights project from
+// the original hidden row; the K LayerNorm follows its projection.
+command.def public @mistral5.index_query_input(%rows: index, %hidden: index, %control_origin: offset) launch(%control: buffer, %hidden_rows: buffer, %gamma: buffer, %bias: buffer, %normalized: buffer) {
+  kernel.launch @mistral5.index_layernorm[%rows](%rows, %hidden, %control_origin, %control, %hidden_rows, %gamma, %bias, %normalized) : [index](index, index, offset, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+// Q/K/V are the main attention's prepared rows (with any main RoPE already
+// applied). Index projections are unrotated. The selected buffer has 2048
+// I32 entries per row. Cache origins are independent byte offsets into arena;
+// each plane has pool rows, or capacity rows for a dense pool=0 binding.
+command.def public @mistral5.sparse_attention(%rows: index, %capacity: index, %pool: index, %index_stride: index, %control_origin: offset, %map_origin: offset, %index_origin: offset, %key_origin: offset, %value_origin: offset) launch(%control: buffer, %map: buffer, %index_q: buffer, %index_k: buffer, %index_weights: buffer, %index_gamma: buffer, %index_bias: buffer, %query: buffer, %key: buffer, %value: buffer, %arena: buffer, %selected: buffer, %output: buffer) {
+  %zero = index.constant 0 : index
+  %word = index.constant 4 : offset
+  %index_width = index.constant 128 : index
+  %head_width = index.constant 256 : index
+  %normalized_elements = index.mul %rows, %index_width : index
+  %normalized_bytes = index.scale %normalized_elements, %word : index, offset -> offset
+  %normalized = buffer.alloca<global> align(256) %normalized_bytes : buffer
+  kernel.launch @mistral5.index_layernorm[%rows](%rows, %index_width, %control_origin, %control, %index_k, %index_gamma, %index_bias, %normalized) : [index](index, index, offset, buffer, buffer, buffer, buffer, buffer)
+  kernel.launch @mistral5.publish_bf16[%rows](%rows, %index_width, %index_stride, %capacity, %pool, %control_origin, %map_origin, %index_origin, %control, %map, %normalized, %arena) : [index](index, index, index, index, index, offset, offset, offset, buffer, buffer, buffer, buffer)
+  kernel.launch @mistral5.publish_bf16[%rows](%rows, %head_width, %head_width, %capacity, %pool, %control_origin, %map_origin, %key_origin, %control, %map, %key, %arena) : [index](index, index, index, index, index, offset, offset, offset, buffer, buffer, buffer, buffer)
+  kernel.launch @mistral5.publish_bf16[%rows](%rows, %head_width, %head_width, %capacity, %pool, %control_origin, %map_origin, %value_origin, %control, %map, %value, %arena) : [index](index, index, index, index, index, offset, offset, offset, buffer, buffer, buffer, buffer)
+  // Fixed tile stride lets the linked model unroll the score/select/attend
+  // sequence even when its row count comes from an outer stage selector.
+  %tile = index.constant 32 : index
+  %limit = index.constant 512 : index
+  %scratch_rows = index.min %rows, %tile : index
+  %score_elements = index.mul %scratch_rows, %capacity : index
+  %score_bytes = index.scale %score_elements, %word : index, offset -> offset
+  %scores = buffer.alloca<global> align(256) %score_bytes : buffer
+  %weight_row_bytes = index.constant 131072 : offset
+  %weight_bytes = index.scale %scratch_rows, %weight_row_bytes : index, offset -> offset
+  %weights = buffer.alloca<global> align(256) %weight_bytes : buffer
+  scf.for %first = [%zero to %limit step %tile] unroll {
+    %present = index.cmp ult, %first, %rows : index
+    scf.if %present {
+      %live = func.call pure @llm.attention.score_tile_rows(%rows, %first, %tile) : (index, index, index) -> (index)
+      kernel.launch @mistral5.index_scores[%live, %capacity](%rows, %live, %first, %capacity, %pool, %index_stride, %control_origin, %map_origin, %index_origin, %control, %map, %index_q, %index_weights, %arena, %scores) : [index, index](index, index, index, index, index, index, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer)
+      kernel.launch @mistral5.index_select[%live](%rows, %live, %first, %capacity, %control_origin, %control, %scores, %selected) : [index](index, index, index, index, offset, buffer, buffer, buffer)
+      kernel.launch @mistral5.sparse_qk[%live, %capacity](%rows, %live, %first, %capacity, %pool, %control_origin, %map_origin, %key_origin, %control, %map, %query, %arena, %selected, %weights) : [index, index](index, index, index, index, index, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer)
+      kernel.launch @mistral5.normalize_sparse_qk[%live](%rows, %live, %first, %capacity, %control_origin, %control, %weights) : [index](index, index, index, index, offset, buffer, buffer)
+      kernel.launch @mistral5.attend_selected[%live](%rows, %live, %first, %capacity, %pool, %control_origin, %map_origin, %value_origin, %control, %map, %arena, %selected, %weights, %output) : [index](index, index, index, index, index, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer)
+    }
+  }
+  command.return
+}

@@ -1,0 +1,38 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+command.decl @muse_glimmer.model_body(%rows: index, %capture: index) launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %map: buffer, %cache: buffer, %input: buffer, %count: buffer)
+
+command.decl @muse_glimmer.output(%rows: index) launch(%parameters: buffer, %residual: buffer, %count: buffer, %ids: buffer)
+
+kernel.decl @llm.epoch.snapshot_count() launch(%kind: index, %origin: offset, %packet: buffer, %count: buffer)
+
+// The common DFlash transaction adapts the wire packet to the ordinary
+// descriptor. Causal attention writes per-position KV; later queries can
+// only observe the committed prefix, so there is no recurrent replay.
+command.def @loom_port.qwen.model_body(%rows: index, %capture: index, %verify: index) launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %map: buffer, %cache: buffer, %input: buffer, %spec_epoch: buffer, %spec_rows: buffer, %transition_capture: buffer) {
+  %bytes = index.constant 12 : offset
+  %count = buffer.alloca<global> align(256) %bytes : buffer
+  command.launch @muse_glimmer.model_body[%rows, %capture](%parameters, %residual, %epoch, %map, %cache, %input, %count) : [index, index](buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+command.def @loom_port.qwen.head(%rows: index, %outputs: index) launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %selected: buffer) {
+  %ordinary = index.constant 0 : index
+  %bytes = index.constant 12 : offset
+  %count = buffer.alloca<global> align(256) %bytes : buffer
+  kernel.launch @llm.epoch.snapshot_count(%ordinary, %bytes, %epoch, %count) : (index, offset, buffer, buffer)
+  command.launch @muse_glimmer.output[%rows](%parameters, %residual, %count, %selected) : [index](buffer, buffer, buffer, buffer)
+  command.return
+}
+
+template.decl @llm.attention.decode_gated_rows(%kind: index, %H: index, %rows: index, %qh: index, %kh: index, %layer: index, %layers: index, %capacity: index, %window: index, %pool: index, %scale: f32, %cache_base: offset, %co: offset, %mo: offset, %control: buffer, %map: buffer, %query: buffer, %gate: buffer, %cache: buffer, %out: buffer)
+
+template.decl @llm.attention.decode_gated_scalar_rows(%kind: index, %H: index, %rows: index, %qh: index, %kh: index, %layer: index, %layers: index, %capacity: index, %window: index, %pool: index, %scale: f32, %cache_base: offset, %co: offset, %mo: offset, %control: buffer, %map: buffer, %query: buffer, %gate: buffer, %cache: buffer, %out: buffer)
+
+// The device-produced epoch cannot size host launch grids. The bounded
+// scalar grid validates the adapted descriptor inside the kernel.
+template.def<@llm.attention.decode_gated_rows> priority(40) @llm_dflash_prefill_prepared_element(%kind: index, %H: index, %rows: index, %qh: index, %kh: index, %layer: index, %layers: index, %capacity: index, %window: index, %pool: index, %scale: f32, %cache_base: offset, %co: offset, %mo: offset, %control: buffer, %map: buffer, %query: buffer, %gate: buffer, %cache: buffer, %out: buffer) where [eq(%kind, 2), eq(%H, 128), range(%rows, 17, 512)] {
+  template.apply<@llm.attention.decode_gated_scalar_rows>(%kind, %H, %rows, %qh, %kh, %layer, %layers, %capacity, %window, %pool, %scale, %cache_base, %co, %mo, %control, %map, %query, %gate, %cache, %out) : (index, index, index, index, index, index, index, index, index, index, f32, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer)
+  template.return
+}

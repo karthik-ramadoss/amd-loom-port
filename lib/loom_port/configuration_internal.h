@@ -19,6 +19,40 @@ inline bool Fail(std::string *error, const std::string &message) {
     *error = message;
   return false;
 }
+inline constexpr uint64_t kCachePageSize = 64;
+// qwen38_kv_position assumes physical page IDs in [0, 65535].
+inline constexpr uint64_t kPagedCacheContextLimit = 65536 * kCachePageSize;
+
+inline bool ValidateContextCapacity(const model::ModelDescriptor &model,
+                                    const ConfigurationSettings &settings,
+                                    uint64_t token_limit, uint64_t kernel_limit,
+                                    uint64_t context_alignment,
+                                    std::string *error) {
+  const auto limit = model.training_context
+                         ? std::min(kernel_limit, model.training_context)
+                         : kernel_limit;
+  if (settings.token_capacity && settings.token_capacity <= token_limit &&
+      settings.context_capacity >= settings.token_capacity &&
+      settings.context_capacity <= limit &&
+      settings.context_capacity % context_alignment == 0)
+    return true;
+  if (error) {
+    std::ostringstream message;
+    message << "unsupported configuration token/context capacities for "
+            << model.family << ": requested token=" << settings.token_capacity
+            << ", context=" << settings.context_capacity
+            << "; allowed token=1.." << token_limit << ", context=1.." << limit
+            << " with context >= token";
+    if (context_alignment > 1)
+      message << " and context aligned to " << context_alignment << " tokens";
+    message << " (kernel maximum " << kernel_limit;
+    if (model.training_context)
+      message << ", training context " << model.training_context;
+    message << ")";
+    *error = message.str();
+  }
+  return false;
+}
 inline const model::TensorRecord *
 Role(const std::vector<model::TensorBinding> &items, const std::string &role) {
   const model::TensorRecord *found = nullptr;
@@ -185,6 +219,9 @@ struct Producer {
       : runtime_pool_keys(s.runtime_pool_keys),
         resolved_model_(s.resolved_model_), dflash_(s.dflash) {}
   std::vector<std::string> runtime_pool_keys;
+  static constexpr uint64_t kDefaultPoolCapacityLimit = 1u << 22;
+  static constexpr uint64_t kWidePoolCapacityLimit = 1u << 23;
+  uint64_t pool_capacity_limit = kDefaultPoolCapacityLimit;
 
 private:
   const model::ModelDescriptor *resolved_model_ = nullptr;
@@ -259,11 +296,21 @@ public:
       // Keep those checked facts available during numerical template selection.
       if (name == "loom_port.attention.pool_capacity")
         text << "config.decl @" << name
-             << " : %pool: index where [range(%pool, 0, 4194304), "
-                "multiple_of(%pool, 64)]\n";
+             << " : %pool: index where [range(%pool, 0, " << pool_capacity_limit
+             << "), multiple_of(%pool, 64)]\n";
       return;
     }
     text << "config.def @" << name << " = " << value << " : " << type << '\n';
+  }
+  static bool OrdinaryPoolGeometryFits(uint64_t limit, uint64_t layers,
+                                       uint64_t planes_per_layer, uint64_t kv,
+                                       uint64_t cache_base) {
+    // Page IDs fit the i32 map ABI. Keep all plane strides and the full
+    // arena extent within signed native offsets.
+    uint64_t planes, stride, arena, end;
+    return Product(layers, planes_per_layer, &planes) &&
+           Product(limit, kv, &stride) && Product(stride, 2, &stride) &&
+           Product(planes, stride, &arena) && Sum(cache_base, arena, &end);
   }
   void OrdinaryPreparation(uint64_t hidden, uint64_t layers, uint64_t kv,
                            uint64_t history, uint64_t tokens, uint64_t context,
@@ -271,14 +318,8 @@ public:
                            uint64_t map_origin, uint64_t recurrent_origin = 256,
                            uint64_t recurrent_bytes = 4,
                            uint64_t planes_per_layer = 2) {
-    // The serving pool guard admits at most 2^22 tokens. Prove all repeated
-    // plane strides and arena additions fit signed native offsets at that
-    // bound.
-    uint64_t planes, stride, arena, end;
-    facts.pool_geometry_valid =
-        Product(layers, planes_per_layer, &planes) &&
-        Product(4194304, kv, &stride) && Product(stride, 2, &stride) &&
-        Product(planes, stride, &arena) && Sum(cache_base, arena, &end);
+    facts.pool_geometry_valid = OrdinaryPoolGeometryFits(
+        pool_capacity_limit, layers, planes_per_layer, kv, cache_base);
     facts.specialized_decode = tokens > 1;
     Index("loom_port.serving.hidden_size", hidden);
     Index("loom_port.serving.layer_count", layers);
@@ -287,6 +328,7 @@ public:
     Index("loom_port.serving.token_capacity", tokens);
     Index("loom_port.serving.cache_capacity", context);
     Index("loom_port.serving.pool_capacity", pool);
+    Index("loom_port.serving.max_pool_capacity", pool_capacity_limit);
     Index("loom_port.serving.cache_base", cache_base, "offset");
     Index("loom_port.serving.map_origin", map_origin, "offset");
     Index("loom_port.serving.recurrent_origin", recurrent_origin, "offset");

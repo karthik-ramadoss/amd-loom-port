@@ -142,7 +142,7 @@ TEST(SparkConfiguration, DerivesGeometryPerOperandTagsAndOrdinaryState) {
     ASSERT_TRUE(model::LoadModelDescriptor(c, &m, &error)) << error;
     ConfigurationFacts facts;
     ASSERT_TRUE(
-        DeriveConfiguration(m, "fixture.gguf", {17, 1025}, &facts, &error))
+        DeriveConfiguration(m, "fixture.gguf", {17, 1088}, &facts, &error))
         << error;
     auto fact = [&](const std::string &key, uint64_t value) {
       EXPECT_NE(
@@ -157,7 +157,7 @@ TEST(SparkConfiguration, DerivesGeometryPerOperandTagsAndOrdinaryState) {
     fact("loom_port.model.tie_word_embeddings", s.tied);
     fact("loom_port.serving.layer_count", s.l);
     fact("loom_port.serving.kv_size", s.kh * 256);
-    fact("loom_port.serving.cache_capacity", 1025);
+    fact("loom_port.serving.cache_capacity", 1088);
     fact("loom_port.serving.pool_capacity", 1088);
     fact("loom_port.serving.cache_base", 1284);
     fact("loom_port.serving.recurrent_bytes", 4);

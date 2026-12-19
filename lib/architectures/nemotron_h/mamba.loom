@@ -35,18 +35,10 @@ kernel.decl @llm.decoder.residual(%rows: index, %width: index) launch(%width_arg
 
 kernel.decl @llm.normalization.grouped_rmsnorm(%grid_rows: index, %groups: index) launch(%rows: index, %hidden: index, %groups_arg: index, %begin: index, %control_origin: offset, %epsilon: f32, %last_only: i1, %control: buffer, %input: buffer, %gamma: buffer, %output: buffer)
 
-kernel.def @nemotron.mamba_convolution(%capacity: index, %width: index, %taps: index) {
-  %one = index.constant 1 : index
-  %threads = index.constant 64 : index
-  %pad = index.constant 63 : index
-  %rounded = index.add %width, %pad : index
-  %groups = index.div %rounded, %threads : index
-  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%threads, %one, %one) : index
-} launch(%capacity_arg: index, %width_arg: index, %taps_arg: index, %history_origin: offset, %count: buffer, %projected: buffer, %weight: buffer, %bias: buffer, %state: buffer, %output: buffer) {
+func.def public inline @nemotron.mamba_convolution_tile(%capacity_arg: index, %width_arg: index, %taps_arg: index, %history_origin: offset, %count: buffer, %projected: buffer, %weight: buffer, %bias: buffer, %state: buffer, %output: buffer, %tile_start: index, %tile_end: index, %publish: i1) {
   %zero = index.constant 0 : index
   %zero_offset = index.constant 0 : offset
   %one = index.constant 1 : index
-  %word = index.constant 4 : offset
   %capacity = index.assume %capacity_arg [range(%capacity_arg, 1, 512)] : index
   %width = index.assume %width_arg [range(%width_arg, 1024, 16384)] : index
   %taps = index.assume %taps_arg [range(%taps_arg, 2, 8)] : index
@@ -72,7 +64,8 @@ kernel.def @nemotron.mamba_convolution(%capacity: index, %width: index, %taps: i
     %history_elements = index.mul %width, %history_count0 : index
     %history = buffer.view %state[%history_origin] : buffer -> view<[%history_elements]xf32>
     %sum0 = view.load %biases[%channel] : view<[%width]xf32> -> f32
-    scf.for %row = [%zero to %active step %one] {
+    %end = index.min %tile_end, %active : index
+    scf.for %row = [%tile_start to %end step %one] {
       %bounded_row = index.assume %row [range(%row, 0, 511), lt(%row, %capacity)] : index
       %sum = scf.for %tap = [%zero to %taps step %one](%acc = %sum0 : f32) -> (f32) {
         %bounded_tap = index.assume %tap [range(%tap, 0, 7), lt(%tap, %taps)] : index
@@ -93,54 +86,71 @@ kernel.def @nemotron.mamba_convolution(%capacity: index, %width: index, %taps: i
           scf.yield %v : f32
         }
         %w = view.load %weights[%channel, %bounded_tap] : view<[%width]x[%taps]xf32> -> f32
-        %next = scalar.fmaf %value, %w, %acc : f32
+        %product = scalar.mulf %value, %w : f32
+        %next = scalar.addf %product, %acc : f32
         scf.yield %next : f32
       }
       %activated = scalar.siluf<afn> %sum : f32
       view.store %activated, %out[%bounded_row, %channel] : f32, view<[%capacity]x[%width]xf32>
     }
-    %history_count = index.sub %taps, %one : index
-    scf.for %slot = [%zero to %history_count step %one] {
-      %bounded_slot = index.assume %slot [range(%slot, 0, 7), lt(%slot, %history_count)] : index
-      %position = index.add %active, %bounded_slot : index
-      %old = index.cmp ult, %position, %history_count : index
-      %value = scf.if %old -> (f32) {
+    scf.if %publish {
+      %history_count = index.sub %taps, %one : index
+      scf.for %slot = [%zero to %history_count step %one] {
+        %bounded_slot = index.assume %slot [range(%slot, 0, 7), lt(%slot, %history_count)] : index
+        %position = index.add %active, %bounded_slot : index
+        %old = index.cmp ult, %position, %history_count : index
+        %value = scf.if %old -> (f32) {
+          %base = index.mul %channel, %history_count : index
+          %index0 = index.add %base, %position : index
+          %index = index.assume %index0 [lt(%index0, %history_elements)] : index
+          %v = view.load %history[%index] : view<[%history_elements]xf32> -> f32
+          scf.yield %v : f32
+        } else {
+          %source_row0 = index.sub %position, %history_count : index
+          %source_row = index.assume %source_row0 [range(%source_row0, 0, 511), lt(%source_row0, %capacity)] : index
+          %source_channel = index.add %conv_base, %channel : index
+          %v = view.load %input[%source_row, %source_channel] : view<[%capacity]x[%input_width]xf32> -> f32
+          scf.yield %v : f32
+        }
         %base = index.mul %channel, %history_count : index
-        %index0 = index.add %base, %position : index
+        %index0 = index.add %base, %bounded_slot : index
         %index = index.assume %index0 [lt(%index0, %history_elements)] : index
-        %v = view.load %history[%index] : view<[%history_elements]xf32> -> f32
-        scf.yield %v : f32
-      } else {
-        %source_row0 = index.sub %position, %history_count : index
-        %source_row = index.assume %source_row0 [range(%source_row0, 0, 511), lt(%source_row0, %capacity)] : index
-        %source_channel = index.add %conv_base, %channel : index
-        %v = view.load %input[%source_row, %source_channel] : view<[%capacity]x[%input_width]xf32> -> f32
-        scf.yield %v : f32
+        view.store %value, %history[%index] : f32, view<[%history_elements]xf32>
       }
-      %base = index.mul %channel, %history_count : index
-      %index0 = index.add %base, %bounded_slot : index
-      %index = index.assume %index0 [lt(%index0, %history_elements)] : index
-      view.store %value, %history[%index] : f32, view<[%history_elements]xf32>
     }
   }
+  func.return
+}
+
+kernel.def @nemotron.mamba_convolution(%capacity: index, %width: index, %taps: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 64 : index
+  %pad = index.constant 63 : index
+  %rounded = index.add %width, %pad : index
+  %groups = index.div %rounded, %threads : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%capacity_arg: index, %width_arg: index, %taps_arg: index, %history_origin: offset, %count: buffer, %projected: buffer, %weight: buffer, %bias: buffer, %state: buffer, %output: buffer) {
+  %zero = index.constant 0 : index
+  %publish = scalar.constant true : i1
+  func.call @nemotron.mamba_convolution_tile(%capacity_arg, %width_arg, %taps_arg, %history_origin, %count, %projected, %weight, %bias, %state, %output, %zero, %capacity_arg, %publish) : (index, index, index, offset, buffer, buffer, buffer, buffer, buffer, buffer, index, index, i1)
   kernel.return
 }
 
-kernel.def @nemotron.mamba_scan(%capacity: index, %inner: index, %state_width: index) {
-  %one = index.constant 1 : index
-  // A lane carries eight contiguous state elements in registers.
-  %threads = index.constant 32 : index
-  kernel.launch.config workgroups(%inner, %one, %one) workgroup_size(%threads, %one, %one) : index
-} launch(%capacity_arg: index, %inner_arg: index, %state_width_arg: index, %state_origin: offset, %count: buffer, %projected: buffer, %convolved: buffer, %decay_weight: buffer, %skip_weight: buffer, %dt_bias: buffer, %state: buffer, %output: buffer) {
+template.decl @llm.platform.recurrent.mamba_convolution(%rows: index, %width: index, %taps: index, %weight_elements: index, %history_origin: offset, %count: buffer, %projected: buffer, %weight: view<[%weight_elements]xf32>, %bias: view<[%width]xf32>, %state: buffer, %output: buffer)
+
+template.def<@llm.platform.recurrent.mamba_convolution> @nemotron.mamba_convolution_default(%rows: index, %width: index, %taps: index, %weight_elements: index, %history_origin: offset, %count: buffer, %projected: buffer, %weight: view<[%weight_elements]xf32>, %bias: view<[%width]xf32>, %state: buffer, %output: buffer) {
+  kernel.launch @nemotron.mamba_convolution[%rows, %width, %taps](%rows, %width, %taps, %history_origin, %count, %projected, %weight, %bias, %state, %output) : [index, index, index](index, index, index, offset, buffer, buffer, view<[%weight_elements]xf32>, view<[%width]xf32>, buffer, buffer)
+  template.return
+}
+
+func.def public inline @nemotron.mamba_scan_body(%capacity_arg: index, %inner_arg: index, %state_width_arg: index, %state_origin: offset, %count: buffer, %projected: buffer, %convolved: buffer, %decay_weight: buffer, %skip_weight: buffer, %dt_bias: buffer, %state: buffer, %output: buffer, %channel0: index, %lane: index, %subgroups: i1) {
   %zero = index.constant 0 : index
   %zero_offset = index.constant 0 : offset
   %one = index.constant 1 : index
   %capacity = index.assume %capacity_arg [range(%capacity_arg, 1, 512)] : index
   %inner = index.assume %inner_arg [range(%inner_arg, 1024, 8192), multiple_of(%inner_arg, 128)] : index
   %state_width = index.assume %state_width_arg [range(%state_width_arg, 16, 256), multiple_of(%state_width_arg, 16)] : index
-  %channel0 = kernel.workgroup.id<x> : index
   %channel = index.assume %channel0 [lt(%channel0, %inner)] : index
-  %lane = kernel.workitem.id<x> : index
   %eight = index.constant 8 : index
   %d0 = index.mul %lane, %eight : index
   %last = index.sub %state_width, %eight : index
@@ -208,7 +218,8 @@ kernel.def @nemotron.mamba_scan(%capacity: index, %inner: index, %state_width: i
       %decay_packet = vector.splat %decay : vector<8xf32>
       %input_scale = vector.mulf %dt_packet, %bv : vector<8xf32>
       %input_value = vector.mulf %input_scale, %x_packet : vector<8xf32>
-      %next_value = vector.fmaf %prior, %decay_packet, %input_value : vector<8xf32>
+      %decayed = vector.mulf %prior, %decay_packet : vector<8xf32>
+      %next_value = vector.addf %decayed, %input_value : vector<8xf32>
       %cv = vector.load %conv[%bounded_row, %c_index] : view<[%capacity]x[%conv_width]xf32> -> vector<8xf32>
       %products = vector.mulf %cv, %next_value : vector<8xf32>
       %part_value = vector.reduce<addf> %products, %zero_f : vector<8xf32>, f32
@@ -216,9 +227,16 @@ kernel.def @nemotron.mamba_scan(%capacity: index, %inner: index, %state_width: i
     } else {
       scf.yield %empty, %zero_f : vector<8xf32>, f32
     }
-    %sum = kernel.workgroup.reduce<addf> %part : f32
+    %sum = scf.if %subgroups -> (f32) {
+      %reduced = kernel.subgroup.reduce<addf> %part : f32
+      scf.yield %reduced : f32
+    } else {
+      %reduced = kernel.workgroup.reduce<addf> %part : f32
+      scf.yield %reduced : f32
+    }
     scf.if %first {
-      %with_skip = scalar.fmaf %dv, %x, %sum : f32
+      %skipped = scalar.mulf %dv, %x : f32
+      %with_skip = scalar.addf %skipped, %sum : f32
       %z = view.load %projected_view[%bounded_row, %channel] : view<[%capacity]x[%input_width]xf32> -> f32
       %gate = scalar.siluf<afn> %z : f32
       %gated = scalar.mulf %with_skip, %gate : f32
@@ -230,7 +248,27 @@ kernel.def @nemotron.mamba_scan(%capacity: index, %inner: index, %state_width: i
     %d = index.assume %d0 [le(%d0, %last), multiple_of(%d0, 8)] : index
     vector.store %final, %state_view[%channel, %d] : vector<8xf32>, view<[%inner]x[%state_width]xf32>
   }
+  func.return
+}
+
+kernel.def @nemotron.mamba_scan(%capacity: index, %inner: index, %state_width: index) {
+  %one = index.constant 1 : index
+  // A lane carries eight contiguous state elements in registers.
+  %threads = index.constant 32 : index
+  kernel.launch.config workgroups(%inner, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%capacity_arg: index, %inner_arg: index, %state_width_arg: index, %state_origin: offset, %count: buffer, %projected: buffer, %convolved: buffer, %decay_weight: buffer, %skip_weight: buffer, %dt_bias: buffer, %state: buffer, %output: buffer) {
+  %channel0 = kernel.workgroup.id<x> : index
+  %lane = kernel.workitem.id<x> : index
+  %subgroups = scalar.constant false : i1
+  func.call @nemotron.mamba_scan_body(%capacity_arg, %inner_arg, %state_width_arg, %state_origin, %count, %projected, %convolved, %decay_weight, %skip_weight, %dt_bias, %state, %output, %channel0, %lane, %subgroups) : (index, index, index, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, index, index, i1)
   kernel.return
+}
+
+template.decl @llm.platform.recurrent.mamba_scan(%capacity: index, %inner: index, %state_width: index, %heads: index, %state_origin: offset, %count: buffer, %projected: buffer, %convolved: buffer, %decay_weight: view<[%heads]xf32>, %skip_weight: view<[%heads]xf32>, %dt_bias: view<[%heads]xf32>, %state: buffer, %output: buffer)
+
+template.def<@llm.platform.recurrent.mamba_scan> @nemotron.mamba_scan_default(%capacity: index, %inner: index, %state_width: index, %heads: index, %state_origin: offset, %count: buffer, %projected: buffer, %convolved: buffer, %decay_weight: view<[%heads]xf32>, %skip_weight: view<[%heads]xf32>, %dt_bias: view<[%heads]xf32>, %state: buffer, %output: buffer) {
+  kernel.launch @nemotron.mamba_scan[%capacity, %inner, %state_width](%capacity, %inner, %state_width, %state_origin, %count, %projected, %convolved, %decay_weight, %skip_weight, %dt_bias, %state, %output) : [index, index, index](index, index, index, offset, buffer, buffer, buffer, view<[%heads]xf32>, view<[%heads]xf32>, view<[%heads]xf32>, buffer, buffer)
+  template.return
 }
 
 command.def @nemotron.mamba(%layer: index, %ordinal: index, %rows: index) launch(%parameters: buffer, %normalized: buffer, %residual: buffer, %count: buffer, %cache: buffer) where [range(%rows, 1, 512)] {
@@ -280,8 +318,8 @@ command.def @nemotron.mamba(%layer: index, %ordinal: index, %rows: index) launch
   %output_bytes = index.scale %output_elements, %word : index, offset -> offset
   %output = buffer.alloca<global> align(256) %output_bytes : buffer
   template.apply<@llm.projection.matrix>(%rows, %hidden, %input_width, %it, %ib, %count, %normalized, %in_weight, %projected) : (index, index, index, index, index, buffer, buffer, view<[%ib]xi8>, buffer)
-  kernel.launch @nemotron.mamba_convolution[%rows, %conv_width, %taps](%rows, %conv_width, %taps, %history_origin, %count, %projected, %conv_weight, %conv_bias, %cache, %convolved) : [index, index, index](index, index, index, offset, buffer, buffer, view<[%conv_elements]xf32>, view<[%conv_width]xf32>, buffer, buffer)
-  kernel.launch @nemotron.mamba_scan[%rows, %inner, %state_width](%rows, %inner, %state_width, %state_origin, %count, %projected, %convolved, %decay, %skip, %dt_bias, %cache, %scanned) : [index, index, index](index, index, index, offset, buffer, buffer, buffer, view<[%heads]xf32>, view<[%heads]xf32>, view<[%heads]xf32>, buffer, buffer)
+  template.apply<@llm.platform.recurrent.mamba_convolution>(%rows, %conv_width, %taps, %conv_elements, %history_origin, %count, %projected, %conv_weight, %conv_bias, %cache, %convolved) : (index, index, index, index, offset, buffer, buffer, view<[%conv_elements]xf32>, view<[%conv_width]xf32>, buffer, buffer)
+  template.apply<@llm.platform.recurrent.mamba_scan>(%rows, %inner, %state_width, %heads, %state_origin, %count, %projected, %convolved, %decay, %skip, %dt_bias, %cache, %scanned) : (index, index, index, index, offset, buffer, buffer, buffer, view<[%heads]xf32>, view<[%heads]xf32>, view<[%heads]xf32>, buffer, buffer)
   %epsilon = config.get @loom_port.model.rms_epsilon : f32
   kernel.launch @llm.normalization.grouped_rmsnorm[%rows, %groups](%rows, %inner, %groups, %zero, %zero_offset, %epsilon, %no, %count, %scanned, %norm_weight, %normalized_state) : [index, index](index, index, index, index, offset, f32, i1, buffer, buffer, view<[%norm_elements]xf32>, buffer)
   template.apply<@llm.projection.matrix>(%rows, %inner, %hidden, %ot, %ob, %count, %normalized_state, %out_weight, %output) : (index, index, index, index, index, buffer, buffer, view<[%ob]xi8>, buffer)

@@ -67,7 +67,10 @@ loom_merge(
     output_format = "text",
 )
 
-exports_files(["hyperconnection.loom"])
+exports_files([
+    "hc_norm_pack.loom",
+    "hyperconnection.loom",
+])
 
 exports_files([
     "ple_hash.loom",

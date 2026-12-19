@@ -635,6 +635,60 @@ TEST_F(CompletionTest,
   EXPECT_NE(diagnostic.message.find("namespace target"), std::string::npos);
 }
 
+// The draft is replaced by a later USER, while the scratch text accepts
+// either a string or an array of content parts.
+constexpr std::string_view kDraftPrompt =
+    "{% set instruction = 'Edit:' %}{% set suffix = '\\nRevision:' %}"
+    "{% set ns = namespace(draft='', scratch='') %}"
+    "{% for row in messages %}{% set ns.scratch = '' %}"
+    "{% if row.content is string %}{% set ns.scratch = row.content %}"
+    "{% elif row.content is iterable %}{% for part in row.content %}"
+    "{% if part is mapping and part.type == 'text' %}"
+    "{% set ns.scratch = ns.scratch ~ part.text %}{% endif %}{% endfor %}"
+    "{% endif %}{% if row['role'] == 'user' %}"
+    "{% set ns.draft = ns.scratch %}{% endif %}{% endfor %}"
+    "{{ instruction ~ (ns.draft | trim) }}"
+    "{% if add_generation_prompt %}{{ suffix }}{% endif %}";
+
+TEST_F(CompletionTest, PromptOnlyRendererRetainsDraftAndDiscardsResponse) {
+  constexpr std::string_view request =
+      R"({"messages":[{"role":"user","content":"earlier draft"},)"
+      R"({"role":"assistant","content":"previous revision"},)"
+      R"({"role":"user","content":[{"type":"text","text":" two "},)"
+      R"({"type":"text","text":"parts "}]}]})";
+  for (const bool bytecode : {false, true}) {
+    SCOPED_TRACE(bytecode);
+    bytecode_ = bytecode;
+    ASSERT_NO_FATAL_FAILURE(PrepareLive(kDraftPrompt));
+    EXPECT_EQ(Render(request), "Edit:two parts\nRevision:");
+    ASSERT_NO_FATAL_FAILURE(
+        Prepare(kDraftPrompt, "generated revision", "", "", 0));
+    EXPECT_EQ(Render(request), "Edit:two parts");
+    EXPECT_EQ(Render(R"({"messages":[{"role":"user","content":" next "}]})"),
+              "Edit:next");
+  }
+}
+
+TEST(CompletionFactsTest, PromptOnlyProofRequiresAppendInvariance) {
+  const std::vector<std::pair<std::string_view, std::string_view>> mutations = {
+      {"row['role'] == 'user'", "row['role'] == 'assistant'"},
+      {"row['role'] == 'user'", "row['role'] == 'user' and loop.last"},
+      {"row.content is iterable", "row.content is not string"},
+      {"{{ suffix }}", "{{ ns.draft }}"},
+  };
+  for (const auto &[from, to] : mutations) {
+    SCOPED_TRACE(to);
+    std::string source(kDraftPrompt);
+    const auto at = source.find(from);
+    ASSERT_NE(at, std::string::npos);
+    source.replace(at, from.size(), to);
+    TextFormatAnalysis analysis;
+    Diagnostic diagnostic;
+    EXPECT_FALSE(
+        AnalyzeTextFormat(source, "draft.jinja", {}, &analysis, &diagnostic));
+  }
+}
+
 TEST_F(CompletionTest, RendersSameSourceForCompletionAndNextTurn) {
   Prepare(kPlain, "Hello");
   EXPECT_EQ(

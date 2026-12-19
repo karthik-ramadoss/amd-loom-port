@@ -442,6 +442,13 @@ CORE_CASES = (
 
 LOWBIT_WIDTH = 4096
 LOWBIT_COLUMNS = 4096
+
+
+def lowbit_shape(tag):
+    # Bonsai 1.7B attention query and output projection geometry.
+    return (2048, 2048) if tag == 41 else (LOWBIT_WIDTH, LOWBIT_COLUMNS)
+
+
 # GGML tag, format name, values per wire block, bytes per wire block.
 LOWBIT_FORMATS = (
     (10, "Q2_K", 256, 84),
@@ -455,6 +462,7 @@ LOWBIT_FORMATS = (
     (16, "IQ2_XXS", 256, 66),
     (29, "IQ1_M", 256, 56),
     (19, "IQ1_S", 256, 50),
+    (41, "Q1_0", 128, 18),
     (42, "Q2_0", 64, 18),
 )
 LOWBIT_CASES = tuple(
@@ -467,11 +475,12 @@ LOWBIT_CASES = tuple(
         "F32 activation -> canonical Q8 staging -> packed matvec -> output",
         codec=codec,
         rows=1,
-        flops=2 * LOWBIT_WIDTH * LOWBIT_COLUMNS,
-        bytes_touched=LOWBIT_WIDTH // block * stride * LOWBIT_COLUMNS,
+        flops=2 * k * n,
+        bytes_touched=k // block * stride * n,
         cache_displaced=True,
     )
     for tag, codec, block, stride in LOWBIT_FORMATS
+    for k, n in (lowbit_shape(tag),)
 )
 ROUTED_CASES = (
     *(

@@ -6,6 +6,19 @@ load("//build_tools:loom_testing.bzl", "AMD_GPU_HARDWARE_PROFILE")
 
 package(default_visibility = ["//visibility:public"])
 
+genrule(
+    name = "shortconv7_panel_checks",
+    testonly = True,
+    srcs = [
+        "shortconv7_panel_fixtures.py",
+        "//lib/programs/projection/testing/matrix:canonical_fixtures.py",
+        "//lib/programs/projection/testing/matrix:preparation_subjects_fixtures.py",
+        "//lib/programs/projection/testing:fixture_config.py",
+    ],
+    outs = ["shortconv7_panel_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location shortconv7_panel_fixtures.py) $(location //lib/programs/projection/testing/matrix:preparation_subjects_fixtures.py) $@",
+)
+
 [loom_merge(
     name = "provider_" + format,
     testonly = True,
@@ -23,6 +36,7 @@ package(default_visibility = ["//visibility:public"])
 [loom_test(
     name = "shortconv_" + format + "_test",
     srcs = [
+        ":shortconv7_panel_checks",
         "checks.loom",
         ":provider_" + format,
     ],
@@ -48,8 +62,8 @@ package(default_visibility = ["//visibility:public"])
     "bc",
 ]]
 
-genrule(
-    name = "shortconv3_width_checks",
+[genrule(
+    name = "shortconv3_width_checks" + suffix,
     testonly = True,
     srcs = [
         "shortconv3_width_fixtures.py",
@@ -57,9 +71,21 @@ genrule(
         "//lib/programs/projection/testing/matrix:preparation_subjects_fixtures.py",
         "//lib/programs/projection/testing:fixture_config.py",
     ],
-    outs = ["shortconv3_width_checks.loom"],
-    cmd = "$(LOOM_PORT_PYTHON) $(location shortconv3_width_fixtures.py) $(location //lib/programs/projection/testing/matrix:preparation_subjects_fixtures.py) $@",
-)
+    outs = ["shortconv3_width_checks" + suffix + ".loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location shortconv3_width_fixtures.py) $(location //lib/programs/projection/testing/matrix:preparation_subjects_fixtures.py) $@" + flag,
+    visibility = visibility,
+) for suffix, flag, visibility in [
+    (
+        "",
+        "",
+        ["//visibility:private"],
+    ),
+    (
+        "_gfx11",
+        " --gfx11",
+        ["//lib/platforms/amdgpu/gfx11/recurrent:__pkg__"],
+    ),
+]]
 
 [loom_test(
     name = "shortconv3_" + format + "_test",

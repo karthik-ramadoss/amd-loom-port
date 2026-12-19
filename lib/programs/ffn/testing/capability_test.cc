@@ -130,6 +130,10 @@ std::vector<Input> Inputs() {
     v.down_tag = 14;
     result.push_back(v);
     if (enabled) {
+      v.name = "matrix_ffn_unit_f16_synthetic_width";
+      v.hidden = 3328;
+      v.ffn = 7168;
+      result.push_back(v);
       v.name = "matrix_ffn_unit_f16_bad_down_extent";
       v.bad_down_bytes = true;
       v.expected = false;

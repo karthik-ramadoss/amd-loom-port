@@ -209,21 +209,32 @@ bool DescribeJsonLike(TextToolFormat *tools,
                       const TextFormatAnalysis &analysis);
 bool DescribeNamedJson(TextToolFormat *tools,
                        const TextFormatAnalysis &analysis);
+bool DescribeNamedArguments(TextToolFormat *tools,
+                            const TextFormatAnalysis &analysis);
 bool DescribeFencedJson(TextToolFormat *tools,
                         const TextFormatAnalysis &analysis,
                         std::string_view assistant_header);
+
+// Guards whose source-proved length cap is zero when a request key is absent.
+using DefaultOutputLimits = std::map<size_t, std::string>;
+inline constexpr char kExtraValueFraming[] =
+    "value codec contains additional literal or capture framing";
+
+DefaultOutputLimits FindDefaultOutputLimits(const std::vector<Node> &nodes,
+                                            const TextFormatBindings &globals);
 
 class Analysis {
 public:
   Analysis(const SourceTemplate &source, const TextFormatBindings &globals,
            Diagnostic *diagnostic);
 
-  bool Run(TextFormatAnalysis *out);
+  bool Run(TextFormatAnalysis *out, DefaultOutputLimits default_limits = {});
 
   bool RunContinuation(const TextFormatAnalysis &formats,
                        TextUserContinuation *out);
 
 private:
+  std::optional<Node> PromptOnlyGeneration() const;
   bool FinalizeOutputDescriptions(TextFormatAnalysis *result);
 
   Expr DefaultGuard(const Expr &expression) const;
@@ -268,6 +279,8 @@ private:
                                 std::string_view message) const;
   bool ValidationScan(const Node &loop) const;
   bool PrivateValidationFields(const Node &loop) const;
+  void PartReferences(const Parts &parts, std::set<std::string> *out,
+                      std::vector<SourceRange> *evidence = nullptr) const;
   void OutputRoots(const std::vector<Node> &nodes, std::set<std::string> *out,
                    std::string_view message = {},
                    std::set<std::string> *literals = nullptr) const;
@@ -329,6 +342,14 @@ private:
   void JoinReasoningChoices(Parts *parts) const;
   std::vector<Path> FormatChoices(const std::vector<Path> &paths,
                                   bool preserve_validation = false);
+  Path InitialPath(Value generation) const;
+  bool DescribeBodyRoutes(std::vector<std::vector<Expr>> *routes,
+                          std::vector<TextFormatAlternative> *alternatives);
+  bool BuildFormatSelector(const std::vector<std::vector<Expr>> &routes,
+                           const std::vector<Node> &prelude,
+                           TextFormatAnalysis *result);
+  void BuildAdaptationSelector(std::set<std::string> adaptation_roots,
+                               TextFormatAnalysis *result);
   bool CheckLoopExits();
   bool Fail(size_t offset, std::string message);
   struct HistorySearch {
@@ -344,6 +365,7 @@ private:
   };
   bool IntegerIs(const Expr &expression, int value) const;
   bool BooleanIs(const Expr &expression, bool value) const;
+  bool UnwrapReverseSlice(Expr *sequence) const;
   bool LastIndex(const Expr &expression, Expr *sequence) const;
   Expr SearchFlag(const HistorySearch &search) const;
   bool HistoricalOrdinal(const Expr &expression, const Expr &sequence,
@@ -387,6 +409,19 @@ private:
                        std::vector<Expr> conditions = {},
                        SearchDependencies guard_dependencies = {});
   bool NonemptyNonTargetFirstRole(const Expr &guard, const Expr &sequence);
+  struct HistoryWrites {
+    std::map<std::string, std::vector<const Node *>> bindings;
+    std::map<const Node *, std::vector<Expr>> guards;
+  };
+  void GatherEarlierSearches(const std::vector<Node> &nodes,
+                             const Node &declaration, size_t index,
+                             HistoryWrites &write_index);
+  void GatherRequiredSearch(const std::vector<Node> &nodes,
+                            const Node &declaration, size_t index,
+                            HistoryWrites &write_index);
+  void GatherPairedSearches(const std::vector<Node> &nodes,
+                            const Node &declaration, size_t index,
+                            HistoryWrites &write_index);
   void GatherHistorySearches(const std::vector<Node> &nodes);
   struct CountDefinition {
     std::string ordinary;
@@ -634,6 +669,7 @@ private:
   bool continuation_mode_ = false;
   std::string user_ordinal_;
   std::map<std::string, std::optional<bool>> default_conditions_;
+  DefaultOutputLimits default_output_limits_;
   size_t current_statement_ = 0;
   size_t next_sequence_ = 0;
   std::vector<CountDefinition> count_definitions_;

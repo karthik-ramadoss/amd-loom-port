@@ -45,11 +45,15 @@ def series(count, salt):
     return [((i * 7 + i // 5 * 11 + salt) % 37 - 18) / 64 for i in range(count)]
 
 
-def attention(out, name, width, prefix, rows, count, base, paged, gated=False):
+def attention(
+    out, name, width, prefix, rows, count, base, paged, gated=False, capacity=None
+):
     heads = 2
-    capacity = 70 if paged else 8
-    physical_capacity = 128 if paged else capacity
-    blocks = [1, 0] if paged else [0]
+    if capacity is None:
+        capacity = 70 if paged else 8
+    pages = (capacity + 63) // 64
+    physical_capacity = pages * 64 if paged else capacity
+    blocks = list(reversed(range(pages))) if paged else [0]
 
     def physical(position):
         return blocks[position // 64] * 64 + position % 64 if paged else position
@@ -80,9 +84,11 @@ def attention(out, name, width, prefix, rows, count, base, paged, gated=False):
                 for i in range(base + row + 1)
             ]
             scores = [math.fsum(a * b for a, b in zip(q, k)) / 16 for k in keys]
-            weights = [math.exp(x - max(scores)) for x in scores]
+            peak = max(scores)
+            weights = [math.exp(x - peak) for x in scores]
+            denominator = math.fsum(weights)
             result.extend(
-                math.fsum(w * k[d] for w, k in zip(weights, keys)) / math.fsum(weights)
+                math.fsum(w * k[d] for w, k in zip(weights, keys)) / denominator
                 for d in range(prefix)
             )
 
@@ -92,7 +98,7 @@ def attention(out, name, width, prefix, rows, count, base, paged, gated=False):
         "map": pack("i", blocks),
         "query": pack("f", query),
         "key": pack("f", key),
-        "cache": pack("e", [91.0] * 8 + prior),
+        "cache": pack("e", [91.0] * 8 + prior + [91.0] * 8),
         "output": pack("f", [-91.0] * len(result)),
     }
     if gated:
@@ -119,7 +125,11 @@ def attention(out, name, width, prefix, rows, count, base, paged, gated=False):
     seed(
         out,
         name + ".expected",
-        {**before, "cache": pack("e", [91.0] * 8 + cache), "output": pack("f", result)},
+        {
+            **before,
+            "cache": pack("e", [91.0] * 8 + cache + [91.0] * 8),
+            "output": pack("f", result),
+        },
     )
     out.add(
         f"command.def @{name}.actual() launch("
@@ -159,7 +169,7 @@ def attention(out, name, width, prefix, rows, count, base, paged, gated=False):
             ("map", len(blocks), "i32", -7),
             ("query", len(query), "f32", "nan"),
             ("key", len(key), "f32", "nan"),
-            ("cache", (len(prior) + 8) // 2, "i32", -91),
+            ("cache", (len(prior) + 16) // 2, "i32", -91),
             ("output", len(result), "f32", "nan"),
         ]
         + (
@@ -196,6 +206,31 @@ def projection(out, name, width, outputs, tag, count, rows=2):
                             q[begin + i] | (q[begin + i + 32] << 4) for i in range(32)
                         )
                     weights.extend(v * d - 2 * minimum for v in q)
+                head.append(weights)
+                continue
+            if tag == 17:
+                # First two wire grids and even-parity sign entries.
+                grids = ((8,) * 8, (43,) + (8,) * 7)
+                signs = (0, 0x81)
+                for block in range(width // 256):
+                    d = (1 + (h + o + block) % 3) / 128
+                    words, scales = [], []
+                    for group in range(8):
+                        lo = (group + o + block) % 16
+                        hi = (lo + 7) % 16
+                        scales.append(lo | (hi << 4))
+                        for part in range(4):
+                            grid = (group + part + h) % 2
+                            sign = (part + o + block) % 2
+                            words.append(grid | (sign << 9))
+                            step = d * ((lo if part < 2 else hi) + 0.5) / 4
+                            weights.extend(
+                                (-code if signs[sign] & (1 << lane) else code) * step
+                                for lane, code in enumerate(grids[grid])
+                            )
+                    raw.extend(pack("e", [d]))
+                    raw.extend(pack("H", words))
+                    raw.extend(scales)
                 head.append(weights)
                 continue
             if tag == 20:
@@ -478,6 +513,37 @@ def main():
     out.add(
         "template.decl @llm.attention.latent_prefix(%rows:index,%heads:index,%width:index,%prefix:index,%capacity:index,%pool:index,%ko:offset,%co:offset,%mo:offset,%scale:f32,%control:buffer,%map:buffer,%query:buffer,%key:buffer,%cache:buffer,%output:buffer)"
     )
+    if len(sys.argv) == 5:
+        if sys.argv[-2] == "prefill":
+            for width, prefix in ((64, 32), (128, 64), (576, 512)):
+                attention(
+                    out,
+                    f"portable_mla_prefill_{width}",
+                    width,
+                    prefix,
+                    17,
+                    16,
+                    61,
+                    True,
+                    capacity=79,
+                )
+        elif sys.argv[-2] == "decode":
+            for visible in (64, 512, 2048, 8192):
+                attention(
+                    out,
+                    f"portable_mla_decode_{visible}",
+                    576,
+                    512,
+                    1,
+                    1,
+                    visible - 1,
+                    True,
+                    capacity=visible,
+                )
+        else:
+            raise ValueError(sys.argv[-2])
+        Path(sys.argv[-1]).write_text("".join(out.lines))
+        return
     out.add(
         "template.decl @llm.projection.per_head(%rows:index,%heads:index,%k:index,%n:index,%istride:index,%ostride:index,%tag:index,%bytes:index,%count:buffer,%input:buffer,%weight:view<[%bytes]xi8>,%output:buffer)"
     )
@@ -498,6 +564,7 @@ def main():
     projection(out, "mla_per_head_q4k", 256, 19, 12, 2)
     projection(out, "mla_per_head_f32", 64, 13, 0, 0)
     projection(out, "mla_per_head_f32_active", 64, 13, 0, 2)
+    projection(out, "mla_per_head_iq2_xs", 512, 13, 17, 1)
     projection(out, "mla_per_head_iq4_nl", 128, 13, 20, 2)
     for kernel in ("probability_topk_policy", "probability_topk_wide"):
         out.add(

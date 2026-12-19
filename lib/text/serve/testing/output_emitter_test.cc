@@ -1041,6 +1041,62 @@ TEST_P(OutputEmitterTest, DisjointTruncatedCallDoesNotPublish) {
   DisjointEnvelopeDialect(3);
 }
 
+TEST(ToolValueFramingTest, RoundTripsAndRejectsClipping) {
+  const auto source = FramedToolValuesFixture();
+  for (const auto &[wire, arguments, options] :
+       std::vector<std::tuple<std::string, std::string, std::string>>{
+           {"<tool_call>\n<function=lookup>\n<parameter=x>\n世界 <literal>\n"
+            "</parameter>\n</function>\n</tool_call>",
+            R"({"x":"世界 <literal>"})", ""},
+           {R"(<tool_call>{"name":"lookup","arguments":{}}</tool_call>)", "{}",
+            R"(,"model_options":{"tool_call_format":"json"})"}}) {
+    SCOPED_TRACE(wire);
+    const std::string request =
+        R"({"messages":[{"role":"user","content":"Hi"},)"
+        R"({"role":"assistant","content":"A","tool_calls":[{"id":"call_1",)"
+        R"("type":"function","function":{"name":"lookup","arguments":)" +
+        JsonQuote(arguments) +
+        R"(}}]},)"
+        R"({"role":"user","content":"Again"}],"tools":[{"type":"function",)"
+        R"("function":{"name":"lookup","parameters":{"type":"object",)"
+        R"("properties":{"x":{"type":"string"}}}}}])" +
+        options + "}";
+    OutputFixture fixture;
+    std::string error;
+    ASSERT_TRUE(OutputProgram(source, wire, &fixture, &error)) << error;
+    ASSERT_TRUE(fixture.native_tools);
+    fixture.prompt_suffix = "<user>Hi</turn><assistant>A\n" + wire +
+                            "</turn><user>Again</turn><assistant>";
+    const auto expected =
+        R"({"content":"","reasoning":"","calls":[{"type":"function","function":{"name":"lookup","arguments":)" +
+        JsonQuote(arguments) + "}}]}";
+    for (bool bytecode : {false, true}) {
+      SCOPED_TRACE(bytecode);
+      const auto result = RunNativeOutput(fixture, request, bytecode, 1);
+      ASSERT_TRUE(result.has_value());
+      ASSERT_EQ(result->exit, 0) << result->error;
+      ExpectNativeReport(fixture, *result, expected);
+    }
+  }
+  OutputFixture fixture;
+  std::string error;
+  ASSERT_TRUE(OutputProgram(source, "", &fixture, &error)) << error;
+  for (
+      const auto *request : {
+          R"({"messages":[{"role":"user","content":"Hi"}],"model_options":{"clip_at":2}})",
+          R"({"messages":[{"role":"user","content":"Hi"}],"clip_at":2})",
+      }) {
+    for (bool bytecode : {false, true}) {
+      const auto rejected = RunNativeOutput(fixture, request, bytecode);
+      ASSERT_TRUE(rejected.has_value());
+      EXPECT_EQ(rejected->exit, 1);
+      EXPECT_TRUE(rejected->output.empty()) << rejected->output;
+      EXPECT_NE(rejected->error.find("clip_at"), std::string::npos)
+          << rejected->error;
+    }
+  }
+}
+
 TEST_P(OutputEmitterTest, JsonLikeValuesPreserveTypesAndRawBytes) {
   const auto root = (std::filesystem::path(Required("TEST_SRCDIR")) /
                      Required("TEST_WORKSPACE"))
@@ -1398,6 +1454,48 @@ func.def public @test.parse_fenced(%response: buffer) -> (buffer) {
        {"<call>function:unknown\n```json\n{}\n```</call>",
         "<call>function:lookup\n```json\n[]\n```</call>",
         "<call>function:lookup\n```json\n{\"x\":1,}\n```</call>"}) {
+    SCOPED_TRACE(wire);
+    std::string result = "unchanged";
+    EXPECT_FALSE(prepared->Render(wire, &result, &error));
+    EXPECT_EQ(result, "unchanged");
+  }
+}
+
+TEST_P(OutputEmitterTest, NamedArgumentsRequireEachCompleteObject) {
+  TextFormatAnalysis analysis;
+  auto &tools = analysis.alternatives.emplace_back().tools;
+  tools.kind = TextToolKind::NamedArguments;
+  tools.open = "[CALL]";
+  tools.name_boundary = "[PARAMS]";
+  GeneratedTemplate product;
+  Diagnostic diagnostic;
+  ASSERT_TRUE(EmitOutputParser("named-arguments.jinja", analysis, &product,
+                               &diagnostic))
+      << diagnostic.message;
+  product.entrypoint = "test.parse_named_arguments";
+  product.source += R"(
+func.def public @test.parse_named_arguments(%response: buffer) -> (buffer) {
+  %schemas = buffer.constant utf8("[{\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"parameters\":{\"type\":\"object\"}}}]") : buffer
+  %truncated = scalar.constant 0 : i64
+  %calls = func.call @parse_tools(%schemas, %response, %truncated) : (buffer, buffer, i64) -> (buffer)
+  func.return %calls : buffer
+}
+)";
+  const auto root = (std::filesystem::path(Required("TEST_SRCDIR")) /
+                     Required("TEST_WORKSPACE"))
+                        .string();
+  std::unique_ptr<PreparedTemplate> prepared;
+  std::string error;
+  ASSERT_TRUE(PreparedTemplate::Prepare(product, root, Required("TEST_TMPDIR"),
+                                        GetParam(), &prepared, &error))
+      << error;
+  Expect(
+      *prepared,
+      R"([CALL]lookup[PARAMS]{"x":{"b":"[CALL]"}}[CALL]lookup[PARAMS]{})",
+      R"([{"type":"function","function":{"name":"lookup","arguments":"{\"x\":{\"b\":\"[CALL]\"}}"}},{"type":"function","function":{"name":"lookup","arguments":"{}"}}])");
+  for (const auto *wire :
+       {"[CALL]lookup[PARAMS][]", "[CALL]unknown[PARAMS]{}",
+        "[CALL]lookup[PARAMS]{", "[CALL]lookup[PARAMS]{}junk"}) {
     SCOPED_TRACE(wire);
     std::string result = "unchanged";
     EXPECT_FALSE(prepared->Render(wire, &result, &error));

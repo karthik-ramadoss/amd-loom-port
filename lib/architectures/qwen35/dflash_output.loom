@@ -86,6 +86,13 @@ kernel.def target(@llm.platform.target.wave32) @loom_port.qwen.verify_pack(%rows
 
 template.decl @qwen38.rmsnorm_f32.row(%input_row_count: index, %input_row: index, %output_origin: offset, %epsilon: f32, %input: buffer, %weight: buffer, %output: buffer)
 
+template.decl @llm.platform.dflash.pack_verifier(%rows: index, %width: index, %epsilon: f32, %epoch: buffer, %input: buffer, %gamma: view<[%width]xf32>, %packed: buffer)
+
+template.def<@llm.platform.dflash.pack_verifier> @llm_dflash_pack_verifier(%rows: index, %width: index, %epsilon: f32, %epoch: buffer, %input: buffer, %gamma: view<[%width]xf32>, %packed: buffer) {
+  kernel.launch @loom_port.qwen.verify_pack[%rows](%epoch, %input, %gamma, %packed) : [index](buffer, buffer, view<[%width]xf32>, buffer)
+  template.return
+}
+
 command.def @loom_port.qwen.verify_head(%rows: index) launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %selected_ids: buffer) {
   %hidden = config.get @loom_port.model.hidden_size : index
   %vocab = config.get @loom_port.model.vocabulary_size : index
@@ -118,7 +125,8 @@ command.def @loom_port.qwen.verify_head(%rows: index) launch(%parameters: buffer
   %output_count_origin = index.constant 8 : offset
   %live = scalar.constant -1 : i32
   %tag = config.get @loom_port.model.output_tag : index
-  kernel.launch @loom_port.qwen.verify_pack[%rows](%epoch, %residual, %gamma, %q8) : [index](buffer, buffer, view<[%hidden]xf32>, buffer)
+  %epsilon = config.get @loom_port.model.rms_epsilon : f32
+  template.apply<@llm.platform.dflash.pack_verifier>(%rows, %hidden, %epsilon, %epoch, %residual, %gamma, %q8) : (index, index, f32, buffer, buffer, view<[%hidden]xf32>, buffer)
   template.apply<@llm.projection.project_packed>(%canonical, %tag, %rows, %rows, %hidden, %vocab, %bytes, %zero, %live, %output_count_origin, %epoch, %q8, %weight, %logits) : (index, index, index, index, index, index, index, index, i32, offset, buffer, buffer, view<[%bytes]xi8>, buffer)
   kernel.launch @qwen38_greedy_argmax_partial_rows_f32[%rows, %vocab](%rows, %vocab, %logits, %scores, %ids) : [index, index](index, index, buffer, buffer, buffer)
   kernel.launch @qwen38_greedy_argmax_reduce_rows_f32[%rows, %vocab](%rows, %vocab, %scores, %ids, %selected_ids) : [index, index](index, index, buffer, buffer, buffer)

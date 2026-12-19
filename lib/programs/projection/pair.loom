@@ -113,33 +113,3 @@ func.def public pure inline @llm.projection.q5_gated_m128_eligible(%rows: index,
   %eligible = scalar.andi %enabled_codec, %region : i1
   func.return %eligible : i1
 }
-
-kernel.decl @llm.platform.paired_projection.q5_gated_m128(%rows: index, %columns: index) launch(%rows_arg: index, %k: index, %n: index, %gelu: i1, %count: buffer, %input: buffer, %scales: buffer, %gate: buffer, %up: buffer, %output: buffer)
-
-template.decl @llm.projection.contract(%bytes: index, %expected: index, %rows: index, %row_limit: index, %width: index, %width_limit: index)
-
-template.decl @ggml.qk.row_bytes(%tag: index, %width: index) -> (offset)
-
-template.decl @llm.projection.q5_gated_m128(%rows: index, %k: index, %n: index, %gb: index, %ub: index, %gelu: i1, %count: buffer, %input: buffer, %gate: view<[%gb]xi8>, %up: view<[%ub]xi8>, %output: buffer)
-
-template.def<@llm.projection.q5_gated_m128> @llm_projection_q5_gated_m128(%rows: index, %k: index, %n: index, %gb: index, %ub: index, %gelu: i1, %count: buffer, %input: buffer, %gate: view<[%gb]xi8>, %up: view<[%ub]xi8>, %output: buffer) {
-  %q5 = index.constant 6 : index
-  %max_rows = index.constant 512 : index
-  %max_columns = index.constant 32768 : index
-  %row_bytes = template.apply<@ggml.qk.row_bytes>(%q5, %k) : (index, index) -> (offset)
-  %row_size = index.cast %row_bytes : offset to index
-  %expected = index.mul %row_size, %n : index
-  template.apply<@llm.projection.contract>(%gb, %expected, %rows, %max_rows, %n, %max_columns) : (index, index, index, index, index, index)
-  template.apply<@llm.projection.contract>(%ub, %expected, %rows, %max_rows, %n, %max_columns) : (index, index, index, index, index, index)
-  %origin = index.constant 0 : offset
-  %half = index.constant 2 : offset
-  %pair = index.constant 8 : offset
-  %elements = index.mul %rows, %k : index
-  %bytes = index.scale %elements, %half : index, offset -> offset
-  %scale_bytes = index.scale %rows, %pair : index, offset -> offset
-  %prepared = buffer.alloca<global> align(256) %bytes : buffer
-  %scales = buffer.alloca<global> align(256) %scale_bytes : buffer
-  kernel.launch @llm.projection.prepare_scaled_f16[%rows, %rows, %k](%rows, %rows, %k, %origin, %count, %input, %scales, %prepared) : [index, index, index](index, index, index, offset, buffer, buffer, buffer, buffer)
-  kernel.launch @llm.platform.paired_projection.q5_gated_m128[%rows, %n](%rows, %k, %n, %gelu, %count, %prepared, %scales, %gate, %up, %output) : [index, index](index, index, index, i1, buffer, buffer, buffer, view<[%gb]xi8>, view<[%ub]xi8>, buffer)
-  template.return
-}

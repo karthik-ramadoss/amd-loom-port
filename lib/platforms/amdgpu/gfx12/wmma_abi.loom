@@ -1,0 +1,11 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// RDNA4 wave32 WMMA uses eight F16 elements per lane for each input.
+// HRX lowers the shared LDS fragment loads and 16x16x16 MMA.
+template.decl @llm.portable.mma.f16_operand_elements() -> (index)
+
+template.def<@llm.portable.mma.f16_operand_elements> device priority(10) @llm_wmma_gfx12_f16_operand_elements() -> (index) {
+  %elements = index.constant 8 : index
+  template.return %elements : index
+}

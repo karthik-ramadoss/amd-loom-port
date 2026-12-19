@@ -38,6 +38,7 @@ loom_test(
         "mtp_input_checks.loom",
         "//lib/architectures/qwen4exp:recurrent_packet.loom",
         "//lib/kernels/epoch:recurrent_counts.loom",
+        "//lib/kernels/elementwise:portable_arithmetic.loom",
         "//lib/kernels/projection:bf16_q8.loom",
         "//lib/kernels/projection:q8_values.loom",
         "//lib/kernels/qwen:bf16_model_io.loom",

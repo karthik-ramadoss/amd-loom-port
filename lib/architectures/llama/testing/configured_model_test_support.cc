@@ -268,14 +268,23 @@ void ConfiguredLlamaModelTest::InspectPrepared(
     ++layer_sequence_calls;
     const auto args = application ? loom_template_apply_operands(op)
                                   : loom_template_call_operands(op);
-    ASSERT_EQ(args.count, 10u);
+    ASSERT_EQ(args.count, 12u);
     EXPECT_EQ(args.values[0], body->arg_ids[0]);
     EXPECT_EQ(Constant(view.module, args.values[2]), 0);
     EXPECT_EQ(Constant(view.module, args.values[3]), 12);
+    // The prepared flag and first-layer input come from the same embedding
+    // preparation call, before the original parameter and state bindings.
+    const auto *initial_input =
+        loom_value_def_op(loom_module_value(view.module, args.values[4]));
+    ASSERT_TRUE(initial_input && (loom_template_apply_isa(initial_input) ||
+                                  loom_template_call_isa(initial_input)));
+    ASSERT_EQ(initial_input->result_count, 2u);
+    EXPECT_EQ(args.values[4], loom_op_const_results(initial_input)[0]);
+    EXPECT_EQ(args.values[5], loom_op_const_results(initial_input)[1]);
     for (size_t i = 0; i < 5; ++i)
-      EXPECT_EQ(args.values[i + 4], body->arg_ids[i + 1]);
+      EXPECT_EQ(args.values[i + 6], body->arg_ids[i + 1]);
     const auto *count_alloc =
-        loom_value_def_op(loom_module_value(view.module, args.values[9]));
+        loom_value_def_op(loom_module_value(view.module, args.values[11]));
     ASSERT_TRUE(count_alloc && loom_buffer_alloca_isa(count_alloc));
     EXPECT_EQ(
         Constant(view.module, loom_buffer_alloca_byte_length(count_alloc)), 12);
@@ -568,7 +577,7 @@ void ConfiguredLlamaModelTest::Build(const model::ModelDescriptor &descriptor,
                                      BuildOptions build_options) {
   ConfigurationFacts facts;
   std::string error;
-  ASSERT_TRUE(DeriveConfiguration(descriptor, "immutable-gguf", {rows, 513},
+  ASSERT_TRUE(DeriveConfiguration(descriptor, "immutable-gguf", {rows, 576},
                                   &facts, &error))
       << error;
   Module built(nullptr, loomc_module_release);

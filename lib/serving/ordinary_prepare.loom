@@ -14,6 +14,8 @@ config.decl @loom_port.serving.cache_capacity : index
 
 config.decl @loom_port.serving.pool_capacity : index
 
+config.decl @loom_port.serving.max_pool_capacity : index
+
 config.decl @loom_port.serving.cache_base : offset
 
 config.decl @loom_port.serving.map_origin : offset
@@ -220,7 +222,8 @@ func.def public @prepare(%prefill: i64, %context: i64, %pool: i64, %rows: i64, %
   %capacity = index.cast %capacity_fact : index to i64
   %maximum_context_fact = config.get @loom_port.serving.cache_capacity : index
   %maximum_context = index.cast %maximum_context_fact : index to i64
-  %maximum_pool = scalar.constant 4194304 : i64
+  %maximum_pool_fact = config.get @loom_port.serving.max_pool_capacity : index
+  %maximum_pool = index.cast %maximum_pool_fact : index to i64
   %maximum_rows = scalar.constant 16 : i64
   %maximum_count = scalar.constant 2147483647 : i64
   %page_size = scalar.constant 64 : i64

@@ -6,10 +6,10 @@ owns model sequencing, temporary storage and preparation records.
 
 - [GGUF export](gguf-export.md) covers the public module and package builder,
   tokenizer and template selection, offline targets, and paired draft export.
-- [Benchmarking](benchmarking.md) describes the operation runner, exact
-  GGUF-header workloads, paired timings, and profiling.
-- [GPU implementation contracts](hardware-support.md) explain backend
-  requirements and how to qualify another device.
+- [Benchmarking](benchmarking.md) describes the zero-download hardware
+  onboarding ladder, exact GGUF-header workloads, paired timings, and profiling.
+- [Hardware implementation contracts](hardware-support.md) explain the AMDGPU
+  and portable SPIR-V backends and how to qualify another device.
 - [Component coverage](coverage.md) lists registered GGUF families, codecs,
   tokenizer profiles, numerical components, and qualification limits.
 - [Examples](examples.md) shows Loomcxx imports and the independent F32

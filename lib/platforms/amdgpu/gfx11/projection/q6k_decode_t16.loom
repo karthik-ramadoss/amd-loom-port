@@ -39,7 +39,7 @@ func.def inline @llm.platform.projection.q6_decode_store(%output: buffer, %token
   func.return
 }
 
-kernel.def target(@llm.platform.target.wave32) @llm.platform.projection.q6k_k9728_t16(%columns: index, %tokens: index) {
+kernel.def target(@llm.platform.target.wave32) @llm.platform.projection.q6k_decode_tile16(%columns: index, %tokens: index) {
   %one = index.constant 1 : index
   %threads = index.constant 320 : index
   %rows_per_group = index.constant 32 : index
@@ -49,22 +49,26 @@ kernel.def target(@llm.platform.target.wave32) @llm.platform.projection.q6k_k972
   %padded_tokens = index.add %tokens, %token_padding : index
   %token_groups = index.div %padded_tokens, %tokens_per_group : index
   kernel.launch.config workgroups(%token_groups, %column_groups, %one) workgroup_size(%threads, %one, %one) : index
-} launch(%columns_arg: index, %tokens_arg: index, %accumulate: i32, %packed: buffer, %weight: buffer, %output: buffer) {
+} launch(%columns_arg: index, %tokens_arg: index, %width_arg: index, %accumulate: i32, %packed: buffer, %weight: buffer, %output: buffer) {
   %columns = index.assume %columns_arg [range(%columns_arg, 2560, 262144), multiple_of(%columns_arg, 32)] : index
   %tokens = index.assume %tokens_arg [range(%tokens_arg, 1, 8192)] : index
   %zero_offset = index.constant 0 : offset
   %zero = index.constant 0 : index
   %one = index.constant 1 : index
-  %groups = index.constant 304 : index
-  %last_group = index.constant 303 : index
+  // Each of the 320 workitems owns one 32-value activation group.
+  %width = index.assume %width_arg [range(%width_arg, 256, 10240), multiple_of(%width_arg, 256)] : index
+  %group_width = index.constant 32 : index
+  %groups = index.div %width, %group_width : index
+  %last_group = index.sub %groups, %one : index
   %groups_per_block = index.constant 8 : index
   %rows_per_group = index.constant 32 : index
   %tokens_per_group = index.constant 16 : index
   %waves = index.constant 10 : index
   %threads = index.constant 320 : index
-  %row_bytes = index.constant 7980 : offset
-  %activation_bytes = index.constant 9728 : offset
   %block_bytes = index.constant 210 : offset
+  %blocks = index.div %groups, %groups_per_block : index
+  %row_bytes = index.scale %blocks, %block_bytes : index, offset -> offset
+  %activation_bytes = index.cast %width : index to offset
   %zero_f = scalar.constant 0.0 : f32
   %zero_codes = vector.splati 0 : vector<32xi8>
   %column_group = kernel.workgroup.id<y> : index
@@ -79,13 +83,13 @@ kernel.def target(@llm.platform.target.wave32) @llm.platform.projection.q6k_k972
   %token_base = index.mul %token_group, %tokens_per_group : index
   %valid_group = index.cmp ult, %thread, %groups : index
   %bounded_group = index.min %thread, %last_group : index
-  %group = index.assume %bounded_group [range(%bounded_group, 0, 303)] : index
+  %group = index.assume %bounded_group [range(%bounded_group, 0, 319), lt(%bounded_group, %groups)] : index
   %block = index.div %group, %groups_per_block : index
   %within = index.rem %group, %groups_per_block : index
   %block_offset = index.scale %block, %block_bytes : index, offset -> offset
   %meta_offset = index.scale %tokens, %activation_bytes : index, offset -> offset
-  %codes = buffer.view %packed[%zero_offset] : buffer -> view<[%tokens]x304x8xi32>
-  %metadata = buffer.view %packed[%meta_offset] : buffer -> view<[%tokens]x304x2xf32>
+  %codes = buffer.view %packed[%zero_offset] : buffer -> view<[%tokens]x[%groups]x8xi32>
+  %metadata = buffer.view %packed[%meta_offset] : buffer -> view<[%tokens]x[%groups]x2xf32>
   %partial_bytes = index.constant 20480 : offset
   %partials = buffer.alloca<workgroup> align(16) %partial_bytes : buffer
   %partial = buffer.view %partials[%zero_offset] : buffer -> view<10x32x16xf32>
@@ -106,9 +110,9 @@ kernel.def target(@llm.platform.target.wave32) @llm.platform.projection.q6k_k972
       %use = scalar.andi %token_live, %valid_group : i1
       %value = scf.if %use -> (f32) {
         %token = index.assume %token_value [lt(%token_value, %tokens)] : index
-        %words = vector.load %codes[%token, %group, %zero] : view<[%tokens]x304x8xi32> -> vector<8xi32>
+        %words = vector.load %codes[%token, %group, %zero] : view<[%tokens]x[%groups]x8xi32> -> vector<8xi32>
         %activation = vector.bitcast %words : vector<8xi32> to vector<32xi8>
-        %meta = vector.load %metadata[%token, %group, %zero] : view<[%tokens]x304x2xf32> -> vector<2xf32>
+        %meta = vector.load %metadata[%token, %group, %zero] : view<[%tokens]x[%groups]x2xf32> -> vector<2xf32>
         %activation_scale = vector.extract %meta[0] : vector<2xf32> -> f32
         %dot = func.call @llm.platform.projection.q6_decode_dot(%weight_codes, %activation, %low_scale, %high_scale, %activation_scale) : (vector<32xi8>, vector<32xi8>, f32, f32, f32) -> (f32)
         scf.yield %dot : f32

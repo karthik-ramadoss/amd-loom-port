@@ -34,33 +34,15 @@ func.decl pure @ggml.q8_1_x4.groups_per_row(%width: index) -> (index)
 
 template.decl @llm.platform.projection.q8_integer_m256_eligible(%rows: index, %k: index, %n: index, %tag: index) -> (i1)
 
-kernel.decl @llm.platform.q5_integer_m256_swiglu(%rows: index, %k: index, %n: index) launch(%rows_arg: index, %k_arg: index, %n_arg: index, %packed: buffer, %gate: buffer, %up: buffer, %output: buffer)
-
-kernel.decl @llm.platform.iq4_xs_integer_m256_swiglu(%rows: index, %k: index, %n: index) launch(%rows_arg: index, %k_arg: index, %n_arg: index, %packed: buffer, %gate: buffer, %up: buffer, %output: buffer)
-
 template.decl @llm.projection.prepare_matrix_scaled_f16(%rows: index, %padded: index, %width: index, %count: buffer, %input: buffer, %scales: buffer, %output: buffer)
 
 kernel.decl @llm.projection.prepare_scaled_f16(%capacity$44: index, %padded_capacity$45: index, %input_width$46: index) launch(%capacity$47: index, %padded_capacity$48: index, %input_width$49: index, %count_origin: offset, %count: buffer, %input: buffer, %scales: buffer, %output: buffer)
 
 kernel.decl @llm.projection.prepare_f32_prefix(%capacity$55: index, %input_width$56: index) launch(%capacity$57: index, %input_width$58: index, %count: buffer, %input: buffer, %output: buffer)
 
-kernel.decl @llm.platform.q4k_scaled_f16_swiglu(%rows$84: index, %input_width$85: index, %output_width$86: index) launch(%rows$87: index, %input_width$88: index, %output_width$89: index, %count: buffer, %input: buffer, %scales: buffer, %gate: buffer, %up: buffer, %output: buffer)
-
 kernel.decl @llm.projection.active_swiglu(%rows$279: index, %width$280: index) launch(%rows$281: index, %width$282: index, %count: buffer, %gate: buffer, %up: buffer, %output: buffer)
 
 template.decl @llm.projection.scaled_f16_swiglu(%rows: index, %input_width: index, %output_width: index, %weight_bytes: index, %up_bytes: index, %count: buffer, %input_f16: buffer, %row_scale: buffer, %gate_weight: view<[%weight_bytes]xi8>, %up_weight: view<[%up_bytes]xi8>, %output_f32: buffer)
-
-template.def<@llm.projection.scaled_f16_swiglu> @llm_projection_scaled_f16_swiglu(%rows: index, %input_width: index, %output_width: index, %weight_bytes: index, %up_bytes: index, %count: buffer, %input_f16: buffer, %row_scale: buffer, %gate_weight: view<[%weight_bytes]xi8>, %up_weight: view<[%up_bytes]xi8>, %output_f32: buffer) {
-  %block = index.constant 256 : index
-  %block_bytes = index.constant 144 : index
-  %blocks = index.div %input_width, %block : index
-  %row_bytes = index.mul %blocks, %block_bytes : index
-  %bytes = index.mul %output_width, %row_bytes : index
-  template.apply<@llm.projection.scaled_contract>(%rows, %input_width, %output_width, %weight_bytes, %bytes) : (index, index, index, index, index)
-  template.apply<@llm.projection.scaled_contract>(%rows, %input_width, %output_width, %up_bytes, %bytes) : (index, index, index, index, index)
-  kernel.launch @llm.platform.q4k_scaled_f16_swiglu[%rows, %input_width, %output_width](%rows, %input_width, %output_width, %count, %input_f16, %row_scale, %gate_weight, %up_weight, %output_f32) : [index, index, index](index, index, index, buffer, buffer, buffer, view<[%weight_bytes]xi8>, view<[%up_bytes]xi8>, buffer)
-  template.return
-}
 
 template.decl @llm.projection.gated_matrix(%capacity: index, %input_width: index, %output_width: index, %gate_tag: index, %up_tag: index, %gate_bytes: index, %up_bytes: index, %count: buffer, %input: buffer, %gate_weight: view<[%gate_bytes]xi8>, %up_weight: view<[%up_bytes]xi8>, %output: buffer)
 
@@ -75,51 +57,6 @@ template.decl @llm.platform.projection.launch_m256_f16_pair(%kind: index, %launc
 template.decl @llm.projection.prepare_canonical_prefix_rows(%capacity: index, %launch_rows: index, %input_width: index, %count: buffer, %input: buffer, %packed: buffer)
 
 template.decl @llm.projection.integer_m256_swiglu(%capacity: index, %input_width: index, %output_width: index, %tag: index, %gate_bytes: index, %up_bytes: index, %count: buffer, %input: buffer, %gate_weight: view<[%gate_bytes]xi8>, %up_weight: view<[%up_bytes]xi8>, %output: buffer)
-
-template.def<@llm.projection.integer_m256_swiglu> @llm_projection_integer_m256_swiglu(%capacity: index, %input_width: index, %output_width: index, %tag: index, %gate_bytes: index, %up_bytes: index, %count: buffer, %input: buffer, %gate_weight: view<[%gate_bytes]xi8>, %up_weight: view<[%up_bytes]xi8>, %output: buffer) where [range(%capacity, 256, 512), multiple_of(%capacity, 256), range(%input_width, 1024, 32768), multiple_of(%input_width, 256), range(%output_width, 1024, 32768), multiple_of(%output_width, 128)] {
-  %row_bytes = template.apply<@ggml.qk.row_bytes>(%tag, %input_width) : (index, index) -> (offset)
-  %row_size = index.cast %row_bytes : offset to index
-  %expected = index.mul %output_width, %row_size : index
-  %rows_limit = index.constant 512 : index
-  %width_limit = index.constant 32768 : index
-  template.apply<@llm.projection.contract>(%gate_bytes, %expected, %capacity, %rows_limit, %output_width, %width_limit) : (index, index, index, index, index, index)
-  template.apply<@llm.projection.contract>(%up_bytes, %expected, %capacity, %rows_limit, %output_width, %width_limit) : (index, index, index, index, index, index)
-  %f16_shape = func.call pure @llm.platform.projection.m256_f16_wide_shape(%capacity, %input_width, %output_width) : (index, index, index) -> (i1)
-  %enabled = template.apply<@llm.platform.projection.m256_enabled>() : () -> (i1)
-  %use_f16 = scalar.andi %f16_shape, %enabled : i1
-  %integer_rows = scf.if %use_f16 -> (index) {
-    %full_rows, %fallback_rows = func.call readonly @llm.platform.projection.full_count_rows(%capacity, %count) : (index, buffer) -> (index, index)
-    %origin = index.constant 0 : offset
-    %half_word = index.constant 2 : offset
-    %metadata_row = index.constant 8 : offset
-    %elements = index.mul %capacity, %input_width : index
-    %half_bytes = index.scale %elements, %half_word : index, offset -> offset
-    %scale_bytes = index.scale %capacity, %metadata_row : index, offset -> offset
-    %activation = buffer.alloca<global> align(256) %half_bytes : buffer
-    %scales = buffer.alloca<global> align(256) %scale_bytes : buffer
-    %f16_pair = index.constant 1 : index
-    kernel.launch @llm.projection.prepare_scaled_f16[%capacity, %full_rows, %input_width](%capacity, %capacity, %input_width, %origin, %count, %input, %scales, %activation) : [index, index, index](index, index, index, offset, buffer, buffer, buffer, buffer)
-    template.apply<@llm.platform.projection.launch_m256_f16_pair>(%f16_pair, %full_rows, %capacity, %input_width, %output_width, %tag, %tag, %gate_bytes, %up_bytes, %activation, %scales, %gate_weight, %up_weight, %output) : (index, index, index, index, index, index, index, index, index, buffer, buffer, view<[%gate_bytes]xi8>, view<[%up_bytes]xi8>, buffer)
-    scf.yield %fallback_rows : index
-  } else {
-    scf.yield %capacity : index
-  }
-  %groups_per_row = func.call pure @ggml.q8_1_x4.groups_per_row(%input_width) : (index) -> (index)
-  %groups = index.mul %capacity, %groups_per_row : index
-  %packet = index.constant 144 : offset
-  %packed_bytes = index.scale %groups, %packet : index, offset -> offset
-  %packed = buffer.alloca<global> align(256) %packed_bytes : buffer
-  template.apply<@llm.projection.prepare_canonical_prefix_rows>(%capacity, %integer_rows, %input_width, %count, %input, %packed) : (index, index, index, buffer, buffer, buffer)
-  %iq4_xs = index.constant 23 : index
-  %is_iq4_xs = index.cmp eq, %tag, %iq4_xs : index
-  scf.if %is_iq4_xs {
-    kernel.launch @llm.platform.iq4_xs_integer_m256_swiglu[%integer_rows, %input_width, %output_width](%capacity, %input_width, %output_width, %packed, %gate_weight, %up_weight, %output) : [index, index, index](index, index, index, buffer, view<[%gate_bytes]xi8>, view<[%up_bytes]xi8>, buffer)
-  } else {
-    kernel.launch @llm.platform.q5_integer_m256_swiglu[%integer_rows, %input_width, %output_width](%capacity, %input_width, %output_width, %packed, %gate_weight, %up_weight, %output) : [index, index, index](index, index, index, buffer, view<[%gate_bytes]xi8>, view<[%up_bytes]xi8>, buffer)
-  }
-  kernel.launch @llm.projection.prepare_f32_prefix[%integer_rows, %output_width](%capacity, %output_width, %count, %output, %output) : [index, index](index, index, buffer, buffer, buffer)
-  template.return
-}
 
 config.decl @ggml.linear_q1_0_q8_1_x4.token_capacity : index
 
@@ -169,6 +106,13 @@ func.decl pure @llm.projection.decode_fusion_operand(%width: index, %columns: in
 
 kernel.decl @llm.projection.decode_gate_up(%columns: index) launch(%width: index, %columns_arg: index, %gt: index, %ut: index, %count: buffer, %packed: buffer, %gw: buffer, %uw: buffer, %output: buffer)
 
+template.decl @llm.platform.projection.try_scaled_q4k_swiglu(%capacity: index, %input_width: index, %output_width: index, %gate_tag: index, %up_tag: index, %gate_bytes: index, %up_bytes: index, %count: buffer, %input: buffer, %gate_weight: view<[%gate_bytes]xi8>, %up_weight: view<[%up_bytes]xi8>, %output: buffer) -> (i1)
+
+template.def<@llm.platform.projection.try_scaled_q4k_swiglu> @llm_projection_try_scaled_q4k_swiglu_unavailable(%capacity: index, %input_width: index, %output_width: index, %gate_tag: index, %up_tag: index, %gate_bytes: index, %up_bytes: index, %count: buffer, %input: buffer, %gate_weight: view<[%gate_bytes]xi8>, %up_weight: view<[%up_bytes]xi8>, %output: buffer) -> (i1) {
+  %unavailable = scalar.constant false : i1
+  template.return %unavailable : i1
+}
+
 template.def<@llm.projection.gated_base> @llm_projection_gated_base(%capacity: index, %input_width: index, %output_width: index, %gate_tag: index, %up_tag: index, %gate_bytes: index, %up_bytes: index, %count: buffer, %input: buffer, %gate_weight: view<[%gate_bytes]xi8>, %up_weight: view<[%up_bytes]xi8>, %output: buffer) where [range(%capacity, 1, 512)] {
   %q4 = index.constant 12 : index
   %gate_q4 = index.cmp eq, %gate_tag, %q4 : index
@@ -211,17 +155,20 @@ template.def<@llm.projection.gated_base> @llm_projection_gated_base(%capacity: i
         kernel.launch @llm.projection.active_swiglu[%capacity, %output_width](%capacity, %output_width, %count, %gate, %up, %output) : [index, index](index, index, buffer, buffer, buffer, buffer)
       }
     } else {
-      %origin = index.constant 0 : offset
-      %padded = func.call pure @llm.projection.matrix_output_rows(%capacity) : (index) -> (index)
-      %two = index.constant 2 : offset
-      %eight = index.constant 8 : offset
-      %elements = index.mul %padded, %input_width : index
-      %half_bytes = index.scale %elements, %two : index, offset -> offset
-      %scale_bytes = index.scale %padded, %eight : index, offset -> offset
-      %prepared = buffer.alloca<global> align(256) %half_bytes : buffer
-      %scales = buffer.alloca<global> align(256) %scale_bytes : buffer
-      kernel.launch @llm.projection.prepare_scaled_f16[%capacity, %padded, %input_width](%capacity, %padded, %input_width, %origin, %count, %input, %scales, %prepared) : [index, index, index](index, index, index, offset, buffer, buffer, buffer, buffer)
-      template.apply<@llm.projection.scaled_f16_swiglu>(%padded, %input_width, %output_width, %gate_bytes, %up_bytes, %count, %prepared, %scales, %gate_weight, %up_weight, %output) : (index, index, index, index, index, buffer, buffer, buffer, view<[%gate_bytes]xi8>, view<[%up_bytes]xi8>, buffer)
+      %handled = template.apply<@llm.platform.projection.try_scaled_q4k_swiglu>(%capacity, %input_width, %output_width, %gate_tag, %up_tag, %gate_bytes, %up_bytes, %count, %input, %gate_weight, %up_weight, %output) : (index, index, index, index, index, index, index, buffer, buffer, view<[%gate_bytes]xi8>, view<[%up_bytes]xi8>, buffer) -> (i1)
+      %no = scalar.constant false : i1
+      %fallback = scalar.cmpi eq, %handled, %no : i1
+      scf.if %fallback {
+        %physical_rows = func.call pure @llm.projection.matrix_output_rows(%capacity) : (index) -> (index)
+        %word = index.constant 4 : offset
+        %elements = index.mul %physical_rows, %output_width : index
+        %bytes = index.scale %elements, %word : index, offset -> offset
+        %gate = buffer.alloca<global> align(256) %bytes : buffer
+        %up = buffer.alloca<global> align(256) %bytes : buffer
+        template.apply<@llm.projection.matrix_fallback>(%capacity, %input_width, %output_width, %gate_tag, %gate_bytes, %count, %input, %gate_weight, %gate) : (index, index, index, index, index, buffer, buffer, view<[%gate_bytes]xi8>, buffer)
+        template.apply<@llm.projection.matrix_fallback>(%capacity, %input_width, %output_width, %up_tag, %up_bytes, %count, %input, %up_weight, %up) : (index, index, index, index, index, buffer, buffer, view<[%up_bytes]xi8>, buffer)
+        kernel.launch @llm.projection.active_swiglu[%capacity, %output_width](%capacity, %output_width, %count, %gate, %up, %output) : [index, index](index, index, buffer, buffer, buffer, buffer)
+      }
     }
   } else {
     %shape = func.call pure @llm.projection.decode_fusion_shape(%capacity, %input_width) : (index, index) -> (i1)
@@ -339,6 +286,13 @@ template.def<@llm.projection.gated_dense> @llm_projection_gated_dense(%arithmeti
   template.return
 }
 
+template.decl @llm.platform.projection.gated_dense_alternate(%allowed: i1, %capacity: index, %input_width: index, %output_width: index, %gate_tag: index, %up_tag: index, %gate_bytes: index, %up_bytes: index, %count: buffer, %input: buffer, %gate_weight: view<[%gate_bytes]xi8>, %up_weight: view<[%up_bytes]xi8>, %output: buffer)
+
+template.def<@llm.platform.projection.gated_dense_alternate> @llm_projection_gated_dense_alternate(%allowed: i1, %capacity: index, %input_width: index, %output_width: index, %gate_tag: index, %up_tag: index, %gate_bytes: index, %up_bytes: index, %count: buffer, %input: buffer, %gate_weight: view<[%gate_bytes]xi8>, %up_weight: view<[%up_bytes]xi8>, %output: buffer) {
+  template.apply<@llm.projection.gated_base>(%capacity, %input_width, %output_width, %gate_tag, %up_tag, %gate_bytes, %up_bytes, %count, %input, %gate_weight, %up_weight, %output) : (index, index, index, index, index, index, index, buffer, buffer, view<[%gate_bytes]xi8>, view<[%up_bytes]xi8>, buffer)
+  template.return
+}
+
 template.def<@llm.projection.gated_dense_input> @llm_projection_gated_dense_input(%prepared: i1, %arithmetic: index, %capacity: index, %input_width: index, %output_width: index, %gate_tag: index, %up_tag: index, %gate_bytes: index, %up_bytes: index, %count: buffer, %input: buffer, %gate_weight: view<[%gate_bytes]xi8>, %up_weight: view<[%up_bytes]xi8>, %output: buffer) where [range(%arithmetic, 0, 1), range(%capacity, 1, 512)] {
   %one = index.constant 1 : index
   %allowed = index.cmp eq, %arithmetic, %one : index
@@ -354,33 +308,7 @@ template.def<@llm.projection.gated_dense_input> @llm_projection_gated_dense_inpu
     %clear = scalar.cmpi eq, %both_q4, %swiglu : i1
     template.apply<@llm.platform.projection.split_q8_gate_up_input>(%capacity, %input_width, %output_width, %gate_tag, %up_tag, %gate_bytes, %up_bytes, %raw_prefix, %swiglu, %clear, %count, %prepared, %input, %gate_weight, %up_weight, %output) : (index, index, index, index, index, index, index, index, i1, i1, buffer, i1, buffer, view<[%gate_bytes]xi8>, view<[%up_bytes]xi8>, buffer)
   } else {
-    %eligible = func.call pure @llm.projection.regular_pair_eligible(%capacity, %input_width, %output_width, %gate_tag, %up_tag) : (index, index, index, index, index) -> (i1)
-    %gate_integer = template.apply<@llm.platform.projection.q8_integer_m256_eligible>(%capacity, %input_width, %output_width, %gate_tag) : (index, index, index, index) -> (i1)
-    %up_integer = template.apply<@llm.platform.projection.q8_integer_m256_eligible>(%capacity, %input_width, %output_width, %up_tag) : (index, index, index, index) -> (i1)
-    %same = index.cmp eq, %gate_tag, %up_tag : index
-    %both_integer = scalar.andi %gate_integer, %up_integer : i1
-    %integer_shape = scalar.andi %same, %both_integer : i1
-    %q5 = index.constant 13 : index
-    %iq4_xs = index.constant 23 : index
-    %gate_q5 = index.cmp eq, %gate_tag, %q5 : index
-    %gate_iq4_xs = index.cmp eq, %gate_tag, %iq4_xs : index
-    %supported = scalar.ori %gate_q5, %gate_iq4_xs : i1
-    %minimum_output = index.constant 1024 : index
-    %wide_output = index.cmp uge, %output_width, %minimum_output : index
-    %integer_format = scalar.andi %integer_shape, %supported : i1
-    %integer_contract = scalar.andi %integer_format, %wide_output : i1
-    %integer_eligible = scalar.andi %integer_contract, %eligible : i1
-    %integer_pair = scalar.andi %integer_eligible, %allowed : i1
-    scf.if %integer_pair {
-      template.apply<@llm.projection.integer_m256_swiglu>(%capacity, %input_width, %output_width, %gate_tag, %gate_bytes, %up_bytes, %count, %input, %gate_weight, %up_weight, %output) : (index, index, index, index, index, index, buffer, buffer, view<[%gate_bytes]xi8>, view<[%up_bytes]xi8>, buffer)
-    } else {
-      %selected = scalar.andi %eligible, %allowed : i1
-      scf.if %selected {
-        template.apply<@llm.projection.regular_pair>(%capacity, %input_width, %output_width, %gate_tag, %up_tag, %gate_bytes, %up_bytes, %count, %input, %gate_weight, %up_weight, %output) : (index, index, index, index, index, index, index, buffer, buffer, view<[%gate_bytes]xi8>, view<[%up_bytes]xi8>, buffer)
-      } else {
-        template.apply<@llm.projection.gated_base>(%capacity, %input_width, %output_width, %gate_tag, %up_tag, %gate_bytes, %up_bytes, %count, %input, %gate_weight, %up_weight, %output) : (index, index, index, index, index, index, index, buffer, buffer, view<[%gate_bytes]xi8>, view<[%up_bytes]xi8>, buffer)
-      }
-    }
+    template.apply<@llm.platform.projection.gated_dense_alternate>(%allowed, %capacity, %input_width, %output_width, %gate_tag, %up_tag, %gate_bytes, %up_bytes, %count, %input, %gate_weight, %up_weight, %output) : (i1, index, index, index, index, index, index, index, buffer, buffer, view<[%gate_bytes]xi8>, view<[%up_bytes]xi8>, buffer)
   }
   template.return
 }

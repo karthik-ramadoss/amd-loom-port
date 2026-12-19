@@ -42,7 +42,8 @@ enum class TextToolKind {
   TaggedKeyValue,
   JsonLikeMapping,
   CallNotation,
-  FencedJson
+  FencedJson,
+  NamedArguments
 };
 enum class TextJsonArgumentWire { RawJson, Json };
 enum class TextCapture {
@@ -255,7 +256,14 @@ struct TextDecisionProgram {
 };
 
 struct TextFormatAnalysis {
+  // Request admission must exclude these options: their default preserves the
+  // complete value, while opting into clipping would make the wire lossy.
+  std::set<std::string> lossless_output_omissions;
+
   std::vector<TextFormatAlternative> alternatives;
+  // The source renders a prompt and its generation suffix, with no
+  // assistant response or terminal bytes added to completed history.
+  bool prompt_only = false;
   // Completion-only source provenance from this analyzer's existing resolved
   // assistant walk. Short-circuited/dead message-role paths contribute no
   // facts.

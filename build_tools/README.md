@@ -7,6 +7,32 @@ documented below and target `//:native`.
 published-pin qualification. Keep model inputs, mutable build state, generated
 packages, and validation evidence outside the checkout.
 
+## Prebuilt native tools
+
+From a clean source checkout, build once and export the resulting `bazel-bin`
+to a new directory outside the checkout and the private Bazel output base.
+Pass the flags used for the build so they are recorded in the manifest.
+
+```bash
+flags=(-c opt --features=-thin_lto)
+bazel --output_base="$BAZEL_OUTPUT_BASE" build "${flags[@]}" \
+  //:native //lib/loom_port:reflect_parameters \
+  @hrx_system//loom/src/loom/tools/{loom-link,loom-compile,loom-test,loom-benchmark}
+bin=$(bazel --output_base="$BAZEL_OUTPUT_BASE" info "${flags[@]}" bazel-bin)
+snapshot="$WS/toolchains/develop-bin/$(git rev-parse HEAD)"
+build_tools/export-prebuilt-tools.sh "$bin" "$snapshot" -- "${flags[@]}"
+```
+
+The snapshot contains read-only copies independent of Bazel, including the
+converter's asset bundle and `loom-model-inspect` when built. Use
+`--tools-dir "$snapshot"` or `LOOM_BENCH_TOOLS_DIR` with
+`python3 -m tools.bench.loom_bench` or `python3 -m tools.bench.model_bench`.
+The CLI option takes precedence over the environment. Explicit tool paths
+take precedence over the snapshot. A declared tool and its companion assets
+are checked on first use. Bazel still resolves fixture targets requested by
+the benchmark. Use a snapshot built with the HRX pin and backend capabilities
+needed by the fixtures.
+
 ## Formatting
 
 Before handoff or commit, install the pinned developer tools in a new external
@@ -160,6 +186,24 @@ and the standalone target inventory in `loom-port-tests.txt`.
 `//tools/loom-port/testing:synthetic_llama_test` generates a small GGUF locally,
 exports a model package and bytecode, checks reflected parameter bindings, and
 compiles VM control without a GPU.
+
+### SPIR-V and Vulkan builds
+
+Use `--config=spirv` to enable the HRX Vulkan HAL driver, SPIR-V compiler
+backend, and SPIR-V emission alongside the native AMDGPU and VM support.
+Use `--config=spirv-opt` for the same backend flags with opt builds and ThinLTO
+disabled. Linux CPU CI and `loom-bench --platform=spirv` use this optimized
+preset.
+
+```sh
+bazel --output_base=/tmp/loom-port-test/bazel test --config=spirv-opt \
+  --test_tag_filters=-gpu,-amdgpu,-manual //lib/platforms/portable/...
+```
+
+These tests compile and validate SPIR-V offline. For the Linux CPU CI inventory,
+pass `--config=spirv-opt` to `build_tools/test-loom-port.sh` with
+`--target_pattern_file=build_tools/loom-port-linux-cpu-tests.txt` and the same
+tag filter.
 
 ## TinyStories hardware smoke
 

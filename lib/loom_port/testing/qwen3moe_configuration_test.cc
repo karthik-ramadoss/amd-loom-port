@@ -325,7 +325,7 @@ TEST(Qwen3MoeReader, PreservesOrdinaryAttentionAndTrueExpertRanks) {
       EXPECT_EQ(m.layers[i].feed_forward_width, 5472u);
     }
     ASSERT_TRUE(
-        DeriveConfiguration(m, "fixture.gguf", {17, 513}, &facts, &error))
+        DeriveConfiguration(m, "fixture.gguf", {17, 576}, &facts, &error))
         << error;
     ExpectPreserved(catalog, facts);
     ExpectConfiguration(m, facts, q8 ? 8 : 14);

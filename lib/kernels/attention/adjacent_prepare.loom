@@ -50,17 +50,10 @@ func.def public inline @llama32_rotary_position(%token_capacity: index, %token: 
   func.return %valid, %position, %count : i1, index, i32
 }
 
-kernel.def target(@llm.platform.target.wave32) @llama32_rotary_query(%token_capacity0: index) {
-  %tokens = index.assume %token_capacity0 [range(%token_capacity0, 1, 512)] : index
-  %heads = config.get @loom_port.model.query_heads : index
-  %width = config.get @loom_port.model.head_size : index
-  %one = index.constant 1 : index
-  kernel.launch.config workgroups(%heads, %tokens, %one) workgroup_size(%width, %one, %one) : index
-} launch(%control_kind: index, %control_origin: offset, %token_begin: index, %control: buffer, %factors: buffer, %projection: buffer, %query: buffer) {
+func.def inline @llama32_rotary_query_head(%head: index, %control_kind: index, %control_origin: offset, %token_begin: index, %control: buffer, %factors: buffer, %projection: buffer, %query: buffer) {
   %logical_capacity = config.get @loom_port.attention.cache_capacity : index
   %tokens = kernel.workgroup.count<y> : index
   %token = kernel.workgroup.id<y> : index
-  %head = kernel.workgroup.id<x> : index
   %lane = kernel.workitem.id<x> : index
   %heads = config.get @loom_port.model.query_heads : index
   %valid, %position, %active_i32 = func.call @llama32_rotary_position(%tokens, %token, %logical_capacity, %token_begin, %control_kind, %control_origin, %control) : (index, index, index, index, index, offset, buffer) -> (i1, index, i32)
@@ -78,22 +71,27 @@ kernel.def target(@llm.platform.target.wave32) @llama32_rotary_query(%token_capa
     %projection_origin = index.scale %token_begin, %row_bytes : index, offset -> offset
     template.apply<@llm.rotary.query_row>(%head_width, %active, %heads, %active_token, %head, %lane, %position, %theta_scale, %projection_origin, %projection_origin, %factors, %projection, %query) : (index, index, index, index, index, index, index, f32, offset, offset, buffer, buffer, buffer)
   }
-  kernel.return
+  func.return
 }
 
-kernel.def target(@llm.platform.target.wave32) @llama32_publish_kv(%token_capacity0: index) {
+kernel.def target(@llm.platform.target.wave32) @llama32_rotary_query(%token_capacity0: index) {
   %tokens = index.assume %token_capacity0 [range(%token_capacity0, 1, 512)] : index
-  %heads = config.get @loom_port.model.kv_heads : index
+  %heads = config.get @loom_port.model.query_heads : index
   %width = config.get @loom_port.model.head_size : index
   %one = index.constant 1 : index
   kernel.launch.config workgroups(%heads, %tokens, %one) workgroup_size(%width, %one, %one) : index
-} launch(%layer0: index, %cache_base: offset, %control_kind: index, %control_origin: offset, %token_begin: index, %map_origin: offset, %control: buffer, %map: buffer, %factors: buffer, %key: buffer, %value: buffer, %cache: buffer) {
+} launch(%control_kind: index, %control_origin: offset, %token_begin: index, %control: buffer, %factors: buffer, %projection: buffer, %query: buffer) {
+  %head = kernel.workgroup.id<x> : index
+  func.call @llama32_rotary_query_head(%head, %control_kind, %control_origin, %token_begin, %control, %factors, %projection, %query) : (index, index, offset, index, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+func.def inline @llama32_publish_kv_head(%head: index, %layer0: index, %cache_base: offset, %control_kind: index, %control_origin: offset, %token_begin: index, %map_origin: offset, %control: buffer, %map: buffer, %factors: buffer, %key: buffer, %value: buffer, %cache: buffer) {
   %logical_capacity = config.get @loom_port.attention.cache_capacity : index
   %pool_capacity = config.get @loom_port.attention.pool_capacity : index
   %capacity = index.assume %logical_capacity [range(%logical_capacity, 1, 131072)] : index
   %tokens = kernel.workgroup.count<y> : index
   %token = kernel.workgroup.id<y> : index
-  %head = kernel.workgroup.id<x> : index
   %lane = kernel.workitem.id<x> : index
   %heads = config.get @loom_port.model.kv_heads : index
   %valid, %position, %active_i32 = func.call @llama32_rotary_position(%tokens, %token, %logical_capacity, %token_begin, %control_kind, %control_origin, %control) : (index, index, index, index, index, offset, buffer) -> (i1, index, i32)
@@ -131,6 +129,18 @@ kernel.def target(@llm.platform.target.wave32) @llama32_publish_kv(%token_capaci
       template.apply<@llm.rotary.kv_row>(%head_width, %active, %heads, %physical_capacity, %active_token, %head, %lane, %logical_position, %physical_position, %theta_scale, %projection_origin, %key_origin, %value_origin, %factors, %key, %value, %cache) : (index, index, index, index, index, index, index, index, index, f32, offset, offset, offset, buffer, buffer, buffer, buffer)
     }
   }
+  func.return
+}
+
+kernel.def target(@llm.platform.target.wave32) @llama32_publish_kv(%token_capacity0: index) {
+  %tokens = index.assume %token_capacity0 [range(%token_capacity0, 1, 512)] : index
+  %heads = config.get @loom_port.model.kv_heads : index
+  %width = config.get @loom_port.model.head_size : index
+  %one = index.constant 1 : index
+  kernel.launch.config workgroups(%heads, %tokens, %one) workgroup_size(%width, %one, %one) : index
+} launch(%layer0: index, %cache_base: offset, %control_kind: index, %control_origin: offset, %token_begin: index, %map_origin: offset, %control: buffer, %map: buffer, %factors: buffer, %key: buffer, %value: buffer, %cache: buffer) {
+  %head = kernel.workgroup.id<x> : index
+  func.call @llama32_publish_kv_head(%head, %layer0, %cache_base, %control_kind, %control_origin, %token_begin, %map_origin, %control, %map, %factors, %key, %value, %cache) : (index, index, offset, index, offset, index, offset, buffer, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
@@ -188,12 +198,15 @@ kernel.def target(@llm.platform.target.wave32) @llama32_rotary_publish_kv(%row_c
     %two = index.constant 2 : index
     %four = index.constant 4 : index
     %eight = index.constant 8 : index
-    %query_heads = index.constant 32 : index
-    %heads = index.constant 40 : index
+    %query_heads = config.get @loom_port.model.query_heads : index
+    %kv_heads = config.get @loom_port.model.kv_heads : index
+    %heads = index.add %query_heads, %kv_heads : index
     %origin = index.constant 0 : offset
     %pooled = index.cmp ne, %pool_capacity, %zero : index
     %physical_capacity = scf.select %pooled, %pool_capacity, %capacity : index
-    %row_bytes = index.constant 2048 : offset
+    %kv_size = config.get @loom_port.model.kv_size : index
+    %half_bytes = index.constant 2 : offset
+    %row_bytes = index.scale %kv_size, %half_bytes : index, offset -> offset
     %plane_stride = index.scale %physical_capacity, %row_bytes : index, offset -> offset
     %wave = kernel.subgroup.id : index
     %lane = kernel.subgroup.lane.id : index
@@ -215,12 +228,12 @@ kernel.def target(@llm.platform.target.wave32) @llama32_rotary_publish_kv(%row_c
     %k_add = index.scale %kp, %plane_stride : index, offset -> offset
     %ko = index.add %cache_base, %k_add : offset
     %vo = index.add %ko, %plane_stride : offset
-    %q_view = buffer.view %q[%origin] : buffer -> view<[%tokens]x32x128xf32>
-    %query_view = buffer.view %query[%origin] : buffer -> view<[%tokens]x32x128xf32>
-    %k_view = buffer.view %k[%origin] : buffer -> view<[%tokens]x8x128xf32>
-    %v_view = buffer.view %v[%origin] : buffer -> view<[%tokens]x8x128xf32>
-    %key_cache = buffer.view %cache[%ko] : buffer -> view<[%physical_capacity]x8x128xf16>
-    %value_cache = buffer.view %cache[%vo] : buffer -> view<[%physical_capacity]x8x128xf16>
+    %q_view = buffer.view %q[%origin] : buffer -> view<[%tokens]x[%query_heads]x128xf32>
+    %query_view = buffer.view %query[%origin] : buffer -> view<[%tokens]x[%query_heads]x128xf32>
+    %k_view = buffer.view %k[%origin] : buffer -> view<[%tokens]x[%kv_heads]x128xf32>
+    %v_view = buffer.view %v[%origin] : buffer -> view<[%tokens]x[%kv_heads]x128xf32>
+    %key_cache = buffer.view %cache[%ko] : buffer -> view<[%physical_capacity]x[%kv_heads]x128xf16>
+    %value_cache = buffer.view %cache[%vo] : buffer -> view<[%physical_capacity]x[%kv_heads]x128xf16>
     %complete_rows = scalar.constant 512 : i32
     %complete = scalar.cmpi eq, %active, %complete_rows : i32
     %starts_at_zero = index.cmp eq, %token, %position : index
@@ -232,20 +245,20 @@ kernel.def target(@llm.platform.target.wave32) @llama32_rotary_publish_kv(%row_c
     scf.for %head = [%wave to %heads step %eight] {
       %is_query = index.cmp ult, %head, %query_heads : index
       scf.if %is_query {
-        %projected = vector.load %q_view[%row, %head, %column] : view<[%tokens]x32x128xf32> -> vector<4xf32>
+        %projected = vector.load %q_view[%row, %head, %column] : view<[%tokens]x[%query_heads]x128xf32> -> vector<4xf32>
         %rotated = template.apply<@llm.rotary.adjacent_pairs4>(%projected, %sin0, %cos0, %sin1, %cos1) : (vector<4xf32>, f32, f32, f32, f32) -> (vector<4xf32>)
-        vector.store %rotated, %query_view[%row, %head, %column] : vector<4xf32>, view<[%tokens]x32x128xf32>
+        vector.store %rotated, %query_view[%row, %head, %column] : vector<4xf32>, view<[%tokens]x[%query_heads]x128xf32>
       } else {
         scf.if %physical_valid {
           %kh = index.sub %head, %query_heads : index
-          %projected = vector.load %k_view[%row, %kh, %column] : view<[%tokens]x8x128xf32> -> vector<4xf32>
+          %projected = vector.load %k_view[%row, %kh, %column] : view<[%tokens]x[%kv_heads]x128xf32> -> vector<4xf32>
           %rotated = template.apply<@llm.rotary.adjacent_pairs4>(%projected, %sin0, %cos0, %sin1, %cos1) : (vector<4xf32>, f32, f32, f32, f32) -> (vector<4xf32>)
           %keys = vector.fptrunc %rotated : vector<4xf32> to vector<4xf16>
-          vector.store %keys, %key_cache[%physical, %kh, %column] : vector<4xf16>, view<[%physical_capacity]x8x128xf16>
+          vector.store %keys, %key_cache[%physical, %kh, %column] : vector<4xf16>, view<[%physical_capacity]x[%kv_heads]x128xf16>
           scf.if %publish_value {
-            %raw = vector.load %v_view[%row, %kh, %column] : view<[%tokens]x8x128xf32> -> vector<4xf32>
+            %raw = vector.load %v_view[%row, %kh, %column] : view<[%tokens]x[%kv_heads]x128xf32> -> vector<4xf32>
             %values = vector.fptrunc %raw : vector<4xf32> to vector<4xf16>
-            vector.store %values, %value_cache[%physical, %kh, %column] : vector<4xf16>, view<[%physical_capacity]x8x128xf16>
+            vector.store %values, %value_cache[%physical, %kh, %column] : vector<4xf16>, view<[%physical_capacity]x[%kv_heads]x128xf16>
           }
         }
       }
@@ -267,4 +280,27 @@ command.def public @llama32_prepare_attention(%layer0: index, %token_capacity: i
   kernel.launch @llama32_rotary_query[%token_capacity](%control_kind, %control_origin, %token_begin, %control, %factors, %query_projection, %query) : [index](index, offset, index, buffer, view<[%factor_count]xf32>, buffer, buffer)
   kernel.launch @llama32_publish_kv[%token_capacity](%layer0, %cache_base, %control_kind, %control_origin, %token_begin, %map_origin, %control, %map, %factors, %key_projection, %value_projection, %cache) : [index](index, offset, index, offset, index, offset, buffer, buffer, view<[%factor_count]xf32>, buffer, buffer, buffer)
   command.return
+}
+
+// Query and KV workgroups own distinct outputs and share the same row packet.
+kernel.def target(@llm.platform.target.wave32) @llama32_prepare_attention_fused(%token_capacity0: index) {
+  %tokens = index.assume %token_capacity0 [range(%token_capacity0, 1, 512)] : index
+  %qh = config.get @loom_port.model.query_heads : index
+  %kh = config.get @loom_port.model.kv_heads : index
+  %heads = index.add %qh, %kh : index
+  %width = config.get @loom_port.model.head_size : index
+  %one = index.constant 1 : index
+  kernel.launch.config workgroups(%heads, %tokens, %one) workgroup_size(%width, %one, %one) : index
+} launch(%layer0: index, %cache_base: offset, %control_kind: index, %control_origin: offset, %map_origin: offset, %control: buffer, %map: buffer, %factors: buffer, %q: buffer, %key: buffer, %value: buffer, %query: buffer, %cache: buffer) {
+  %group = kernel.workgroup.id<x> : index
+  %qh = config.get @loom_port.model.query_heads : index
+  %is_query = index.cmp ult, %group, %qh : index
+  %token_begin = index.constant 0 : index
+  scf.if %is_query {
+    func.call @llama32_rotary_query_head(%group, %control_kind, %control_origin, %token_begin, %control, %factors, %q, %query) : (index, index, offset, index, buffer, buffer, buffer, buffer)
+  } else {
+    %head = index.sub %group, %qh : index
+    func.call @llama32_publish_kv_head(%head, %layer0, %cache_base, %control_kind, %control_origin, %token_begin, %map_origin, %control, %map, %factors, %key, %value, %cache) : (index, index, offset, index, offset, index, offset, buffer, buffer, buffer, buffer, buffer, buffer)
+  }
+  kernel.return
 }

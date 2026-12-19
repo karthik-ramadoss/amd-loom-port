@@ -1,0 +1,267 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+template.decl @llm.portable.mma.f16_operand_elements() -> (index)
+
+target.decl @llm.platform.target.wave32
+
+func.decl @llm.portable.projection.decode_half16(%tag: index, %weight: buffer, %origin: offset, %column: index, %grid: buffer, %signs: buffer) -> (vector<16xf16>)
+
+// Weights are output-major GGML rows. Activations and results are token-major.
+// The physical weight stride includes any padding past the logical contraction.
+template.decl @llm.portable.mma.tile(%m: index, %k: index, %n: index, %weight_stride: offset, %codec: index, %input_half: i1, %count: buffer, %input: buffer, %weight: buffer, %output: buffer, %grid: buffer, %signs: buffer)
+
+template.def<@llm.portable.mma.tile> device @llm_portable_mma_tile(%m: index, %k: index, %n: index, %weight_stride: offset, %codec: index, %input_half: i1, %count: buffer, %input: buffer, %weight: buffer, %output: buffer, %grid: buffer, %signs: buffer) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %tile = index.constant 16 : index
+  %elements = index.constant 256 : index
+  %base = index.constant 0 : offset
+  %half_bytes = index.constant 512 : offset
+  %result_bytes = index.constant 1024 : offset
+  %zero_half = scalar.constant 0.0 : f16
+  %zero_f = scalar.constant 0.0 : f32
+  %zero_i16 = scalar.constant 0 : i16
+  %zero_i32 = scalar.constant 0 : i32
+  %wave = target.subgroup.size : index
+  %lane = kernel.workitem.id<x> : index
+  %group_x = kernel.workgroup.id<x> : index
+  %group_y = kernel.workgroup.id<y> : index
+  %row_start = index.mul %group_y, %tile : index
+  %col_start = index.mul %group_x, %tile : index
+  %count_view = buffer.view %count[%base] : buffer -> view<1xi32>
+  %active = view.load %count_view[0] : view<1xi32> -> i32
+  %limit = index.cast %m : index to i32
+  %bounded = scalar.cmpi sle, %active, %limit : i32
+  %nonempty = scalar.cmpi sgt, %active, %zero_i32 : i32
+  %valid = scalar.andi %bounded, %nonempty : i1
+  %row_start_i32 = index.cast %row_start : index to i32
+  %occupied = scalar.cmpi slt, %row_start_i32, %active : i32
+  %live_tile = scalar.andi %valid, %occupied : i1
+  scf.if %live_tile {
+    %left = buffer.alloca<workgroup> align(16) %half_bytes : buffer
+    %right = buffer.alloca<workgroup> align(16) %half_bytes : buffer
+    %result = buffer.alloca<workgroup> align(16) %result_bytes : buffer
+    %left_bits = buffer.view %left[%base] : buffer -> view<16x16xi16>
+    %right_bits = buffer.view %right[%base] : buffer -> view<16x16xi16>
+    %left_view = buffer.view %left[%base] : buffer -> view<16x16xf16>
+    %right_view = buffer.view %right[%base] : buffer -> view<16x16xf16>
+    %result_flat = buffer.view %result[%base] : buffer -> view<16x16xf32>
+    scf.for %i = [%lane to %elements step %wave] {
+      %r = index.div %i, %tile : index
+      %c = index.rem %i, %tile : index
+      view.store %zero_f, %result_flat[%r, %c] : f32, view<16x16xf32>
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %operand_elements = template.apply<@llm.portable.mma.f16_operand_elements>() : () -> (index)
+    %initial = vector.fragment.load<init> %result_flat[0, 0] shape [%tile, %tile] : view<16x16xf32> -> vector<8xf32>
+    %acc = scf.for %depth = [%zero to %k step %tile](%accumulator = %initial : vector<8xf32>) -> (vector<8xf32>) {
+      scf.for %i = [%lane to %elements step %wave] {
+        %r = index.div %i, %tile : index
+        %d = index.rem %i, %tile : index
+        %row = index.add %row_start, %r : index
+        %row_i32 = index.cast %row : index to i32
+        %x = index.add %depth, %d : index
+        %row_live = scalar.cmpi slt, %row_i32, %active : i32
+        %depth_live = index.cmp ult, %x, %k : index
+        %load = scalar.andi %row_live, %depth_live : i1
+        %a = scf.if %load -> (f16) {
+          %row_in = index.assume %row [lt(%row, %m)] : index
+          %x_in = index.assume %x [lt(%x, %k)] : index
+          %value = scf.if %input_half -> (f16) {
+            %view = buffer.view %input[%base] : buffer -> view<[%m]x[%k]xf16>
+            %half_value = view.load %view[%row_in, %x_in] : view<[%m]x[%k]xf16> -> f16
+            scf.yield %half_value : f16
+          } else {
+            %view = buffer.view %input[%base] : buffer -> view<[%m]x[%k]xf32>
+            %full = view.load %view[%row_in, %x_in] : view<[%m]x[%k]xf32> -> f32
+            %converted = scalar.fptrunc %full : f32 to f16
+            scf.yield %converted : f16
+          }
+          scf.yield %value : f16
+        } else {
+          scf.yield %zero_half : f16
+        }
+        %bits = scalar.bitcast %a : f16 to i16
+        view.store %bits, %left_bits[%r, %d] : i16, view<16x16xi16>
+      }
+      %loads_weight = index.cmp ult, %lane, %tile : index
+      scf.if %loads_weight {
+        %col = index.add %col_start, %lane : index
+        %col_live = index.cmp ult, %col, %n : index
+        %values = scf.if %col_live -> (vector<16xf16>) {
+          %origin = index.scale %col, %weight_stride : index, offset -> offset
+          %w = func.call @llm.portable.projection.decode_half16(%codec, %weight, %origin, %depth, %grid, %signs) : (index, buffer, offset, index, buffer, buffer) -> (vector<16xf16>)
+          scf.yield %w : vector<16xf16>
+        } else {
+          %z = vector.splatf 0.0 : vector<16xf16>
+          scf.yield %z : vector<16xf16>
+        }
+        scf.for %d = [%zero to %tile step %one] unroll {
+          %x = index.add %depth, %d : index
+          %in_range = index.cmp ult, %x, %k : index
+          %bits = scf.if %in_range -> (i16) {
+            %w = vector.extract %values[%d] : vector<16xf16> -> f16
+            %stored = scalar.bitcast %w : f16 to i16
+            scf.yield %stored : i16
+          } else {
+            scf.yield %zero_i16 : i16
+          }
+          view.store %bits, %right_bits[%d, %lane] : i16, view<16x16xi16>
+        }
+      }
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      %lhs = vector.fragment.load<lhs> %left_view[0, 0] shape [%tile, %tile] : view<16x16xf16> -> vector<[%operand_elements]xf16>
+      %rhs = vector.fragment.load<rhs> %right_view[0, 0] shape [%tile, %tile] : view<16x16xf16> -> vector<[%operand_elements]xf16>
+      %next = vector.mma %lhs, %rhs, %accumulator : vector<[%operand_elements]xf16>, vector<[%operand_elements]xf16>, vector<8xf32>
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      scf.yield %next : vector<8xf32>
+    }
+    vector.fragment.store<result> %acc, %result_flat[0, 0] shape [%tile, %tile] : vector<8xf32>, view<16x16xf32>
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %out = buffer.view %output[%base] : buffer -> view<[%m]x[%n]xf32>
+    scf.for %i = [%lane to %elements step %wave] {
+      %r = index.div %i, %tile : index
+      %c = index.rem %i, %tile : index
+      %row = index.add %row_start, %r : index
+      %col = index.add %col_start, %c : index
+      %row_i32 = index.cast %row : index to i32
+      %row_live = scalar.cmpi slt, %row_i32, %active : i32
+      %col_live = index.cmp ult, %col, %n : index
+      %store = scalar.andi %row_live, %col_live : i1
+      scf.if %store {
+        %out_row = index.assume %row [lt(%row, %m)] : index
+        %out_col = index.assume %col [lt(%col, %n)] : index
+        %value = view.load %result_flat[%r, %c] : view<16x16xf32> -> f32
+        view.store %value, %out[%out_row, %out_col] : f32, view<[%m]x[%n]xf32>
+      }
+    }
+  }
+  template.return
+}
+
+func.def pure inline @llm_portable_mma_grid(%M: index, %N: index) -> (index, index) {
+  %tile = index.constant 16 : index
+  %tail = index.constant 15 : index
+  %rounded_n = index.add %N, %tail : index
+  %rounded_m = index.add %M, %tail : index
+  %groups_n = index.div %rounded_n, %tile : index
+  %groups_m = index.div %rounded_m, %tile : index
+  func.return %groups_n, %groups_m : index, index
+}
+
+kernel.def target(@llm.platform.target.wave32) @llm.portable.mma.f16(%M: index, %N: index) {
+  %one = index.constant 1 : index
+  %groups_n, %groups_m = func.call pure @llm_portable_mma_grid(%M, %N) : (index, index) -> (index, index)
+  %wave = target.subgroup.size : index
+  kernel.launch.config workgroups(%groups_n, %groups_m, %one) workgroup_size(%wave, %one, %one) : index
+} launch(%m: index, %k: index, %n: index, %weight_stride: offset, %input_half: i1, %count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %codec = index.constant 1 : index
+  template.apply<@llm.portable.mma.tile>(%m, %k, %n, %weight_stride, %codec, %input_half, %count, %input, %weight, %output, %weight, %weight) : (index, index, index, offset, index, i1, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+kernel.def target(@llm.platform.target.wave32) @llm.portable.mma.q8_0(%M: index, %N: index) {
+  %one = index.constant 1 : index
+  %groups_n, %groups_m = func.call pure @llm_portable_mma_grid(%M, %N) : (index, index) -> (index, index)
+  %wave = target.subgroup.size : index
+  kernel.launch.config workgroups(%groups_n, %groups_m, %one) workgroup_size(%wave, %one, %one) : index
+} launch(%m: index, %k: index, %n: index, %weight_stride: offset, %input_half: i1, %count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %codec = index.constant 8 : index
+  template.apply<@llm.portable.mma.tile>(%m, %k, %n, %weight_stride, %codec, %input_half, %count, %input, %weight, %output, %weight, %weight) : (index, index, index, offset, index, i1, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+kernel.def target(@llm.platform.target.wave32) @llm.portable.mma.block32(%M: index, %N: index, %codec: index) {
+  %one = index.constant 1 : index
+  %groups_n, %groups_m = func.call pure @llm_portable_mma_grid(%M, %N) : (index, index) -> (index, index)
+  %wave = target.subgroup.size : index
+  kernel.launch.config workgroups(%groups_n, %groups_m, %one) workgroup_size(%wave, %one, %one) : index
+} launch(%m: index, %k: index, %n: index, %weight_stride: offset, %codec: index, %input_half: i1, %count: buffer, %input: buffer, %weight: buffer, %output: buffer, %grid: buffer, %signs: buffer) {
+  template.apply<@llm.portable.mma.tile>(%m, %k, %n, %weight_stride, %codec, %input_half, %count, %input, %weight, %output, %grid, %signs) : (index, index, index, offset, index, i1, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+kernel.def target(@llm.platform.target.wave32) @llm.portable.mma.q4_k(%M: index, %N: index) {
+  %one = index.constant 1 : index
+  %groups_n, %groups_m = func.call pure @llm_portable_mma_grid(%M, %N) : (index, index) -> (index, index)
+  %wave = target.subgroup.size : index
+  kernel.launch.config workgroups(%groups_n, %groups_m, %one) workgroup_size(%wave, %one, %one) : index
+} launch(%m: index, %k: index, %n: index, %weight_stride: offset, %input_half: i1, %count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %codec = index.constant 12 : index
+  template.apply<@llm.portable.mma.tile>(%m, %k, %n, %weight_stride, %codec, %input_half, %count, %input, %weight, %output, %weight, %weight) : (index, index, index, offset, index, i1, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+kernel.def target(@llm.platform.target.wave32) @llm.portable.mma.q5_k(%M: index, %N: index) {
+  %one = index.constant 1 : index
+  %groups_n, %groups_m = func.call pure @llm_portable_mma_grid(%M, %N) : (index, index) -> (index, index)
+  %wave = target.subgroup.size : index
+  kernel.launch.config workgroups(%groups_n, %groups_m, %one) workgroup_size(%wave, %one, %one) : index
+} launch(%m: index, %k: index, %n: index, %weight_stride: offset, %input_half: i1, %count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %codec = index.constant 13 : index
+  template.apply<@llm.portable.mma.tile>(%m, %k, %n, %weight_stride, %codec, %input_half, %count, %input, %weight, %output, %weight, %weight) : (index, index, index, offset, index, i1, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+kernel.def target(@llm.platform.target.wave32) @llm.portable.mma.q6_k(%M: index, %N: index) {
+  %one = index.constant 1 : index
+  %groups_n, %groups_m = func.call pure @llm_portable_mma_grid(%M, %N) : (index, index) -> (index, index)
+  %wave = target.subgroup.size : index
+  kernel.launch.config workgroups(%groups_n, %groups_m, %one) workgroup_size(%wave, %one, %one) : index
+} launch(%m: index, %k: index, %n: index, %weight_stride: offset, %input_half: i1, %count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %codec = index.constant 14 : index
+  template.apply<@llm.portable.mma.tile>(%m, %k, %n, %weight_stride, %codec, %input_half, %count, %input, %weight, %output, %weight, %weight) : (index, index, index, offset, index, i1, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+// Raw F32 projection input and F32 output match the portable matrix ABI.
+func.decl pure @llm.portable.projection.lowbit_codec(%tag: index) -> (i1)
+
+template.decl @llm.portable.projection.codebooks(%tag: index, %weight: buffer) -> (buffer, buffer)
+
+template.decl @llm.portable.mma.launch(%m: index, %k: index, %n: index, %tag: index, %stride: offset, %B: index, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer)
+
+template.def<@llm.portable.mma.launch> @llm_portable_mma_launch(%m: index, %k: index, %n: index, %tag: index, %stride: offset, %B: index, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer) {
+  %half = scalar.constant false : i1
+  %tag_f16 = index.constant 1 : index
+  %f16 = index.cmp eq, %tag, %tag_f16 : index
+  scf.if %f16 {
+    kernel.launch @llm.portable.mma.f16[%m, %n](%m, %k, %n, %stride, %half, %count, %input, %weight, %output) : [index, index](index, index, index, offset, i1, buffer, buffer, view<[%B]xi8>, buffer)
+  }
+  %tag_q8_0 = index.constant 8 : index
+  %q8_0 = index.cmp eq, %tag, %tag_q8_0 : index
+  scf.if %q8_0 {
+    kernel.launch @llm.portable.mma.q8_0[%m, %n](%m, %k, %n, %stride, %half, %count, %input, %weight, %output) : [index, index](index, index, index, offset, i1, buffer, buffer, view<[%B]xi8>, buffer)
+  }
+  %yes = scalar.constant true : i1
+  %no = scalar.constant false : i1
+  %classic = scf.lookup %tag {
+    2 = (%yes),
+    3 = (%yes),
+    6 = (%yes),
+    7 = (%yes)
+  } default(%no) : i1
+  %lowbit = func.call pure @llm.portable.projection.lowbit_codec(%tag) : (index) -> (i1)
+  %generic = scalar.ori %classic, %lowbit : i1
+  scf.if %generic {
+    %grid, %signs = template.apply<@llm.portable.projection.codebooks>(%tag, %count) : (index, buffer) -> (buffer, buffer)
+    kernel.launch @llm.portable.mma.block32[%m, %n, %tag](%m, %k, %n, %stride, %tag, %half, %count, %input, %weight, %output, %grid, %signs) : [index, index, index](index, index, index, offset, index, i1, buffer, buffer, view<[%B]xi8>, buffer, buffer, buffer)
+  }
+  %tag_q4_k = index.constant 12 : index
+  %q4_k = index.cmp eq, %tag, %tag_q4_k : index
+  scf.if %q4_k {
+    kernel.launch @llm.portable.mma.q4_k[%m, %n](%m, %k, %n, %stride, %half, %count, %input, %weight, %output) : [index, index](index, index, index, offset, i1, buffer, buffer, view<[%B]xi8>, buffer)
+  }
+  %tag_q5_k = index.constant 13 : index
+  %q5_k = index.cmp eq, %tag, %tag_q5_k : index
+  scf.if %q5_k {
+    kernel.launch @llm.portable.mma.q5_k[%m, %n](%m, %k, %n, %stride, %half, %count, %input, %weight, %output) : [index, index](index, index, index, offset, i1, buffer, buffer, view<[%B]xi8>, buffer)
+  }
+  %tag_q6_k = index.constant 14 : index
+  %q6_k = index.cmp eq, %tag, %tag_q6_k : index
+  scf.if %q6_k {
+    kernel.launch @llm.portable.mma.q6_k[%m, %n](%m, %k, %n, %stride, %half, %count, %input, %weight, %output) : [index, index](index, index, index, offset, i1, buffer, buffer, view<[%B]xi8>, buffer)
+  }
+  template.return
+}

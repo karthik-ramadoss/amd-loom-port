@@ -1,0 +1,93 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+kernel.decl @llm.mistral5.gdp.convolution(%channels: index, %spans: index) launch(%tokens: index, %columns: index, %layer: offset, %weight_origin: offset, %epoch: buffer, %rows: buffer, %input: buffer, %weights: buffer, %state: buffer, %output: buffer)
+
+kernel.decl @llm.mistral5.gdp.convolution_tiled(%channels: index, %spans: index) launch(%tokens: index, %columns: index, %layer: offset, %weight_origin: offset, %epoch: buffer, %rows: buffer, %input: buffer, %weights: buffer, %state: buffer, %output: buffer)
+
+kernel.decl @llm.mistral5.gdp.recurrent(%heads: index, %vd: index, %spans: index) launch(%tokens: index, %state_heads: index, %kd: index, %value_width: index, %updates: index, %layer: offset, %epoch: buffer, %rows: buffer, %query: buffer, %key: buffer, %value: buffer, %decays: buffer, %betas: buffer, %state: buffer, %output: buffer)
+
+kernel.decl @llm.mistral5.gdp.recurrent_register(%heads: index, %vd: index, %spans: index) launch(%tokens: index, %state_heads: index, %kd: index, %value_width: index, %updates: index, %layer: offset, %epoch: buffer, %rows: buffer, %query: buffer, %key: buffer, %value: buffer, %decays: buffer, %betas: buffer, %state: buffer, %output: buffer)
+
+kernel.decl @llm.mistral5.gdp.decay(%tokens_grid: index, %heads_grid: index) launch(%tokens: index, %heads: index, %baked_decay: i1, %count: buffer, %decays: buffer, %a: buffer, %bias: buffer, %output: buffer)
+
+kernel.decl @llm.mistral5.gdp.output(%tokens: index, %heads: index) launch(%rows: index, %groups: index, %vd: index, %epsilon: f32, %count: buffer, %input: buffer, %gate: buffer, %norm: buffer, %output: buffer)
+
+// Per-layer state is an aligned F32 recurrent matrix followed by the three
+// BF16 convolution windows. The epoch row table selects the resident copy.
+func.def pure inline @mistral5.gdp.state_layout(%heads: index, %kd: index, %vd: index, %updates: index) -> (offset, offset, offset, offset, offset) {
+  %word = index.constant 4 : offset
+  %half = index.constant 2 : offset
+  %history = index.constant 3 : index
+  %q_channels = index.mul %heads, %kd : index
+  %k_channels = index.mul %q_channels, %updates : index
+  %v_output = index.mul %heads, %vd : index
+  %v_channels = index.mul %v_output, %updates : index
+  %rec_count = index.mul %q_channels, %vd : index
+  %q_count = index.mul %q_channels, %history : index
+  %k_count = index.mul %k_channels, %history : index
+  %v_count = index.mul %v_channels, %history : index
+  %r_bytes = index.scale %rec_count, %word : index, offset -> offset
+  %q_bytes = index.scale %q_count, %half : index, offset -> offset
+  %k_bytes = index.scale %k_count, %half : index, offset -> offset
+  %v_bytes = index.scale %v_count, %half : index, offset -> offset
+  %extent, %r, %q, %k, %v = buffer.pack [align(256) %r_bytes, align(256) %q_bytes, align(256) %k_bytes, align(256) %v_bytes] : offset
+  func.return %extent, %r, %q, %k, %v : offset, offset, offset, offset, offset
+}
+
+// The three weight origins may select slices of one combined tensor or zero
+// offsets into separate Q, K and V convolution weight tensors.
+command.def @mistral5.gdp(%tokens: index, %spans: index, %heads: index, %kd: index, %vd: index, %updates: index, %layer: offset, %q_weight_at: offset, %k_weight_at: offset, %v_weight_at: offset, %epsilon: f32, %baked_decay: i1) launch(%epoch: buffer, %rows: buffer, %query: buffer, %key: buffer, %value: buffer, %decays: buffer, %betas: buffer, %gate: buffer, %q_weight: buffer, %k_weight: buffer, %v_weight: buffer, %a: buffer, %bias: buffer, %norm: buffer, %state: buffer, %output: buffer) {
+  %word = index.constant 4 : offset
+  %q_width = index.mul %heads, %kd : index
+  %k_width = index.mul %q_width, %updates : index
+  %out_width = index.mul %heads, %vd : index
+  %v_width = index.mul %out_width, %updates : index
+  %q_count = index.mul %tokens, %q_width : index
+  %k_count = index.mul %tokens, %k_width : index
+  %v_count = index.mul %tokens, %v_width : index
+  %out_count = index.mul %tokens, %out_width : index
+  %q_size = index.scale %q_count, %word : index, offset -> offset
+  %k_size = index.scale %k_count, %word : index, offset -> offset
+  %v_size = index.scale %v_count, %word : index, offset -> offset
+  %out_size = index.scale %out_count, %word : index, offset -> offset
+  %q = buffer.alloca<global> align(256) %q_size : buffer
+  %k = buffer.alloca<global> align(256) %k_size : buffer
+  %v = buffer.alloca<global> align(256) %v_size : buffer
+  %raw = buffer.alloca<global> align(256) %out_size : buffer
+  %decay_count = index.mul %tokens, %heads : index
+  %decay_size = index.scale %decay_count, %word : index, offset -> offset
+  %retention = buffer.alloca<global> align(256) %decay_size : buffer
+  %extent, %r_at, %q_at, %k_at, %v_at = func.call pure @mistral5.gdp.state_layout(%heads, %kd, %vd, %updates) : (index, index, index, index) -> (offset, offset, offset, offset, offset)
+  %r_state = index.add %layer, %r_at : offset
+  %q_state = index.add %layer, %q_at : offset
+  %k_state = index.add %layer, %k_at : offset
+  %v_state = index.add %layer, %v_at : offset
+  %register_min = index.constant 32 : index
+  %register_max = index.constant 128 : index
+  %register_tile = index.constant 4 : index
+  %empty = index.constant 0 : index
+  %enough_keys = index.cmp uge, %kd, %register_min : index
+  %fits_wave = index.cmp ule, %kd, %register_max : index
+  %tail = index.rem %kd, %register_tile : index
+  %aligned = index.cmp eq, %tail, %empty : index
+  %in_range = scalar.andi %enough_keys, %fits_wave : i1
+  %use_registers = scalar.andi %in_range, %aligned : i1
+  scf.if %use_registers {
+    kernel.launch @llm.mistral5.gdp.convolution_tiled[%q_width, %spans](%tokens, %q_width, %q_state, %q_weight_at, %epoch, %rows, %query, %q_weight, %state, %q) : [index, index](index, index, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer)
+    kernel.launch @llm.mistral5.gdp.convolution_tiled[%k_width, %spans](%tokens, %k_width, %k_state, %k_weight_at, %epoch, %rows, %key, %k_weight, %state, %k) : [index, index](index, index, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer)
+    kernel.launch @llm.mistral5.gdp.convolution_tiled[%v_width, %spans](%tokens, %v_width, %v_state, %v_weight_at, %epoch, %rows, %value, %v_weight, %state, %v) : [index, index](index, index, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer)
+  } else {
+    kernel.launch @llm.mistral5.gdp.convolution[%q_width, %spans](%tokens, %q_width, %q_state, %q_weight_at, %epoch, %rows, %query, %q_weight, %state, %q) : [index, index](index, index, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer)
+    kernel.launch @llm.mistral5.gdp.convolution[%k_width, %spans](%tokens, %k_width, %k_state, %k_weight_at, %epoch, %rows, %key, %k_weight, %state, %k) : [index, index](index, index, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer)
+    kernel.launch @llm.mistral5.gdp.convolution[%v_width, %spans](%tokens, %v_width, %v_state, %v_weight_at, %epoch, %rows, %value, %v_weight, %state, %v) : [index, index](index, index, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer)
+  }
+  kernel.launch @llm.mistral5.gdp.decay[%tokens, %heads](%tokens, %heads, %baked_decay, %epoch, %decays, %a, %bias, %retention) : [index, index](index, index, i1, buffer, buffer, buffer, buffer, buffer)
+  scf.if %use_registers {
+    kernel.launch @llm.mistral5.gdp.recurrent_register[%heads, %vd, %spans](%tokens, %heads, %kd, %vd, %updates, %r_state, %epoch, %rows, %q, %k, %v, %retention, %betas, %state, %raw) : [index, index, index](index, index, index, index, index, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  } else {
+    kernel.launch @llm.mistral5.gdp.recurrent[%heads, %vd, %spans](%tokens, %heads, %kd, %vd, %updates, %r_state, %epoch, %rows, %q, %k, %v, %retention, %betas, %state, %raw) : [index, index, index](index, index, index, index, index, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  }
+  kernel.launch @llm.mistral5.gdp.output[%tokens, %heads](%tokens, %heads, %vd, %epsilon, %epoch, %raw, %gate, %norm, %output) : [index, index](index, index, index, f32, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}

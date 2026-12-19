@@ -263,6 +263,7 @@ TEST(H512Native, OrdinaryThirteenWordGeometry) {
                  {"token_capacity", T},
                  {"cache_capacity", C},
                  {"pool_capacity", P},
+                 {"max_pool_capacity", 1 << 22},
                  {"recurrent_bytes", 4}})
           config << "config.def @loom_port.serving." << p.first << " = "
                  << p.second << " : index\n";

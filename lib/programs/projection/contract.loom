@@ -6,3 +6,18 @@ template.decl @llm.projection.contract(%bytes: index, %expected: index, %rows: i
 template.def<@llm.projection.contract> @llm_projection_contract(%bytes: index, %expected: index, %rows: index, %row_limit: index, %width: index, %width_limit: index) where [eq(%bytes, %expected), le(%rows, %row_limit), le(%width, %width_limit)] {
   template.return
 }
+
+template.decl @llm.platform.projection.gated_decode_plan(%rows: index, %K: index, %N: index, %gt: index, %ut: index, %GB: index, %UB: index) -> (i1, index, index)
+
+template.decl @llm.platform.projection.try_gated_decode(%rows: index, %K: index, %N: index, %gt: index, %ut: index, %GB: index, %UB: index, %activation: index, %cap: f32, %strict: i1, %count: buffer, %input: buffer, %gate: view<[%GB]xi8>, %up: view<[%UB]xi8>, %output: buffer) -> (i1)
+
+template.def<@llm.platform.projection.gated_decode_plan> @llm_projection_gated_decode_unavailable(%rows: index, %K: index, %N: index, %gt: index, %ut: index, %GB: index, %UB: index) -> (i1, index, index) {
+  %no = scalar.constant false : i1
+  %zero = index.constant 0 : index
+  template.return %no, %zero, %zero : i1, index, index
+}
+
+template.def<@llm.platform.projection.try_gated_decode> @llm_projection_try_gated_decode_unavailable(%rows: index, %K: index, %N: index, %gt: index, %ut: index, %GB: index, %UB: index, %activation: index, %cap: f32, %strict: i1, %count: buffer, %input: buffer, %gate: view<[%GB]xi8>, %up: view<[%UB]xi8>, %output: buffer) -> (i1) {
+  %no = scalar.constant false : i1
+  template.return %no : i1
+}

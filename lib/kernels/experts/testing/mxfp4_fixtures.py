@@ -476,12 +476,16 @@ def stage(h, raw, destination, kind, capacity, actual=None):
     Path(destination).write_text("".join(out.lines))
 
 
-def decode_residual(h, raw, destination, E=128, F=96, X=4):
+def decode_residual(h, raw, destination, E=128, F=96, X=4, packed=False):
     out = h.Emit(model_width=E, hidden=F, experts=X, fanout=4)
     out.add(
         "template.decl @llm.ffn.mxfp4_decode_residual(%C: index, %D: index, %F: index, %X: index, %GU: index, %DB: index, %count: view<3xi32>, %ids: view<[%C]x4xi32>, %weights: view<[%C]x4xf32>, %input: view<[%C]x[%D]xf32>, %gate: view<[%GU]xi8>, %up: view<[%GU]xi8>, %down: view<[%DB]xi8>, %bg: view<[%X]x[%F]xf32>, %bu: view<[%X]x[%F]xf32>, %bd: view<[%X]x[%D]xf32>, %residual: view<[%C]x[%D]xf32>)"
     )
     inputs = [((i % 11) - 5) / 32 for i in range(E)]
+    projected_inputs = inputs
+    if packed:
+        codes, metadata = h.quantize(inputs)
+        projected_inputs = [code * metadata[i // 32][0] for i, code in enumerate(codes)]
     ids, weights = (X - 1, 0, 2, 1), (0.375, 0.125, 0.25, 0.25)
     seed = -13.0
 
@@ -515,12 +519,17 @@ def decode_residual(h, raw, destination, E=128, F=96, X=4):
         hidden = []
         for i in range(F):
             r = expert * F + i
-            g = h.F(sum(a * b for a, b in zip(inputs, dgate[r])) + bg[r])
-            u = h.F(sum(a * b for a, b in zip(inputs, dup[r])) + bu[r])
+            g = h.F(
+                math.fsum(a * b for a, b in zip(projected_inputs, dgate[r])) + bg[r]
+            )
+            u = h.F(math.fsum(a * b for a, b in zip(projected_inputs, dup[r])) + bu[r])
             hidden.append(oai(h, g, u))
+        if packed:
+            codes, metadata = h.quantize(hidden, enforce_fixture_domain=False)
+            hidden = [code * metadata[i // 32][0] for i, code in enumerate(codes)]
         for i in range(E):
             r = expert * E + i
-            value = h.F(sum(a * b for a, b in zip(hidden, ddown[r])) + bd[r])
+            value = h.F(math.fsum(a * b for a, b in zip(hidden, ddown[r])) + bd[r])
             reference[i] = h.fmadd(probability, value, reference[i])
     reference = [h.F(seed + v) for v in reference]
     assert len(set(reference)) > 8
@@ -592,8 +601,10 @@ def main():
     raw = load(paths["real_weight_fixtures.py"], "mxfp4_rodata")
     if len(sys.argv) == 4:
         codec(h, raw, sys.argv[3])
-    elif sys.argv[4] == "decode_residual":
-        decode_residual(h, raw, sys.argv[3])
+    elif sys.argv[4] in ("decode_residual", "decode_residual_packed"):
+        decode_residual(
+            h, raw, sys.argv[3], packed=sys.argv[4] == "decode_residual_packed"
+        )
     else:
         actual = (
             (sys.argv[6], sys.argv[7], int(sys.argv[8])) if len(sys.argv) == 9 else None

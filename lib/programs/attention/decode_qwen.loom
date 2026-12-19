@@ -1,25 +1,16 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
-// Complete prepared singleton evaluator. Other geometries retain native WMMA.
-config.decl @loom_port.model.query_size : index
-
-config.decl @loom_port.model.head_size : index
-
-config.decl @loom_port.model.query_heads : index
-
-config.decl @loom_port.model.kv_heads : index
-
-config.decl @qwen.model.kv_plane_token_bytes : index
-
-config.decl @loom_port.attention.cache_capacity : index
-
-kernel.decl @llm.platform.attention.qwen_per_head_split(%slots$5: index, %tokens: index) launch(%slots$6: index, %tokens0: index, %layer_origin: offset, %epoch: buffer, %rows: buffer, %query: buffer, %cache: buffer, %state: buffer)
-
-kernel.decl @llm.platform.attention.qwen_per_head_combine(%slots$13: index, %tokens: index) launch(%slots$14: index, %tokens0: index, %epoch: buffer, %state: buffer, %gate: buffer, %output: buffer)
 
 kernel.decl @qwen38_attention_clear_attended(%C$20: index) launch(%C$21: index, %out: buffer)
 
 kernel.decl @qwen38_attention_spans_f16_wmma(%C: index, %spans: index) launch(%epoch: buffer, %rows: buffer, %layer_origin: offset, %query: buffer, %gate: buffer, %cache: buffer, %output: buffer)
+
+template.decl @llm.platform.attention.try_qwen_wide(%verify: i1, %C: index, %spans: index, %layer_origin: offset, %epoch: buffer, %rows: buffer, %query: buffer, %gate: buffer, %cache: buffer, %output: buffer) -> (i1)
+
+template.def<@llm.platform.attention.try_qwen_wide> @llm_attention_try_qwen_wide_unavailable(%verify: i1, %C: index, %spans: index, %layer_origin: offset, %epoch: buffer, %rows: buffer, %query: buffer, %gate: buffer, %cache: buffer, %output: buffer) -> (i1) where [range(%C, 1, 512), range(%spans, 1, 64)] {
+  %unavailable = scalar.constant false : i1
+  template.return %unavailable : i1
+}
 
 template.decl @llm.attention.decode_qwen(%C: index, %spans: index, %layer_origin: offset, %epoch: buffer, %rows: buffer, %query: buffer, %gate: buffer, %cache: buffer, %output: buffer)
 
@@ -32,74 +23,10 @@ template.def<@llm.attention.decode_qwen> @llm_attention_decode_qwen(%C: index, %
 template.decl @llm.attention.qwen_evaluate(%verify: i1, %C: index, %spans: index, %layer_origin: offset, %epoch: buffer, %rows: buffer, %query: buffer, %gate: buffer, %cache: buffer, %output: buffer)
 
 template.def<@llm.attention.qwen_evaluate> @llm_attention_qwen_evaluate(%verify: i1, %C: index, %spans: index, %layer_origin: offset, %epoch: buffer, %rows: buffer, %query: buffer, %gate: buffer, %cache: buffer, %output: buffer) where [range(%C, 1, 512), range(%spans, 1, 64)] {
-  %one = index.constant 1 : index
-  %two = index.constant 2 : index
-  %eight = index.constant 8 : index
-  %thirtytwo = index.constant 32 : index
-  %four = index.constant 4 : index
-  %H256 = index.constant 256 : index
-  %zero = index.constant 0 : index
-  %QH = config.get @loom_port.model.query_heads : index
-  %KH = config.get @loom_port.model.kv_heads : index
-  %H = config.get @loom_port.model.head_size : index
-  %stride = config.get @qwen.model.kv_plane_token_bytes : index
-  %kvwidth = index.mul %KH, %H : index
-  %packed_stride = index.mul %kvwidth, %two : index
-  %singleton = index.cmp eq, %C, %one : index
-  %wide = index.cmp eq, %H, %H256 : index
-  %packed = index.cmp eq, %stride, %packed_stride : index
-  %query_size = config.get @loom_port.model.query_size : index
-  %width = index.mul %QH, %H : index
-  %coherent = index.cmp eq, %query_size, %width : index
-  %short = index.cmp ule, %C, %eight : index
-  %single_span = index.cmp eq, %spans, %one : index
-  %short_verify = scalar.andi %verify, %short : i1
-  %single_verify = scalar.andi %short_verify, %single_span : i1
-  %short_rows = scalar.ori %singleton, %single_verify : i1
-  %a = scalar.andi %short_rows, %wide : i1
-  %b = scalar.andi %a, %packed : i1
-  %c = scalar.andi %b, %coherent : i1
-  // Bound the existing per-head mapping and its already qualified256-thread
-  // launch envelope. Tuple names are not mathematical backend restrictions.
-  %qh_positive = index.cmp uge, %QH, %one : index
-  %qh_bound = index.cmp ule, %QH, %thirtytwo : index
-  %kh_positive = index.cmp uge, %KH, %one : index
-  %kh_bound = index.cmp ule, %KH, %four : index
-  %divisor = index.max %KH, %one : index
-  %remainder = index.rem %QH, %divisor : index
-  %divisible = index.cmp eq, %remainder, %zero : index
-  %ratio = index.div %QH, %divisor : index
-  %ratio_positive = index.cmp uge, %ratio, %one : index
-  %ratio_bound = index.cmp ule, %ratio, %eight : index
-  %q_bounds = scalar.andi %qh_positive, %qh_bound : i1
-  %k_bounds = scalar.andi %kh_positive, %kh_bound : i1
-  %head_bounds = scalar.andi %q_bounds, %k_bounds : i1
-  %ratio_bounds = scalar.andi %ratio_positive, %ratio_bound : i1
-  %mapping = scalar.andi %ratio_bounds, %divisible : i1
-  %heads = scalar.andi %head_bounds, %mapping : i1
-  %capacity = config.get @loom_port.attention.cache_capacity : index
-  %maximum_capacity = index.constant 262144 : index
-  %capacity_positive = index.cmp uge, %capacity, %one : index
-  %capacity_bound = index.cmp ule, %capacity, %maximum_capacity : index
-  %capacity_ok = scalar.andi %capacity_positive, %capacity_bound : i1
-  %geometry = scalar.andi %heads, %capacity_ok : i1
-  %eligible = scalar.andi %c, %geometry : i1
-  scf.if %eligible {
-    %thirtyone = index.constant 31 : index
-    %sixtyfour = index.constant 64 : index
-    %rounded = index.add %capacity, %thirtyone : index
-    %possible = index.div %rounded, %thirtytwo : index
-    %slots = index.min %possible, %sixtyfour : index
-    %record = index.add %H, %two : index
-    %records = index.mul %QH, %slots : index
-    %records_all = index.mul %records, %C : index
-    %elements = index.mul %records_all, %record : index
-    %word = index.constant 4 : offset
-    %bytes = index.scale %elements, %word : index, offset -> offset
-    %state = buffer.alloca<global> align(256) %bytes : buffer
-    kernel.launch @llm.platform.attention.qwen_per_head_split[%slots, %C](%slots, %C, %layer_origin, %epoch, %rows, %query, %cache, %state) : [index, index](index, index, offset, buffer, buffer, buffer, buffer, buffer)
-    kernel.launch @llm.platform.attention.qwen_per_head_combine[%slots, %C](%slots, %C, %epoch, %state, %gate, %output) : [index, index](index, index, buffer, buffer, buffer, buffer)
-  } else {
+  %handled = template.apply<@llm.platform.attention.try_qwen_wide>(%verify, %C, %spans, %layer_origin, %epoch, %rows, %query, %gate, %cache, %output) : (i1, index, index, offset, buffer, buffer, buffer, buffer, buffer, buffer) -> (i1)
+  %no = scalar.constant false : i1
+  %fallback = scalar.cmpi eq, %handled, %no : i1
+  scf.if %fallback {
     kernel.launch @qwen38_attention_clear_attended[%C](%C, %output) : [index](index, buffer)
     kernel.launch @qwen38_attention_spans_f16_wmma[%C, %spans](%epoch, %rows, %layer_origin, %query, %gate, %cache, %output) : [index, index](buffer, buffer, offset, buffer, buffer, buffer, buffer)
   }

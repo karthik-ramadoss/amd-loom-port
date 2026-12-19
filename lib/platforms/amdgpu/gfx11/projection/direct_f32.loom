@@ -27,15 +27,15 @@ template.def<@llm.platform.projection.q6k_direct_f32> @llm_platform_q6k_direct_f
   template.return
 }
 
-// Direct F32 wins for short batches in this aligned window. The standalone
-// and residual schedules keep the packed projection outside the measured domain.
-template.def<@llm.projection.matrix> priority(20) @llm_platform_q6k_direct_matrix(%capacity: index, %k: index, %n: index, %tag: index, %bytes: index, %count: buffer, %input: buffer, %weight: view<[%bytes]xi8>, %output: buffer) where [eq(%tag, 14), eq(%capacity, 2), range(%k, 3584, 4096), multiple_of(%k, 512), range(%n, 2560, 3072), multiple_of(%n, 512)] {
+// Reuse each Q6_K block across a two-row batch. Require full pairs of K
+// blocks and enough output tiles to occupy the device.
+template.def<@llm.projection.matrix> priority(20) @llm_platform_q6k_direct_matrix(%capacity: index, %k: index, %n: index, %tag: index, %bytes: index, %count: buffer, %input: buffer, %weight: view<[%bytes]xi8>, %output: buffer) where [eq(%tag, 14), eq(%capacity, 2), range(%k, 1024, 8192), multiple_of(%k, 512), range(%n, 2048, 8192), multiple_of(%n, 512)] {
   %accumulate = scalar.constant false : i1
   template.apply<@llm.platform.projection.q6k_direct_f32>(%capacity, %k, %n, %tag, %bytes, %accumulate, %count, %input, %weight, %output) : (index, index, index, index, index, i1, buffer, buffer, view<[%bytes]xi8>, buffer)
   template.return
 }
 
-template.def<@llm.projection.matrix_residual> priority(20) @llm_platform_q6k_direct_residual(%attention: i1, %capacity: index, %k: index, %n: index, %tag: index, %bytes: index, %count: buffer, %input: buffer, %weight: view<[%bytes]xi8>, %output: buffer) where [eq(%tag, 14), eq(%capacity, 2), range(%k, 3584, 4096), multiple_of(%k, 512), range(%n, 2560, 3072), multiple_of(%n, 512)] {
+template.def<@llm.projection.matrix_residual> priority(20) @llm_platform_q6k_direct_residual(%attention: i1, %capacity: index, %k: index, %n: index, %tag: index, %bytes: index, %count: buffer, %input: buffer, %weight: view<[%bytes]xi8>, %output: buffer) where [eq(%tag, 14), eq(%capacity, 2), range(%k, 1024, 8192), multiple_of(%k, 512), range(%n, 2048, 8192), multiple_of(%n, 512)] {
   %accumulate = scalar.constant true : i1
   template.apply<@llm.platform.projection.q6k_direct_f32>(%capacity, %k, %n, %tag, %bytes, %accumulate, %count, %input, %weight, %output) : (index, index, index, index, index, i1, buffer, buffer, view<[%bytes]xi8>, buffer)
   template.return

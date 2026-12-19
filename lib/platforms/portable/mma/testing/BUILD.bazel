@@ -1,0 +1,66 @@
+# Copyright 2026 AMD ROCm™ Software
+# SPDX-License-Identifier: MIT
+
+load("@rules_python//python:defs.bzl", "py_test")
+load("//build_tools:loom_merge.bzl", "loom_merge")
+
+package(default_visibility = ["//visibility:private"])
+
+_PROVIDERS = [
+    "//lib/platforms/portable:dense",
+    "//lib/programs/projection:matrix",
+    "//lib/programs/projection:packed",
+    "//lib/programs/projection:prepared_rows",
+]
+
+_SPIRV_ONLY = select({
+    "@hrx_system//loom/config/arch:spirv": [],
+    "//conditions:default": ["@platforms//:incompatible"],
+})
+
+_AMD = "//lib/platforms/portable/attention:targets_amdgpu.loom"
+
+_VULKAN = "//lib/platforms/spirv:targets"
+
+genrule(
+    name = "offline_target",
+    srcs = ["targets_spirv.loom.in"],
+    outs = ["targets_spirv.loom"],
+    cmd = "cp $(location targets_spirv.loom.in) $@",
+)
+
+_OFFLINE_INPUTS = [
+    "@hrx_system//loom/src/loom/tools/loom-link",
+    "@hrx_system//loom/src/loom/tools/loom-compile",
+    "//lib/loom_port:reflect_parameters",
+    "@@hrx++http_archive+spirv_tools//:spirv-val",
+    "@@hrx++http_archive+spirv_tools//:spirv-dis",
+    "//lib/platforms/portable/mma:macro_amd_checks.loom",
+    _AMD,
+    ":offline_target",
+] + _PROVIDERS
+
+py_test(
+    name = "offline_test",
+    srcs = ["offline_test.py"],
+    args = ["$(rootpath %s)" % label for label in _OFFLINE_INPUTS],
+    data = _OFFLINE_INPUTS,
+    target_compatible_with = _SPIRV_ONLY,
+)
+
+[loom_merge(
+    name = "macro_" + backend + "_" + form,
+    testonly = True,
+    srcs = _PROVIDERS + [
+        "//lib/platforms/portable/mma:macro_" + backend + "_checks.loom",
+        _VULKAN if backend == "vulkan" else _AMD,
+    ],
+    output_format = form,
+    target_compatible_with = _SPIRV_ONLY if backend == "vulkan" else [],
+) for backend in [
+    "amd",
+    "vulkan",
+] for form in [
+    "bc",
+    "text",
+]]
